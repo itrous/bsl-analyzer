@@ -98,6 +98,10 @@ pub fn main_loop(connection: Connection) -> Result<()> {
             serde_json::json!([position_encoding.as_offset_encoding()]),
         );
     }
+    stamp_server_info(
+        &mut initialize_value,
+        build_stamp(build_info::commit(), build_info::committed()),
+    );
 
     connection
         .initialize_finish(initialize_id, initialize_value)
@@ -2835,6 +2839,95 @@ fn server_capabilities(
         type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
 
         ..Default::default()
+    }
+}
+
+/// The build identity for `serverInfo`, only as a complete non-empty pair: a client that
+/// dates observations by it must not fall back on the version, which is the same all day.
+fn build_stamp(commit: Option<&str>, committed: Option<&str>) -> Option<serde_json::Value> {
+    match (commit, committed) {
+        (Some(commit), Some(committed)) if !commit.is_empty() && !committed.is_empty() => {
+            Some(serde_json::json!({ "commit": commit, "committed": committed }))
+        }
+        _ => None,
+    }
+}
+
+/// `lsp_types::ServerInfo` has no field for the stamp, so it is merged into the serialized value.
+fn stamp_server_info(initialize_value: &mut serde_json::Value, stamp: Option<serde_json::Value>) {
+    let Some(serde_json::Value::Object(stamp)) = stamp else { return };
+    let Some(server_info) =
+        initialize_value.get_mut("serverInfo").and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    server_info.extend(stamp);
+}
+
+#[cfg(test)]
+mod build_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn build_stamp_with_both_values_carries_both_keys() {
+        let stamp = build_stamp(Some("abc1234"), Some("2026-11-22T10:00:00+02:00"));
+        assert_eq!(
+            stamp,
+            Some(serde_json::json!({
+                "commit": "abc1234",
+                "committed": "2026-11-22T10:00:00+02:00",
+            }))
+        );
+    }
+
+    #[test]
+    fn build_stamp_with_commit_only_is_none() {
+        assert_eq!(build_stamp(Some("abc1234"), None), None);
+    }
+
+    #[test]
+    fn build_stamp_with_committed_only_is_none() {
+        assert_eq!(build_stamp(None, Some("2026-11-22T10:00:00+02:00")), None);
+    }
+
+    #[test]
+    fn build_stamp_with_empty_commit_is_none() {
+        assert_eq!(build_stamp(Some(""), Some("2026-11-22T10:00:00+02:00")), None);
+    }
+
+    #[test]
+    fn build_stamp_with_empty_committed_is_none() {
+        assert_eq!(build_stamp(Some("abc1234"), Some("")), None);
+    }
+
+    fn serialized_initialize_result() -> serde_json::Value {
+        serde_json::to_value(lsp_types::InitializeResult {
+            capabilities: lsp_types::ServerCapabilities::default(),
+            server_info: Some(lsp_types::ServerInfo {
+                name: "bsl-analyzer".to_string(),
+                version: Some("0.0.0".to_string()),
+            }),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn stamp_lands_in_server_info_not_at_top_level() {
+        let mut value = serialized_initialize_result();
+        stamp_server_info(&mut value, build_stamp(Some("abc1234"), Some("2026-11-22T10:00:00Z")));
+        assert_eq!(value["serverInfo"]["commit"], "abc1234");
+        assert_eq!(value["serverInfo"]["committed"], "2026-11-22T10:00:00Z");
+        assert_eq!(value["serverInfo"]["name"], "bsl-analyzer");
+        assert!(value.get("commit").is_none());
+        assert!(value.get("committed").is_none());
+    }
+
+    #[test]
+    fn no_stamp_leaves_server_info_untouched() {
+        let before = serialized_initialize_result();
+        let mut value = before.clone();
+        stamp_server_info(&mut value, build_stamp(Some("abc1234"), None));
+        assert_eq!(value, before);
     }
 }
 
