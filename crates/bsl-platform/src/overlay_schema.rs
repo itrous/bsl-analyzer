@@ -141,6 +141,11 @@ pub(crate) struct TypeMemberSurfaceAttestation {
     /// The exact served member set the attestation is bound to: `members`, no
     /// binding when absent.
     pub(crate) members: Option<AttestedMemberSet>,
+    /// The folded bare kind names (Russian and English) of a type the resolver matched
+    /// by the single-prefix rule (see `bare_prefix_type`): a receiver is looked up by
+    /// its bare kind name, so they are indexed next to the corpus spellings. Empty for
+    /// an entry that matched a corpus name exactly.
+    pub(crate) bare_aliases: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -767,7 +772,13 @@ fn parse_member_surface_attestation(
         None | Some(Value::Null) => None,
         Some(value) => Some(parse_member_surface(value, &context)?),
     };
-    Ok(TypeMemberSurfaceAttestation { type_name, verified_against_version, surfaces, members })
+    Ok(TypeMemberSurfaceAttestation {
+        type_name,
+        verified_against_version,
+        surfaces,
+        members,
+        bare_aliases: Vec::new(),
+    })
 }
 
 fn parse_member_surface(value: &Value, context: &str) -> Result<AttestedMemberSet, OverlayError> {

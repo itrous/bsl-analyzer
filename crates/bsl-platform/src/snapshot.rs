@@ -100,6 +100,11 @@ pub struct MemberSurfaceAttestation {
     pub verified_against_version: String,
     /// The surfaces the extract is attested complete for.
     pub surfaces: AttestedSurfaces,
+    /// The folded bare kind names (`справочникобъект`, `catalogobject`) of a corpus type
+    /// that carries a placeholder suffix; receivers are looked up by the bare name, so
+    /// they are indexed as aliases of `type_name`. Empty when the entry named the type
+    /// exactly.
+    pub bare_aliases: Vec<String>,
 }
 
 /// One `parameter_passing_attestations` entry, resolved to the corpus it was applied to: in
@@ -206,6 +211,7 @@ impl PlatformSnapshot {
                 type_name: attestation.type_name,
                 verified_against_version: attestation.verified_against_version,
                 surfaces: attestation.surfaces,
+                bare_aliases: attestation.bare_aliases,
             })
             .collect();
         snapshot.parameter_passing_attestations = parameter_passing_attestations;

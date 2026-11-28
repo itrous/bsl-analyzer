@@ -301,6 +301,10 @@ impl PlatformDataInner {
                 let folded: SmolStr = alias.fold_lower().into();
                 member_surface_versions.insert(folded, (version.clone(), attestation.surfaces));
             }
+            for bare in &attestation.bare_aliases {
+                member_surface_versions
+                    .insert(bare.as_str().into(), (version.clone(), attestation.surfaces));
+            }
         }
 
         // Before the docs-gap overlays: `apply_docs_gap_method_overlay` copies a global

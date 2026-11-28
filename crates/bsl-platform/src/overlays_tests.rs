@@ -685,6 +685,66 @@ fn an_attestation_resolves_its_type_to_the_canonical_name() {
     assert_eq!(attestations[0].verified_against_version, "8.3.27");
 }
 
+fn placeholder_data() -> Value {
+    json!({
+        "types": [
+            {"name": "СправочникОбъект.&lt;Имя справочника&gt;",
+             "english_name": "CatalogObject.&lt;Catalog name&gt;"},
+            {"name": "ДокументОбъект.&lt;Имя документа&gt;",
+             "english_name": "DocumentObject.&lt;Document name&gt;"},
+            {"name": "ДокументОбъект.&lt;Другой документ&gt;",
+             "english_name": "DocumentObject.&lt;Other document&gt;"},
+            {"name": "ОбластьЯчеекТабличногоДокумента",
+             "english_name": "SpreadsheetDocumentRange"}
+        ]
+    })
+}
+
+fn bare_attestation(name: &str) -> Value {
+    let mut entry = range_attestation();
+    entry["type"] = Value::String(name.to_owned());
+    entry
+}
+
+#[test]
+fn a_bare_kind_name_resolves_to_the_single_type_with_that_prefix() {
+    let attestations = parse_resolved_member_surface_attestations(
+        &placeholder_data(),
+        &attestation_overlay(json!([bare_attestation("СправочникОбъект")])),
+    )
+    .unwrap();
+
+    assert_eq!(attestations.len(), 1);
+    assert_eq!(attestations[0].type_name, "CatalogObject.&lt;Catalog name&gt;");
+    assert_eq!(attestations[0].bare_aliases, ["справочникобъект", "catalogobject"]);
+}
+
+#[test]
+fn a_bare_kind_name_with_two_types_under_it_attests_nothing() {
+    let attestations = parse_resolved_member_surface_attestations(
+        &placeholder_data(),
+        &attestation_overlay(json!([bare_attestation("ДокументОбъект")])),
+    )
+    .unwrap();
+
+    assert!(attestations.is_empty(), "two namesakes are ambiguity, never a pick");
+}
+
+#[test]
+fn an_exact_name_wins_over_the_prefix_rule_and_a_made_up_name_matches_nothing() {
+    let attestations = parse_resolved_member_surface_attestations(
+        &placeholder_data(),
+        &attestation_overlay(json!([
+            bare_attestation("ОбластьЯчеекТабличногоДокумента"),
+            bare_attestation("ВыдуманныйОбъект")
+        ])),
+    )
+    .unwrap();
+
+    assert_eq!(attestations.len(), 1);
+    assert!(attestations[0].bare_aliases.is_empty());
+}
+
 #[test]
 fn an_attestation_for_an_absent_type_is_dropped() {
     let data = range_data();
