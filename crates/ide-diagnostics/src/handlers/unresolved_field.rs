@@ -1354,8 +1354,9 @@ mod tests {
         assert!(real.is_empty(), "properties the button has must stay silent: {real:?}");
     }
 
-    /// The every-path gate stays in charge of a button read through a local: the local may
-    /// hold another control on another path, and the form fixes only `Элементы.<Имя>`.
+    /// Only direct reads through the form's items collection (`Элементы.<Имя>`) bypass the
+    /// every-path gate; a button assigned to a local stays under `types_on_every_path`, which
+    /// does not yet vouch for `Элементы.<Имя>`, so the local path stays silent.
     #[test]
     #[cfg_attr(
         corpus_contract,
@@ -1446,5 +1447,52 @@ mod tests {
             2,
             "current form's own items through ЭтаФорма/ЭтотОбъект are still judged: {via_self:?}"
         );
+    }
+
+    /// A button explicitly declared in `Form.xml` is judged even when its name starts with
+    /// `Форма` or extends a sibling element's name (`Кнопка` / `КнопкаПечать`): the
+    /// generated-item heuristic applies only to names absent from `Form.xml`, while a missing
+    /// generated item stays `Unknown` and silent.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn a_declared_button_with_form_or_sibling_prefix_is_judged() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let form_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <AutoCommandBar name="ФормаКоманднаяПанель" id="-1">
+        <ChildItems>
+            <Button name="ФормаПечать" id="5"/>
+        </ChildItems>
+    </AutoCommandBar>
+    <ChildItems>
+        <InputField name="Кнопка" id="1"/>
+        <Button name="КнопкаПечать" id="2"/>
+    </ChildItems>
+</Form>"#;
+        let source = "&НаКлиенте
+Процедура Тест()
+    Элементы.ФормаПечать.Подсказка = \"текст\";
+    Элементы.КнопкаПечать.Подсказка = \"текст\";
+    Элементы.ФормаПечать.Заголовок = \"Печать\";
+    Элементы.ФормаЗаписатьИЗакрыть.Подсказка = \"текст\";
+КонецПроцедуры
+";
+        let missing: Vec<String> =
+            crate::test_utils::check_form_with_owner_xml(source, form_xml, BUTTON_OWNER_XML)
+                .into_iter()
+                .filter(|diag| matches!(diag.code, DiagnosticCode::UnresolvedField))
+                .map(|diag| format!("{:?}: {}", diag.code, diag.message))
+                .collect();
+        assert_eq!(
+            missing.len(),
+            2,
+            "both declared buttons with Form/sibling prefixes must be judged, while an undeclared generated item stays silent: {missing:?}"
+        );
+        assert!(missing.iter().all(|msg| msg.contains("Подсказка")), "{missing:?}");
     }
 }

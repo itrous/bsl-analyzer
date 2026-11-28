@@ -4131,28 +4131,35 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// Whether the receiver is an item of this managed form whose item set the form itself
-    /// fixes, so the walk needs no path analysis to vouch for its type.
+    /// Whether the receiver is a form control declared in this managed form's `Form.xml`
+    /// whose item set the form itself fixes, so the walk needs no path analysis to vouch for
+    /// its type.
     ///
     /// The every-path gate guards against a receiver that is a local holding another type on
     /// another path. `Элементы.<Имя>` (or `ЭтаФорма.Элементы.<Имя>` /
     /// `ЭтотОбъект.Элементы.<Имя>`) is no such thing: the items collection of this managed
-    /// form cannot be rebound, and which item the name picks out is decided by the form
-    /// description, not by the flow. The conditions are the ones
-    /// [`InferenceDiagnostic::UnresolvedField`] already applies to the item NAME one level
-    /// up: the module must not change the item set itself, the item must not be one the
-    /// platform generates, and an extension must not have added it.
+    /// form cannot be rebound, and an element already resolved to `TypeKind::FormControl`
+    /// comes from the form description itself (platform-generated items absent from
+    /// `Form.xml` remain `Unknown` and never reach here). We still require that the module
+    /// never mutates the item set and that an extension's `Form.xml` does not list the same
+    /// item name.
     fn form_control_fixed_by_the_form(&self, receiver_expr: ExprId) -> bool {
         let Expr::Field { base, field: item } = self.body.expr(receiver_expr) else {
             return false;
         };
+        if !self
+            .expr_types
+            .get(&receiver_expr)
+            .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::FormControl { .. }))
+        {
+            return false;
+        }
         let items_expr = ExprId::from_idx(*base);
         if !self.is_current_form_items_expr(items_expr) {
             return false;
         }
         let resolver = self.get_resolver();
         crate::form_items::managed_form_items_closed(self.db, &resolver)
-            && !crate::form_items::may_be_generated_item_name(self.db, &resolver, item)
             && !self.extension_form_lists_item(item)
     }
 
@@ -4313,10 +4320,11 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// The platform type name a receiver answers to when its member surface may be judged
-    /// against the attestations: a platform object by its own name, and a value table, which
-    /// the walk keeps as a kind of its own to carry its columns, by the platform type it is.
-    /// The columns live on the rows, so the table's own members are the platform's whatever
-    /// the columns.
+    /// against the attestations: a platform object by its own name, a form control whose
+    /// platform type chain has a single entry (such as `КнопкаФормы`, with no form-item
+    /// extension type attached), and a value table, which the walk keeps as a kind of its own
+    /// to carry its columns, by the platform type it is. The columns live on the rows, so the
+    /// table's own members are the platform's whatever the columns.
     fn closed_platform_type_candidate(&self, ty: TypeId) -> Option<String> {
         match self.db.lookup_type(ty) {
             TypeKind::PlatformObject(facet) => Some(facet.name.clone()),
