@@ -1391,4 +1391,60 @@ mod tests {
         );
         assert!(missing.is_empty(), "an open item set must not be judged: {missing:?}");
     }
+
+    /// Another form's `Элементы` collection shares the `ВсеЭлементыФормы` type, but its
+    /// items are not described by this module's `Form.xml`, so a same-named element there
+    /// must not be judged as this form's button.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn another_forms_items_collection_is_not_judged_as_this_forms_button() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let source = "// Возвращаемое значение:
+//   ФормаКлиентскогоПриложения
+&НаКлиенте
+Функция ПолучитьФормуB()
+    Возврат ПолучитьФорму(\"Обработка.B.Форма\");
+КонецФункции
+
+&НаКлиенте
+Процедура ЧерезДругуюФорму()
+    ДругаяФорма = ПолучитьФормуB();
+    ДругаяФорма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+КонецПроцедуры
+
+// Параметры:
+//   Контекст - Структура:
+//     * Форма - ФормаКлиентскогоПриложения
+&НаКлиенте
+Процедура ЧерезСтруктуруКонтекста(Контекст)
+    Контекст.Форма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+КонецПроцедуры
+";
+        let missing: Vec<String> =
+            crate::test_utils::check_form_with_owner_xml(source, BUTTON_FORM_XML, BUTTON_OWNER_XML)
+                .into_iter()
+                .filter(|diag| matches!(diag.code, DiagnosticCode::UnresolvedField))
+                .map(|diag| format!("{:?}: {}", diag.code, diag.message))
+                .collect();
+        assert!(
+            missing.is_empty(),
+            "another form's items must not be judged as this form's button: {missing:?}"
+        );
+
+        let via_self = button_misses(
+            "    ЭтаФорма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+    ЭтотОбъект.Элементы.КнопкаПечать.ОтображениеКнопки = Истина;
+",
+        );
+        assert_eq!(
+            via_self.len(),
+            2,
+            "current form's own items through ЭтаФорма/ЭтотОбъект are still judged: {via_self:?}"
+        );
+    }
 }

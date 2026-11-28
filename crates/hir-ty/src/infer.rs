@@ -4102,11 +4102,41 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
-    /// Whether the receiver is an item of a managed form whose item set the form itself
+    /// Whether `expr` names this managed form's own items collection (`Элементы`,
+    /// `ЭтаФорма.Элементы`, `ЭтотОбъект.Элементы` — unshadowed), rather than another
+    /// form's `Элементы` or a local that merely shares the `ВсеЭлементыФормы` type.
+    fn is_current_form_items_expr(&self, expr: ExprId) -> bool {
+        match self.body.expr(expr) {
+            Expr::Path(name) => {
+                crate::form_items::is_managed_items_name(name)
+                    && matches!(
+                        self.bare_name_resolutions.get(&expr),
+                        Some((BareNameOrigin::FormMember, ty))
+                            if crate::form_items::is_form_items_collection_ty(self.db, *ty)
+                    )
+            }
+            Expr::Field { base, field } => {
+                let base_id = ExprId::from_idx(*base);
+                crate::form_items::is_managed_items_name(field)
+                    && !self.in_method_without_form_context()
+                    && matches!(
+                        self.bare_name_resolutions.get(&base_id),
+                        Some((BareNameOrigin::SelfName, _))
+                    )
+                    && self.expr_types.get(&expr).is_some_and(|ty| {
+                        crate::form_items::is_form_items_collection_ty(self.db, *ty)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the receiver is an item of this managed form whose item set the form itself
     /// fixes, so the walk needs no path analysis to vouch for its type.
     ///
     /// The every-path gate guards against a receiver that is a local holding another type on
-    /// another path. `Элементы.<Имя>` is no such thing: the items collection of a managed
+    /// another path. `Элементы.<Имя>` (or `ЭтаФорма.Элементы.<Имя>` /
+    /// `ЭтотОбъект.Элементы.<Имя>`) is no such thing: the items collection of this managed
     /// form cannot be rebound, and which item the name picks out is decided by the form
     /// description, not by the flow. The conditions are the ones
     /// [`InferenceDiagnostic::UnresolvedField`] already applies to the item NAME one level
@@ -4116,13 +4146,12 @@ impl<'db> InferenceContext<'db> {
         let Expr::Field { base, field: item } = self.body.expr(receiver_expr) else {
             return false;
         };
-        let items_ty = match self.expr_types.get(&ExprId::from_idx(*base)).copied() {
-            Some(ty) => ty,
-            None => return false,
-        };
+        let items_expr = ExprId::from_idx(*base);
+        if !self.is_current_form_items_expr(items_expr) {
+            return false;
+        }
         let resolver = self.get_resolver();
-        crate::form_items::is_form_items_collection_ty(self.db, items_ty)
-            && crate::form_items::managed_form_items_closed(self.db, &resolver)
+        crate::form_items::managed_form_items_closed(self.db, &resolver)
             && !crate::form_items::may_be_generated_item_name(self.db, &resolver, item)
             && !self.extension_form_lists_item(item)
     }
