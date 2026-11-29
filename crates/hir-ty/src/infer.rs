@@ -4102,6 +4102,67 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
+    /// Whether `expr` names this managed form's own items collection (`Элементы`,
+    /// `ЭтаФорма.Элементы`, `ЭтотОбъект.Элементы` — unshadowed), rather than another
+    /// form's `Элементы` or a local that merely shares the `ВсеЭлементыФормы` type.
+    fn is_current_form_items_expr(&self, expr: ExprId) -> bool {
+        match self.body.expr(expr) {
+            Expr::Path(name) => {
+                crate::form_items::is_managed_items_name(name)
+                    && matches!(
+                        self.bare_name_resolutions.get(&expr),
+                        Some((BareNameOrigin::FormMember, ty))
+                            if crate::form_items::is_form_items_collection_ty(self.db, *ty)
+                    )
+            }
+            Expr::Field { base, field } => {
+                let base_id = ExprId::from_idx(*base);
+                crate::form_items::is_managed_items_name(field)
+                    && !self.in_method_without_form_context()
+                    && matches!(
+                        self.bare_name_resolutions.get(&base_id),
+                        Some((BareNameOrigin::SelfName, _))
+                    )
+                    && self.expr_types.get(&expr).is_some_and(|ty| {
+                        crate::form_items::is_form_items_collection_ty(self.db, *ty)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the receiver is a form control declared in this managed form's `Form.xml`
+    /// whose item set the form itself fixes, so the walk needs no path analysis to vouch for
+    /// its type.
+    ///
+    /// The every-path gate guards against a receiver that is a local holding another type on
+    /// another path. `Элементы.<Имя>` (or `ЭтаФорма.Элементы.<Имя>` /
+    /// `ЭтотОбъект.Элементы.<Имя>`) is no such thing: the items collection of this managed
+    /// form cannot be rebound, and an element already resolved to `TypeKind::FormControl`
+    /// comes from the form description itself (platform-generated items absent from
+    /// `Form.xml` remain `Unknown` and never reach here). We still require that the module
+    /// never mutates the item set and that an extension's `Form.xml` does not list the same
+    /// item name.
+    fn form_control_fixed_by_the_form(&self, receiver_expr: ExprId) -> bool {
+        let Expr::Field { base, field: item } = self.body.expr(receiver_expr) else {
+            return false;
+        };
+        if !self
+            .expr_types
+            .get(&receiver_expr)
+            .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::FormControl { .. }))
+        {
+            return false;
+        }
+        let items_expr = ExprId::from_idx(*base);
+        if !self.is_current_form_items_expr(items_expr) {
+            return false;
+        }
+        let resolver = self.get_resolver();
+        crate::form_items::managed_form_items_closed(self.db, &resolver)
+            && !self.extension_form_lists_item(item)
+    }
+
     /// The method counterpart of [`Self::platform_field_miss_holds_on_every_path`]: a
     /// parameter written with a range on one path still holds the caller's value on the
     /// other, and that value may well have the method.
@@ -4259,13 +4320,18 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// The platform type name a receiver answers to when its member surface may be judged
-    /// against the attestations: a platform object by its own name, and a value table, which
-    /// the walk keeps as a kind of its own to carry its columns, by the platform type it is.
-    /// The columns live on the rows, so the table's own members are the platform's whatever
-    /// the columns.
+    /// against the attestations: a platform object by its own name, a form control whose
+    /// platform type chain has a single entry (such as `КнопкаФормы`, with no form-item
+    /// extension type attached), and a value table, which the walk keeps as a kind of its own
+    /// to carry its columns, by the platform type it is. The columns live on the rows, so the
+    /// table's own members are the platform's whatever the columns.
     fn closed_platform_type_candidate(&self, ty: TypeId) -> Option<String> {
         match self.db.lookup_type(ty) {
             TypeKind::PlatformObject(facet) => Some(facet.name.clone()),
+            TypeKind::FormControl { kind, .. } => {
+                let chain = hir_def::ty::form_control_platform_type_chain(*kind);
+                (chain.len() == 1).then(|| chain[0].to_string())
+            }
             TypeKind::ValueTable(_) => Some("ТаблицаЗначений".to_string()),
             _ => None,
         }
@@ -5471,7 +5537,8 @@ impl<'db> InferenceContext<'db> {
                     let base_id = ExprId::from_idx(*base);
                     let closed_platform_object = self
                         .is_closed_platform_object(base_ty, MemberSurface::Fields)
-                        && self.platform_field_miss_holds_on_every_path(base_id, field);
+                        && (self.platform_field_miss_holds_on_every_path(base_id, field)
+                            || self.form_control_fixed_by_the_form(base_id));
                     // A metadata object read through a local is typed by the local's textually
                     // latest write; after `Если … ИначеЕсли` another branch may have written an
                     // object of another kind that owns the field, so the miss must hold for
