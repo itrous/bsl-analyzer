@@ -214,12 +214,18 @@ fn parse_sidecar(json: &str, form_name: &str) -> std::result::Result<Form, Sidec
         .into_iter()
         .filter(|attr| !attr.name.is_empty())
         .map(|attr| {
+            let is_main = attr.is_main || attr.main;
+            // `AttributeType::Ref` cannot distinguish `<Kind>Object` from `<Kind>Ref` on
+            // a non-main attribute (which lowers `Ref` to a reference type), so the string
+            // `type` fallback is only applied to the main attribute.
             let attr_type = attr
                 .attr_type
-                .or_else(|| attr.type_name.as_deref().and_then(object_type_of))
+                .or_else(|| {
+                    is_main.then(|| attr.type_name.as_deref().and_then(object_type_of)).flatten()
+                })
                 .unwrap_or(AttributeType::Unknown);
             let mut attribute = FormAttribute::new(attr.name, attr_type);
-            attribute.is_main = attr.is_main || attr.main;
+            attribute.is_main = is_main;
             attribute
         })
         .collect();
@@ -543,7 +549,8 @@ pub(crate) mod tests {
             {"id": 2, "name": "Б", "type": "Строка(50)"},
             {"id": 3, "name": "В", "type": "Произвольный"},
             {"id": 4, "name": "Г", "type": "ОтчетОбъект.A.B"},
-            {"id": 5, "name": "Д"}
+            {"id": 5, "name": "Д"},
+            {"id": 6, "name": "Копия", "type": "СправочникОбъект.Валюты"}
         ]}"#;
         let form = parse_ordinary_form_sidecar(json, "Ф").unwrap();
         let main = form.main_attribute().unwrap();
@@ -554,7 +561,7 @@ pub(crate) mod tests {
                 mdo_type: MdoType::Report, name: "ОтчетДиаграмма".to_string()
             }
         );
-        for name in ["А", "Б", "В", "Г", "Д"] {
+        for name in ["А", "Б", "В", "Г", "Д", "Копия"] {
             let attr = form.find_attribute(name).unwrap();
             assert_eq!(attr.attr_type, AttributeType::Unknown, "{name}");
             assert!(!attr.is_main, "{name}");
@@ -586,7 +593,7 @@ pub(crate) mod tests {
     fn the_structured_attr_type_wins_over_the_type_name_when_both_are_present() {
         // The name maps to a Report, the structured field says Catalog: Catalog must win.
         let json = r#"{"schema": 14, "attributes": [
-            {"name": "А", "type": "ОтчетОбъект.ОтчетДиаграмма",
+            {"name": "А", "main": true, "type": "ОтчетОбъект.ОтчетДиаграмма",
              "attr_type": {"Ref": {"mdo_type": "Catalog", "name": "Валюты"}}}
         ]}"#;
         let form = parse_ordinary_form_sidecar(json, "Ф").unwrap();
