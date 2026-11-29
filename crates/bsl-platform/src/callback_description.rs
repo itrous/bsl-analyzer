@@ -331,6 +331,7 @@ mod tests {
             is_variadic: false,
             passing: None,
             result_follows_argument_text: false,
+            min_version: None,
         });
         let slots = callback_description_slots_for_parameters(&parameters).unwrap();
         assert_eq!(
