@@ -193,16 +193,21 @@ fn parse_canonical_pid(text: &str) -> Option<u32> {
     if text.is_empty() || text.starts_with('0') || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    text.parse::<u32>().ok()
+    let pid = text.parse::<u32>().ok()?;
+    #[cfg(unix)]
+    if libc::pid_t::try_from(pid).ok().is_none_or(|raw| raw <= 0) {
+        return None;
+    }
+    Some(pid)
 }
 
 #[cfg(unix)]
 fn process_may_be_alive(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
-        return false;
+        return true;
     };
     if raw <= 0 {
-        return false;
+        return true;
     }
     // SAFETY: signal 0 only checks process existence without delivering a signal.
     if unsafe { libc::kill(raw, 0) } == 0 {
@@ -737,6 +742,17 @@ mod tests {
         assert!(subdir.is_dir(), "a directory matching the pattern was deleted");
     }
 
+    fn exited_child_pid(test: &str) -> u32 {
+        let mut child = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", &format!("cli::logging::tests::{test}")])
+            .env(CHILD_ROLE, "exit")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        pid
+    }
+
     #[test]
     fn pruning_preserves_real_live_process_log_and_removes_exited_child_log() {
         if act_as_child() {
@@ -746,16 +762,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
 
-        let mut child = std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", &format!("cli::logging::tests::{TEST}")])
-            .env(CHILD_ROLE, "exit")
-            .spawn()
-            .unwrap();
-        let dead_pid = child.id();
-        assert!(child.wait().unwrap().success());
-
+        let dead_pid = exited_child_pid(TEST);
         let live_pid = std::process::id();
-        let own_pid = live_pid.wrapping_add(1).max(1);
+        let own_pid = (1u32..).find(|&pid| pid != live_pid && pid != dead_pid).unwrap();
         let pattern = dir.path().join("run-{pid}.log");
         let own = dir.path().join(format!("run-{own_pid}.log"));
         let live_log = dir.path().join(format!("run-{live_pid}.log"));
@@ -764,11 +773,20 @@ mod tests {
             fs::write(file, "x").unwrap();
             set_age(file, day * 3);
         }
+        #[cfg(unix)]
+        let over_pid_t = {
+            let file = dir.path().join("run-3000000000.log");
+            fs::write(&file, "x").unwrap();
+            set_age(&file, day * 3);
+            file
+        };
 
         prune_stale_pid_logs(&pattern, &own, day);
 
         assert!(live_log.exists(), "an idle live process's log was deleted");
         assert!(!dead_log.exists(), "an exited child process's stale log was kept");
+        #[cfg(unix)]
+        assert!(over_pid_t.exists(), "a number outside Unix pid_t range was deleted");
     }
 
     /// The configured pattern is often relative and unexpanded; the directory to scan comes from
@@ -862,7 +880,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let log = dir.path().join("other.log");
-        let sibling = dir.path().join("run-200.log");
+        let dead_pid = exited_child_pid(TEST);
+        let sibling = dir.path().join(format!("run-{dead_pid}.log"));
         fs::write(&sibling, "x").unwrap();
         set_age(&sibling, day * 3);
 
