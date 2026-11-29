@@ -1462,7 +1462,11 @@ mod tests {
         let project = project(workspace.path());
         let layout =
             WorkspaceCacheLayout::for_project(&project, None, workspace.path(), None).unwrap();
-        let temp = stdx::test_temp::root().parent().unwrap().canonicalize().unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "verifies that the production default cache base for a temp workspace lands under the OS temp dir"
+        )]
+        let temp = std::env::temp_dir().canonicalize().unwrap();
         assert!(layout.base().starts_with(&temp), "{:?} not under {:?}", layout.base(), temp);
         if let Some(os_cache) = dirs::cache_dir() {
             assert!(!layout.base().starts_with(os_cache));

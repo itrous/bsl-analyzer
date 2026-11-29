@@ -66,16 +66,19 @@ pub struct LoadContext {
 }
 
 impl LoadContext {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "last-resort cache location when neither the override nor the OS cache dir is available"
-    )]
     pub fn from_environment() -> Self {
         let cache_dir = std::env::var_os(CACHE_DIR_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(|| dirs::cache_dir().map(|dir| dir.join("bsl-analyzer").join("platform-help")))
-            .unwrap_or_else(|| std::env::temp_dir().join("bsl-analyzer-platform-help"));
+            .unwrap_or_else(|| {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "last-resort cache location when neither the override nor the OS cache dir is available"
+                )]
+                let temp = std::env::temp_dir();
+                temp.join("bsl-analyzer-platform-help")
+            });
         Self {
             cache_dir,
             discovery_roots: default_discovery_roots(),
