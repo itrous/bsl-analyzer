@@ -662,6 +662,7 @@ fn dynamic_callback_binding(
         args: elements.to_vec(),
         candidate,
         in_dead_branch: false,
+        min_platform: None,
     })
 }
 
@@ -770,6 +771,7 @@ fn callback_argument_projection(
             is_variadic: parameter.mode == CallParamMode::Variadic,
             passing: parameter.passing,
             result_follows_argument_text: parameter.result_follows_argument_text,
+            min_version: parameter.min_version.clone(),
         });
     }
     if !budget.spend() {
@@ -1884,6 +1886,7 @@ EndProcedure
                         mode: CallParamMode::Positional,
                         passing: None,
                         result_follows_argument_text: false,
+                        min_version: None,
                     })
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
@@ -2001,6 +2004,7 @@ EndProcedure
             args: (0..5).map(|index| ExprId::from_raw((index as u32).into())).collect(),
             candidate: crate::infer::CandidateCallBinding { candidates, resolution },
             in_dead_branch: false,
+            min_platform: None,
         }
     }
 }

@@ -1051,7 +1051,8 @@ fn the_documented_examples_load_as_they_stand() {
             + super::overlay_schema::parse_type_version_corrections(block).unwrap().len()
             + super::overlay_schema::parse_member_version_corrections(block).unwrap().len()
             + super::overlay_schema::parse_member_surface_attestations(block).unwrap().len()
-            + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len();
+            + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len()
+            + super::overlay_schema::call_value_effect_entries(block).unwrap().len();
         assert!(entries > 0, "an example documents no section entry:\n{block}");
     }
 }
@@ -1706,7 +1707,7 @@ fn a_record_that_states_none_of_the_three_facts_is_refused() {
 
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
     );
 }
 
@@ -2187,7 +2188,7 @@ fn a_record_whose_only_fact_is_result_follows_argument_text_false_is_refused() {
             .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
     );
 }
 
@@ -2200,7 +2201,7 @@ fn a_record_stating_none_of_the_three_facts_is_refused_and_each_one_alone_is_acc
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
     );
 
     let mut with_list = follows_text_record();
@@ -2611,6 +2612,116 @@ fn duplicate_version_corrections_are_rejected_by_the_schema() {
         ])))
         .unwrap_err();
     assert_eq!(error.to_string(), "duplicate member version correction for DataHashing.ХешСумма");
+}
+
+fn parameter_version_record(value: Value) -> Value {
+    json!({
+        "russian_name": "ВвестиСтроку",
+        "english_name": "InputString",
+        "min_version": "8.0",
+        "parameter_index": 1,
+        "parameter_min_version": value,
+        "evidence_source": "the parameter is absent from the older signature",
+        "rationale": "the call is judged against the project's minimum release"
+    })
+}
+
+#[test]
+fn a_parameter_min_version_alone_is_a_record_and_reaches_the_parameter_and_its_variants() {
+    let mut data = passing_data();
+    data["global_functions"][0]["variants"] = json!([
+        {"parameters": [{"name": "Строка", "param_type": "Строка"}]},
+        {"parameters": [
+            {"name": "Строка", "param_type": "Строка"},
+            {"name": "Подсказка", "param_type": "Строка"}
+        ]}
+    ]);
+
+    apply_global_function_parameter_overlays(
+        &mut data,
+        &global_function_overlay(parameter_version_record(json!("8.3.21"))),
+    )
+    .unwrap();
+
+    let function = &data["global_functions"][0];
+    assert_eq!(function["parameters"][1]["min_version"], "8.3.21");
+    assert!(function["parameters"][0].get("min_version").is_none(), "the neighbour is undated");
+    assert_eq!(function["variants"][1]["parameters"][1]["min_version"], "8.3.21");
+    assert!(
+        function["variants"][0]["parameters"][0].get("min_version").is_none(),
+        "a variant without the parameter gains nothing"
+    );
+    assert_eq!(function["parameters"][1]["param_type"], "Строка", "no type list rewrites none");
+}
+
+#[test]
+fn a_parameter_min_version_that_is_not_a_dotted_version_is_refused() {
+    for given in [json!("новая"), json!(8), json!("8..21"), json!("9"), json!("8.3.21.0.1")] {
+        let mut data = passing_data();
+        let error = apply_global_function_parameter_overlays(
+            &mut data,
+            &global_function_overlay(parameter_version_record(given.clone())),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("parameter_min_version must be a dotted numeric version"),
+            "{given}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_parameter_min_version_skips_missing_parameter_slot_on_older_corpus() {
+    let mut shorter = passing_data();
+    shorter["global_functions"][0]["parameters"].as_array_mut().unwrap().truncate(1);
+    apply_global_function_parameter_overlays(
+        &mut shorter,
+        &global_function_overlay(parameter_version_record(json!("8.3.21"))),
+    )
+    .expect("an older corpus lacking the dated parameter slot must not fail");
+    assert!(shorter["global_functions"][0]["parameters"][0].get("min_version").is_none());
+
+    let mut zero_arg = passing_data();
+    zero_arg["global_functions"][0].as_object_mut().unwrap().remove("parameters");
+    apply_global_function_parameter_overlays(
+        &mut zero_arg,
+        &global_function_overlay(parameter_version_record(json!("8.3.21"))),
+    )
+    .expect("a corpus where the function had no parameters yet must not fail");
+}
+
+#[test]
+fn a_parameter_min_version_does_not_leak_to_same_named_parameter_in_other_variant() {
+    let mut data = passing_data();
+    data["global_functions"][0]["parameters"] = json!([
+        {"name": "Строки", "param_type": "Массив", "is_optional": true},
+        {"name": "Колонки", "param_type": "Строка", "is_optional": true},
+        {"name": "ПараметрыОтбора", "param_type": "Структура", "is_optional": true},
+        {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+    ]);
+    data["global_functions"][0]["variants"] = json!([
+        {"parameters": [
+            {"name": "Строки", "param_type": "Массив", "is_optional": true},
+            {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+        ]},
+        {"parameters": [
+            {"name": "ПараметрыОтбора", "param_type": "Структура", "is_optional": true},
+            {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+        ]}
+    ]);
+    let mut record = parameter_version_record(json!("8.3.21"));
+    record["parameter_index"] = json!(3);
+
+    apply_global_function_parameter_overlays(&mut data, &global_function_overlay(record)).unwrap();
+
+    let function = &data["global_functions"][0];
+    assert!(function["parameters"][1].get("min_version").is_none());
+    assert_eq!(function["parameters"][3]["min_version"], "8.3.21");
+    assert!(
+        function["variants"][0]["parameters"][1].get("min_version").is_none(),
+        "same-named parameter in another variant must stay undated"
+    );
+    assert_eq!(function["variants"][1]["parameters"][1]["min_version"], "8.3.21");
 }
 
 #[test]

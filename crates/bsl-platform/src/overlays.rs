@@ -135,17 +135,26 @@ fn apply_parameter_overrides(
             .transpose()?;
         let method = &mut methods[method_index];
         validate_version_bounds(method, &overlay)?;
-        let parameters =
-            method.get_mut("parameters").and_then(Value::as_array_mut).ok_or_else(|| {
-                OverlayError(format!("overlay target {} has no parameters array", overlay.target()))
-            })?;
-        let parameter = parameters.get_mut(overlay.parameter_index).ok_or_else(|| {
-            OverlayError(format!(
+        let parameters = match method.get_mut("parameters") {
+            Some(Value::Array(parameters)) => parameters,
+            None | Some(Value::Null) if overlay.parameter_min_version.is_some() => continue,
+            _ => {
+                return Err(OverlayError(format!(
+                    "overlay target {} has no parameters array",
+                    overlay.target()
+                )));
+            }
+        };
+        let Some(parameter) = parameters.get_mut(overlay.parameter_index) else {
+            if overlay.parameter_min_version.is_some() {
+                continue;
+            }
+            return Err(OverlayError(format!(
                 "overlay target {} has no parameter at index {}",
                 overlay.target(),
                 overlay.parameter_index
-            ))
-        })?;
+            )));
+        };
         let parameter_object = parameter.as_object_mut().ok_or_else(|| {
             OverlayError(format!(
                 "overlay target {} parameter {} is not an object",
@@ -167,6 +176,79 @@ fn apply_parameter_overrides(
         if let Some(follows) = overlay.result_follows_argument_text {
             parameter_object
                 .insert("result_follows_argument_text".to_owned(), Value::Bool(follows));
+        }
+        if let Some(introduced) = &overlay.parameter_min_version {
+            let parameter_name =
+                parameter_object.get("name").and_then(Value::as_str).map(str::to_owned);
+            parameter_object.insert("min_version".to_owned(), Value::String(introduced.clone()));
+            // A call is judged against the variant that matches its arguments, so the variants
+            // carry their own copies of the parameter. When the flat list is the concatenation of
+            // variant parameter lists (the extractor layout), `parameter_index` identifies one
+            // exact variant slot; otherwise fall back to matching by name.
+            let flat_names: Vec<Option<&str>> = methods[method_index]
+                .get("parameters")
+                .and_then(Value::as_array)
+                .map(|params| {
+                    params.iter().map(|param| param.get("name").and_then(Value::as_str)).collect()
+                })
+                .unwrap_or_default();
+            let variant_concat_names: Vec<Option<&str>> = methods[method_index]
+                .get("variants")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|variant| {
+                    variant
+                        .get("parameters")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|param| param.get("name").and_then(Value::as_str))
+                })
+                .collect();
+            let variants_match_flat =
+                !variant_concat_names.is_empty() && flat_names == variant_concat_names;
+            if variants_match_flat {
+                let mut offset = 0;
+                let variants =
+                    methods[method_index].get_mut("variants").and_then(Value::as_array_mut);
+                for variant in variants.into_iter().flatten() {
+                    let Some(variant_parameters) =
+                        variant.get_mut("parameters").and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    if overlay.parameter_index < offset + variant_parameters.len() {
+                        if let Some(object) =
+                            variant_parameters[overlay.parameter_index - offset].as_object_mut()
+                        {
+                            object.insert(
+                                "min_version".to_owned(),
+                                Value::String(introduced.clone()),
+                            );
+                        }
+                        break;
+                    }
+                    offset += variant_parameters.len();
+                }
+            } else if let Some(name) = parameter_name {
+                let variants =
+                    methods[method_index].get_mut("variants").and_then(Value::as_array_mut);
+                for variant in variants.into_iter().flatten() {
+                    let variant_parameters =
+                        variant.get_mut("parameters").and_then(Value::as_array_mut);
+                    for candidate in variant_parameters.into_iter().flatten() {
+                        if candidate.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                            if let Some(object) = candidate.as_object_mut() {
+                                object.insert(
+                                    "min_version".to_owned(),
+                                    Value::String(introduced.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

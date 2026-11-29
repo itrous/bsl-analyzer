@@ -818,3 +818,14 @@ fn the_passing_attestation_covers_every_parameter_outside_its_exclusion_list() {
     }
     assert!(attested > 0, "the guard would be vacuous without attested parameters");
 }
+
+#[test]
+fn curated_parameter_min_version_reaches_attach_add_in_and_its_variant() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    let attach = data.get_global_function("AttachAddIn").expect("AttachAddIn in bundled facts");
+    assert_eq!(attach.parameters[4].name, "ТипПодключения");
+    assert_eq!(attach.parameters[4].min_version.as_deref(), Some("8.3.21"));
+    assert_eq!(attach.variants[1].parameters[3].name, "ТипПодключения");
+    assert_eq!(attach.variants[1].parameters[3].min_version.as_deref(), Some("8.3.21"));
+}

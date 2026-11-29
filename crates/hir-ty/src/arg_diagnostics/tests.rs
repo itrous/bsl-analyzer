@@ -35,6 +35,7 @@ fn candidates(db: &InMemoryDb, parameter_sets: &[&[TypeId]]) -> CallCandidateSet
                             mode: CallParamMode::Positional,
                             passing: None,
                             result_follows_argument_text: false,
+                            min_version: None,
                         })
                         .collect(),
                     required_args: parameter_types.len(),
@@ -60,6 +61,7 @@ fn binding(db: &InMemoryDb, parameter_sets: &[&[TypeId]], pre_types: &[TypeId]) 
         args: (0..pre_types.len()).map(|index| expr(index as u32 + 1)).collect(),
         candidate: CandidateCallBinding { candidates, resolution },
         in_dead_branch: false,
+        min_platform: None,
     }
 }
 
@@ -120,6 +122,7 @@ fn t12_arity_rejection_uses_resolver_fallback_once() {
             required_count: 2,
             total_count: 2,
             found: 1,
+            version_limit: None,
         })
     );
 }
@@ -204,6 +207,63 @@ fn every_incompatible_argument_must_be_relieved() {
             expected: number,
             actual: string,
             from_doc_comment: false,
+        })
+    );
+}
+
+#[test]
+fn shortfall_reports_version_capped_total_without_version_clause() {
+    let db = InMemoryDb::new();
+    let number = db.number(None, None);
+    let param = |name: &str, has_default: bool, min_version: Option<&str>| CallParam {
+        name: name.into(),
+        ty: number,
+        has_default,
+        mode: CallParamMode::Positional,
+        passing: None,
+        result_follows_argument_text: false,
+        min_version: min_version.map(Into::into),
+    };
+    let mut candidates = CallCandidateSet::try_from(vec![CallSignature {
+        id: CandidateId::Builtin {
+            callable: BuiltinCallableId::PlatformGlobal(1),
+            signature_ordinal: 0,
+        },
+        params: vec![
+            param("A", false, None),
+            param("B", false, None),
+            param("C", true, Some("8.3.21")),
+        ]
+        .into_boxed_slice(),
+        required_args: 2,
+        max_args: Some(3),
+        return_ty: db.undefined(),
+        origin: CandidateOrigin::Builtin,
+        environment: EnvFlags::ALL,
+        provenance: CandidateProvenance::Builtin(BuiltinCallableId::PlatformGlobal(1)),
+        from_doc_comment: false,
+    }])
+    .unwrap();
+    let minimum = bsl_platform::PlatformVersion::parse_release("8.3.17").unwrap();
+    candidates.lower_to_platform(minimum);
+    let resolution = resolve_candidates(&db, &candidates, &[number]);
+    let binding = CallArgBinding {
+        owner: DefWithBodyId::ModuleCode,
+        call_expr: expr(0),
+        args: vec![expr(1)],
+        candidate: CandidateCallBinding { candidates, resolution },
+        in_dead_branch: false,
+        min_platform: Some(minimum),
+    };
+
+    assert_eq!(
+        diagnostic_for_binding(&db, &binding, &[number], &mut |_| false),
+        Some(InferenceDiagnostic::MismatchedArgCount {
+            call_expr: expr(0),
+            required_count: 2,
+            total_count: 2,
+            found: 1,
+            version_limit: None,
         })
     );
 }

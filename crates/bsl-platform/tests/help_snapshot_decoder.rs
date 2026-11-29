@@ -261,3 +261,25 @@ fn the_fixture_corpus_carries_every_curated_overlay_target() {
          whole and the failure surfaces far from here: {absent:#?}"
     );
 }
+
+#[test]
+fn older_corpus_without_dated_parameter_still_decodes() {
+    let mut older = fixture_value();
+    let attach = older["global_functions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["english_name"] == "AttachAddIn")
+        .expect("AttachAddIn in fixture");
+    attach["parameters"].as_array_mut().unwrap().truncate(4);
+    attach["variants"][1]["parameters"].as_array_mut().unwrap().truncate(3);
+
+    let snapshot = decode(&older).expect("pre-8.3.21 corpus lacking index 4 must decode");
+    let attach = snapshot
+        .global_functions
+        .iter()
+        .find(|item| item.english_name == "AttachAddIn")
+        .expect("AttachAddIn decoded");
+    assert_eq!(attach.parameters.len(), 4);
+    assert_eq!(attach.variants[1].parameters.len(), 3);
+}
