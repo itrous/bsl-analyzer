@@ -209,10 +209,38 @@ impl CallCandidateSet {
     /// Lowers every signature's accepted argument count to what `minimum` can pass, so a call
     /// that only a newer release accepts is an arity miss on this project.
     pub(crate) fn lower_to_platform(&mut self, minimum: bsl_platform::PlatformVersion) {
+        let mut capped_variant_methods = rustc_hash::FxHashSet::default();
         for signature in &mut self.0 {
             if let Some(cap) = signature.version_cap(minimum) {
                 signature.max_args = Some(cap.allowed);
+                if let CandidateId::Platform {
+                    method_id,
+                    signature: PlatformSignatureSlot::Variant(_),
+                } = signature.id
+                {
+                    capped_variant_methods.insert(method_id);
+                }
             }
+        }
+        // `from_platform_method` keeps a flat `Base` candidate alongside the method's `Variant`s.
+        // Once any variant is capped by `minimum`, `Base` (the concatenation of all variants)
+        // must not survive to absorb calls that every real variant rejected.
+        if !capped_variant_methods.is_empty() {
+            self.0 = self
+                .0
+                .iter()
+                .filter(|signature| {
+                    !matches!(
+                        signature.id,
+                        CandidateId::Platform {
+                            method_id,
+                            signature: PlatformSignatureSlot::Base,
+                        } if capped_variant_methods.contains(&method_id)
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
         }
     }
 }

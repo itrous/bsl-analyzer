@@ -2656,7 +2656,7 @@ fn a_parameter_min_version_alone_is_a_record_and_reaches_the_parameter_and_its_v
 
 #[test]
 fn a_parameter_min_version_that_is_not_a_dotted_version_is_refused() {
-    for given in [json!("новая"), json!(8), json!("8..21")] {
+    for given in [json!("новая"), json!(8), json!("8..21"), json!("9"), json!("8.3.21.0.1")] {
         let mut data = passing_data();
         let error = apply_global_function_parameter_overlays(
             &mut data,
@@ -2668,6 +2668,60 @@ fn a_parameter_min_version_that_is_not_a_dotted_version_is_refused() {
             "{given}: {error}"
         );
     }
+}
+
+#[test]
+fn a_parameter_min_version_skips_missing_parameter_slot_on_older_corpus() {
+    let mut shorter = passing_data();
+    shorter["global_functions"][0]["parameters"].as_array_mut().unwrap().truncate(1);
+    apply_global_function_parameter_overlays(
+        &mut shorter,
+        &global_function_overlay(parameter_version_record(json!("8.3.21"))),
+    )
+    .expect("an older corpus lacking the dated parameter slot must not fail");
+    assert!(shorter["global_functions"][0]["parameters"][0].get("min_version").is_none());
+
+    let mut zero_arg = passing_data();
+    zero_arg["global_functions"][0].as_object_mut().unwrap().remove("parameters");
+    apply_global_function_parameter_overlays(
+        &mut zero_arg,
+        &global_function_overlay(parameter_version_record(json!("8.3.21"))),
+    )
+    .expect("a corpus where the function had no parameters yet must not fail");
+}
+
+#[test]
+fn a_parameter_min_version_does_not_leak_to_same_named_parameter_in_other_variant() {
+    let mut data = passing_data();
+    data["global_functions"][0]["parameters"] = json!([
+        {"name": "Строки", "param_type": "Массив", "is_optional": true},
+        {"name": "Колонки", "param_type": "Строка", "is_optional": true},
+        {"name": "ПараметрыОтбора", "param_type": "Структура", "is_optional": true},
+        {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+    ]);
+    data["global_functions"][0]["variants"] = json!([
+        {"parameters": [
+            {"name": "Строки", "param_type": "Массив", "is_optional": true},
+            {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+        ]},
+        {"parameters": [
+            {"name": "ПараметрыОтбора", "param_type": "Структура", "is_optional": true},
+            {"name": "Колонки", "param_type": "Строка", "is_optional": true}
+        ]}
+    ]);
+    let mut record = parameter_version_record(json!("8.3.21"));
+    record["parameter_index"] = json!(3);
+
+    apply_global_function_parameter_overlays(&mut data, &global_function_overlay(record)).unwrap();
+
+    let function = &data["global_functions"][0];
+    assert!(function["parameters"][1].get("min_version").is_none());
+    assert_eq!(function["parameters"][3]["min_version"], "8.3.21");
+    assert!(
+        function["variants"][0]["parameters"][1].get("min_version").is_none(),
+        "same-named parameter in another variant must stay undated"
+    );
+    assert_eq!(function["variants"][1]["parameters"][1]["min_version"], "8.3.21");
 }
 
 #[test]

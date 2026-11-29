@@ -1072,7 +1072,9 @@ fn parse_override(
     let parameter_min_version = match object.get("parameter_min_version") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => {
-            if parse_version(value).is_none() {
+            if parse_version(value).is_none()
+                || crate::PlatformVersion::parse_release(value).is_none()
+            {
                 return Err(OverlayError(format!(
                     "overlay entry {index} parameter_min_version must be a dotted numeric version"
                 )));

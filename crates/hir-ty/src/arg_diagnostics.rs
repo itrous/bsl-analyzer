@@ -403,7 +403,8 @@ fn diagnostic_for_binding(
                 .min_platform
                 .and_then(|minimum| signature.version_cap(minimum).map(|cap| (minimum, cap)))
             {
-                // A call short of the required count is no business of the release.
+                // A call short of the required count is no business of the release,
+                // though the lowered upper bound still describes what this platform accepts.
                 Some((minimum, cap)) if found > cap.allowed => (
                     cap.allowed,
                     Some(ArgCountVersionLimit {
@@ -412,7 +413,8 @@ fn diagnostic_for_binding(
                         minimum,
                     }),
                 ),
-                _ => (signature.params.len(), None),
+                Some((_, cap)) => (cap.allowed, None),
+                None => (signature.params.len(), None),
             };
             Some(InferenceDiagnostic::MismatchedArgCount {
                 call_expr: binding.call_expr,
