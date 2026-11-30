@@ -609,6 +609,15 @@ fn platform_member_surfaces_are_complete(data: &bsl_platform::PlatformData, name
         && data.platform_type_member_surface_verified(name, MemberSurface::Fields)
 }
 
+/// Whether every named platform type has a type record whose method and field
+/// lists the corpus attests as complete. A missing record or an unattested list
+/// leaves the surface a gap, never an absence.
+fn platform_types_surface_attested(data: &bsl_platform::PlatformData, names: &[&str]) -> bool {
+    names.iter().all(|name| {
+        data.get_type(name).is_some() && platform_member_surfaces_are_complete(data, name)
+    })
+}
+
 fn classify_bare_name_miss(
     mut gaps: Vec<BareNameGap>,
     platform_status: bsl_platform::PlatformCatalogStatus,
@@ -6351,11 +6360,10 @@ impl<'db> InferenceContext<'db> {
                 // A missing candidate may still own the name even if another type is known.
                 // Present type records are not enough: the corpus must also attest that
                 // their member lists are complete before a missing bare member is absent.
-                type_names.iter().any(|name| {
-                    data.get_type(name).is_none()
-                        || !data.platform_type_member_surface_verified(name, MemberSurface::Methods)
-                        || !data.platform_type_member_surface_verified(name, MemberSurface::Fields)
-                })
+                !platform_types_surface_attested(data, &type_names)
+            }
+            ImplicitSelfSurface::OrdinaryForm { types, owner } => {
+                !self.ordinary_form_surface_is_attested(data, &types, owner.0, &owner.1)
             }
             ImplicitSelfSurface::Receiver(receiver_ty) => {
                 match implicit_receiver_platform_type_name(self.db, receiver_ty) {
@@ -6369,6 +6377,27 @@ impl<'db> InferenceContext<'db> {
             ImplicitSelfSurface::Unreadable => true,
             ImplicitSelfSurface::None => false,
         }
+    }
+
+    /// Whether the surface of an ordinary form module can be judged: every form type
+    /// is attested and so is the platform type of the main attribute's object. An
+    /// owner whose platform type name cannot be produced counts as incomplete.
+    fn ordinary_form_surface_is_attested(
+        &self,
+        data: &bsl_platform::PlatformData,
+        types: &[&str],
+        mdo_type: bsl_metadata::MdoType,
+        owner_name: &Name,
+    ) -> bool {
+        if !platform_types_surface_attested(data, types) {
+            return false;
+        }
+        let owner_receiver = self.db.mk_this_object(
+            ConfigId::Root,
+            MdoRefFacet::new(mdo_type, owner_name.as_str().to_string()),
+        );
+        implicit_receiver_platform_type_name(self.db, owner_receiver)
+            .is_some_and(|type_name| platform_member_surfaces_are_complete(data, &type_name))
     }
 
     fn infer_literal(&self, lit: &Literal) -> TypeId {
@@ -7498,7 +7527,9 @@ impl<'db> InferenceContext<'db> {
             (ImplicitSelfSurface::Unreadable, Some(ModuleType::ManagerModule)) => false,
             (ImplicitSelfSurface::Receiver(_) | ImplicitSelfSurface::Unreadable, Some(_))
             | (
-                ImplicitSelfSurface::PlatformTypes(_) | ImplicitSelfSurface::PlatformPrefix(_),
+                ImplicitSelfSurface::PlatformTypes(_)
+                | ImplicitSelfSurface::PlatformPrefix(_)
+                | ImplicitSelfSurface::OrdinaryForm { .. },
                 Some(_),
             ) => true,
         }
@@ -7506,6 +7537,11 @@ impl<'db> InferenceContext<'db> {
 
     /// What a bare name in this module implicitly hangs off — the value `ЭтотОбъект`
     /// denotes here.
+    ///
+    /// An ordinary form is `OrdinaryForm` only when its surface is judgeable (every
+    /// form type and the owner's object type attested). An unattested surface is a
+    /// receiver whose surface cannot be produced, which is what `Unreadable` means,
+    /// so nothing downstream has to special-case an unattested ordinary form.
     ///
     /// The match is on the module TYPE and therefore exhaustive on purpose: a new
     /// module kind must be classified deliberately, because getting it wrong in the
@@ -7582,18 +7618,25 @@ impl<'db> InferenceContext<'db> {
                 ),
                 // Without a typed main attribute (no sidecar, schema below 14, a type the
                 // reader does not know) nothing is known about the owner: no guess.
-                Some(form) if form.is_ordinary() => match form.main_attribute() {
-                    Some(bsl_metadata::FormAttribute {
-                        attr_type: bsl_metadata::AttributeType::Ref { mdo_type, name },
-                        ..
-                    }) if hir_def::ty::MetadataKind::object_kind_for(*mdo_type).is_some() => {
-                        ImplicitSelfSurface::OrdinaryForm {
-                            types: crate::form_self::ordinary_form_self_types(),
-                            owner: (*mdo_type, Name::new(name)),
+                Some(form) if form.is_ordinary() => {
+                    match crate::form_self::ordinary_form_owner(form) {
+                        Some((mdo_type, owner)) => {
+                            let types = crate::form_self::ordinary_form_self_types();
+                            let data = bsl_platform::PlatformData::instance();
+                            if self
+                                .ordinary_form_surface_is_attested(data, &types, mdo_type, &owner)
+                            {
+                                ImplicitSelfSurface::OrdinaryForm {
+                                    types,
+                                    owner: (mdo_type, owner),
+                                }
+                            } else {
+                                ImplicitSelfSurface::Unreadable
+                            }
                         }
+                        None => ImplicitSelfSurface::Unreadable,
                     }
-                    _ => ImplicitSelfSurface::Unreadable,
-                },
+                }
                 _ => ImplicitSelfSurface::Unreadable,
             },
 

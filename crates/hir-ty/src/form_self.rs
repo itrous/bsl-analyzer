@@ -106,6 +106,22 @@ pub(crate) fn ordinary_form_self_types() -> Vec<&'static str> {
     types
 }
 
+/// The object an ordinary form's MAIN ATTRIBUTE holds. It comes from the attribute,
+/// not from the form's path: a universal-report form lives under one report while
+/// its main attribute is an object of another. `None` when the form has no typed
+/// main attribute (no sidecar, a type the reader does not know) or the type is not
+/// an object kind.
+pub(crate) fn ordinary_form_owner(form: &Form) -> Option<(MdoType, Name)> {
+    match &form.main_attribute()?.attr_type {
+        AttributeType::Ref { mdo_type, name }
+            if hir_def::ty::MetadataKind::object_kind_for(*mdo_type).is_some() =>
+        {
+            Some((*mdo_type, Name::new(name)))
+        }
+        _ => None,
+    }
+}
+
 /// Scalars and the platform collections never carry a form extension; anything
 /// else may stand for an object the parser did not classify.
 fn main_attribute_type_is_opaque(attr_type: &AttributeType) -> bool {
@@ -206,6 +222,27 @@ mod tests {
             additional_columns: vec![],
         });
         form
+    }
+
+    #[test]
+    fn the_ordinary_form_owner_comes_from_the_main_attribute_not_the_path() {
+        // The form's own name and path say nothing: only the main attribute counts.
+        let mut form = form_with_main_type(AttributeType::Ref {
+            mdo_type: MdoType::DataProcessor,
+            name: "ТестоваяОбработка".to_string(),
+        });
+        form.form_type = bsl_metadata::FormType::Ordinary;
+        let (mdo_type, name) = ordinary_form_owner(&form).expect("typed main attribute");
+        assert_eq!(mdo_type, MdoType::DataProcessor);
+        assert_eq!(name.as_str(), "ТестоваяОбработка");
+
+        // Control: the same attribute not marked main gives no owner.
+        form.attributes[0].is_main = false;
+        assert!(ordinary_form_owner(&form).is_none());
+
+        // Control: a main attribute of a non-object type gives no owner.
+        let scalar = form_with_main_type(AttributeType::Boolean);
+        assert!(ordinary_form_owner(&scalar).is_none());
     }
 
     #[test]

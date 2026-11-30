@@ -365,14 +365,23 @@ const DATA_PROCESSOR_EXPORT: &str = "Процедура ЭкспортнаяПр
 КонецПроцедуры
 ";
 
+/// A typed main attribute is not enough to call a name absent: the 32 platform types
+/// the ordinary-form surface rests on (`Форма` and its extensions) carry no member
+/// attestation, and an unattested surface is a gap, not an absence. The module stays
+/// silent until they are attested; the owner logic itself is pinned by
+/// `form_self::tests::the_ordinary_form_owner_comes_from_the_main_attribute_not_the_path`.
 #[test]
-fn an_ordinary_form_is_judged_against_its_main_attributes_object() {
+fn an_ordinary_form_with_a_typed_main_attribute_stays_silent_while_its_surface_is_unattested() {
     let (db, file_id) = setup_at_with(
         TYPED_ORDINARY_FORM_MODULE,
         ORDINARY_FORM_CALLS,
         &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT)],
     );
-    assert_eq!(absent_bare_calls(&db, file_id), vec!["СовсемНеизвестныйВызов".to_string()]);
+    assert!(
+        absent_bare_calls(&db, file_id).is_empty(),
+        "an unattested ordinary-form surface cannot prove absence: {:?}",
+        absent_bare_calls(&db, file_id)
+    );
 }
 
 /// The same form without `type`/`main` in its sidecar: nothing is known about the
@@ -391,10 +400,11 @@ fn an_ordinary_form_without_a_typed_main_attribute_stays_silent() {
     );
 }
 
-/// The export lives in the module of the path owner, not of the main attribute's
-/// object: the owner of the path must not be consulted.
+/// An export of the path owner's module is not an absence proof either: the form is
+/// silent as a whole while its surface is unattested (the owner itself is pinned by
+/// the `form_self` unit test).
 #[test]
-fn the_path_owner_is_not_the_form_owner() {
+fn the_path_owner_export_is_silent_while_the_ordinary_surface_is_unattested() {
     let text = "Процедура Тест()
     ЭкспортПутевогоВладельца();
 КонецПроцедуры
@@ -409,7 +419,7 @@ fn the_path_owner_is_not_the_form_owner() {
 ",
         )],
     );
-    assert_eq!(absent_bare_calls(&db, file_id), vec!["ЭкспортПутевогоВладельца".to_string()]);
+    assert!(absent_bare_calls(&db, file_id).is_empty());
 }
 
 /// A form with no sidecar at all keeps its silence as well.
