@@ -28,7 +28,7 @@ pub fn from_hir(
     let message = format!(
         "Поле '{}' не найдено у типа '{}'",
         field_name.as_str(),
-        ctx.kernel_type_display(receiver_ty, ctx.locale())
+        ctx.kernel_type_display(receiver_ty, ctx.russian_sentence_locale())
     );
     crate::simple_hir_diagnostic(DiagnosticCode::UnresolvedField, message, range, ctx)
 }
