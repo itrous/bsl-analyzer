@@ -939,6 +939,38 @@ impl Resolver {
         }
     }
 
+    /// Whether any visible record-set module of `mdo_type`/`mdo_name` was unread or
+    /// declares an exported variable, so absence of a bare name on a record-set form's
+    /// surface cannot be proven from metadata and platform properties alone.
+    pub fn record_set_module_has_unread_or_exported_var(
+        &self,
+        db: &dyn ConfigsDatabase,
+        mdo_type: bsl_metadata::MdoType,
+        mdo_name: &Name,
+    ) -> bool {
+        match self.locate_mdo_module(
+            db,
+            crate::configs::MdoModuleRole::RecordSet,
+            mdo_type,
+            mdo_name,
+        ) {
+            Ok(candidates) => {
+                candidates.has_unread()
+                    || matches!(
+                        candidates.search(|module_id| {
+                            db.symbol_tree(module_id)
+                                .variables()
+                                .any(|variable| variable.is_export)
+                                .then_some(())
+                        }),
+                        crate::configs::BodySearch::Found(()) | crate::configs::BodySearch::Unread
+                    )
+            }
+            Err(QualifiedMethodError::BodyUnread) => true,
+            Err(_) => false,
+        }
+    }
+
     pub fn resolve_record_set_module_method(
         &self,
         db: &dyn ConfigsDatabase,

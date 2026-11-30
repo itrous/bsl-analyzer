@@ -6424,14 +6424,26 @@ impl<'db> InferenceContext<'db> {
                 let main_surface_missing = match main {
                     crate::form_self::OrdinaryFormReadMain::List { english_head } => !data
                         .platform_type_member_surface_verified(english_head, MemberSurface::Fields),
-                    crate::form_self::OrdinaryFormReadMain::Register { kind, .. } => {
-                        match kind.platform_prefix().or_else(|| kind.bare_platform_type()) {
-                            Some(type_name) => !data.platform_type_member_surface_verified(
-                                type_name,
-                                MemberSurface::Fields,
-                            ),
-                            None => true,
-                        }
+                    crate::form_self::OrdinaryFormReadMain::Register { kind, name } => {
+                        let platform_missing =
+                            match kind.platform_prefix().or_else(|| kind.bare_platform_type()) {
+                                Some(type_name) => !data.platform_type_member_surface_verified(
+                                    type_name,
+                                    MemberSurface::Fields,
+                                ),
+                                None => true,
+                            };
+                        let record_set_module_gap = kind
+                            != hir_def::ty::MetadataKind::InformationRegisterRecordManager
+                            && crate::field_enum::register_parent_for_kind(kind).is_some_and(
+                                |mdo_type| {
+                                    self.get_resolver()
+                                        .record_set_module_has_unread_or_exported_var(
+                                            self.db, mdo_type, &name,
+                                        )
+                                },
+                            );
+                        platform_missing || record_set_module_gap
                     }
                 };
                 form_surface_missing || main_surface_missing

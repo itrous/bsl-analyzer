@@ -561,4 +561,44 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         .is_empty(),
         "list/register ordinary forms must block global call proof"
     );
+
+    // 15. A register record-set form respects RecordSetModule completeness:
+    //     - readable RecordSetModule without exported variables keeps absent verdicts;
+    //     - readable RecordSetModule with an exported variable stays silent (Indeterminate);
+    //     - unread RecordSetModule stays silent (Indeterminate).
+    let record_set_module = "InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl";
+    let record_set_form = "Catalogs/Справочник1/Forms/ФормаНабораРегистра/Ext/Form/Module.bsl";
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Процедура ПередЗаписью(Отказ, Замещение)\nКонецПроцедуры\n")],
+    );
+    assert_eq!(
+        absent_names(&db, file_id),
+        ["СовсемНеизвестноеИмя", "Период"].map(String::from).to_vec(),
+        "readable RecordSetModule without exported vars keeps attested absent verdicts"
+    );
+
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Перем ЭкспортнаяПеременнаяНабора Экспорт;\n")],
+    );
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "RecordSetModule with exported vars must withhold absent verdicts: {:?}",
+        absent_names(&db, file_id)
+    );
+
+    let (mut db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Процедура ПередЗаписью(Отказ, Замещение)\nКонецПроцедуры\n")],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "unread RecordSetModule must withhold absent verdicts: {:?}",
+        absent_names(&db, file_id)
+    );
 }

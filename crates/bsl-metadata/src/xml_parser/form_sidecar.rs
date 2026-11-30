@@ -311,42 +311,13 @@ fn register_type_of(type_name: &str) -> Option<AttributeType> {
 /// `<Вид>Список.<Имя>` in either notation, as `PlatformNamed("<русское имя>.<Имя>")`.
 fn list_type_of(type_name: &str) -> Option<AttributeType> {
     let (prefix, name) = split_type_name(type_name)?;
-    let (ru, _) = platform_list_heads(prefix)?;
+    let (ru, _) = bsl_platform::PlatformDataInner::instance().platform_list_heads(prefix)?;
     Some(AttributeType::PlatformNamed(format!("{ru}.{name}")))
 }
 
 fn split_type_name(type_name: &str) -> Option<(&str, &str)> {
     let (prefix, name) = type_name.trim().split_once('.')?;
     (!name.is_empty() && !name.contains('.')).then_some((prefix, name))
-}
-
-/// The Russian and English heads (`СправочникСписок`, `CatalogList`) of the platform
-/// LIST type `spelling` names in either notation. The catalog is the only source: its
-/// templated types (`СправочникСписок.<Имя справочника>`) whose Russian head ends in
-/// `Список` and English head in `List`. `None` for any other head.
-pub fn platform_list_heads(spelling: &str) -> Option<(&'static str, &'static str)> {
-    static HEADS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-    let heads = HEADS.get_or_init(|| {
-        let mut found: Vec<(String, String)> = Vec::new();
-        for ty in bsl_platform::PlatformDataInner::instance().all_types() {
-            let (Some((ru, _)), Some((en, _))) =
-                (ty.name.split_once('.'), ty.english_name.split_once('.'))
-            else {
-                continue;
-            };
-            if ru.ends_with("Список") && en.ends_with("List") && !found.iter().any(|(r, _)| r == ru)
-            {
-                found.push((ru.to_string(), en.to_string()));
-            }
-        }
-        found
-    });
-    heads
-        .iter()
-        .find(|(ru, en)| {
-            stdx::case::eq_ignore_case(ru, spelling) || stdx::case::eq_ignore_case(en, spelling)
-        })
-        .map(|(ru, en)| (ru.as_str(), en.as_str()))
 }
 
 fn handlers_of(handlers: BTreeMap<String, String>) -> Vec<FormEventHandler> {
@@ -632,8 +603,8 @@ pub(crate) mod tests {
         parse_ordinary_form_sidecar(&json, "Ф").unwrap().main_attribute().unwrap().attr_type.clone()
     }
 
-    /// Every list spelling the 3097-form corpus carries, in both notations, names the
-    /// platform list type; the stored name is the Russian one whichever was written.
+    /// Every platform list spelling, in both notations, names the platform list type;
+    /// the stored name is the Russian one whichever was written.
     #[test]
     fn a_list_type_is_read_in_both_notations() {
         let pairs = [
@@ -653,12 +624,13 @@ pub(crate) mod tests {
             ("КритерийОтбораСписок", "FilterCriterionList"),
             ("ПеречислениеСписок", "EnumList"),
         ];
+        let platform = bsl_platform::PlatformDataInner::instance();
         for (ru, en) in pairs {
             let expected = AttributeType::PlatformNamed(format!("{ru}.Имя"));
             assert_eq!(main_type_of(&format!("{ru}.Имя")), expected, "{ru}");
             assert_eq!(main_type_of(&format!("{en}.Имя")), expected, "{en}");
-            assert_eq!(platform_list_heads(en).map(|(ru, _)| ru), Some(ru));
-            assert_eq!(platform_list_heads(ru).map(|(_, en)| en), Some(en));
+            assert_eq!(platform.platform_list_heads(en).map(|(ru, _)| ru), Some(ru));
+            assert_eq!(platform.platform_list_heads(ru).map(|(_, en)| en), Some(en));
         }
     }
 

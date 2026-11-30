@@ -247,7 +247,7 @@ pub(crate) fn ordinary_form_read_main(form: &Form) -> Option<OrdinaryFormReadMai
             ..
         }) => named
             .split_once('.')
-            .and_then(|(head, _)| bsl_metadata::xml_parser::platform_list_heads(head))
+            .and_then(|(head, _)| PlatformDataInner::instance().platform_list_heads(head))
             .map(|(_, english_head)| OrdinaryFormReadMain::List { english_head }),
         _ => None,
     }
@@ -260,15 +260,6 @@ pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
     std::iter::once(ORDINARY_FORM_TYPE_NAME)
         .chain(ORDINARY_FORM_EXTENSION_TYPE_NAMES.iter().copied())
         .any(|ty| data.get_property(ty, name).is_some())
-}
-
-fn is_platform_prefix_property(english_head: &str, name: &str) -> bool {
-    PlatformDataInner::instance().get_manager_properties(english_head).into_iter().any(|prop| {
-        let english =
-            prop.english_name.as_str().rsplit('.').next().unwrap_or(prop.english_name.as_str());
-        stdx::case::eq_ignore_case(prop.name.as_str(), name)
-            || stdx::case::eq_ignore_case(english, name)
-    })
 }
 
 /// Whether a bare value name in an ordinary form module belongs to the owner/platform
@@ -306,9 +297,9 @@ pub(crate) fn ordinary_form_surface_owns_name(
         return true;
     }
     match main {
-        OrdinaryFormReadMain::List { english_head } => {
-            is_platform_prefix_property(english_head, name.as_str())
-        }
+        OrdinaryFormReadMain::List { english_head } => PlatformDataInner::instance()
+            .find_prefixed_property(english_head, name.as_str())
+            .is_some(),
         OrdinaryFormReadMain::Register { kind, name: register } => {
             let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
             let receiver = db.metadata_ref(kind, register.as_str().to_string(), &RootConfigCtx);
