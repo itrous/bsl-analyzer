@@ -363,6 +363,7 @@ struct BodyCompileScopes {
     bindings: FxHashMap<NormName, Vec<StmtId>>,
     statements: FxHashMap<StmtId, CompileEnvScope>,
     impossible_statements: rustc_hash::FxHashSet<StmtId>,
+    has_try: bool,
 }
 
 fn collect_body_compile_scopes(
@@ -502,6 +503,7 @@ fn collect_body_compile_scopes(
                 );
             }
             Stmt::Try { body: protected, except } => {
+                scopes.has_try = true;
                 collect_body_compile_scopes(
                     body,
                     protected,
@@ -1100,6 +1102,12 @@ pub struct InferenceContext<'db> {
     body_stmt_scopes: FxHashMap<StmtId, CompileEnvScope>,
     /// Statements excluded by a known-impossible conditional-compilation path.
     impossible_body_stmts: rustc_hash::FxHashSet<StmtId>,
+    /// Whether the body contains any `Попытка` statement (and therefore may have
+    /// possible-failure exception edges not crossed by plain reaching definitions).
+    body_has_try: bool,
+    /// Per-body caches for executable CFG reachability used by [`Self::handler_receives_write`].
+    live_cfg_vertices: Option<FxHashSet<cfg::NodeIndex>>,
+    reaching_cfg_vertices: FxHashMap<cfg::NodeIndex, FxHashSet<cfg::NodeIndex>>,
 
     /// Bare path answers are recorded once for all consumers that receive an ExprId.
     bare_name_resolutions: FxHashMap<ExprId, (BareNameOrigin, TypeId)>,
@@ -1889,6 +1897,7 @@ impl<'db> InferenceContext<'db> {
             bindings: body_binding_stmts,
             statements: body_stmt_scopes,
             impossible_statements: impossible_body_stmts,
+            has_try: body_has_try,
         } = scopes;
         let body_binding_scope_stmts = body
             .stmts_iter()
@@ -1947,6 +1956,9 @@ impl<'db> InferenceContext<'db> {
             body_binding_scope_stmts,
             body_stmt_scopes,
             impossible_body_stmts,
+            body_has_try,
+            live_cfg_vertices: None,
+            reaching_cfg_vertices: FxHashMap::default(),
             bare_name_resolutions: FxHashMap::default(),
             indeterminate_bare_reads: FxHashSet::default(),
             assignment_target_resolutions: FxHashMap::default(),
@@ -3965,6 +3977,25 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    fn charge_deferred_cfg_walk(&self, cfg: &cfg::ControlFlowGraph) -> bool {
+        if !self.reaching_defs_deferred {
+            return true;
+        }
+        let mut cancel = || self.db.unwind_if_revision_cancelled();
+        let walk_work = cfg.vertex_count().saturating_add(cfg.edge_count()).max(1);
+        let accepted = charge_deferred_reaching_defs(
+            &self.reaching_defs_work_remaining,
+            &self.reaching_defs_work_spent,
+            &self.reaching_defs_since_cancel,
+            walk_work,
+            &mut cancel,
+        );
+        if !accepted {
+            self.reaching_defs_skipped.set(true);
+        }
+        accepted
+    }
+
     /// Whether a live assignment of `flow_key` in a compatible compile scope reaches `stmt_id`
     /// along executable CFG edges (including exception edges leaving protected statements of a
     /// `Попытка`).
@@ -3974,16 +4005,19 @@ impl<'db> InferenceContext<'db> {
     /// value walk does not type a handler from a write whose value cannot reach it. Name
     /// declaration still holds whenever any live protected assignment precedes the handler.
     fn handler_receives_write(
-        &self,
+        &mut self,
         stmt_id: StmtId,
         flow_key: &NormName,
         reaching: &dataflow::reaching_defs::ReachingDefsResult,
         read_scope: CompileEnvScope,
     ) -> bool {
+        if !self.body_has_try {
+            return false;
+        }
         let Some(assign_stmts) = self.body_assignment_stmts.get(flow_key) else {
             return false;
         };
-        let compatible_blocks: Vec<cfg::NodeIndex> = assign_stmts
+        let mut compatible_blocks: Vec<cfg::NodeIndex> = assign_stmts
             .iter()
             .copied()
             .filter(|assign_stmt| {
@@ -3999,34 +4033,49 @@ impl<'db> InferenceContext<'db> {
         let Some(read_block) = reaching.block_of_stmt(stmt_id) else {
             return false;
         };
-        let Some(cfg) = self.flow_cfg() else {
-            return false;
-        };
-        if self.reaching_defs_deferred {
-            let mut cancel = || self.db.unwind_if_revision_cancelled();
-            let walk_work = cfg.vertex_count().saturating_add(cfg.edge_count()).max(1);
-            if !charge_deferred_reaching_defs(
-                &self.reaching_defs_work_remaining,
-                &self.reaching_defs_work_spent,
-                &self.reaching_defs_since_cancel,
-                walk_work,
-                &mut cancel,
-            ) {
-                self.reaching_defs_skipped.set(true);
+
+        let mut cfg_opt: Option<Arc<cfg::ControlFlowGraph>> = None;
+        if self.live_cfg_vertices.is_none() {
+            let Some(cfg) = self.flow_cfg() else {
+                return false;
+            };
+            if !self.charge_deferred_cfg_walk(&cfg) {
                 return false;
             }
+            let Some(start) = cfg.start() else {
+                return false;
+            };
+            let live = cfg.reachable_vertices(start, |kind| kind.is_executable());
+            self.live_cfg_vertices = Some(live);
+            cfg_opt = Some(cfg);
         }
-        let Some(start) = cfg.start() else {
-            return false;
-        };
-        let live = cfg.reachable_vertices(start, |kind| kind.is_executable());
+
+        let live = self.live_cfg_vertices.as_ref().expect("populated above");
         if !live.contains(&read_block) {
             return false;
         }
-        let predecessors = cfg.reaching_vertices(read_block, |kind| kind.is_executable());
-        compatible_blocks
-            .into_iter()
-            .any(|block| live.contains(&block) && predecessors.contains(&block))
+        compatible_blocks.retain(|block| live.contains(block));
+        if compatible_blocks.is_empty() {
+            return false;
+        }
+
+        if !self.reaching_cfg_vertices.contains_key(&read_block) {
+            let cfg = match cfg_opt {
+                Some(cfg) => cfg,
+                None => match self.flow_cfg() {
+                    Some(cfg) => cfg,
+                    None => return false,
+                },
+            };
+            if !self.charge_deferred_cfg_walk(&cfg) {
+                return false;
+            }
+            let predecessors = cfg.reaching_vertices(read_block, |kind| kind.is_executable());
+            self.reaching_cfg_vertices.insert(read_block, predecessors);
+        }
+
+        let predecessors = self.reaching_cfg_vertices.get(&read_block).expect("populated above");
+        compatible_blocks.into_iter().any(|block| predecessors.contains(&block))
     }
 
     fn assignment_overlaps_scope(
