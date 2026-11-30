@@ -210,8 +210,9 @@ pub(crate) fn ordinary_form_owner(form: &Form) -> Option<(MdoType, Name)> {
     }
 }
 
-/// What an ordinary form's typed main attribute holds when it is not an object:
-/// a platform list (`<Вид>Список.<Имя>`) or a register's record set / record manager.
+/// What an ordinary form's read-only implicit surface holds when it is not an object:
+/// a platform list (`<Вид>Список.<Имя>`), a register's record set / record manager, or
+/// only the form's own sidecar surface (`OwnOnly`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OrdinaryFormReadMain {
     /// A platform list (`СправочникСписок.<Имя>`): the properties the catalog files
@@ -221,36 +222,74 @@ pub(crate) enum OrdinaryFormReadMain {
     /// A register's record set or record manager: its fields come from the same
     /// field lookup an object module uses.
     Register { kind: hir_def::ty::MetadataKind, name: Name },
+    /// The sidecar was read, but its main attribute adds no object/list/register
+    /// surface here (no main attribute, a scalar value, or an unread/unclassified main
+    /// type). Own attributes and ordinary form platform properties still resolve;
+    /// `main_surface_complete` is `true` only when the sidecar proves the main attribute
+    /// cannot contribute additional bare fields.
+    OwnOnly { main_surface_complete: bool },
 }
 
-/// The non-object main attribute of an ordinary form (platform list, register record
-/// set, or information register record manager), when known.
+/// Scalar main-attribute types expose no implicit properties onto an ordinary form's
+/// bare-name surface.
+fn ordinary_main_attribute_has_no_bare_properties(attr_type: &AttributeType) -> bool {
+    matches!(
+        attr_type,
+        AttributeType::String { .. }
+            | AttributeType::Number { .. }
+            | AttributeType::Boolean
+            | AttributeType::Date
+            | AttributeType::DateTime
+            | AttributeType::Uuid
+            | AttributeType::ValueStorage
+    )
+}
+
+/// The non-object read surface of an ordinary form (platform list, register record set
+/// or record manager, or sidecar-only own surface), when its sidecar was read.
 pub(crate) fn ordinary_form_read_main(form: &Form) -> Option<OrdinaryFormReadMain> {
-    if !form.is_ordinary() {
+    if !form.is_ordinary() || ordinary_form_owner(form).is_some() {
         return None;
     }
     match form.main_attribute() {
         Some(bsl_metadata::FormAttribute {
             attr_type: AttributeType::Ref { mdo_type, name },
             ..
-        }) => hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type)
-            .map(|kind| OrdinaryFormReadMain::Register { kind, name: Name::new(name) }),
+        }) => {
+            if let Some(kind) = hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type) {
+                return Some(OrdinaryFormReadMain::Register { kind, name: Name::new(name) });
+            }
+        }
         Some(bsl_metadata::FormAttribute {
             attr_type: AttributeType::InformationRegisterRecordManager { name },
             ..
-        }) => Some(OrdinaryFormReadMain::Register {
-            kind: hir_def::ty::MetadataKind::InformationRegisterRecordManager,
-            name: Name::new(name),
-        }),
+        }) => {
+            return Some(OrdinaryFormReadMain::Register {
+                kind: hir_def::ty::MetadataKind::InformationRegisterRecordManager,
+                name: Name::new(name),
+            });
+        }
         Some(bsl_metadata::FormAttribute {
             attr_type: AttributeType::PlatformNamed(named),
             ..
-        }) => named
-            .split_once('.')
-            .and_then(|(head, _)| PlatformDataInner::instance().platform_list_heads(head))
-            .map(|(_, english_head)| OrdinaryFormReadMain::List { english_head }),
-        _ => None,
+        }) => {
+            if let Some((_, english_head)) = named
+                .split_once('.')
+                .and_then(|(head, _)| PlatformDataInner::instance().platform_list_heads(head))
+            {
+                return Some(OrdinaryFormReadMain::List { english_head });
+            }
+        }
+        _ => {}
     }
+    if !form.ordinary_dialog_known() {
+        return None;
+    }
+    let main_surface_complete = form.ordinary_main_attribute_known()
+        && form
+            .main_attribute()
+            .is_none_or(|attr| ordinary_main_attribute_has_no_bare_properties(&attr.attr_type));
+    Some(OrdinaryFormReadMain::OwnOnly { main_surface_complete })
 }
 
 /// Whether `name` is a property the platform catalog lists for any of the ordinary
@@ -270,7 +309,9 @@ pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
 /// - for a platform list main attribute: a platform property of the ordinary form types
 ///   or of the list type itself (never the listed object's attributes);
 /// - for a register record-set or record-manager main attribute: a platform property of
-///   the ordinary form types or a field of the register (via `field_lookup::lookup_field`).
+///   the ordinary form types or a field of the register (via `field_lookup::lookup_field`);
+/// - for any other ordinary form whose sidecar was read (`OwnOnly`): a platform property
+///   of the ordinary form types.
 pub(crate) fn ordinary_form_surface_owns_name(
     db: &dyn HirDatabase,
     resolver: &Resolver,
@@ -297,6 +338,7 @@ pub(crate) fn ordinary_form_surface_owns_name(
         return true;
     }
     match main {
+        OrdinaryFormReadMain::OwnOnly { .. } => false,
         OrdinaryFormReadMain::List { english_head } => PlatformDataInner::instance()
             .find_prefixed_property(english_head, name.as_str())
             .is_some(),

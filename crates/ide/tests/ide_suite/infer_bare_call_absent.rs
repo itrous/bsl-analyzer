@@ -542,20 +542,50 @@ fn an_ordinary_form_read_resolves_the_names_its_surface_owns() {
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
 
-/// The control of the test above: the same module and workspace, the sidecar without
-/// `type` and `main`. The form's own attribute is resolved from its sidecar whatever the
-/// main attribute is; what this control pins is that no OWNER-dependent name is resolved
-/// by a guess, while an unreadable implicit surface does not claim absence.
+/// The sidecar without `type` and `main`: the form's own attributes and the
+/// properties of the form types are known whatever the main attribute is, so they
+/// resolve. What hangs off the main attribute's object (an attribute, a tabular
+/// section, exported variables and methods of its object and manager modules) is not
+/// known and stays unresolved (indeterminate until platform help is attested).
 #[test]
-fn an_ordinary_form_read_without_a_typed_main_attribute_is_judged_as_before() {
+fn an_ordinary_form_read_without_a_typed_main_attribute_resolves_only_what_needs_no_owner() {
     let (db, file_id) =
         setup_at_with(UNTYPED_READ_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
-    assert_eq!(form_members, vec!["РеквизитФормы".to_string()]);
+    assert_eq!(
+        form_members,
+        ["РеквизитФормы", "Модифицированность", "ЭтаФорма", "ПараметрОснование"]
+            .map(String::from)
+            .to_vec()
+    );
     assert_eq!(
         indeterminate,
         [
             "СовсемНеизвестноеИмя",
+            "АдресСайта",
+            "НастройкиЭксель",
+            "ЭкспортнаяПеременнаяОбъекта",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+    );
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// The control of the test above: the same text and workspace in a form with NO
+/// sidecar. Nothing is known, so every name stays indeterminate.
+#[test]
+fn an_ordinary_form_read_without_a_sidecar_is_judged_as_before() {
+    let (db, file_id) =
+        setup_at_with(ORDINARY_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "{form_members:?}");
+    assert_eq!(
+        indeterminate,
+        [
+            "СовсемНеизвестноеИмя",
+            "РеквизитФормы",
             "АдресСайта",
             "НастройкиЭксель",
             "ЭкспортнаяПеременнаяОбъекта",
@@ -566,19 +596,7 @@ fn an_ordinary_form_read_without_a_typed_main_attribute_is_judged_as_before() {
             "ПараметрОснование",
             "ЕщёОдноНеизвестноеИмя",
         ]
-        .map(String::from)
-        .to_vec()
     );
-    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
-}
-
-#[test]
-fn an_ordinary_form_read_without_a_sidecar_is_judged_as_before() {
-    let (db, file_id) =
-        setup_at_with(ORDINARY_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
-    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
-    assert!(form_members.is_empty(), "{form_members:?}");
-    assert_eq!(indeterminate.len(), 11, "{indeterminate:?}");
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
 
@@ -757,8 +775,9 @@ fn reported(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
-const ALL_LIST_READS: [&str; 10] = [
+const ALL_LIST_READS: [&str; 11] = [
     "СовсемНеизвестноеИмя",
+    "РеквизитФормы",
     "Отбор",
     "Порядок",
     "Колонки",
@@ -801,27 +820,45 @@ fn a_list_form_with_an_english_list_type_resolves_the_same_surface() {
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
 
-/// The control of the list tests: the same module over the sidecar that differs only
-/// in the missing `type` and `main` keys. The form's own attribute is resolved from its
-/// sidecar whatever the main attribute is; no list- or form-type-dependent name resolves
-/// without a typed main attribute, and an unreadable surface does not claim absence.
+/// The sidecar that differs from the list one only in the missing `type` and `main`
+/// keys: the list's own properties (`Отбор`, `Порядок`, `Колонки`) are not known, but
+/// the form's own attribute and the properties of the form types are.
+const OWN_SURFACE_LIST_RESOLVED: [&str; 5] = [
+    "РеквизитФормы",
+    "Модифицированность",
+    "ЭтаФорма",
+    "ВладелецФормы",
+    "ПараметрОтборПоРегистратору",
+];
+const OWN_SURFACE_LIST_UNRESOLVED: [&str; 6] =
+    ["СовсемНеизвестноеИмя", "Отбор", "Порядок", "Колонки", "Наименование", "ТекущаяСтрока"];
+
 #[test]
-fn a_list_form_without_a_main_attribute_is_judged_as_before() {
+fn a_list_form_without_a_main_attribute_resolves_only_its_own_surface() {
     let (db, file_id) = setup_at(&form_module("ФормаСпискаБезТипа"), LIST_FORM_READS);
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
-    assert_eq!(form_members, reported(&["РеквизитФормы"]));
-    assert_eq!(indeterminate, reported(&ALL_LIST_READS));
+    assert_eq!(form_members, reported(&OWN_SURFACE_LIST_RESOLVED));
+    assert_eq!(indeterminate, reported(&OWN_SURFACE_LIST_UNRESOLVED));
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
 
-/// A plain value as the main attribute names no list: the surface stays unreadable. The
-/// form's own attribute is resolved from its sidecar whatever the main attribute is;
-/// every other name stays indeterminate.
+/// A plain value as the main attribute names no list: the same own surface.
 #[test]
-fn a_list_form_whose_main_attribute_is_a_plain_string_is_judged_as_before() {
+fn a_list_form_whose_main_attribute_is_a_plain_string_resolves_only_its_own_surface() {
     let (db, file_id) = setup_at(&form_module("ФормаСпискаСтрока"), LIST_FORM_READS);
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
-    assert_eq!(form_members, reported(&["РеквизитФормы"]));
+    assert_eq!(form_members, reported(&OWN_SURFACE_LIST_RESOLVED));
+    assert_eq!(indeterminate, reported(&OWN_SURFACE_LIST_UNRESOLVED));
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// The control of the two tests above: the same text in a form with NO sidecar. Every
+/// name stays indeterminate.
+#[test]
+fn a_list_module_text_without_a_sidecar_is_judged_as_before() {
+    let (db, file_id) = setup_at(ORDINARY_FORM_MODULE, LIST_FORM_READS);
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "{form_members:?}");
     assert_eq!(indeterminate, reported(&ALL_LIST_READS));
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
@@ -837,6 +874,8 @@ fn a_bare_call_in_a_list_form_stays_silent() {
     let (db, file_id) = setup_at(&form_module("ФормаСпискаСТипом"), text);
     assert!(absent_bare_calls(&db, file_id).is_empty());
     let (db, file_id) = setup_at(&form_module("ФормаСпискаБезТипа"), text);
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+    let (db, file_id) = setup_at(&form_module("ФормаСпискаСтрока"), text);
     assert!(absent_bare_calls(&db, file_id).is_empty());
 }
 
@@ -914,17 +953,80 @@ fn a_record_set_form_read_resolves_the_registers_fields_in_both_notations() {
     }
 }
 
-/// The control of the register tests: the same module over the sidecar without `type`
-/// and `main`. The form's own attribute is resolved from its sidecar whatever the main
-/// attribute is; every other name stays indeterminate.
+/// The same module over the sidecar without `type` and `main`: the register's fields
+/// and its set's `Отбор` hang off the main attribute and are not known; the form's own
+/// attribute and the form types' properties are.
 #[test]
-fn a_register_form_without_a_main_attribute_is_judged_as_before() {
+fn a_register_module_text_without_a_main_attribute_resolves_only_its_own_surface() {
     let (db, file_id) = setup_at(&form_module("ФормаСпискаБезТипа"), REGISTER_FORM_READS);
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
-    assert_eq!(form_members, reported(&["РеквизитФормы"]));
+    assert_eq!(form_members, reported(&["РеквизитФормы", "Модифицированность"]));
     assert_eq!(
         indeterminate,
-        reported(&["СовсемНеизвестноеИмя", "Справочник1", "Период", "Отбор", "Модифицированность"])
+        reported(&["СовсемНеизвестноеИмя", "Справочник1", "Период", "Отбор"])
     );
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// The control: the same text in a form with NO sidecar leaves every name indeterminate.
+#[test]
+fn a_register_module_text_without_a_sidecar_is_judged_as_before() {
+    let (db, file_id) = setup_at(ORDINARY_FORM_MODULE, REGISTER_FORM_READS);
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "{form_members:?}");
+    assert_eq!(
+        indeterminate,
+        reported(&[
+            "СовсемНеизвестноеИмя",
+            "РеквизитФормы",
+            "Справочник1",
+            "Период",
+            "Отбор",
+            "Модифицированность"
+        ])
+    );
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+const OWN_ONLY_COLLISION_FORM: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяБезГлавногоКоллизия/Ext/Form/Module.bsl";
+
+/// A sidecar-only form (no main attribute at all) whose own attributes are named like
+/// global metadata collections: a member called on such an attribute is not judged
+/// against the collection manager. The unknown name stays unresolved.
+const OWN_ONLY_COLLISION_CALLS: &str = "Процедура Тест()
+    А = Справочники.НайтиСтроки(Новый Структура(\"Значение\", 1));
+    Б = Отчеты.Количество();
+    В = Справочники;
+    Г = РеквизитФормы;
+    Д = СовсемНеизвестноеИмя;
+КонецПроцедуры
+";
+
+#[test]
+fn an_own_attribute_of_a_sidecar_only_form_named_like_a_collection_wins_as_a_call_receiver() {
+    let (db, file_id) = setup_at(OWN_ONLY_COLLISION_FORM, OWN_ONLY_COLLISION_CALLS);
+    assert_eq!(unresolved_method_calls(&db, file_id), Vec::<String>::new());
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(form_members, reported(&["Справочники", "Отчеты", "Справочники", "РеквизитФормы"]));
+    assert_eq!(indeterminate, reported(&["СовсемНеизвестноеИмя"]));
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// A bare CALL to a name nothing owns stays silent in a sidecar-only form, and a name
+/// the form owns is not a call finding either.
+#[test]
+fn a_bare_call_in_a_sidecar_only_form_stays_silent() {
+    let text = "Процедура Тест()
+    СовсемНеизвестныйВызов();
+    РеквизитФормы();
+КонецПроцедуры
+";
+    for form in [
+        "Catalogs/Справочник1/Forms/ФормаОбычнаяБезТипа/Ext/Form/Module.bsl",
+        OWN_ONLY_COLLISION_FORM,
+    ] {
+        let (db, file_id) = setup_at(form, text);
+        assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
+    }
 }

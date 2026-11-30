@@ -208,6 +208,8 @@ fn parse_sidecar(json: &str, form_name: &str) -> std::result::Result<Form, Sidec
     form.ordinary_dialog_known = true;
     form.ordinary_bindings_known =
         !sidecar.inspection_limitations.iter().any(|reason| reason == "event_bindings_unread");
+    let attribute_types_unread =
+        sidecar.inspection_limitations.iter().any(|reason| reason == "attribute_types_unread");
 
     form.attributes = sidecar
         .attributes
@@ -229,6 +231,8 @@ fn parse_sidecar(json: &str, form_name: &str) -> std::result::Result<Form, Sidec
             attribute
         })
         .collect();
+    form.ordinary_main_attribute_known = !attribute_types_unread
+        && (schema >= 14 || form.attributes.iter().any(|attr| attr.is_main));
 
     let mut event_handlers = match sidecar.form.handlers {
         Some(handlers) => handlers_of(handlers),
@@ -279,12 +283,80 @@ fn object_type_of(type_name: &str) -> Option<AttributeType> {
 }
 
 /// A sidecar `type` as the attribute type this reader can name: an object type, a
-/// register's record manager or record set, or a platform LIST type. Anything else is
-/// `None`, so the attribute keeps `Unknown` rather than a guess.
+/// register's record manager or record set, a platform LIST type, or a scalar primitive
+/// value. Anything else is `None`, so the attribute keeps `Unknown` rather than a guess.
 fn sidecar_type_of(type_name: &str) -> Option<AttributeType> {
     object_type_of(type_name)
         .or_else(|| register_type_of(type_name))
         .or_else(|| list_type_of(type_name))
+        .or_else(|| primitive_type_of(type_name))
+}
+
+/// Scalar primitive types in either notation (with optional numeric/string/date qualifiers),
+/// which carry no implicit properties onto an ordinary form's bare-name surface.
+fn primitive_type_of(type_name: &str) -> Option<AttributeType> {
+    let trimmed = type_name.trim();
+    if trimmed.is_empty() || trimmed.contains('.') {
+        return None;
+    }
+    let (head, qualifier) = match trimmed.find('(') {
+        Some(open) => {
+            let close = trimmed.rfind(')')?;
+            if close + 1 != trimmed.len() || close <= open {
+                return None;
+            }
+            let inner = trimmed[open + 1..close].trim();
+            if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+                return None;
+            }
+            (trimmed[..open].trim(), Some(inner))
+        }
+        None if trimmed.contains(')') => return None,
+        None => (trimmed, None),
+    };
+    let head_lower = head.fold_lower();
+    match head_lower.as_str() {
+        "строка" | "string" => match qualifier {
+            None => Some(AttributeType::String { length: None }),
+            Some(inner) => inner
+                .parse::<u32>()
+                .ok()
+                .map(|length| AttributeType::String { length: (length > 0).then_some(length) }),
+        },
+        "число" | "number" => match qualifier {
+            None => Some(AttributeType::Number { precision: 10, scale: 0 }),
+            Some(inner) => {
+                let mut parts = inner.split(',').map(str::trim);
+                let precision = parts.next()?.parse::<u8>().ok()?;
+                let scale = match parts.next() {
+                    Some(s) => s.parse::<u8>().ok()?,
+                    None => 0,
+                };
+                if parts.next().is_some() {
+                    return None;
+                }
+                Some(AttributeType::Number { precision, scale })
+            }
+        },
+        "булево" | "boolean" if qualifier.is_none() => Some(AttributeType::Boolean),
+        "дата" | "date" => match qualifier {
+            None => Some(AttributeType::DateTime),
+            Some(inner) => match inner.fold_lower().as_str() {
+                "дата" | "date" => Some(AttributeType::Date),
+                "датавремя" | "datetime" | "время" | "time" => {
+                    Some(AttributeType::DateTime)
+                }
+                _ => None,
+            },
+        },
+        "уникальныйидентификатор" | "uuid" if qualifier.is_none() => {
+            Some(AttributeType::Uuid)
+        }
+        "хранилищезначения" | "valuestorage" if qualifier.is_none() => {
+            Some(AttributeType::ValueStorage)
+        }
+        _ => None,
+    }
 }
 
 /// `<Регистр>МенеджерЗаписи.<Имя>` and `<Регистр>НаборЗаписей.<Имя>` in either notation.
@@ -730,5 +802,61 @@ pub(crate) mod tests {
     #[test]
     fn malformed_json_is_rejected() {
         assert!(matches!(parse_sidecar("{not json", "Ф"), Err(SidecarRejection::Malformed(_))));
+    }
+
+    #[test]
+    fn primitive_main_attribute_types_are_parsed_and_malformed_qualifiers_stay_unknown() {
+        assert_eq!(main_type_of("Строка(50)"), AttributeType::String { length: Some(50) });
+        assert_eq!(main_type_of("Строка(0)"), AttributeType::String { length: None });
+        assert_eq!(main_type_of("String"), AttributeType::String { length: None });
+        assert_eq!(main_type_of("Число(15, 2)"), AttributeType::Number { precision: 15, scale: 2 });
+        assert_eq!(main_type_of("Number(10)"), AttributeType::Number { precision: 10, scale: 0 });
+        assert_eq!(main_type_of("Булево"), AttributeType::Boolean);
+        assert_eq!(main_type_of("Boolean"), AttributeType::Boolean);
+        assert_eq!(main_type_of("Дата"), AttributeType::DateTime);
+        assert_eq!(main_type_of("Дата(Дата)"), AttributeType::Date);
+        assert_eq!(main_type_of("УникальныйИдентификатор"), AttributeType::Uuid);
+        assert_eq!(main_type_of("ХранилищеЗначения"), AttributeType::ValueStorage);
+        for opaque in [
+            "Строка()",
+            "Строка(abc)",
+            "Булево(1)",
+            "Число(1,2,3)",
+            "Произвольный",
+            "КонстантыНабор",
+        ] {
+            assert_eq!(main_type_of(opaque), AttributeType::Unknown, "{opaque}");
+        }
+    }
+
+    #[test]
+    fn ordinary_main_attribute_known_respects_schema_and_inspection_limitations() {
+        let s14 = parse_ordinary_form_sidecar(
+            r#"{"schema": 14, "attributes": [{"name": "Реквизит1"}]}"#,
+            "Ф",
+        )
+        .unwrap();
+        assert!(s14.ordinary_main_attribute_known());
+
+        let s13 = parse_ordinary_form_sidecar(
+            r#"{"schema": 13, "attributes": [{"name": "Реквизит1"}]}"#,
+            "Ф",
+        )
+        .unwrap();
+        assert!(!s13.ordinary_main_attribute_known());
+
+        let s2_explicit_main = parse_ordinary_form_sidecar(
+            r#"{"schema": 2, "attributes": [{"name": "А", "is_main": true, "attr_type": "Boolean"}]}"#,
+            "Ф",
+        )
+        .unwrap();
+        assert!(s2_explicit_main.ordinary_main_attribute_known());
+
+        let unread = parse_ordinary_form_sidecar(
+            r#"{"schema": 14, "attributes": [{"name": "Реквизит1"}], "inspectionLimitations": ["attribute_types_unread"]}"#,
+            "Ф",
+        )
+        .unwrap();
+        assert!(!unread.ordinary_main_attribute_known());
     }
 }
