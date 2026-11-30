@@ -601,4 +601,22 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         "unread RecordSetModule must withhold absent verdicts: {:?}",
         absent_names(&db, file_id)
     );
+
+    // 16. Qualified calls on an ordinary record-set form's main attribute use the
+    //     RecordSet surface (e.g. `НаборЗаписей.Прочитать()` resolves without error).
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        "Процедура Тест()\n    НаборЗаписей.Прочитать();\n    Ф = НаборЗаписей.Отбор;\nКонецПроцедуры\n",
+        &[],
+    );
+    assert!(
+        unresolved_method_calls(&db, file_id).is_empty(),
+        "record-set main attribute must resolve Прочитать(): {:?}",
+        unresolved_method_calls(&db, file_id)
+    );
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "record-set main attribute reads must resolve: {:?}",
+        absent_names(&db, file_id)
+    );
 }
