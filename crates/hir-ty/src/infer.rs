@@ -545,9 +545,24 @@ enum ImplicitSelfSurface {
         types: Vec<&'static str>,
         owner: (bsl_metadata::MdoType, Name),
     },
+    /// The module of an ordinary form whose main attribute is a LIST or a register's
+    /// record set / record manager rather than an object. Only bare READS are judged
+    /// against it: a bare call keeps its earlier verdict (silent), exactly as for
+    /// `Unreadable`, and no object module is consulted.
+    OrdinaryFormRead {
+        types: Vec<&'static str>,
+        main: crate::form_self::OrdinaryFormReadMain,
+    },
     /// An implicit receiver exists but its surface cannot be produced — a gap, not
     /// an absence.
     Unreadable,
+}
+
+fn ordinary_read_surface(main: crate::form_self::OrdinaryFormReadMain) -> ImplicitSelfSurface {
+    ImplicitSelfSurface::OrdinaryFormRead {
+        types: crate::form_self::ordinary_form_self_types(),
+        main,
+    }
 }
 
 /// The catalog prefix of a constant's value manager — the receiver of its
@@ -6401,6 +6416,26 @@ impl<'db> InferenceContext<'db> {
                     self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1);
                 form_surface_missing || owner_surface_missing || owner_module_unread
             }
+            ImplicitSelfSurface::OrdinaryFormRead { types, main } => {
+                let form_surface_missing = types.iter().any(|name| {
+                    data.get_type(name).is_none()
+                        || !data.platform_type_member_surface_verified(name, MemberSurface::Fields)
+                });
+                let main_surface_missing = match main {
+                    crate::form_self::OrdinaryFormReadMain::List { english_head } => !data
+                        .platform_type_member_surface_verified(english_head, MemberSurface::Fields),
+                    crate::form_self::OrdinaryFormReadMain::Register { kind, .. } => {
+                        match kind.platform_prefix().or_else(|| kind.bare_platform_type()) {
+                            Some(type_name) => !data.platform_type_member_surface_verified(
+                                type_name,
+                                MemberSurface::Fields,
+                            ),
+                            None => true,
+                        }
+                    }
+                };
+                form_surface_missing || main_surface_missing
+            }
             ImplicitSelfSurface::Unreadable => true,
             ImplicitSelfSurface::None => false,
         }
@@ -7377,7 +7412,7 @@ impl<'db> InferenceContext<'db> {
             ImplicitSelfSurface::OrdinaryForm { owner, .. } => {
                 self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1)
             }
-            ImplicitSelfSurface::Unreadable => true,
+            ImplicitSelfSurface::Unreadable | ImplicitSelfSurface::OrdinaryFormRead { .. } => true,
         }
     }
 
@@ -7483,8 +7518,10 @@ impl<'db> InferenceContext<'db> {
     /// but its surface cannot be produced. `Unreadable` is not recognition;
     /// it is still silence, because absence is not proven.
     fn implicit_receiver_call_is_silent(&self, name: &hir_def::Name) -> bool {
-        matches!(self.implicit_self_surface(), ImplicitSelfSurface::Unreadable)
-            || self.implicit_receiver_owns_method(name)
+        matches!(
+            self.implicit_self_surface(),
+            ImplicitSelfSurface::Unreadable | ImplicitSelfSurface::OrdinaryFormRead { .. }
+        ) || self.implicit_receiver_owns_method(name)
     }
 
     /// Whether the call channel already recognises `name` as a method of this
@@ -7513,7 +7550,9 @@ impl<'db> InferenceContext<'db> {
                 types.iter().any(|ty| data.get_method(ty, name.as_str()).is_some())
                     || self.form_owner_owns_method(owner.0, &owner.1, name)
             }
-            ImplicitSelfSurface::None | ImplicitSelfSurface::Unreadable => false,
+            ImplicitSelfSurface::None
+            | ImplicitSelfSurface::Unreadable
+            | ImplicitSelfSurface::OrdinaryFormRead { .. } => false,
         }
     }
 
@@ -7566,7 +7605,8 @@ impl<'db> InferenceContext<'db> {
             | (
                 ImplicitSelfSurface::PlatformTypes(_)
                 | ImplicitSelfSurface::PlatformPrefix(_)
-                | ImplicitSelfSurface::OrdinaryForm { .. },
+                | ImplicitSelfSurface::OrdinaryForm { .. }
+                | ImplicitSelfSurface::OrdinaryFormRead { .. },
                 Some(_),
             ) => true,
         }
@@ -7652,12 +7692,15 @@ impl<'db> InferenceContext<'db> {
                 // Without a typed main attribute (no sidecar, schema below 14, a type the
                 // reader does not know) nothing is known about the owner: no guess.
                 Some(form) if form.is_ordinary() => {
-                    match crate::form_self::ordinary_form_owner(form) {
-                        Some(owner) => ImplicitSelfSurface::OrdinaryForm {
+                    if let Some(owner) = crate::form_self::ordinary_form_owner(form) {
+                        ImplicitSelfSurface::OrdinaryForm {
                             types: crate::form_self::ordinary_form_self_types(),
                             owner,
-                        },
-                        None => ImplicitSelfSurface::Unreadable,
+                        }
+                    } else if let Some(main) = crate::form_self::ordinary_form_read_main(form) {
+                        ordinary_read_surface(main)
+                    } else {
+                        ImplicitSelfSurface::Unreadable
                     }
                 }
                 _ => ImplicitSelfSurface::Unreadable,
