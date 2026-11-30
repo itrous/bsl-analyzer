@@ -13,6 +13,7 @@ fn designer_fixture_path() -> PathBuf {
 }
 
 const COMMON_MODULE: &str = "CommonModules/ПервыйОбщийМодуль/Ext/Module.bsl";
+const CLIENT_COMMON_MODULE: &str = "CommonModules/КлиентскийОбщийМодуль/Ext/Module.bsl";
 
 /// Every body that enters the global context of the fixture; unread, the miss would be
 /// indeterminate and the rule would say nothing.
@@ -24,7 +25,11 @@ const GLOBAL_SURFACE: &[&str] = &[
 ];
 
 fn setup(text: &str) -> (RootDatabaseImpl, FileId) {
-    let path = designer_fixture_path().join(COMMON_MODULE);
+    setup_at(COMMON_MODULE, text)
+}
+
+fn setup_at(module: &str, text: &str) -> (RootDatabaseImpl, FileId) {
+    let path = designer_fixture_path().join(module);
     let file_id = FileId::from_raw(1);
     let mut db = RootDatabaseImpl::new();
     let mut file_set = vfs::FileSet::default();
@@ -134,4 +139,46 @@ fn a_call_argument_read_is_not_reported_by_either_rule() {
     let (db, file_id) = setup(NOT_DOMINATING);
     assert_eq!(absent_names(&db, file_id), Vec::<String>::new());
     assert_eq!(uninitialized_names(&db, file_id), Vec::<String>::new());
+}
+
+/// An assignment inside a disjoint compile branch of the protected block never runs in
+/// the handler's environment, so it does not declare the name there.
+#[test]
+fn a_handler_write_in_a_disjoint_compile_scope_does_not_declare_the_name() {
+    let text = "Процедура Шаблон(Коллекция)
+    Попытка
+        #Если ТонкийКлиент Тогда
+            КодСчета = Коллекция.Код;
+        #КонецЕсли
+        ВызватьИсключение \"ошибка\";
+    Исключение
+        #Если ВебКлиент Тогда
+            Сообщить(Строка(КодСчета));
+        #КонецЕсли
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at(CLIENT_COMMON_MODULE, text);
+    assert_eq!(absent_names(&db, file_id), vec!["КодСчета".to_string()]);
+}
+
+/// The control of the test above: when the protected write and the handler read share a
+/// compile branch, the write declares the local in the handler.
+#[test]
+fn a_handler_write_in_an_overlapping_compile_scope_declares_the_name() {
+    let text = "Процедура Шаблон(Коллекция)
+    Попытка
+        #Если ТонкийКлиент Тогда
+            КодСчета = Коллекция.Код;
+        #КонецЕсли
+        ВызватьИсключение \"ошибка\";
+    Исключение
+        #Если ТонкийКлиент Тогда
+            Сообщить(Строка(КодСчета));
+        #КонецЕсли
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at(CLIENT_COMMON_MODULE, text);
+    assert_eq!(absent_names(&db, file_id), Vec::<String>::new());
 }
