@@ -140,6 +140,7 @@ fn platform_candidate_preserves_incomplete_variadic_metadata() {
                 is_variadic: false,
                 passing: None,
                 result_follows_argument_text: false,
+                min_version: None,
             },
             MethodParam {
                 name: "Остальные".into(),
@@ -148,6 +149,7 @@ fn platform_candidate_preserves_incomplete_variadic_metadata() {
                 is_variadic: true,
                 passing: None,
                 result_follows_argument_text: false,
+                min_version: None,
             },
         ],
         variants: Vec::new(),
@@ -186,6 +188,7 @@ fn bare_kind_parameter_is_narrowed_only_for_a_concrete_receiver() {
                 is_variadic: false,
                 passing: None,
                 result_follows_argument_text: false,
+                min_version: None,
             },
             MethodParam {
                 name: "Владелец".into(),
@@ -194,6 +197,7 @@ fn bare_kind_parameter_is_narrowed_only_for_a_concrete_receiver() {
                 is_variadic: false,
                 passing: None,
                 result_follows_argument_text: false,
+                min_version: None,
             },
         ],
         variants: Vec::new(),
@@ -240,6 +244,7 @@ fn object_kind_parameter_is_not_narrowed_but_reference_kind_is() {
             is_variadic: false,
             passing: None,
             result_follows_argument_text: false,
+            min_version: None,
         }],
         variants: Vec::new(),
         min_version: None,
@@ -270,6 +275,58 @@ fn object_kind_parameter_is_not_narrowed_but_reference_kind_is() {
         &RootConfigCtx,
     );
     assert_eq!(param_ty("ПланСчетовСсылка"), db.union(vec![own_ref, db.undefined()]));
+}
+
+#[test]
+fn lower_to_platform_drops_flat_base_when_a_variant_is_capped() {
+    let db = InMemoryDb::new();
+    let param = |name: &str, param_type: &str, min_version: Option<&str>| MethodParam {
+        name: name.into(),
+        param_type: Some(param_type.into()),
+        is_optional: true,
+        is_variadic: false,
+        passing: None,
+        result_follows_argument_text: false,
+        min_version: min_version.map(Into::into),
+    };
+    let file_name = param("ИмяФайла", "Строка", None);
+    let callback = param("ОписаниеОповещения", "ОписаниеОповещения", Some("8.3.21"));
+    let stream = param("Поток", "Поток", None);
+    let method = PlatformMethod {
+        id: 777,
+        type_name: "PDFReader".into(),
+        name: "Открыть".into(),
+        english_name: "Open".into(),
+        return_type: None,
+        parameters: vec![file_name.clone(), callback.clone(), stream.clone()],
+        variants: vec![
+            bsl_platform::MethodVariant {
+                variant_name: Some("По имени файла".into()),
+                parameters: vec![file_name, callback],
+            },
+            bsl_platform::MethodVariant {
+                variant_name: Some("По потоку".into()),
+                parameters: vec![stream],
+            },
+        ],
+        min_version: Some("8.3.10".into()),
+        context: None,
+    };
+
+    let mut set = CallCandidateSet::from_platform_method(&db, &method, db.undefined(), None);
+    set.lower_to_platform(bsl_platform::PlatformVersion::parse_release("8.3.17").unwrap());
+
+    let string_ty = db.string(None, false);
+    let notify_ty = db.unknown();
+    let resolution = super::resolve_candidates(&db, &set, &[string_ty, notify_ty]);
+    assert!(
+        matches!(
+            resolution.selection,
+            super::CallSelection::Rejected(super::CallRejection::Arity { .. })
+        ),
+        "flat Base must not bypass variant version cap, got {:?}",
+        resolution.selection
+    );
 }
 
 include!("tests/applicability.rs");

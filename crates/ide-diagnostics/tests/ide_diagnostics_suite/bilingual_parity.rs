@@ -21,6 +21,7 @@ const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::IsInRoleMethod,
     DiagnosticCode::IteratorCollidesCollection,
     DiagnosticCode::MissingTempStorageDeletion,
+    DiagnosticCode::MissingNotifyHandler,
     DiagnosticCode::MissingTemporaryFileDeletion,
     DiagnosticCode::NestedConstructorsInStructureDeclaration,
     DiagnosticCode::NumberOfValuesInStructureConstructor,
@@ -495,6 +496,11 @@ EndProcedure"#,
 EndProcedure"#,
     ),
     (
+        // The message of this rule embeds the local method's name, and `normalize_message`
+        // only folds whitespace, so parity is reachable only when both fixtures spell that
+        // name the same way. The RU fixture therefore names the method in Latin on purpose -
+        // do not "restore" `НайтиПоЗначению` here: it makes the pair differ by that name
+        // alone and the parity assertion red.
         DiagnosticCode::LocalCallWithQueryInCycle,
         r#"Функция FindByValue(Значение)
 	Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Поле");
@@ -823,12 +829,27 @@ EndProcedure"#,
     RollbackTransaction();
 EndProcedure"#,
     ),
+    (
+        DiagnosticCode::MissingNotifyHandler,
+        // Two registrations on each side: the English side spells the type both ways the
+        // platform accepts (`NotifyDescription`, `CallbackDescription`), so a missed spelling
+        // shows as one finding against two. The handler name is the same Latin string on both
+        // sides because the message quotes it.
+        r#"Процедура Тест()
+    Оповещение = Новый ОписаниеОповещения("Handler", ЭтотОбъект);
+    Второе = Новый ОписаниеОповещения("Handler", ЭтотОбъект);
+КонецПроцедуры"#,
+        r#"Procedure Test()
+    Notification = New NotifyDescription("Handler", ThisObject);
+    Second = New CallbackDescription("Handler", ThisObject);
+EndProcedure"#,
+    ),
 ];
 
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 230, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 231, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

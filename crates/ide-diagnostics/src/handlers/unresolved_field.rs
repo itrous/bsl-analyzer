@@ -1293,4 +1293,206 @@ mod tests {
         assert_eq!(in_object_module.len(), 1, "object module: {in_object_module:?}");
         assert!(in_object_module[0].contains("'ЭтоНабор'"), "{in_object_module:?}");
     }
+
+    const BUTTON_OWNER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.10">
+    <DataProcessor uuid="00000000-0000-0000-0000-000000000101">
+        <Properties><Name>Товары</Name></Properties>
+    </DataProcessor>
+</MetaDataObject>"#;
+
+    const BUTTON_FORM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <ChildItems>
+        <Button name="КнопкаПечать" id="2"/>
+    </ChildItems>
+</Form>"#;
+
+    fn button_misses(body: &str) -> Vec<String> {
+        let source = format!(
+            "&НаКлиенте
+Процедура Тест()
+{body}КонецПроцедуры
+"
+        );
+        crate::test_utils::check_form_with_owner_xml(&source, BUTTON_FORM_XML, BUTTON_OWNER_XML)
+            .into_iter()
+            // The fixture also trips the module-layout rules; this test is about the
+            // button's member surface alone.
+            .filter(|diag| matches!(diag.code, DiagnosticCode::UnresolvedField))
+            .map(|diag| format!("{:?}: {}", diag.code, diag.message))
+            .collect()
+    }
+
+    /// A form button is attested for both surfaces: no extension family widens it, so a
+    /// property the corpus does not list is a miss. The control is the half that matters:
+    /// a property the button really has, read and written, stays silent.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn a_nonexistent_property_of_a_form_button_is_reported_and_a_real_one_is_not() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let missing = button_misses(
+            "    Элементы.КнопкаПечать.Подсказка = \"текст\";
+    Элементы.КнопкаПечать.ОтображениеКнопки = Истина;
+",
+        );
+        assert_eq!(missing.len(), 2, "both nonexistent properties are reported: {missing:?}");
+        assert!(missing[0].contains("Подсказка"), "{missing:?}");
+        assert!(missing[1].contains("ОтображениеКнопки"), "{missing:?}");
+
+        let real = button_misses(
+            "    Элементы.КнопкаПечать.Заголовок = \"Печать\";
+    Элементы.КнопкаПечать.Видимость = Ложь;
+    Видна = Элементы.КнопкаПечать.Доступность;
+",
+        );
+        assert!(real.is_empty(), "properties the button has must stay silent: {real:?}");
+    }
+
+    /// Only direct reads through the form's items collection (`Элементы.<Имя>`) bypass the
+    /// every-path gate; a button assigned to a local stays under `types_on_every_path`, which
+    /// does not yet vouch for `Элементы.<Имя>`, so the local path stays silent.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn a_form_button_read_through_a_local_keeps_its_verdict() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let missing = button_misses(
+            "    Кн = Элементы.КнопкаПечать;
+    Кн.Подсказка = \"текст\";
+",
+        );
+        assert_eq!(missing, Vec::<String>::new(), "observed verdict of the local path");
+    }
+
+    /// Without this a module that adds items would still get its button judged as closed:
+    /// the new term must not outlive the item-set closure it borrows.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn a_button_of_an_open_item_set_is_not_judged() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let missing = button_misses(
+            "    Элементы.Добавить(\"Новая\", Тип(\"КнопкаФормы\"));
+    Элементы.КнопкаПечать.Подсказка = \"текст\";
+",
+        );
+        assert!(missing.is_empty(), "an open item set must not be judged: {missing:?}");
+    }
+
+    /// Another form's `Элементы` collection shares the `ВсеЭлементыФормы` type, but its
+    /// items are not described by this module's `Form.xml`, so a same-named element there
+    /// must not be judged as this form's button.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn another_forms_items_collection_is_not_judged_as_this_forms_button() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let source = "// Возвращаемое значение:
+//   ФормаКлиентскогоПриложения
+&НаКлиенте
+Функция ПолучитьФормуB()
+    Возврат ПолучитьФорму(\"Обработка.B.Форма\");
+КонецФункции
+
+&НаКлиенте
+Процедура ЧерезДругуюФорму()
+    ДругаяФорма = ПолучитьФормуB();
+    ДругаяФорма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+КонецПроцедуры
+
+// Параметры:
+//   Контекст - Структура:
+//     * Форма - ФормаКлиентскогоПриложения
+&НаКлиенте
+Процедура ЧерезСтруктуруКонтекста(Контекст)
+    Контекст.Форма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+КонецПроцедуры
+";
+        let missing: Vec<String> =
+            crate::test_utils::check_form_with_owner_xml(source, BUTTON_FORM_XML, BUTTON_OWNER_XML)
+                .into_iter()
+                .filter(|diag| matches!(diag.code, DiagnosticCode::UnresolvedField))
+                .map(|diag| format!("{:?}: {}", diag.code, diag.message))
+                .collect();
+        assert!(
+            missing.is_empty(),
+            "another form's items must not be judged as this form's button: {missing:?}"
+        );
+
+        let via_self = button_misses(
+            "    ЭтаФорма.Элементы.КнопкаПечать.Подсказка = \"текст\";
+    ЭтотОбъект.Элементы.КнопкаПечать.ОтображениеКнопки = Истина;
+",
+        );
+        assert_eq!(
+            via_self.len(),
+            2,
+            "current form's own items through ЭтаФорма/ЭтотОбъект are still judged: {via_self:?}"
+        );
+    }
+
+    /// A button explicitly declared in `Form.xml` is judged even when its name starts with
+    /// `Форма` or extends a sibling element's name (`Кнопка` / `КнопкаПечать`): the
+    /// generated-item heuristic applies only to names absent from `Form.xml`, while a missing
+    /// generated item stays `Unknown` and silent.
+    #[test]
+    #[cfg_attr(
+        corpus_contract,
+        ignore = "the corpus profile serves a versionless corpus: the completeness gate is shut by contract"
+    )]
+    fn a_declared_button_with_form_or_sibling_prefix_is_judged() {
+        if !crate::test_utils::built_in_facts_are_served() {
+            return;
+        }
+        let form_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <AutoCommandBar name="ФормаКоманднаяПанель" id="-1">
+        <ChildItems>
+            <Button name="ФормаПечать" id="5"/>
+        </ChildItems>
+    </AutoCommandBar>
+    <ChildItems>
+        <InputField name="Кнопка" id="1"/>
+        <Button name="КнопкаПечать" id="2"/>
+    </ChildItems>
+</Form>"#;
+        let source = "&НаКлиенте
+Процедура Тест()
+    Элементы.ФормаПечать.Подсказка = \"текст\";
+    Элементы.КнопкаПечать.Подсказка = \"текст\";
+    Элементы.ФормаПечать.Заголовок = \"Печать\";
+    Элементы.ФормаЗаписатьИЗакрыть.Подсказка = \"текст\";
+КонецПроцедуры
+";
+        let missing: Vec<String> =
+            crate::test_utils::check_form_with_owner_xml(source, form_xml, BUTTON_OWNER_XML)
+                .into_iter()
+                .filter(|diag| matches!(diag.code, DiagnosticCode::UnresolvedField))
+                .map(|diag| format!("{:?}: {}", diag.code, diag.message))
+                .collect();
+        assert_eq!(
+            missing.len(),
+            2,
+            "both declared buttons with Form/sibling prefixes must be judged, while an undeclared generated item stays silent: {missing:?}"
+        );
+        assert!(missing.iter().all(|msg| msg.contains("Подсказка")), "{missing:?}");
+    }
 }

@@ -5,6 +5,8 @@ use std::{
 };
 
 pub(super) const LOG_BYTES: u64 = 4 * 1024 * 1024;
+/// Size cap per segment for a non-daemon explicit `BSL_LOG_FILE`.
+pub(super) const EXPLICIT_LOG_BYTES: u64 = 50 * 1024 * 1024;
 
 pub(super) struct BoundedLog {
     file: File,
@@ -13,18 +15,21 @@ pub(super) struct BoundedLog {
 }
 
 impl BoundedLog {
+    #[cfg(test)]
     pub(super) fn open(path: &Path, append: bool) -> io::Result<Self> {
         Self::with_limit(path, append, LOG_BYTES)
     }
 
-    fn with_limit(path: &Path, append: bool, limit: u64) -> io::Result<Self> {
+    pub(super) fn with_limit(path: &Path, append: bool, limit: u64) -> io::Result<Self> {
+        debug_assert!(limit > 0);
         let file = open_file(path, true)?;
         if !append {
             file.set_len(0)?;
         }
-        let mut previous = path.as_os_str().to_owned();
-        previous.push(".prev");
-        Ok(Self { file, previous: previous.into(), limit })
+        let previous = mcp_server::rotated_log_path(path).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "log path has no file name")
+        })?;
+        Ok(Self { file, previous, limit })
     }
 
     fn write_locked(&mut self, mut bytes: &[u8]) -> io::Result<()> {

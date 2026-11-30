@@ -50,7 +50,7 @@ fn is_ordinary_controls_name(name: &Name) -> bool {
 const MANAGED_ITEMS_NAME_RU: &str = "Элементы";
 const MANAGED_ITEMS_NAME_EN: &str = "Items";
 
-fn is_managed_items_name(name: &Name) -> bool {
+pub(crate) fn is_managed_items_name(name: &Name) -> bool {
     name.eq_ignore_case(&Name::new(MANAGED_ITEMS_NAME_RU))
         || name.eq_ignore_case(&Name::new(MANAGED_ITEMS_NAME_EN))
 }

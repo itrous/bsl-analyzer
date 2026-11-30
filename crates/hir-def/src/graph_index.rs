@@ -572,7 +572,11 @@ pub fn resolve_summary_via_index(
         &global_modules,
     ));
 
-    ResolvedModuleSummary { module, edges }
+    ResolvedModuleSummary {
+        module,
+        edges,
+        notify_projection_incomplete: summary.notify_projection_incomplete,
+    }
 }
 
 /// Projects a batch's resolved semantic calls to deterministic method-only pairs.
@@ -605,6 +609,41 @@ pub fn project_batch_method_call_pairs<DB: ConfigsDatabase + Clone + Send>(
     }
 
     pairs
+}
+
+/// Batch pair projection for the bounded incoming-call index (catch-up): refuse
+/// the whole batch when any module's semantic notify projection stopped at its
+/// work budget (`notify_projection_incomplete`). A partly read summary resolves
+/// to edges indistinguishable from a complete projection, so the rejection
+/// happens before any pair work. Named unknown-array gaps are an intentional
+/// conservative boundary and stay publishable, and modules unchanged since the
+/// base build were already screened by the build gate, so screening the
+/// reprojected batch is sufficient. The error names the offending module.
+pub fn project_batch_method_call_pairs_checked<DB: ConfigsDatabase + Clone + Send>(
+    pool: &rayon::ThreadPool,
+    db: &DB,
+    index: &GraphIndex,
+    batch: &[ModuleId],
+) -> Result<Vec<MethodCallPair>, ModuleId> {
+    let per_module = parallel_per_module(pool, db, batch, |db, module| {
+        let summary = db.module_call_summary(module);
+        if summary.notify_projection_incomplete {
+            return (module, true, Vec::new());
+        }
+        let resolved = resolve_summary_via_index(db, module, &summary, index);
+        (module, false, resolved_summary_method_pairs(&resolved))
+    });
+
+    if let Some((module, _, _)) = per_module.iter().find(|(_, incomplete, _)| *incomplete) {
+        return Err(*module);
+    }
+
+    let mut pairs = Vec::new();
+    let mut seen = FxHashSet::default();
+    for (_, _, module_pairs) in per_module {
+        pairs.extend(module_pairs.into_iter().filter(|pair| seen.insert(*pair)));
+    }
+    Ok(pairs)
 }
 
 /// One module's read-only extraction for the fused call-hierarchy build: its
@@ -738,6 +777,7 @@ mod method_only_call_pair_tests {
                     ResolvedTarget::Unresolved(CallTarget::Unresolved),
                 ),
             ],
+            notify_projection_incomplete: false,
         };
 
         // When: the resolved summary is projected to hierarchy pairs.
@@ -779,6 +819,7 @@ pub fn workspace_call_graph_via_index(
 
     // Pass 2: resolved call/manager edges via the index.
     for &module in modules {
+        graph.incomplete |= db.module_call_summary(module).notify_projection_incomplete;
         let summary = resolve_module_summary_via_index(db, module, index);
         let edges = {
             let dispatch = |node: &GraphNode| graph.dispatch(node);
@@ -919,6 +960,9 @@ fn reference_targets(
 /// refs gathered in the same pass (caller, target module, lowercased method).
 pub struct BatchCallProjection {
     pub edges: Vec<WorkspaceCallEdge>,
+    /// Modules whose notify edges were only partially projected because the
+    /// semantic alias walk exhausted its budget. Such a batch is not safe to persist.
+    pub notify_projection_incomplete: Vec<ModuleId>,
     pub unresolved: Vec<(ModuleId, ModuleId, String)>,
     /// Calls to a metadata-declared common module whose body file is not present in
     /// the current graph. The module name is retained so adding its BSL body can
@@ -1036,16 +1080,22 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
     // no extra body lowering; edge projection is unchanged → edge output is identical.
     let results: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
         let summary = resolve_module_summary_via_index(db, module, index);
+        let notify_projection_incomplete =
+            db.module_call_summary(module).notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, index);
         let unresolved_declared_common = extract_missing_common_module_refs(db, module);
-        (summary, unresolved, unresolved_declared_common)
+        (summary, notify_projection_incomplete, unresolved, unresolved_declared_common)
     });
 
     let mut edges = Vec::new();
+    let mut notify_projection_incomplete = Vec::new();
     let mut unresolved = Vec::new();
     let mut unresolved_declared_common = Vec::new();
     let dispatch = |node: &GraphNode| index.dispatch(node);
-    for (summary, unres, declared) in &results {
+    for (summary, incomplete, unres, declared) in &results {
+        if *incomplete {
+            notify_projection_incomplete.push(summary.module);
+        }
         edges.extend(crate::queries::project_module_call_edges(
             summary,
             &dispatch,
@@ -1056,7 +1106,12 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         }
         unresolved_declared_common.extend(declared.iter().cloned());
     }
-    BatchCallProjection { edges, unresolved, unresolved_declared_common }
+    BatchCallProjection {
+        edges,
+        notify_projection_incomplete,
+        unresolved,
+        unresolved_declared_common,
+    }
 }
 
 /// Keep a reverse reference for a qualified call only when its common-module
@@ -1362,31 +1417,8 @@ pub fn project_batch_form_edges<DB: ConfigsDatabase + Clone + Send>(
                     parent_id: element.parent_id,
                 })
                 .collect();
-            let mut attributes = Vec::new();
-            let mut seen_attr = FxHashSet::default();
-            let mut bindings = Vec::new();
-            // `Ref`-typed form attributes back an object; index the survivor of each
-            // name so a data path's first segment can resolve to its object, and emit
-            // an object-level binding for it.
-            let mut attr_backing: FxHashMap<String, (MdoType, String)> = FxHashMap::default();
-            for attr in &form.attributes {
-                let name = crate::name::Name::new(&attr.name);
-                let lower = name.as_str().fold_lower();
-                if seen_attr.insert(lower.clone()) {
-                    attributes.push(name.clone());
-                    if let bsl_metadata::AttributeType::Ref { mdo_type, name: obj } =
-                        &attr.attr_type
-                    {
-                        attr_backing.insert(lower, (*mdo_type, obj.clone()));
-                        bindings.push(CollectedBinding {
-                            from: BindingFrom::Attr(name),
-                            mdo: *mdo_type,
-                            obj: obj.clone(),
-                            field_path: Vec::new(),
-                        });
-                    }
-                }
-            }
+            let CollectedAttributes { names: attributes, backing: attr_backing, mut bindings } =
+                collect_form_attributes(&form.attributes);
             // A UI element whose data path is `<реквизит>.<поле>[.<колонка>]` binds to
             // that field of the form attribute's backing object. A leading `~` marks a
             // broken path; bare `<реквизит>` has no field.
@@ -2837,6 +2869,41 @@ mod role_rls_tests {
     }
 }
 
+/// What the attributes of one form contribute to the graph.
+struct CollectedAttributes {
+    /// Attribute names, the first spelling of each winning.
+    names: Vec<crate::name::Name>,
+    /// For the attributes that back an object, the survivor of each name, so a data
+    /// path's first segment can resolve to its object.
+    backing: FxHashMap<String, (MdoType, String)>,
+    /// An object-level binding for each backing attribute.
+    bindings: Vec<CollectedBinding>,
+}
+
+fn collect_form_attributes(form_attributes: &[bsl_metadata::FormAttribute]) -> CollectedAttributes {
+    let mut attributes = Vec::new();
+    let mut seen_attr = FxHashSet::default();
+    let mut bindings = Vec::new();
+    let mut attr_backing: FxHashMap<String, (MdoType, String)> = FxHashMap::default();
+    for attr in form_attributes {
+        let name = crate::name::Name::new(&attr.name);
+        let lower = name.as_str().fold_lower();
+        if seen_attr.insert(lower.clone()) {
+            attributes.push(name.clone());
+            if let Some((mdo_type, obj)) = attr.attr_type.as_reference_target() {
+                attr_backing.insert(lower, (mdo_type, obj.to_string()));
+                bindings.push(CollectedBinding {
+                    from: BindingFrom::Attr(name),
+                    mdo: mdo_type,
+                    obj: obj.to_string(),
+                    field_path: Vec::new(),
+                });
+            }
+        }
+    }
+    CollectedAttributes { names: attributes, backing: attr_backing, bindings }
+}
+
 #[cfg(test)]
 mod module_layout_hash_tests {
     use super::*;
@@ -3088,5 +3155,37 @@ mod module_layout_hash_tests {
         // Then: both declaration contracts change.
         assert_ne!(before.0, after.0);
         assert_ne!(before.1, after.1);
+    }
+}
+
+#[cfg(test)]
+mod form_attribute_backing_tests {
+    use super::*;
+    use bsl_metadata::{AttributeType, FormAttribute};
+
+    fn backing_of(attr_type: AttributeType) -> (usize, Vec<(MdoType, String)>) {
+        let attributes = [FormAttribute::new("Вид", attr_type)];
+        let collected = collect_form_attributes(&attributes);
+        assert_eq!(collected.names.len(), 1);
+        assert!(collected.bindings.iter().all(|binding| binding.field_path.is_empty()));
+        let bound =
+            collected.bindings.iter().map(|binding| (binding.mdo, binding.obj.clone())).collect();
+        (collected.backing.len(), bound)
+    }
+
+    #[test]
+    fn a_characteristic_value_attribute_backs_the_chart_like_a_chart_reference() {
+        let chart = MdoType::ChartOfCharacteristicTypes;
+        let as_reference =
+            backing_of(AttributeType::Ref { mdo_type: chart, name: "Виды".to_string() });
+        let as_value =
+            backing_of(AttributeType::CharacteristicValue { name: "Виды".to_string() });
+        assert_eq!(as_reference, (1, vec![(chart, "Виды".to_string())]));
+        assert_eq!(as_value, as_reference);
+    }
+
+    #[test]
+    fn a_scalar_attribute_backs_no_object() {
+        assert_eq!(backing_of(AttributeType::Boolean), (0, Vec::new()));
     }
 }

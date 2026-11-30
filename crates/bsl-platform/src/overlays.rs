@@ -7,9 +7,10 @@ pub(crate) use overlay_schema::OverlayError;
 pub(crate) use overlay_schema::{call_value_effect_entries, require_only_fields, required_string};
 use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,
-    parse_method_return_type_corrections, parse_overrides, parse_parameter_passing_attestations,
-    parse_property_additions, parse_property_corrections, validate_version_bounds,
-    AttestedMemberSet, MethodParameterOverride, TypeMemberSurfaceAttestation, TypePropertyAddition,
+    parse_member_version_corrections, parse_method_return_type_corrections, parse_overrides,
+    parse_parameter_passing_attestations, parse_property_additions, parse_property_corrections,
+    parse_type_version_corrections, validate_version_bounds, AttestedMemberSet,
+    MethodParameterOverride, TypeMemberSurfaceAttestation, TypePropertyAddition,
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -134,17 +135,26 @@ fn apply_parameter_overrides(
             .transpose()?;
         let method = &mut methods[method_index];
         validate_version_bounds(method, &overlay)?;
-        let parameters =
-            method.get_mut("parameters").and_then(Value::as_array_mut).ok_or_else(|| {
-                OverlayError(format!("overlay target {} has no parameters array", overlay.target()))
-            })?;
-        let parameter = parameters.get_mut(overlay.parameter_index).ok_or_else(|| {
-            OverlayError(format!(
+        let parameters = match method.get_mut("parameters") {
+            Some(Value::Array(parameters)) => parameters,
+            None | Some(Value::Null) if overlay.parameter_min_version.is_some() => continue,
+            _ => {
+                return Err(OverlayError(format!(
+                    "overlay target {} has no parameters array",
+                    overlay.target()
+                )));
+            }
+        };
+        let Some(parameter) = parameters.get_mut(overlay.parameter_index) else {
+            if overlay.parameter_min_version.is_some() {
+                continue;
+            }
+            return Err(OverlayError(format!(
                 "overlay target {} has no parameter at index {}",
                 overlay.target(),
                 overlay.parameter_index
-            ))
-        })?;
+            )));
+        };
         let parameter_object = parameter.as_object_mut().ok_or_else(|| {
             OverlayError(format!(
                 "overlay target {} parameter {} is not an object",
@@ -166,6 +176,79 @@ fn apply_parameter_overrides(
         if let Some(follows) = overlay.result_follows_argument_text {
             parameter_object
                 .insert("result_follows_argument_text".to_owned(), Value::Bool(follows));
+        }
+        if let Some(introduced) = &overlay.parameter_min_version {
+            let parameter_name =
+                parameter_object.get("name").and_then(Value::as_str).map(str::to_owned);
+            parameter_object.insert("min_version".to_owned(), Value::String(introduced.clone()));
+            // A call is judged against the variant that matches its arguments, so the variants
+            // carry their own copies of the parameter. When the flat list is the concatenation of
+            // variant parameter lists (the extractor layout), `parameter_index` identifies one
+            // exact variant slot; otherwise fall back to matching by name.
+            let flat_names: Vec<Option<&str>> = methods[method_index]
+                .get("parameters")
+                .and_then(Value::as_array)
+                .map(|params| {
+                    params.iter().map(|param| param.get("name").and_then(Value::as_str)).collect()
+                })
+                .unwrap_or_default();
+            let variant_concat_names: Vec<Option<&str>> = methods[method_index]
+                .get("variants")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|variant| {
+                    variant
+                        .get("parameters")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|param| param.get("name").and_then(Value::as_str))
+                })
+                .collect();
+            let variants_match_flat =
+                !variant_concat_names.is_empty() && flat_names == variant_concat_names;
+            if variants_match_flat {
+                let mut offset = 0;
+                let variants =
+                    methods[method_index].get_mut("variants").and_then(Value::as_array_mut);
+                for variant in variants.into_iter().flatten() {
+                    let Some(variant_parameters) =
+                        variant.get_mut("parameters").and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    if overlay.parameter_index < offset + variant_parameters.len() {
+                        if let Some(object) =
+                            variant_parameters[overlay.parameter_index - offset].as_object_mut()
+                        {
+                            object.insert(
+                                "min_version".to_owned(),
+                                Value::String(introduced.clone()),
+                            );
+                        }
+                        break;
+                    }
+                    offset += variant_parameters.len();
+                }
+            } else if let Some(name) = parameter_name {
+                let variants =
+                    methods[method_index].get_mut("variants").and_then(Value::as_array_mut);
+                for variant in variants.into_iter().flatten() {
+                    let variant_parameters =
+                        variant.get_mut("parameters").and_then(Value::as_array_mut);
+                    for candidate in variant_parameters.into_iter().flatten() {
+                        if candidate.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                            if let Some(object) = candidate.as_object_mut() {
+                                object.insert(
+                                    "min_version".to_owned(),
+                                    Value::String(introduced.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -351,6 +434,113 @@ pub(crate) fn apply_method_return_type_corrections(
             continue;
         };
         method.insert("return_type".to_owned(), Value::String(correction.return_types.join(", ")));
+    }
+
+    Ok(())
+}
+
+/// Corrects the `min_version` of platform types whose help page is dated later
+/// than the release that really introduced them, in place. Only the type record
+/// is written: the members of the type keep their own dates.
+///
+/// The overlay is applied to every corpus the analyzer loads, so a type the
+/// corpus does not have is not an error: the correction simply does not apply to
+/// it (an older corpus may lack the type altogether). The curated entries are
+/// guarded by `tests/bundled_facts.rs`, which fails if a target stops resolving
+/// in the built-in facts. Two entries resolving to one type record are refused.
+pub(crate) fn apply_type_version_corrections(
+    data: &mut Value,
+    overlay_source: &str,
+) -> Result<(), OverlayError> {
+    let corrections = parse_type_version_corrections(overlay_source)?;
+    if corrections.is_empty() {
+        return Ok(());
+    }
+
+    let type_keys = extracted_type_keys(data);
+    let mut corrected: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for correction in corrections {
+        let folded_type = correction.type_name.fold_lower();
+        let Some(canonical_type) = type_keys.get(folded_type.as_str()).cloned() else {
+            continue;
+        };
+        if let Some(previous) =
+            corrected.insert(canonical_type.fold_lower(), correction.type_name.clone())
+        {
+            return Err(OverlayError(format!(
+                "type version corrections {previous} and {} resolve to the same type {canonical_type}",
+                correction.type_name
+            )));
+        }
+        let Some(types) = data.get_mut("types").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut matching = types.iter_mut().filter_map(Value::as_object_mut).filter(|record| {
+            record
+                .get("english_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| stdx::case::eq_ignore_case(name, &canonical_type))
+        });
+        let (Some(record), None) = (matching.next(), matching.next()) else {
+            continue;
+        };
+        record.insert("min_version".to_owned(), Value::String(correction.min_version));
+    }
+
+    Ok(())
+}
+
+/// Corrects the `min_version` of properties and methods whose help page is dated
+/// later than the release that really introduced them, in place. A name is
+/// looked up among the properties first and the methods second; a name that is
+/// both leaves the record uncorrected, because picking one would be an accident
+/// of order.
+///
+/// A type or member the corpus does not have is skipped rather than refused, for
+/// the reason given at [`apply_type_version_corrections`]; the curated entries are
+/// guarded by `tests/bundled_facts.rs`. Two entries resolving to one record are
+/// refused.
+pub(crate) fn apply_member_version_corrections(
+    data: &mut Value,
+    overlay_source: &str,
+) -> Result<(), OverlayError> {
+    let corrections = parse_member_version_corrections(overlay_source)?;
+    if corrections.is_empty() {
+        return Ok(());
+    }
+
+    let type_keys = extracted_type_keys(data);
+    let mut corrected: std::collections::HashMap<(&'static str, String, usize), String> =
+        std::collections::HashMap::new();
+    for correction in corrections {
+        let written = format!("{}.{}", correction.type_name, correction.member_name);
+        let folded_type = correction.type_name.fold_lower();
+        let Some(canonical_type) = type_keys.get(folded_type.as_str()).cloned() else {
+            continue;
+        };
+        let property = unique_property_index(data, &canonical_type, &correction.member_name);
+        let method = unique_method_index(data, &canonical_type, &correction.member_name);
+        let (section, index) = match (property, method) {
+            (Some(index), None) => ("properties", index),
+            (None, Some(index)) => ("methods", index),
+            _ => continue,
+        };
+        if let Some(previous) =
+            corrected.insert((section, canonical_type.clone(), index), written.clone())
+        {
+            return Err(OverlayError(format!(
+                "member version corrections {previous} and {written} resolve to the same member of {canonical_type}"
+            )));
+        }
+        let Some(record) = data
+            .get_mut(section)
+            .and_then(Value::as_array_mut)
+            .and_then(|records| records.get_mut(index))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        record.insert("min_version".to_owned(), Value::String(correction.min_version));
     }
 
     Ok(())

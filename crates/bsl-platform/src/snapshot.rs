@@ -188,6 +188,10 @@ impl PlatformSnapshot {
             .map_err(overlay_error)?;
         crate::overlays::apply_method_return_type_corrections(&mut data, overlays)
             .map_err(overlay_error)?;
+        crate::overlays::apply_type_version_corrections(&mut data, overlays)
+            .map_err(overlay_error)?;
+        crate::overlays::apply_member_version_corrections(&mut data, overlays)
+            .map_err(overlay_error)?;
         let member_surface_attestations =
             crate::overlays::parse_resolved_member_surface_attestations(&data, overlays)
                 .map_err(overlay_error)?;
@@ -661,6 +665,7 @@ fn param_list(params: &[Value]) -> Result<Vec<MethodParam>, SnapshotDecodeError>
                 is_variadic: param.get("is_variadic").and_then(Value::as_bool).unwrap_or(false),
                 passing: passing(param)?,
                 result_follows_argument_text: result_follows_argument_text(param)?,
+                min_version: opt_string(param, "min_version"),
             })
         })
         .collect()

@@ -438,12 +438,12 @@ fn runtime_socket_layout() -> io::Result<SocketDirLayout> {
     #[cfg(not(unix))]
     let (canonical, temp_is_uid_private) = (None, false);
 
-    let source = socket_dir_source(
-        dirs::runtime_dir(),
-        canonical,
-        std::env::temp_dir(),
-        temp_is_uid_private,
-    );
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the system temp dir is one of the candidate socket directories, chosen by socket_dir_source"
+    )]
+    let temp_dir = std::env::temp_dir();
+    let source = socket_dir_source(dirs::runtime_dir(), canonical, temp_dir, temp_is_uid_private);
     Ok(socket_dir_layout(source, &user_tag()))
 }
 
@@ -490,6 +490,10 @@ fn without_trailing_separators(path: &Path) -> &Path {
 #[cfg(unix)]
 fn temp_dir_is_uid_private() -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "asks whether the system temp dir itself is private to our uid, so it must read that dir"
+    )]
     let temp_dir = std::env::temp_dir();
     let Ok(meta) = std::fs::symlink_metadata(without_trailing_separators(&temp_dir)) else {
         return false;

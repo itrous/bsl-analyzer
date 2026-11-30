@@ -61,7 +61,7 @@ use cli::{
     diagnostics_baseline::{self, DiagnosticsCommand},
     extension::{self, ExtensionCommands},
     format::run_format,
-    logging::{expand_log_file_path, non_empty_env, start_logging},
+    logging::{expand_log_file_path, non_empty_env, start_logging, PID_PLACEHOLDER},
     lsp::run_lsp_server,
     mcp::{self, McpCommand},
     platform_help::{self as platform_help_cli, PlatformHelpCommand},
@@ -296,13 +296,15 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
     let daemon = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_daemon());
 
-    let (log_file, default_log) = match non_empty_env("BSL_LOG_FILE")
-        .map(|value| expand_log_file_path(PathBuf::from(value), std::process::id()))
-    {
-        Some(file) => (Some(file), false),
+    let (log_file, default_log, pid_log_pattern) = match non_empty_env("BSL_LOG_FILE") {
+        Some(value) => {
+            let pattern = value.contains(PID_PLACEHOLDER).then(|| PathBuf::from(&value));
+            let expanded = expand_log_file_path(PathBuf::from(value), std::process::id());
+            (Some(expanded), false, pattern)
+        }
         None => match &cli.command {
-            Some(Commands::Mcp { command }) => (command.default_daemon_log_file(), true),
-            _ => (None, false),
+            Some(Commands::Mcp { command }) => (command.default_daemon_log_file(), true, None),
+            _ => (None, false, None),
         },
     };
 
@@ -314,6 +316,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         log_file.clone(),
         default_log,
         daemon,
+        pid_log_pattern,
         profile_filter.clone(),
         json_profile_filter.clone(),
     )?;
