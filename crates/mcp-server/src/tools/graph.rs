@@ -464,7 +464,7 @@ fn schema_json() -> Value {
             "revision": "u64 — snapshot generation the answer was computed at; DEPRECATED in favour of freshness.revision, which carries the same value",
             "stale": "bool — this snapshot is not current: the workspace drifted on disk since it was built, and/or some module could not be read when it was built (see the status action's unread_files); DEPRECATED in favour of freshness.stale",
             "reload": "none | running | failed — background re-index state",
-            "freshness": "the location contract's envelope: { source, revision, topology_fingerprint, stale, completeness, drift_watch }. topology_fingerprint is 16 hex digits naming the extension topology this snapshot was built for; completeness is { status, reasons: [{ code, detail }] }",
+            "freshness": "the location contract's envelope: { source, revision, topology_fingerprint, stale, completeness, drift_watch, build }. topology_fingerprint is 16 hex digits naming the extension topology this snapshot was built for; build is { commit, committed }, the build of the process that answered (absent when its commit is unknown); completeness is { status, reasons: [{ code, detail }] }",
             "drift_watch": format!(
                 "{} — what `stale` rests on. starting (the drift watcher has not finished its \
                  first look) and unobserved (it has stopped) always read stale, since nothing \

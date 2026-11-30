@@ -89,7 +89,9 @@ const SNIPPET_LINES: usize = 5;
 pub(super) const ENVELOPE_OVERHEAD_BYTES: usize = 128;
 
 /// [`ENVELOPE_OVERHEAD_BYTES`] plus the `freshness` block, for the responses that carry one.
-pub(super) const ENVELOPE_OVERHEAD_WITH_FRESHNESS_BYTES: usize = 352;
+/// The block includes the `build` object (up to ~102 bytes: a 40-digit commit and an RFC 3339
+/// date), which is why this is 352 + 104 and not the 352 it was before the key existed.
+pub(super) const ENVELOPE_OVERHEAD_WITH_FRESHNESS_BYTES: usize = 456;
 
 /// One hit rendered in both views: the text block a person reads and the JSON object a machine
 /// reads. Rendering the pair up front lets [`budgeted_hits`] charge the budget for what the
