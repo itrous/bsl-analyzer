@@ -362,6 +362,48 @@ impl MdoType {
         }
     }
 
+    /// Russian object-type prefix (`СправочникОбъект`, `ОтчетОбъект`, …) for metadata kinds
+    /// that have an object type.
+    pub fn object_type_prefix_ru(&self) -> Option<&'static str> {
+        match self {
+            Self::Catalog => Some("СправочникОбъект"),
+            Self::Document => Some("ДокументОбъект"),
+            Self::Report => Some("ОтчетОбъект"),
+            Self::DataProcessor => Some("ОбработкаОбъект"),
+            Self::Task => Some("ЗадачаОбъект"),
+            Self::BusinessProcess => Some("БизнесПроцессОбъект"),
+            Self::ExchangePlan => Some("ПланОбменаОбъект"),
+            Self::ChartOfAccounts => Some("ПланСчетовОбъект"),
+            Self::ChartOfCharacteristicTypes => Some("ПланВидовХарактеристикОбъект"),
+            Self::ChartOfCalculationTypes => Some("ПланВидовРасчетаОбъект"),
+            Self::ExternalDataProcessor => Some("ВнешняяОбработкаОбъект"),
+            Self::ExternalReport => Some("ВнешнийОтчетОбъект"),
+            _ => None,
+        }
+    }
+
+    /// Inverse of [`Self::object_type_prefix_ru`], matched case-insensitively.
+    pub fn from_object_type_prefix_ru(prefix: &str) -> Option<Self> {
+        const OBJECT_KINDS: &[MdoType] = &[
+            MdoType::Catalog,
+            MdoType::Document,
+            MdoType::Report,
+            MdoType::DataProcessor,
+            MdoType::Task,
+            MdoType::BusinessProcess,
+            MdoType::ExchangePlan,
+            MdoType::ChartOfAccounts,
+            MdoType::ChartOfCharacteristicTypes,
+            MdoType::ChartOfCalculationTypes,
+            MdoType::ExternalDataProcessor,
+            MdoType::ExternalReport,
+        ];
+        OBJECT_KINDS.iter().copied().find(|mdo| {
+            mdo.object_type_prefix_ru()
+                .is_some_and(|known| stdx::case::eq_ignore_case(known, prefix))
+        })
+    }
+
     pub fn is_plural_form(s: &str) -> bool {
         static PLURAL_FORMS: OnceLock<FxHashSet<String>> = OnceLock::new();
 

@@ -87,6 +87,19 @@ fn absent_names(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
         .collect()
 }
 
+fn unresolved_method_calls(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall { receiver_name, method_name, .. } => {
+                Some(format!("{}.{}", receiver_name.as_str(), method_name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn install_attested_ordinary_form_help() {
     let mut help = PlatformHelp::bundled(PlatformHelpRequest::Bundled, None);
     let version = help
@@ -151,6 +164,7 @@ fn install_attested_ordinary_form_help() {
     );
 }
 
+const COMMON_MODULE: &str = "CommonModules/ПервыйОбщийМодуль/Ext/Module.bsl";
 const CATALOG_OBJECT_MODULE: &str = "Catalogs/Справочник1/Ext/ObjectModule.bsl";
 const DATA_PROCESSOR_OBJECT_MODULE: &str = "DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl";
 const DATA_PROCESSOR_MANAGER_MODULE: &str =
@@ -166,6 +180,8 @@ const UNTYPED_READ_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеБезТипа/Ext/Form/Module.bsl";
 
 const DATA_PROCESSOR_OBJECT_BODY: &str = "\
+Перем ЭкспортнаяПеременнаяОбъекта Экспорт;
+
 Процедура ЭкспортнаяПроцедураОбъекта() Экспорт
 КонецПроцедуры
 
@@ -230,15 +246,17 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, manager_call, &siblings);
     assert_eq!(absent_bare_calls(&db, file_id), vec!["ЭкспортМенеджера".to_string()]);
 
-    // 4. Bare reads resolve every member of the ordinary form's surface and report only misses.
+    // 4. Bare reads resolve fields, exported variables of ObjectModule and form platform
+    //    properties; procedures read as bare values and unknown names are reported.
     let reads = "\
 Процедура Тест()
     А = СовсемНеизвестноеИмя;
     Б = РеквизитФормы;
     В = АдресСайта;
     Г = НастройкиЭксель;
-    Д = ЭкспортнаяПроцедураОбъекта;
-    Е = ЭкспортМенеджера;
+    Д = ЭкспортнаяПеременнаяОбъекта;
+    Е = ЭкспортнаяПроцедураОбъекта;
+    Ё = ЭкспортМенеджера;
     Ж = Модифицированность;
     З = ЭтаФорма;
     И = ПараметрОснование;
@@ -248,7 +266,14 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, reads, &siblings);
     assert_eq!(
         absent_names(&db, file_id),
-        vec!["СовсемНеизвестноеИмя".to_string(), "ЕщёОдноНеизвестноеИмя".to_string()]
+        [
+            "СовсемНеизвестноеИмя",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
     );
 
     // 5. Standard attributes of a catalog main attribute resolve; unknown neighbours are reported.
@@ -278,4 +303,29 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         let (db, file_id) = setup_at_with(form_module, reads, &siblings);
         assert!(absent_names(&db, file_id).is_empty(), "{form_module}");
     }
+
+    // 7. An unread ObjectModule makes bare misses Indeterminate (silent even when platform
+    //    types are attested) without swallowing qualified calls to common modules.
+    let unread_code = "\
+Процедура Тест()
+    А = НеизвестноеИмя;
+    НеизвестныйВызов();
+    ПервыйОбщийМодуль.НетТакогоМетода();
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        unread_code,
+        &[
+            (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY),
+            (COMMON_MODULE, "Процедура СуществующийМетод() Экспорт\nКонецПроцедуры\n"),
+        ],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert!(absent_names(&db, file_id).is_empty());
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+    assert_eq!(
+        unresolved_method_calls(&db, file_id),
+        vec!["ПервыйОбщийМодуль.НетТакогоМетода".to_string()]
+    );
 }

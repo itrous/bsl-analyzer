@@ -6392,7 +6392,9 @@ impl<'db> InferenceContext<'db> {
                     Some(type_name) => !platform_member_surfaces_are_complete(data, type_name),
                     None => true,
                 };
-                form_surface_missing || owner_surface_missing
+                let owner_module_unread =
+                    self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1);
+                form_surface_missing || owner_surface_missing || owner_module_unread
             }
             ImplicitSelfSurface::Unreadable => true,
             ImplicitSelfSurface::None => false,
@@ -7480,22 +7482,15 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// Whether a bare READ of `name` in an ordinary form module lands on the owner/platform
-    /// surface beyond the form's own attributes (already resolved by
-    /// `form_attr::resolve_form_attribute`): an attribute, tabular section or standard
-    /// attribute of the object the main attribute holds, an export of that object's
-    /// object module (and, off a call, of its manager module), then a property the
-    /// platform lists for the form types. Only a typed main attribute makes this
-    /// surface readable; without one nothing here is known and the answer is `false`,
-    /// so the miss is judged exactly as before.
+    /// Whether a bare value read (or bare receiver) of `name` in an ordinary form module
+    /// lands on the owner/platform surface beyond the form's own attributes (already
+    /// resolved by `form_attr::resolve_form_attribute`): an attribute, tabular section,
+    /// standard attribute, platform property, or exported variable of the object the main
+    /// attribute holds (all via `field_lookup::lookup_field`), or a property the platform
+    /// lists for the ordinary form types. Only a typed main attribute makes this surface
+    /// readable; without one nothing here is known and the answer is `false`.
     fn ordinary_form_surface_owns_name(&self, resolver: &Resolver, name: &Name) -> bool {
         let Some(module_id) = resolver.module_id() else { return false };
-        let metadata = self.db.module_metadata(module_id);
-        if metadata.module_type != bsl_metadata::ModuleType::FormModule
-            || !metadata.form.as_deref().is_some_and(|form| form.is_ordinary())
-        {
-            return false;
-        }
         let ImplicitSelfSurface::OrdinaryForm { types, owner } = self.implicit_self_surface()
         else {
             return false;
@@ -7510,23 +7505,7 @@ impl<'db> InferenceContext<'db> {
                 return true;
             }
         }
-        let exports = |found: Result<hir_def::resolver::QualifiedMethodResolution, _>| match found {
-            Ok(method) => method.is_export,
-            Err(hir_def::resolver::QualifiedMethodError::BodyUnread) => true,
-            Err(_) => false,
-        };
-        if exports(resolver.resolve_object_module_method(self.db, mdo_type, owner_name, name)) {
-            return true;
-        }
-        // A call to a manager export is judged by the call channel, which does not
-        // count the manager module in; resolving the callee here would flip that verdict.
-        if !self.reading_bare_call_callee
-            && exports(resolver.resolve_aliased_manager_method(self.db, mdo_type, owner_name, name))
-        {
-            return true;
-        }
-        let data = bsl_platform::PlatformData::instance();
-        types.iter().any(|ty| data.get_property(ty, name.as_str()).is_some())
+        crate::form_self::is_ordinary_form_platform_property(&types, name.as_str())
     }
 
     /// Whether the object an ordinary form belongs to provides `name` to the form's

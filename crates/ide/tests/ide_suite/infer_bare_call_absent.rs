@@ -366,7 +366,9 @@ const TYPED_ORDINARY_FORM_MODULE: &str =
 const UNTYPED_ORDINARY_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяБезТипа/Ext/Form/Module.bsl";
 
-const DATA_PROCESSOR_EXPORT: &str = "Процедура ЭкспортнаяПроцедураОбъекта() Экспорт
+const DATA_PROCESSOR_EXPORT: &str = "Перем ЭкспортнаяПеременнаяОбъекта Экспорт;
+
+Процедура ЭкспортнаяПроцедураОбъекта() Экспорт
 КонецПроцедуры
 ";
 
@@ -476,17 +478,19 @@ const TYPED_READ_FORM_MODULE: &str =
 const UNTYPED_READ_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеБезТипа/Ext/Form/Module.bsl";
 
-/// One read per surface, each owned by exactly one of them, plus two names nothing
-/// owns: a form attribute, an attribute and a tabular section of the main
-/// attribute's object, an export of its object module and of its manager module,
-/// and platform properties of the form type and of a form extension.
+/// One read per surface, each owned by exactly one of them, plus names nothing
+/// owns as a value: a form attribute, an attribute, tabular section and exported
+/// variable of the main attribute's object, platform properties of the form type
+/// and of a form extension, and (negative controls) exported procedures of the
+/// object/manager modules read as values alongside unknown names.
 const ORDINARY_FORM_READS: &str = "Процедура Тест()
     А = СовсемНеизвестноеИмя;
     Б = РеквизитФормы;
     В = АдресСайта;
     Г = НастройкиЭксель;
-    Д = ЭкспортнаяПроцедураОбъекта;
-    Е = ЭкспортМенеджера;
+    Д = ЭкспортнаяПеременнаяОбъекта;
+    Е = ЭкспортнаяПроцедураОбъекта;
+    Ё = ЭкспортМенеджера;
     Ж = Модифицированность;
     З = ЭтаФорма;
     И = ПараметрОснование;
@@ -516,8 +520,7 @@ fn an_ordinary_form_read_resolves_the_names_its_surface_owns() {
             "РеквизитФормы",
             "АдресСайта",
             "НастройкиЭксель",
-            "ЭкспортнаяПроцедураОбъекта",
-            "ЭкспортМенеджера",
+            "ЭкспортнаяПеременнаяОбъекта",
             "Модифицированность",
             "ЭтаФорма",
             "ПараметрОснование",
@@ -527,7 +530,14 @@ fn an_ordinary_form_read_resolves_the_names_its_surface_owns() {
     );
     assert_eq!(
         indeterminate,
-        vec!["СовсемНеизвестноеИмя".to_string(), "ЕщёОдноНеизвестноеИмя".to_string()]
+        [
+            "СовсемНеизвестноеИмя",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
     );
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
 }
@@ -548,6 +558,7 @@ fn an_ordinary_form_read_without_a_typed_main_attribute_is_judged_as_before() {
             "СовсемНеизвестноеИмя",
             "АдресСайта",
             "НастройкиЭксель",
+            "ЭкспортнаяПеременнаяОбъекта",
             "ЭкспортнаяПроцедураОбъекта",
             "ЭкспортМенеджера",
             "Модифицированность",
@@ -567,8 +578,37 @@ fn an_ordinary_form_read_without_a_sidecar_is_judged_as_before() {
         setup_at_with(ORDINARY_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
     assert!(form_members.is_empty(), "{form_members:?}");
-    assert_eq!(indeterminate.len(), 10, "{indeterminate:?}");
+    assert_eq!(indeterminate.len(), 11, "{indeterminate:?}");
     assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// An unread `ObjectModule` of the main attribute's owner must remain an incomplete
+/// surface (`Indeterminate`) rather than claiming ownership of arbitrary bare names
+/// and silencing qualified common-module calls.
+#[test]
+fn an_unread_object_module_does_not_swallow_common_module_calls() {
+    let text = "Процедура Тест()
+    А = АдресСайта;
+    Б = НеизвестноеИмя;
+    ПервыйОбщийМодуль.НетТакогоМетода();
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        text,
+        &[
+            (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT),
+            (COMMON_MODULE, "Процедура СуществующийМетод() Экспорт\nКонецПроцедуры\n"),
+        ],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert_eq!(
+        unresolved_method_calls(&db, file_id),
+        vec!["ПервыйОбщийМодуль.НетТакогоМетода".to_string()]
+    );
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(form_members, vec!["АдресСайта".to_string()]);
+    assert_eq!(indeterminate, vec!["НеизвестноеИмя".to_string()]);
 }
 
 /// The read surface must not move a call verdict: a bare CALL of a manager export must

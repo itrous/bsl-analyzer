@@ -190,6 +190,13 @@ pub fn is_form_self_property_name(name: &str) -> bool {
     PlatformDataInner::instance().get_property(FORM_TYPE_NAME, name).is_some()
 }
 
+/// Whether `name` is a property the platform catalog lists for any of the ordinary
+/// form's self types (`Форма` and its extensions).
+pub(crate) fn is_ordinary_form_platform_property(types: &[&str], name: &str) -> bool {
+    let data = PlatformDataInner::instance();
+    types.iter().any(|ty| data.get_property(ty, name).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

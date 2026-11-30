@@ -269,35 +269,16 @@ fn parse_sidecar(json: &str, form_name: &str) -> std::result::Result<Form, Sidec
     Ok(form)
 }
 
-/// Russian spellings of the object types the sidecar's `type` may carry, with the
-/// metadata kind that owns each. Only OBJECT types are read: a reference type
-/// (`СправочникСсылка.X`) would map to the same `AttributeType::Ref` as an object
-/// type, so reading it would pass a reference off as the object itself.
-const OBJECT_TYPE_PREFIXES: &[(&str, MdoType)] = &[
-    ("СправочникОбъект", MdoType::Catalog),
-    ("ДокументОбъект", MdoType::Document),
-    ("ОтчетОбъект", MdoType::Report),
-    ("ОбработкаОбъект", MdoType::DataProcessor),
-    ("ЗадачаОбъект", MdoType::Task),
-    ("БизнесПроцессОбъект", MdoType::BusinessProcess),
-    ("ПланОбменаОбъект", MdoType::ExchangePlan),
-    ("ПланСчетовОбъект", MdoType::ChartOfAccounts),
-    ("ПланВидовХарактеристикОбъект", MdoType::ChartOfCharacteristicTypes),
-    ("ПланВидовРасчетаОбъект", MdoType::ChartOfCalculationTypes),
-    ("ВнешняяОбработкаОбъект", MdoType::ExternalDataProcessor),
-    ("ВнешнийОтчетОбъект", MdoType::ExternalReport),
-];
-
 /// `<Вид>Объект.<Имя>` as `AttributeType::Ref`; any other spelling is `None`, so the
-/// attribute keeps `Unknown` rather than a guess.
+/// attribute keeps `Unknown` rather than a guess. Only object prefixes are accepted so a
+/// reference spelling (`СправочникСсылка.X`) is never mistaken for the object itself.
 fn object_type_of(type_name: &str) -> Option<AttributeType> {
     let (prefix, name) = type_name.trim().split_once('.')?;
     if name.is_empty() || name.contains('.') {
         return None;
     }
-    let (_, mdo_type) =
-        OBJECT_TYPE_PREFIXES.iter().find(|(known, _)| stdx::case::eq_ignore_case(known, prefix))?;
-    Some(AttributeType::Ref { mdo_type: *mdo_type, name: name.to_string() })
+    let mdo_type = MdoType::from_object_type_prefix_ru(prefix)?;
+    Some(AttributeType::Ref { mdo_type, name: name.to_string() })
 }
 
 fn handlers_of(handlers: BTreeMap<String, String>) -> Vec<FormEventHandler> {
