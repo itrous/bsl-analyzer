@@ -182,3 +182,75 @@ fn a_handler_write_in_an_overlapping_compile_scope_declares_the_name() {
     let (db, file_id) = setup_at(CLIENT_COMMON_MODULE, text);
     assert_eq!(absent_names(&db, file_id), Vec::<String>::new());
 }
+
+/// A trailing non-raising assignment hides the preceding write from value-typing exception
+/// edges, but the interrupted protected assignment still declares the local in the handler.
+#[test]
+fn a_write_followed_by_a_non_raising_assignment_still_declares_the_name_in_the_handler() {
+    let text = "Процедура Шаблон(Коллекция)
+    Попытка
+        КодСчета = Коллекция.Код;
+        ДругоеИмя = 1;
+    Исключение
+        Результат = КодСчета;
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(text);
+    assert_eq!(absent_names(&db, file_id), Vec::<String>::new());
+    assert_eq!(uninitialized_names(&db, file_id), vec!["КодСчета".to_string()]);
+}
+
+/// Same class through a branch inside `Попытка` whose enclosing block ends with a non-raising
+/// assignment.
+#[test]
+fn a_branch_write_before_a_non_raising_tail_declares_the_name_in_the_handler() {
+    let text = "Процедура Шаблон(Коллекция, Условие)
+    Попытка
+        Если Условие Тогда
+            КодСчета = Коллекция.Код;
+        КонецЕсли;
+        Флаг = Ложь;
+    Исключение
+        Результат = КодСчета;
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(text);
+    assert_eq!(absent_names(&db, file_id), Vec::<String>::new());
+    assert_eq!(uninitialized_names(&db, file_id), vec!["КодСчета".to_string()]);
+}
+
+/// Dead assignments after an unconditional exit in `Попытка` never execute and must not
+/// declare the name in the handler.
+#[test]
+fn a_dead_write_after_return_in_try_does_not_declare_the_name_in_the_handler() {
+    let text = "Процедура Шаблон(Коллекция)
+    Попытка
+        Возврат;
+        КодСчета = Коллекция.Код;
+    Исключение
+        Результат = КодСчета;
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(text);
+    assert_eq!(absent_names(&db, file_id), vec!["КодСчета".to_string()]);
+}
+
+/// An assignment placed after the read inside the handler itself does not retroactively
+/// declare the earlier read.
+#[test]
+fn a_write_after_the_read_inside_the_handler_does_not_declare_the_name() {
+    let text = "Процедура Шаблон(Коллекция)
+    Попытка
+        ВызватьИсключение \"ошибка\";
+    Исключение
+        Результат = КодСчета;
+        КодСчета = Коллекция.Код;
+    КонецПопытки;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(text);
+    assert_eq!(absent_names(&db, file_id), vec!["КодСчета".to_string()]);
+}

@@ -3406,6 +3406,31 @@ impl<'db> InferenceContext<'db> {
         result
     }
 
+    fn flow_cfg(&self) -> Option<Arc<cfg::ControlFlowGraph>> {
+        if !self.reaching_defs_deferred {
+            return Some(self.flow.cfg(self.db));
+        }
+
+        let mut cancel = || self.db.unwind_if_revision_cancelled();
+        let result = self.flow.cfg_with_work(self.db, &mut |work| {
+            let accepted = charge_deferred_reaching_defs(
+                &self.reaching_defs_work_remaining,
+                &self.reaching_defs_work_spent,
+                &self.reaching_defs_since_cancel,
+                work,
+                &mut cancel,
+            );
+            if !accepted {
+                self.reaching_defs_skipped.set(true);
+            }
+            accepted
+        });
+        if result.is_none() {
+            self.reaching_defs_skipped.set(true);
+        }
+        result
+    }
+
     fn finish_notify_receiver_indeterminate(&self) -> FxHashSet<ExprId> {
         self.indeterminate_bare_reads.clone()
     }
@@ -3940,18 +3965,68 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// Whether some assignment of `key` in a compatible compile scope reaches `point` only
-    /// through the handler of a `Попытка`.
+    /// Whether a live assignment of `flow_key` in a compatible compile scope reaches `stmt_id`
+    /// along executable CFG edges (including exception edges leaving protected statements of a
+    /// `Попытка`).
+    ///
+    /// Plain reaching definitions do not cross possible-failure edges, and executable reaching
+    /// definitions intentionally omit writes followed only by non-raising assignments so the
+    /// value walk does not type a handler from a write whose value cannot reach it. Name
+    /// declaration still holds whenever any live protected assignment precedes the handler.
     fn handler_receives_write(
         &self,
-        point: StmtId,
-        key: &str,
-        seen: &[dataflow::reaching_defs::Definition],
+        stmt_id: StmtId,
+        flow_key: &NormName,
+        reaching: &dataflow::reaching_defs::ReachingDefsResult,
         read_scope: CompileEnvScope,
     ) -> bool {
-        self.writes_reaching_through_a_handler(point, key, seen).is_some_and(|writes| {
-            writes.into_iter().any(|def| self.assignment_overlaps_scope(&def, read_scope))
-        })
+        let Some(assign_stmts) = self.body_assignment_stmts.get(flow_key) else {
+            return false;
+        };
+        let compatible_blocks: Vec<cfg::NodeIndex> = assign_stmts
+            .iter()
+            .copied()
+            .filter(|assign_stmt| {
+                self.body_stmt_scopes
+                    .get(assign_stmt)
+                    .is_some_and(|scope| scope.may_overlap(read_scope))
+            })
+            .filter_map(|assign_stmt| reaching.block_of_stmt(assign_stmt))
+            .collect();
+        if compatible_blocks.is_empty() {
+            return false;
+        }
+        let Some(read_block) = reaching.block_of_stmt(stmt_id) else {
+            return false;
+        };
+        let Some(cfg) = self.flow_cfg() else {
+            return false;
+        };
+        if self.reaching_defs_deferred {
+            let mut cancel = || self.db.unwind_if_revision_cancelled();
+            let walk_work = cfg.vertex_count().saturating_add(cfg.edge_count()).max(1);
+            if !charge_deferred_reaching_defs(
+                &self.reaching_defs_work_remaining,
+                &self.reaching_defs_work_spent,
+                &self.reaching_defs_since_cancel,
+                walk_work,
+                &mut cancel,
+            ) {
+                self.reaching_defs_skipped.set(true);
+                return false;
+            }
+        }
+        let Some(start) = cfg.start() else {
+            return false;
+        };
+        let live = cfg.reachable_vertices(start, |kind| kind.is_executable());
+        if !live.contains(&read_block) {
+            return false;
+        }
+        let predecessors = cfg.reaching_vertices(read_block, |kind| kind.is_executable());
+        compatible_blocks
+            .into_iter()
+            .any(|block| live.contains(&block) && predecessors.contains(&block))
     }
 
     fn assignment_overlaps_scope(
@@ -3976,14 +4051,14 @@ impl<'db> InferenceContext<'db> {
             return false;
         }
         let key = name.as_str().fold_lower();
+        let flow_key = NormName::intern(name.as_str());
         let read_scope = self.compile_scope_at_expr(use_expr);
         if let Some(stmt_id) = self.body.enclosing_stmt(use_expr) {
-            if let Some(defs) = self.reaching_definitions_at(stmt_id, &key) {
-                // A handler reads what the protected statements wrote before the exception:
-                // reaching definitions hand it only the state before them, so a write that an
-                // exception interrupts part way is added here, as the type walk adds it.
-                return defs.iter().any(|def| self.assignment_overlaps_scope(def, read_scope))
-                    || self.handler_receives_write(stmt_id, &key, &defs, read_scope);
+            if let Some(reaching) = self.reaching_defs() {
+                if let Some(defs) = reaching.defs_for_var_at_stmt(&key, stmt_id) {
+                    return defs.iter().any(|def| self.assignment_overlaps_scope(def, read_scope))
+                        || self.handler_receives_write(stmt_id, &flow_key, &reaching, read_scope);
+                }
             }
         }
 
