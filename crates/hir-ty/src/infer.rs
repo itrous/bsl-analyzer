@@ -7548,10 +7548,11 @@ impl<'db> InferenceContext<'db> {
     /// `None` direction accuses correct code.
     ///
     /// `Unreadable` is the honest answer wherever a receiver exists but its surface
-    /// cannot be produced. An ordinary form lives there: its `Form.bin` dialog is not
-    /// read, and its module also sees the exports of the main attribute's object
-    /// module, which nothing here enumerates. So does a form whose `Form.xml` failed
-    /// to load. A managed form module sees no object module at all — the object
+    /// cannot be produced. An ordinary form whose `Form.json` sidecar names no typed
+    /// main attribute lives there — its `Form.bin` dialog is not read, so the owner
+    /// cannot be named — and so does one whose form types the corpus does not attest,
+    /// and a form whose `Form.xml` failed to load. A managed form module sees no
+    /// object module at all — the object
     /// lives on the server behind `РеквизитФормыВЗначение` — so its receiver is the
     /// form and the extension its main attribute mixes in, and nothing more.
     fn implicit_self_surface(&self) -> ImplicitSelfSurface {
