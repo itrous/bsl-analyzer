@@ -604,17 +604,28 @@ fn implicit_receiver_platform_type_name(db: &dyn TypeKernelDb, ty: TypeId) -> Op
     Some(name.to_owned())
 }
 
-fn platform_member_surfaces_are_complete(data: &bsl_platform::PlatformData, name: &str) -> bool {
-    data.platform_type_member_surface_verified(name, MemberSurface::Methods)
-        && data.platform_type_member_surface_verified(name, MemberSurface::Fields)
+/// Whether the corpus attests ONE member surface of the named platform type as
+/// complete. Each consumer asks about the surface its verdict rests on: a bare call
+/// the methods, a bare read or assignment target the fields.
+fn platform_member_surface_is_complete(
+    data: &bsl_platform::PlatformData,
+    name: &str,
+    surface: MemberSurface,
+) -> bool {
+    data.platform_type_member_surface_verified(name, surface)
 }
 
-/// Whether every named platform type has a type record whose method and field
-/// lists the corpus attests as complete. A missing record or an unattested list
-/// leaves the surface a gap, never an absence.
-fn platform_types_surface_attested(data: &bsl_platform::PlatformData, names: &[&str]) -> bool {
+/// Whether every named platform type has a type record whose list for the ONE
+/// asked `surface` the corpus attests as complete. A missing record or an
+/// unattested list leaves that surface a gap, never an absence; the other surface
+/// is not consulted.
+fn platform_types_surface_attested(
+    data: &bsl_platform::PlatformData,
+    names: &[&str],
+    surface: MemberSurface,
+) -> bool {
     names.iter().all(|name| {
-        data.get_type(name).is_some() && platform_member_surfaces_are_complete(data, name)
+        data.get_type(name).is_some() && platform_member_surface_is_complete(data, name, surface)
     })
 }
 
@@ -6044,7 +6055,7 @@ impl<'db> InferenceContext<'db> {
         let assignment_receiver_surface_missing = usage == BareNameUse::AssignmentTarget
             && flow_local_candidate
             && self.implicit_self_surface_has_bare_fields()
-            && self.implicit_self_surface_is_missing();
+            && self.implicit_self_surface_is_missing(MemberSurface::Fields);
         if !assignment_receiver_surface_missing {
             if bodywide_local
                 && !body_binding_shadows
@@ -6342,7 +6353,13 @@ impl<'db> InferenceContext<'db> {
         {
             gaps.push(BareNameGap::MissingConfigurationRoot);
         }
-        if self.implicit_self_surface_is_missing() {
+        // A bare call rests on the receiver's methods, a value read on its fields.
+        let surface = if self.reading_bare_call_callee {
+            MemberSurface::Methods
+        } else {
+            MemberSurface::Fields
+        };
+        if self.implicit_self_surface_is_missing(surface) {
             gaps.push(BareNameGap::MissingImplicitReceiverSurface);
         }
 
@@ -6352,44 +6369,51 @@ impl<'db> InferenceContext<'db> {
         classify_bare_name_miss(gaps, platform_status)
     }
 
-    fn implicit_self_surface_is_missing(&self) -> bool {
+    /// Whether the implicit receiver's `surface` (the one the verdict rests on) is
+    /// not attested, so a missing bare name is a gap rather than an absence.
+    fn implicit_self_surface_is_missing(&self, surface: MemberSurface) -> bool {
         let receiver_surface = self.implicit_self_surface();
         let data = bsl_platform::PlatformData::instance();
         match receiver_surface {
             ImplicitSelfSurface::PlatformTypes(type_names) => {
                 // A missing candidate may still own the name even if another type is known.
                 // Present type records are not enough: the corpus must also attest that
-                // their member lists are complete before a missing bare member is absent.
-                !platform_types_surface_attested(data, &type_names)
+                // their list for the asked surface is complete before a missing bare
+                // member is absent.
+                !platform_types_surface_attested(data, &type_names, surface)
             }
             ImplicitSelfSurface::OrdinaryForm { types, owner } => {
-                !self.ordinary_form_surface_is_attested(data, &types, owner.0, &owner.1)
+                !self.ordinary_form_surface_is_attested(data, &types, owner.0, &owner.1, surface)
             }
             ImplicitSelfSurface::Receiver(receiver_ty) => {
                 match implicit_receiver_platform_type_name(self.db, receiver_ty) {
-                    Some(type_name) => !platform_member_surfaces_are_complete(data, &type_name),
+                    Some(type_name) => {
+                        !platform_member_surface_is_complete(data, &type_name, surface)
+                    }
                     None => true,
                 }
             }
             ImplicitSelfSurface::PlatformPrefix(prefix) => {
-                !platform_member_surfaces_are_complete(data, prefix)
+                !platform_member_surface_is_complete(data, prefix, surface)
             }
             ImplicitSelfSurface::Unreadable => true,
             ImplicitSelfSurface::None => false,
         }
     }
 
-    /// Whether the surface of an ordinary form module can be judged: every form type
-    /// is attested and so is the platform type of the main attribute's object. An
-    /// owner whose platform type name cannot be produced counts as incomplete.
+    /// Whether the asked `surface` of an ordinary form module can be judged: every
+    /// form type attests that surface and so does the platform type of the main
+    /// attribute's object. An owner whose platform type name cannot be produced
+    /// counts as incomplete.
     fn ordinary_form_surface_is_attested(
         &self,
         data: &bsl_platform::PlatformData,
         types: &[&str],
         mdo_type: bsl_metadata::MdoType,
         owner_name: &Name,
+        surface: MemberSurface,
     ) -> bool {
-        if !platform_types_surface_attested(data, types) {
+        if !platform_types_surface_attested(data, types, surface) {
             return false;
         }
         let owner_receiver = self.db.mk_this_object(
@@ -6397,7 +6421,7 @@ impl<'db> InferenceContext<'db> {
             MdoRefFacet::new(mdo_type, owner_name.as_str().to_string()),
         );
         implicit_receiver_platform_type_name(self.db, owner_receiver)
-            .is_some_and(|type_name| platform_member_surfaces_are_complete(data, &type_name))
+            .is_some_and(|type_name| platform_member_surface_is_complete(data, &type_name, surface))
     }
 
     fn infer_literal(&self, lit: &Literal) -> TypeId {
@@ -7538,10 +7562,12 @@ impl<'db> InferenceContext<'db> {
     /// What a bare name in this module implicitly hangs off — the value `ЭтотОбъект`
     /// denotes here.
     ///
-    /// An ordinary form is `OrdinaryForm` only when its surface is judgeable (every
-    /// form type and the owner's object type attested). An unattested surface is a
-    /// receiver whose surface cannot be produced, which is what `Unreadable` means,
-    /// so nothing downstream has to special-case an unattested ordinary form.
+    /// An ordinary form is `OrdinaryForm` only when its METHOD surface is judgeable
+    /// (every form type and the owner's object type attest their method lists). An
+    /// unattested method surface is a receiver whose surface cannot be produced,
+    /// which is what `Unreadable` means, so nothing downstream has to special-case an
+    /// unattested ordinary form. The field side is asked separately, by
+    /// `implicit_self_surface_is_missing(MemberSurface::Fields)`.
     ///
     /// The match is on the module TYPE and therefore exhaustive on purpose: a new
     /// module kind must be classified deliberately, because getting it wrong in the
@@ -7624,9 +7650,16 @@ impl<'db> InferenceContext<'db> {
                         Some((mdo_type, owner)) => {
                             let types = crate::form_self::ordinary_form_self_types();
                             let data = bsl_platform::PlatformData::instance();
-                            if self
-                                .ordinary_form_surface_is_attested(data, &types, mdo_type, &owner)
-                            {
+                            // Methods: the variant's other consumer is
+                            // `implicit_receiver_owns_method` (positive recognition of a
+                            // method), so the method surface is what makes it meaningful.
+                            if self.ordinary_form_surface_is_attested(
+                                data,
+                                &types,
+                                mdo_type,
+                                &owner,
+                                MemberSurface::Methods,
+                            ) {
                                 ImplicitSelfSurface::OrdinaryForm {
                                     types,
                                     owner: (mdo_type, owner),
