@@ -3940,6 +3940,35 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    /// Whether some assignment of `key` in a compatible compile scope reaches `point` only
+    /// through the handler of a `Попытка`.
+    fn handler_receives_write(
+        &self,
+        point: StmtId,
+        key: &str,
+        seen: &[dataflow::reaching_defs::Definition],
+        read_scope: CompileEnvScope,
+    ) -> bool {
+        self.writes_reaching_through_a_handler(point, key, seen).is_some_and(|writes| {
+            writes.into_iter().any(|def| self.assignment_overlaps_scope(&def, read_scope))
+        })
+    }
+
+    fn assignment_overlaps_scope(
+        &self,
+        def: &dataflow::reaching_defs::Definition,
+        read_scope: CompileEnvScope,
+    ) -> bool {
+        matches!(
+            def.def_site,
+            dataflow::reaching_defs::DefSite::Assignment(stmt_raw)
+                if self
+                    .body_stmt_scopes
+                    .get(&StmtId::from_raw(stmt_raw))
+                    .is_some_and(|scope| scope.may_overlap(read_scope))
+        )
+    }
+
     /// Whether a compatible implicit assignment actually reaches this read.
     /// The assignment may carry `Unknown` and still establish local ownership.
     fn implicit_local_reaches(&mut self, use_expr: ExprId, name: &Name) -> bool {
@@ -3948,14 +3977,14 @@ impl<'db> InferenceContext<'db> {
         }
         let key = name.as_str().fold_lower();
         let read_scope = self.compile_scope_at_expr(use_expr);
-        if let Some(definitions) = self.reaching_assignment_types(use_expr, &key) {
-            return definitions.into_iter().any(|definition| {
-                definition.stmt.is_some_and(|stmt| {
-                    self.body_stmt_scopes
-                        .get(&stmt)
-                        .is_some_and(|scope| scope.may_overlap(read_scope))
-                })
-            });
+        if let Some(stmt_id) = self.body.enclosing_stmt(use_expr) {
+            if let Some(defs) = self.reaching_definitions_at(stmt_id, &key) {
+                // A handler reads what the protected statements wrote before the exception:
+                // reaching definitions hand it only the state before them, so a write that an
+                // exception interrupts part way is added here, as the type walk adds it.
+                return defs.iter().any(|def| self.assignment_overlaps_scope(def, read_scope))
+                    || self.handler_receives_write(stmt_id, &key, &defs, read_scope);
+            }
         }
 
         // Recovery/effective bodies may lack dataflow. Keep the sequential
