@@ -53,15 +53,14 @@ impl InferenceContext<'_> {
         if let Some(receiver) = receiver {
             return self.qualified_replacement(&receiver, &member, mode, unknown_mode);
         }
-        if self.is_call_name_shadowed(&member)
-            || self.bare_receiver_global_method(&member, 0).is_some()
+        if self.is_call_name_shadowed(&member) || self.bare_receiver_shadows_global_call(&member, 0)
         {
             return ReplacementApplicability::Unavailable;
         }
         if file_context.is_some()
             && (!self.db.workspace_load_complete()
                 || self.global_surface_incomplete
-                || matches!(self.implicit_self_surface(), super::ImplicitSelfSurface::Unreadable))
+                || self.implicit_self_surface_blocks_global_call_proof())
         {
             return ReplacementApplicability::Unknown;
         }
@@ -99,6 +98,7 @@ impl InferenceContext<'_> {
                 && self.assignment_can_declare_implicit_local(receiver))
             || crate::form_self::resolve_form_self_property(self.db, &resolver, receiver).is_some()
             || crate::form_attr::resolve_form_attribute(self.db, &resolver, receiver).is_some()
+            || crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, receiver)
             || crate::this_object_attr::resolve_this_object_member(self.db, &resolver, receiver)
                 .is_some()
             || crate::this_object_attr::resolve_this_record_set_member(self.db, &resolver, receiver)

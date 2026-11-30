@@ -1,5 +1,7 @@
 use bsl_metadata::{AttributeType, Form, MdoType, ModuleType, PlatformValueType};
 use bsl_platform::PlatformDataInner;
+use bsl_types::builders::Builders;
+use bsl_types::testing::RootConfigCtx;
 use hir_def::resolver::Resolver;
 use hir_def::Name;
 
@@ -53,6 +55,56 @@ pub(crate) fn managed_form_self_types(form: &Form) -> Vec<&'static str> {
         }
         None => {}
     }
+    types
+}
+
+/// The catalog name of the ordinary (thick-client) form type, `Form` in English.
+const ORDINARY_FORM_TYPE_NAME: &str = "Форма";
+
+/// Every extension the platform can mix into an ORDINARY form. The form's kind
+/// (item, list, choice) lives in the unread `Form.bin` dialog, so the extension
+/// cannot be named and their union is the honest upper bound of what a form adds.
+const ORDINARY_FORM_EXTENSION_TYPE_NAMES: &[&str] = &[
+    "Расширение формы элемента справочника",
+    "Расширение формы списка справочника",
+    "Расширение формы списка перечисления",
+    "Расширение формы констант",
+    "Расширение формы обработки",
+    "Расширение формы документа",
+    "Расширение формы списка документов",
+    "Расширение формы журнала документов",
+    "Расширение формы записи регистра сведений",
+    "Расширение формы списка записей регистра сведений",
+    "Расширение формы набора записей регистра сведений",
+    "Расширение формы критерия отбора",
+    "Расширение формы списка записей регистра накопления",
+    "Расширение формы набора записей регистра накопления",
+    "Расширение формы отчета",
+    "Расширение формы элемента вида характеристик",
+    "Расширение формы списка видов характеристик",
+    "Расширение формы элемента плана счетов",
+    "Расширение формы списка плана счетов",
+    "Расширение формы списка записей регистра бухгалтерии",
+    "Расширение формы набора записей регистра бухгалтерии",
+    "Расширение формы вида расчета",
+    "Расширение формы списка видов расчета",
+    "Расширение формы списка записей регистра расчета",
+    "Расширение формы набора записей регистра расчета",
+    "Расширение формы узла",
+    "Расширение формы списка узлов",
+    "Расширение формы списка бизнес-процессов",
+    "Расширение формы объекта бизнес-процесс",
+    "Расширение формы задачи",
+    "Расширение формы списка задач",
+];
+
+/// The platform types whose methods an ordinary form module reaches without a
+/// receiver: the form itself plus the union of the extensions a form can carry.
+/// Controls, form attributes and the exports of the owner's object module are
+/// other surfaces and are not listed here.
+pub(crate) fn ordinary_form_self_types() -> Vec<&'static str> {
+    let mut types = vec![ORDINARY_FORM_TYPE_NAME];
+    types.extend_from_slice(ORDINARY_FORM_EXTENSION_TYPE_NAMES);
     types
 }
 
@@ -140,6 +192,60 @@ pub fn is_form_self_property_name(name: &str) -> bool {
     PlatformDataInner::instance().get_property(FORM_TYPE_NAME, name).is_some()
 }
 
+/// The object `(mdo_type, name)` held by an ordinary form's typed main attribute, when
+/// known. Without a typed main attribute of an object-bearing metadata kind, nothing is
+/// guessed from the form's path.
+pub(crate) fn ordinary_form_owner(form: &Form) -> Option<(MdoType, Name)> {
+    if !form.is_ordinary() {
+        return None;
+    }
+    match form.main_attribute() {
+        Some(bsl_metadata::FormAttribute {
+            attr_type: AttributeType::Ref { mdo_type, name },
+            ..
+        }) if hir_def::ty::MetadataKind::object_kind_for(*mdo_type).is_some() => {
+            Some((*mdo_type, Name::new(name)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `name` is a property the platform catalog lists for any of the ordinary
+/// form's self types (`Форма` and its extensions).
+pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
+    let data = PlatformDataInner::instance();
+    std::iter::once(ORDINARY_FORM_TYPE_NAME)
+        .chain(ORDINARY_FORM_EXTENSION_TYPE_NAMES.iter().copied())
+        .any(|ty| data.get_property(ty, name).is_some())
+}
+
+/// Whether a bare value name in an ordinary form module belongs to the owner/platform
+/// surface beyond the form's own attributes (handled by `form_attr::resolve_form_attribute`):
+/// an attribute, tabular section, standard attribute, platform property, or exported
+/// variable of the main attribute's object (via `field_lookup::lookup_field`), or a
+/// platform property of the ordinary form types.
+pub(crate) fn ordinary_form_surface_owns_name(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    let Some(module_id) = resolver.module_id() else { return false };
+    let metadata = db.module_metadata(module_id);
+    if metadata.module_type != ModuleType::FormModule {
+        return false;
+    }
+    let Some(form) = metadata.form.as_deref() else { return false };
+    let Some((mdo_type, owner_name)) = ordinary_form_owner(form) else { return false };
+    if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
+        let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+        let receiver = db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
+        if crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some() {
+            return true;
+        }
+    }
+    is_ordinary_form_platform_property(name.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +303,34 @@ mod tests {
             MANAGED_FORM_EXTENSION_TYPE_NAMES.iter().map(|name| name.to_string()).collect();
         listed.sort();
         assert_eq!(listed, catalog);
+    }
+
+    /// The ordinary-form list must stay equal to what the catalog carries: the form
+    /// type itself, and every `Расширение формы ...` that is not a managed
+    /// (`клиентского приложения`) or a form-item extension.
+    #[test]
+    fn the_ordinary_form_types_are_the_catalog_ones() {
+        let data = PlatformDataInner::instance();
+        let names: Vec<String> = data.all_types().iter().map(|ty| ty.name.to_string()).collect();
+        assert!(
+            names.iter().any(|name| name == ORDINARY_FORM_TYPE_NAME),
+            "the catalog has no ordinary form type {ORDINARY_FORM_TYPE_NAME:?}"
+        );
+        let mut catalog: Vec<String> = names
+            .into_iter()
+            .filter(|name| {
+                name.starts_with("Расширение формы ")
+                    && !name.contains("клиентского приложения")
+                    && !name.contains("тестируем")
+            })
+            .collect();
+        catalog.sort();
+        let mut listed: Vec<String> =
+            ORDINARY_FORM_EXTENSION_TYPE_NAMES.iter().map(|name| name.to_string()).collect();
+        listed.sort();
+        assert_eq!(listed, catalog);
+        assert!(data.get_method(ORDINARY_FORM_TYPE_NAME, "Закрыть").is_some());
+        assert_eq!(ordinary_form_self_types().len(), 1 + ORDINARY_FORM_EXTENSION_TYPE_NAMES.len());
     }
 
     #[test]

@@ -923,6 +923,22 @@ impl Resolver {
         Self::first_method_in(db, &candidates, method_name)
     }
 
+    /// Whether any visible object-module body of `mdo_type`/`mdo_name` was unread, so
+    /// absence of an exported member declared there cannot be proven.
+    pub fn object_module_has_unread_body(
+        &self,
+        db: &dyn ConfigsDatabase,
+        mdo_type: bsl_metadata::MdoType,
+        mdo_name: &Name,
+    ) -> bool {
+        match self.locate_mdo_module(db, crate::configs::MdoModuleRole::Object, mdo_type, mdo_name)
+        {
+            Ok(candidates) => candidates.has_unread(),
+            Err(QualifiedMethodError::BodyUnread) => true,
+            Err(_) => false,
+        }
+    }
+
     pub fn resolve_record_set_module_method(
         &self,
         db: &dyn ConfigsDatabase,
@@ -1103,6 +1119,10 @@ impl CommonModuleCandidates {
 
     pub(crate) fn missing_body(&self) -> bool {
         self.missing_body
+    }
+
+    pub(crate) fn has_unread(&self) -> bool {
+        self.missing_body || self.bodies.iter().any(|&(_, unread)| unread)
     }
 
     /// The module-level twin of [`crate::configs::CommonModuleBodies::search`], with the

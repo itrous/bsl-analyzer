@@ -5,7 +5,10 @@
 //! `ЭтотОбъект.<метод>()` with the receiver left out, and on a real configuration
 //! that class outnumbered every true finding 110 to 7.
 
-use hir::{HirDatabase, InferenceDiagnostic};
+use hir::{
+    BareNameOrigin, DefDatabase, DefWithBodyId, Expr, ExprId, HirDatabase, IdConversion,
+    InferenceDiagnostic, ModuleId,
+};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
 use std::path::PathBuf;
@@ -26,6 +29,15 @@ const GLOBAL_SURFACE: &[&str] = &[
 ];
 
 fn setup_at(relative: &str, text: &str) -> (RootDatabaseImpl, FileId) {
+    setup_at_with(relative, text, &[])
+}
+
+/// Like [`setup_at`], with more fixture files in the workspace under the given text.
+fn setup_at_with(
+    relative: &str,
+    text: &str,
+    siblings: &[(&str, &str)],
+) -> (RootDatabaseImpl, FileId) {
     let path = designer_fixture_path().join(relative);
     let file_id = FileId::from_raw(1);
     let mut db = RootDatabaseImpl::new();
@@ -42,6 +54,13 @@ fn setup_at(relative: &str, text: &str) -> (RootDatabaseImpl, FileId) {
         let global_id = FileId::from_raw(100 + index as u32);
         file_set.insert(global_id, VfsPath::new(global_path.to_string_lossy().to_string()));
         extra.push((global_id, text));
+    }
+
+    for (index, (sibling, sibling_text)) in siblings.iter().enumerate() {
+        let sibling_path = designer_fixture_path().join(sibling);
+        let sibling_id = FileId::from_raw(200 + index as u32);
+        file_set.insert(sibling_id, VfsPath::new(sibling_path.to_string_lossy().to_string()));
+        extra.push((sibling_id, (*sibling_text).to_string()));
     }
 
     db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
@@ -322,17 +341,377 @@ fn a_client_only_module_compiles_only_client_branches() {
     assert_eq!(absent_bare_calls(&db, file_id), vec!["ЕстьНаКлиенте".to_string()]);
 }
 
-/// An ordinary form's module also sees the exports of the main attribute's object
-/// module, and its dialog is not read — no absence can be proven inside one.
+/// The bare calls an ordinary form module reaches: the form type (`Закрыть`,
+/// `Обновить`), its extensions (`ЗаписатьВФорме`), the platform type of the object its
+/// MAIN ATTRIBUTE holds (`ПолучитьМакет`) and the exports of that object's module.
+/// While the bundled platform snapshot lacks member-surface attestations for ordinary
+/// form types, calls stay silent here; attested absence verdicts are pinned in
+/// `platform_help_ordinary_form_attested`.
+const ORDINARY_FORM_CALLS: &str = "Процедура Тест()
+    СовсемНеизвестныйВызов();
+        Закрыть();
+    Обновить();
+    ЗаписатьВФорме();
+    ПолучитьМакет();
+        ЭкспортнаяПроцедураОбъекта();
+КонецПроцедуры
+";
+
+const DATA_PROCESSOR_OBJECT_MODULE: &str = "DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl";
+/// Both forms live under `Справочник1`; the sidecar of the first one names the data
+/// processor as the main attribute's type, the second one's is identical without the
+/// `type` and `main` keys.
+const TYPED_ORDINARY_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяСТипом/Ext/Form/Module.bsl";
+const UNTYPED_ORDINARY_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяБезТипа/Ext/Form/Module.bsl";
+
+const DATA_PROCESSOR_EXPORT: &str = "Перем ЭкспортнаяПеременнаяОбъекта Экспорт;
+
+Процедура ЭкспортнаяПроцедураОбъекта() Экспорт
+КонецПроцедуры
+";
+
 #[test]
-fn an_ordinary_form_module_stays_silent() {
-    let text = "Процедура Тест()\n    СовсемНеизвестныйВызов();\nКонецПроцедуры\n";
-    let (db, file_id) = setup_at(ORDINARY_FORM_MODULE, text);
+fn an_ordinary_form_is_judged_against_its_main_attributes_object() {
+    let (db, file_id) = setup_at_with(
+        TYPED_ORDINARY_FORM_MODULE,
+        ORDINARY_FORM_CALLS,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT)],
+    );
     assert!(
         absent_bare_calls(&db, file_id).is_empty(),
-        "ordinary form modules keep their silence: {:?}",
+        "unattested ordinary-form surfaces must not report absent bare calls: {:?}",
         absent_bare_calls(&db, file_id)
     );
+}
+
+/// The same form without `type`/`main` in its sidecar: nothing is known about the
+/// owner, so nothing is reported - a guess here is a false finding per call.
+#[test]
+fn an_ordinary_form_without_a_typed_main_attribute_stays_silent() {
+    let (db, file_id) = setup_at_with(
+        UNTYPED_ORDINARY_FORM_MODULE,
+        ORDINARY_FORM_CALLS,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT)],
+    );
+    assert!(
+        absent_bare_calls(&db, file_id).is_empty(),
+        "unknown owner must keep the silence: {:?}",
+        absent_bare_calls(&db, file_id)
+    );
+}
+
+/// The export lives in the module of the path owner, not of the main attribute's
+/// object: the path owner's module must not resolve a bare read on the form's surface.
+#[test]
+fn the_path_owner_is_not_the_form_owner() {
+    let text = "Процедура Тест()
+    А = ЭкспортПутевогоВладельца;
+    ЭкспортПутевогоВладельца();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(
+        TYPED_ORDINARY_FORM_MODULE,
+        text,
+        &[(
+            CATALOG_OBJECT_MODULE,
+            "Процедура ЭкспортПутевогоВладельца() Экспорт
+КонецПроцедуры
+",
+        )],
+    );
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "path owner export must not resolve: {form_members:?}");
+    assert_eq!(
+        indeterminate,
+        vec!["ЭкспортПутевогоВладельца".to_string(), "ЭкспортПутевогоВладельца".to_string()]
+    );
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+}
+
+/// A form with no sidecar at all keeps its silence as well.
+#[test]
+fn an_ordinary_form_without_a_sidecar_stays_silent() {
+    let (db, file_id) = setup_at(ORDINARY_FORM_MODULE, ORDINARY_FORM_CALLS);
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+}
+
+fn absent_names(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedName { name, .. } => Some(name.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Partitions bare-name value reads in the first method of `file_id` into names resolved
+/// as `BareNameOrigin::FormMember` and names left indeterminate (in source order).
+fn bare_rhs_read_partition(db: &RootDatabaseImpl, file_id: FileId) -> (Vec<String>, Vec<String>) {
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("test method body");
+    let inference = hir::infer_owner(db, file_id, DefWithBodyId::Method(method_id));
+    let mut form_members = Vec::new();
+    let mut indeterminate = Vec::new();
+    for (expr_id, expr) in body.exprs_iter() {
+        let Expr::Path(name) = expr else { continue };
+        if inference.bare_name_read_origin(expr_id) == Some(BareNameOrigin::FormMember) {
+            assert!(
+                !inference.bare_name_read_is_indeterminate(expr_id),
+                "resolved read {name} must not also be indeterminate"
+            );
+            form_members.push(name.as_str().to_string());
+        } else if inference.bare_name_read_is_indeterminate(expr_id) {
+            indeterminate.push(name.as_str().to_string());
+        }
+    }
+    (form_members, indeterminate)
+}
+
+const DATA_PROCESSOR_MANAGER_MODULE: &str =
+    "DataProcessors/ТестоваяОбработка/Ext/ManagerModule.bsl";
+const TYPED_READ_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеСТипом/Ext/Form/Module.bsl";
+const UNTYPED_READ_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеБезТипа/Ext/Form/Module.bsl";
+
+/// One read per surface, each owned by exactly one of them, plus names nothing
+/// owns as a value: a form attribute, an attribute, tabular section and exported
+/// variable of the main attribute's object, platform properties of the form type
+/// and of a form extension, and (negative controls) exported procedures of the
+/// object/manager modules read as values alongside unknown names.
+const ORDINARY_FORM_READS: &str = "Процедура Тест()
+    А = СовсемНеизвестноеИмя;
+    Б = РеквизитФормы;
+    В = АдресСайта;
+    Г = НастройкиЭксель;
+    Д = ЭкспортнаяПеременнаяОбъекта;
+    Е = ЭкспортнаяПроцедураОбъекта;
+    Ё = ЭкспортМенеджера;
+    Ж = Модифицированность;
+    З = ЭтаФорма;
+    И = ПараметрОснование;
+    К = ЕщёОдноНеизвестноеИмя;
+КонецПроцедуры
+";
+
+const DATA_PROCESSOR_MANAGER_EXPORT: &str = "Процедура ЭкспортМенеджера() Экспорт
+КонецПроцедуры
+";
+
+fn ordinary_read_siblings() -> [(&'static str, &'static str); 2] {
+    [
+        (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT),
+        (DATA_PROCESSOR_MANAGER_MODULE, DATA_PROCESSOR_MANAGER_EXPORT),
+    ]
+}
+
+#[test]
+fn an_ordinary_form_read_resolves_the_names_its_surface_owns() {
+    let (db, file_id) =
+        setup_at_with(TYPED_READ_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(
+        form_members,
+        [
+            "РеквизитФормы",
+            "АдресСайта",
+            "НастройкиЭксель",
+            "ЭкспортнаяПеременнаяОбъекта",
+            "Модифицированность",
+            "ЭтаФорма",
+            "ПараметрОснование",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    assert_eq!(
+        indeterminate,
+        [
+            "СовсемНеизвестноеИмя",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// The control of the test above: the same module and workspace, the sidecar without
+/// `type` and `main`. The form's own attribute is resolved from its sidecar whatever the
+/// main attribute is; what this control pins is that no OWNER-dependent name is resolved
+/// by a guess, while an unreadable implicit surface does not claim absence.
+#[test]
+fn an_ordinary_form_read_without_a_typed_main_attribute_is_judged_as_before() {
+    let (db, file_id) =
+        setup_at_with(UNTYPED_READ_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(form_members, vec!["РеквизитФормы".to_string()]);
+    assert_eq!(
+        indeterminate,
+        [
+            "СовсемНеизвестноеИмя",
+            "АдресСайта",
+            "НастройкиЭксель",
+            "ЭкспортнаяПеременнаяОбъекта",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "Модифицированность",
+            "ЭтаФорма",
+            "ПараметрОснование",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+#[test]
+fn an_ordinary_form_read_without_a_sidecar_is_judged_as_before() {
+    let (db, file_id) =
+        setup_at_with(ORDINARY_FORM_MODULE, ORDINARY_FORM_READS, &ordinary_read_siblings());
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "{form_members:?}");
+    assert_eq!(indeterminate.len(), 11, "{indeterminate:?}");
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+/// An unread `ObjectModule` of the main attribute's owner must remain an incomplete
+/// surface (`Indeterminate`) rather than claiming ownership of arbitrary bare names
+/// and silencing qualified common-module calls.
+#[test]
+fn an_unread_object_module_does_not_swallow_common_module_calls() {
+    let text = "Процедура Тест()
+    А = АдресСайта;
+    Б = НеизвестноеИмя;
+    ПервыйОбщийМодуль.НетТакогоМетода();
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        text,
+        &[
+            (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT),
+            (COMMON_MODULE, "Процедура СуществующийМетод() Экспорт\nКонецПроцедуры\n"),
+        ],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert_eq!(
+        unresolved_method_calls(&db, file_id),
+        vec!["ПервыйОбщийМодуль.НетТакогоМетода".to_string()]
+    );
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(form_members, vec!["АдресСайта".to_string()]);
+    assert_eq!(indeterminate, vec!["НеизвестноеИмя".to_string()]);
+}
+
+/// The read surface must not move a call verdict: a bare CALL of a manager export must
+/// not resolve its callee through the read surface, leaving it to the call channel.
+#[test]
+fn a_bare_call_of_a_manager_export_is_still_reported() {
+    let text = "Процедура Тест()
+    ЭкспортМенеджера();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, text, &ordinary_read_siblings());
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("test method body");
+    let callee = body
+        .exprs_iter()
+        .find_map(|(_, expr)| match expr {
+            Expr::Call { callee, .. } => Some(ExprId::from_idx(*callee)),
+            _ => None,
+        })
+        .expect("call expression");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    assert_eq!(
+        inference.bare_name_read_origin(callee),
+        None,
+        "a bare call callee must not resolve to a manager export via the read surface"
+    );
+    assert!(inference.bare_name_read_is_indeterminate(callee));
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+}
+
+/// The standard attributes of the main attribute's object are read bare too; the
+/// neighbouring name nothing owns stays unresolved (indeterminate until attested).
+#[test]
+fn an_ordinary_form_read_resolves_the_standard_attributes_of_its_object() {
+    let text = "Процедура Тест()
+    А = Ссылка;
+    Б = Код;
+    В = Наименование;
+    Г = ПометкаУдаления;
+    Д = СовсемНеизвестноеИмя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at(
+        "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеСправочника/Ext/Form/Module.bsl",
+        text,
+    );
+    let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(
+        form_members,
+        ["Ссылка", "Код", "Наименование", "ПометкаУдаления"].map(String::from).to_vec()
+    );
+    assert_eq!(indeterminate, vec!["СовсемНеизвестноеИмя".to_string()]);
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+}
+
+fn unresolved_method_calls(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall { receiver_name, method_name, .. } => {
+                Some(format!("{}.{}", receiver_name.as_str(), method_name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const COLLISION_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяКоллизия/Ext/Form/Module.bsl";
+
+/// A tabular section named like a global metadata collection is that section inside an
+/// ordinary form module, so a member called on it is not judged against the collection
+/// manager (which has no `НайтиСтроки`).
+const COLLISION_CALLS: &str = "Процедура Тест()
+    А = Документы.НайтиСтроки(Новый Структура(\"Значение\", 1));
+    Б = Справочники.НайтиСтроки(Новый Структура(\"Значение\", 1));
+    В = Отчеты.Количество();
+    Г = Документы;
+КонецПроцедуры
+";
+
+#[test]
+fn a_tabular_section_named_like_a_collection_wins_over_the_collection() {
+    let (db, file_id) = setup_at(COLLISION_FORM_MODULE, COLLISION_CALLS);
+    assert_eq!(unresolved_method_calls(&db, file_id), Vec::<String>::new());
+    assert!(absent_names(&db, file_id).is_empty(), "{:?}", absent_names(&db, file_id));
+    let (form_members, _) = bare_rhs_read_partition(&db, file_id);
+    assert_eq!(
+        form_members,
+        ["Документы", "Справочники", "Отчеты", "Документы"].map(String::from).to_vec()
+    );
+}
+
+/// Control: the same module over a form whose sidecar has no `type`/`main`. The owner is
+/// unknown, so the names keep resolving to the global collections and nothing changes.
+#[test]
+fn a_collection_named_member_without_a_typed_main_attribute_is_judged_as_before() {
+    let (db, file_id) = setup_at(UNTYPED_READ_FORM_MODULE, COLLISION_CALLS);
+    assert_eq!(unresolved_method_calls(&db, file_id), Vec::<String>::new());
+    assert!(absent_names(&db, file_id).is_empty());
+    let (form_members, _) = bare_rhs_read_partition(&db, file_id);
+    assert!(form_members.is_empty(), "untyped form must keep global collection: {form_members:?}");
 }
 
 /// A constant's value-manager module hangs off `КонстантаМенеджерЗначения`:

@@ -1,0 +1,434 @@
+//! Ordinary-form bare-call and bare-read verdicts when the ordinary form, its
+//! extensions and its owner object types carry complete member-surface attestations.
+
+use std::path::PathBuf;
+
+use bsl_platform::{
+    install_platform_help, AttestedSurfaces, MemberSurfaceAttestation, PlatformHelp,
+    PlatformHelpRequest, PlatformType,
+};
+use hir::{
+    BareNameOrigin, BareNameResolution, DefDatabase, DefWithBodyId, ExprId, HirDatabase,
+    IdConversion, InferenceDiagnostic, ModuleId, Stmt,
+};
+use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+use ide_db::RootDatabaseImpl;
+use smol_str::SmolStr;
+use vfs::{FileId, FileSet, VfsPath};
+
+fn designer_fixture_path() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"))
+}
+
+const GLOBAL_SURFACE: &[&str] = &[
+    "CommonModules/ГлобальныйСерверныйМодуль/Ext/Module.bsl",
+    "Ext/ManagedApplicationModule.bsl",
+    "Ext/ExternalConnectionModule.bsl",
+    "Ext/SessionModule.bsl",
+];
+
+fn setup_at_with(
+    relative: &str,
+    text: &str,
+    siblings: &[(&str, &str)],
+) -> (RootDatabaseImpl, FileId) {
+    let path = designer_fixture_path().join(relative);
+    let file_id = FileId::from_raw(1);
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::default();
+    file_set.insert(file_id, VfsPath::new(path.to_string_lossy().to_string()));
+
+    let mut extra = Vec::new();
+    for (index, global) in GLOBAL_SURFACE.iter().enumerate() {
+        if *global == relative {
+            continue;
+        }
+        let global_path = designer_fixture_path().join(global);
+        let Ok(text) = std::fs::read_to_string(&global_path) else { continue };
+        let global_id = FileId::from_raw(100 + index as u32);
+        file_set.insert(global_id, VfsPath::new(global_path.to_string_lossy().to_string()));
+        extra.push((global_id, text));
+    }
+
+    for (index, (sibling, sibling_text)) in siblings.iter().enumerate() {
+        let sibling_path = designer_fixture_path().join(sibling);
+        let sibling_id = FileId::from_raw(200 + index as u32);
+        file_set.insert(sibling_id, VfsPath::new(sibling_path.to_string_lossy().to_string()));
+        extra.push((sibling_id, (*sibling_text).to_string()));
+    }
+
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, text);
+    for (global_id, global_text) in extra {
+        db.set_file_source_root(global_id, SourceRootId(0));
+        db.set_file_text(global_id, &global_text);
+    }
+    db.set_all_config_paths(vec![(None, designer_fixture_path())], None);
+    (db, file_id)
+}
+
+fn absent_bare_calls(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedBareCall { name, .. } => Some(name.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn absent_names(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedName { name, .. } => Some(name.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unresolved_method_calls(db: &RootDatabaseImpl, file_id: FileId) -> Vec<String> {
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall { receiver_name, method_name, .. } => {
+                Some(format!("{}.{}", receiver_name.as_str(), method_name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn install_attested_ordinary_form_help() {
+    let mut help = PlatformHelp::bundled(PlatformHelpRequest::Bundled, None);
+    let version = help
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.platform_version.clone())
+        .expect("bundled platform help carries a version");
+
+    // Prefix-keyed metadata object types carry `<Object name>` placeholders in the
+    // bundled extract; register bare prefix types here so the test can attest them
+    // through the same member-surface gate production uses.
+    for (ru, en) in
+        [("ОбработкаОбъект", "DataProcessorObject"), ("СправочникОбъект", "CatalogObject")]
+    {
+        for ty in &mut help.snapshot.types {
+            if ty.xdto_name.as_deref().is_some_and(|xdto| xdto.eq_ignore_ascii_case(en)) {
+                ty.xdto_name = None;
+            }
+        }
+        if !help.snapshot.types.iter().any(|ty| ty.english_name == en) {
+            help.snapshot.types.push(PlatformType {
+                name: SmolStr::new(ru),
+                english_name: SmolStr::new(en),
+                min_version: None,
+                context: None,
+                iter_element_types: Vec::new(),
+                xdto_name: None,
+            });
+        }
+    }
+
+    let attested_names: Vec<String> = help
+        .snapshot
+        .types
+        .iter()
+        .filter(|ty| {
+            ty.name == "Форма"
+                || (ty.name.starts_with("Расширение формы ")
+                    && !ty.name.contains("клиентского приложения")
+                    && !ty.name.contains("тестируем"))
+                || matches!(ty.english_name.as_str(), "DataProcessorObject" | "CatalogObject")
+        })
+        .map(|ty| ty.english_name.to_string())
+        .collect();
+
+    for type_name in attested_names {
+        help.snapshot.member_surface_attestations.push(MemberSurfaceAttestation {
+            type_name,
+            verified_against_version: version.clone(),
+            surfaces: AttestedSurfaces::BOTH,
+        });
+    }
+
+    install_platform_help(help).expect("fresh process owns the platform snapshot");
+    let data = bsl_platform::PlatformData::instance();
+    assert!(
+        data.platform_type_member_surface_verified(
+            "CatalogObject",
+            bsl_platform::MemberSurface::Methods
+        ),
+        "CatalogObject must be attested in test snapshot"
+    );
+}
+
+const COMMON_MODULE: &str = "CommonModules/ПервыйОбщийМодуль/Ext/Module.bsl";
+const CATALOG_OBJECT_MODULE: &str = "Catalogs/Справочник1/Ext/ObjectModule.bsl";
+const DATA_PROCESSOR_OBJECT_MODULE: &str = "DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl";
+const DATA_PROCESSOR_MANAGER_MODULE: &str =
+    "DataProcessors/ТестоваяОбработка/Ext/ManagerModule.bsl";
+const ORDINARY_FORM_MODULE: &str = "Catalogs/Справочник1/Forms/ФормаОбычная/Ext/Form/Module.bsl";
+const TYPED_ORDINARY_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяСТипом/Ext/Form/Module.bsl";
+const UNTYPED_ORDINARY_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяБезТипа/Ext/Form/Module.bsl";
+const COLLISION_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяКоллизия/Ext/Form/Module.bsl";
+const TYPED_READ_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеСТипом/Ext/Form/Module.bsl";
+const UNTYPED_READ_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеБезТипа/Ext/Form/Module.bsl";
+
+const DATA_PROCESSOR_OBJECT_BODY: &str = "\
+Перем ЭкспортнаяПеременнаяОбъекта Экспорт;
+
+Процедура ЭкспортнаяПроцедураОбъекта() Экспорт
+КонецПроцедуры
+
+Процедура НеэкспортнаяПроцедураОбъекта()
+КонецПроцедуры
+";
+
+const DATA_PROCESSOR_MANAGER_EXPORT: &str = "\
+Процедура ЭкспортМенеджера() Экспорт
+КонецПроцедуры
+";
+
+#[test]
+fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_owner() {
+    install_attested_ordinary_form_help();
+
+    // 1. Bare calls: form, extension, owner platform type and owner exports stay silent;
+    //    unknown names and non-export object-module procedures are absent.
+    let calls = "\
+Процедура Тест()
+    СовсемНеизвестныйВызов();
+    Закрыть();
+    Обновить();
+    ЗаписатьВФорме();
+    ПолучитьМакет();
+    ЭкспортнаяПроцедураОбъекта();
+    НеэкспортнаяПроцедураОбъекта();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(
+        TYPED_ORDINARY_FORM_MODULE,
+        calls,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec!["СовсемНеизвестныйВызов".to_string(), "НеэкспортнаяПроцедураОбъекта".to_string()]
+    );
+
+    // 2. The path owner's object module is NOT consulted when the main attribute names another object.
+    let path_owner_call = "\
+Процедура Тест()
+    ЭкспортПутевогоВладельца();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(
+        TYPED_ORDINARY_FORM_MODULE,
+        path_owner_call,
+        &[(
+            CATALOG_OBJECT_MODULE,
+            "Процедура ЭкспортПутевогоВладельца() Экспорт\nКонецПроцедуры\n",
+        )],
+    );
+    assert_eq!(absent_bare_calls(&db, file_id), vec!["ЭкспортПутевогоВладельца".to_string()]);
+
+    // 3. A bare call of a manager export stays reported by the call channel.
+    let manager_call = "Процедура Тест()\n    ЭкспортМенеджера();\nКонецПроцедуры\n";
+    let siblings = [
+        (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY),
+        (DATA_PROCESSOR_MANAGER_MODULE, DATA_PROCESSOR_MANAGER_EXPORT),
+    ];
+    let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, manager_call, &siblings);
+    assert_eq!(absent_bare_calls(&db, file_id), vec!["ЭкспортМенеджера".to_string()]);
+
+    // 4. Bare reads resolve fields, exported variables of ObjectModule and form platform
+    //    properties; procedures read as bare values and unknown names are reported.
+    let reads = "\
+Процедура Тест()
+    А = СовсемНеизвестноеИмя;
+    Б = РеквизитФормы;
+    В = АдресСайта;
+    Г = НастройкиЭксель;
+    Д = ЭкспортнаяПеременнаяОбъекта;
+    Е = ЭкспортнаяПроцедураОбъекта;
+    Ё = ЭкспортМенеджера;
+    Ж = Модифицированность;
+    З = ЭтаФорма;
+    И = ПараметрОснование;
+    К = ЕщёОдноНеизвестноеИмя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, reads, &siblings);
+    assert_eq!(
+        absent_names(&db, file_id),
+        [
+            "СовсемНеизвестноеИмя",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+
+    // 5. Standard attributes of a catalog main attribute resolve; unknown neighbours are reported.
+    let std_reads = "\
+Процедура Тест()
+    А = Ссылка;
+    Б = Код;
+    В = Наименование;
+    Г = ПометкаУдаления;
+    Д = СовсемНеизвестноеИмя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(
+        "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеСправочника/Ext/Form/Module.bsl",
+        std_reads,
+        &[],
+    );
+    assert_eq!(absent_names(&db, file_id), vec!["СовсемНеизвестноеИмя".to_string()]);
+
+    // 6. Without a typed main attribute or without a sidecar, the surface stays Unreadable
+    //    and reports neither calls nor reads even when platform types are attested.
+    for form_module in
+        [UNTYPED_ORDINARY_FORM_MODULE, UNTYPED_READ_FORM_MODULE, ORDINARY_FORM_MODULE]
+    {
+        let (db, file_id) = setup_at_with(form_module, calls, &siblings);
+        assert!(absent_bare_calls(&db, file_id).is_empty(), "{form_module}");
+        let (db, file_id) = setup_at_with(form_module, reads, &siblings);
+        assert!(absent_names(&db, file_id).is_empty(), "{form_module}");
+    }
+
+    // 7. An unread ObjectModule makes bare misses Indeterminate (silent even when platform
+    //    types are attested) without swallowing qualified calls to common modules.
+    let unread_code = "\
+Процедура Тест()
+    А = НеизвестноеИмя;
+    НеизвестныйВызов();
+    ПервыйОбщийМодуль.НетТакогоМетода();
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        unread_code,
+        &[
+            (DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY),
+            (COMMON_MODULE, "Процедура СуществующийМетод() Экспорт\nКонецПроцедуры\n"),
+        ],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert!(absent_names(&db, file_id).is_empty());
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+    assert_eq!(
+        unresolved_method_calls(&db, file_id),
+        vec!["ПервыйОбщийМодуль.НетТакогоМетода".to_string()]
+    );
+
+    // 8. Assigning to an attribute of the main attribute's object resolves to FormMember
+    //    (not FlowLocal) even when the surface is attested complete.
+    let assign_code =
+        "Процедура Тест()\n    АдресСайта = \"https://example.com\";\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, assign_code, &siblings);
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("assign method body");
+    let target = body
+        .stmts_iter()
+        .find_map(|(_, stmt)| {
+            let Stmt::Assign { target, .. } = stmt else { return None };
+            Some(ExprId::from_idx(*target))
+        })
+        .expect("assignment target");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    assert!(
+        matches!(
+            inference.assignment_target_resolution(target),
+            Some(BareNameResolution::Resolved { origin: BareNameOrigin::FormMember, .. })
+        ),
+        "assigning an object attribute on an attested ordinary form must stay FormMember: {:?}",
+        inference.assignment_target_resolution(target)
+    );
+
+    // 9. Assigning to a tabular section named like a global metadata collection must not
+    //    emit GlobalPropertyNotWritable.
+    let collision_assign = "Процедура Тест()\n    Документы = Неопределено;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(COLLISION_FORM_MODULE, collision_assign, &[]);
+    assert!(
+        db.infer(file_id)
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::GlobalPropertyNotWritable { .. })),
+        "tabular section shadowing Документы must not trigger GlobalPropertyNotWritable: {:?}",
+        db.infer(file_id).diagnostics
+    );
+
+    // 10. `unshadowed_platform_global_calls` respects OrdinaryForm shadowing and unread ObjectModule.
+    let global_call_code = "Процедура Тест()\n    НачатьТранзакцию();\nКонецПроцедуры\n";
+    // (a) Readable ObjectModule without shadow proves the global call.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("global call method");
+    assert!(
+        !hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "readable ObjectModule without a colliding export proves НачатьТранзакцию()"
+    );
+    // (b) ObjectModule exporting НачатьТранзакцию shadows the global call.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, "Процедура НачатьТранзакцию() Экспорт\nКонецПроцедуры\n")],
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("shadowed call method");
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "ObjectModule export shadowing НачатьТранзакцию must block global call proof"
+    );
+    // (c) Unread ObjectModule blocks proving any bare platform global call.
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("unread call method");
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "unread ObjectModule must block global call proof"
+    );
+}

@@ -536,6 +536,15 @@ enum ImplicitSelfSurface {
     /// A receiver whose methods the platform catalog files under a per-object
     /// prefix (`КонстантаМенеджерЗначения.<Имя>`), the same for every object.
     PlatformPrefix(&'static str),
+    /// The module of an ORDINARY form: the form type and its extensions, then the
+    /// platform type of the object the form's MAIN ATTRIBUTE holds and the methods
+    /// that object's module declares. The owner comes from the attribute, not from
+    /// the form's path: a universal-report form lives under one report while its
+    /// main attribute is an object of another.
+    OrdinaryForm {
+        types: Vec<&'static str>,
+        owner: (bsl_metadata::MdoType, Name),
+    },
     /// An implicit receiver exists but its surface cannot be produced — a gap, not
     /// an absence.
     Unreadable,
@@ -575,12 +584,14 @@ fn is_undocumented_platform_global(name: &str) -> bool {
     UNDOCUMENTED_PLATFORM_GLOBALS.iter().any(|global| global.to_lowercase() == name.to_lowercase())
 }
 
+fn object_platform_type_name(mdo_type: bsl_metadata::MdoType) -> Option<&'static str> {
+    hir_def::ty::MetadataKind::object_kind_for(mdo_type)
+        .and_then(|kind| kind.platform_prefix().or_else(|| kind.bare_platform_type()))
+}
+
 fn implicit_receiver_platform_type_name(db: &dyn TypeKernelDb, ty: TypeId) -> Option<String> {
     let name = match db.lookup_type(ty) {
-        TypeKind::ThisObject { owner, .. } => {
-            hir_def::ty::MetadataKind::object_kind_for(owner.mdo_type)
-                .and_then(|kind| kind.platform_prefix().or_else(|| kind.bare_platform_type()))?
-        }
+        TypeKind::ThisObject { owner, .. } => object_platform_type_name(owner.mdo_type)?,
         TypeKind::ThisManager { owner, .. } => owner.mdo_type.manager_type_prefix()?,
         TypeKind::MetadataRef(facet) => {
             facet.kind.platform_prefix().or_else(|| facet.kind.bare_platform_type())?
@@ -1379,6 +1390,17 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => r.assignment_target_resolutions.get(&expr),
             InferOwnerResult::ModuleCode(r) => r.assignment_target_resolutions.get(&expr),
         }
+    }
+
+    /// Semantic origin of a bare-name value read, when the cascade resolved it.
+    pub fn bare_name_read_origin(&self, expr: ExprId) -> Option<BareNameOrigin> {
+        self.notify_receiver_resolution(expr).map(|(origin, _)| origin)
+    }
+
+    /// Whether a bare-name value read stopped on an incomplete surface instead of resolving
+    /// or proving absence.
+    pub fn bare_name_read_is_indeterminate(&self, expr: ExprId) -> bool {
+        self.notify_receiver_is_indeterminate(expr)
     }
 
     pub(crate) fn notify_receiver_resolution(
@@ -2801,7 +2823,7 @@ impl<'db> InferenceContext<'db> {
         self.global_export_map();
         if !self.db.workspace_load_complete()
             || self.global_surface_incomplete
-            || matches!(self.implicit_self_surface(), ImplicitSelfSurface::Unreadable)
+            || self.implicit_self_surface_blocks_global_call_proof()
         {
             return FxHashSet::default();
         }
@@ -2821,7 +2843,7 @@ impl<'db> InferenceContext<'db> {
             .filter_map(|(callee, name, argument_count)| {
                 (platform_global_is_callable(&name)
                     && !self.is_call_name_shadowed(&name)
-                    && self.bare_receiver_global_method(&name, argument_count).is_none())
+                    && !self.bare_receiver_shadows_global_call(&name, argument_count))
                 .then_some(callee)
             })
             .collect()
@@ -6005,6 +6027,11 @@ impl<'db> InferenceContext<'db> {
         }
 
         if usage == BareNameUse::AssignmentTarget && !user_shadows && !body_binding_shadows {
+            if !self.in_method_without_form_context()
+                && crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, name)
+            {
+                return found(self.db.unknown(), BareNameOrigin::FormMember, all_env);
+            }
             if let Some(ty) =
                 crate::this_object_attr::resolve_this_object_member(self.db, &resolver, name)
             {
@@ -6080,6 +6107,10 @@ impl<'db> InferenceContext<'db> {
             {
                 trace!("resolved {} as the ordinary form's controls", name);
                 return found(ty, BareNameOrigin::FormMember, all_env);
+            }
+            if crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, name) {
+                trace!("resolved {} on the ordinary form's surface", name);
+                return found(self.db.unknown(), BareNameOrigin::FormMember, all_env);
             }
         }
 
@@ -6356,6 +6387,19 @@ impl<'db> InferenceContext<'db> {
             }
             ImplicitSelfSurface::PlatformPrefix(prefix) => {
                 !platform_member_surfaces_are_complete(data, prefix)
+            }
+            ImplicitSelfSurface::OrdinaryForm { types, owner } => {
+                let form_surface_missing = types.iter().any(|name| {
+                    data.get_type(name).is_none()
+                        || !platform_member_surfaces_are_complete(data, name)
+                });
+                let owner_surface_missing = match object_platform_type_name(owner.0) {
+                    Some(type_name) => !platform_member_surfaces_are_complete(data, type_name),
+                    None => true,
+                };
+                let owner_module_unread =
+                    self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1);
+                form_surface_missing || owner_surface_missing || owner_module_unread
             }
             ImplicitSelfSurface::Unreadable => true,
             ImplicitSelfSurface::None => false,
@@ -7321,6 +7365,36 @@ impl<'db> InferenceContext<'db> {
         crate::method_lookup::lookup_method_with_refinement(self.db, receiver_ty, name, None)
     }
 
+    /// Whether the module's implicit receiver surface prevents proving that a bare call
+    /// targets a platform global function (because the receiver surface is unreadable or
+    /// its owner object module body was unread).
+    pub(crate) fn implicit_self_surface_blocks_global_call_proof(&self) -> bool {
+        match self.implicit_self_surface() {
+            ImplicitSelfSurface::None
+            | ImplicitSelfSurface::Receiver(_)
+            | ImplicitSelfSurface::PlatformTypes(_)
+            | ImplicitSelfSurface::PlatformPrefix(_) => false,
+            ImplicitSelfSurface::OrdinaryForm { owner, .. } => {
+                self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1)
+            }
+            ImplicitSelfSurface::Unreadable => true,
+        }
+    }
+
+    /// Whether the implicit receiver owns a method named `name` that shadows a bare
+    /// platform global call.
+    pub(crate) fn bare_receiver_shadows_global_call(
+        &self,
+        name: &Name,
+        argument_count: usize,
+    ) -> bool {
+        if self.bare_receiver_global_method(name, argument_count).is_some() {
+            return true;
+        }
+        matches!(self.implicit_self_surface(), ImplicitSelfSurface::OrdinaryForm { .. })
+            && self.implicit_receiver_owns_method(name)
+    }
+
     /// Whether a variable answers `name` as a value: a parameter or `Перем` of the
     /// body, an implicit local written in it, a module-level `Перем`, or an export
     /// variable of an application module.
@@ -7434,7 +7508,38 @@ impl<'db> InferenceContext<'db> {
             ImplicitSelfSurface::PlatformPrefix(prefix) => {
                 !bsl_platform::find_prefixed_methods(prefix, name.as_str()).is_empty()
             }
+            ImplicitSelfSurface::OrdinaryForm { types, owner } => {
+                let data = bsl_platform::PlatformData::instance();
+                types.iter().any(|ty| data.get_method(ty, name.as_str()).is_some())
+                    || self.form_owner_owns_method(owner.0, &owner.1, name)
+            }
             ImplicitSelfSurface::None | ImplicitSelfSurface::Unreadable => false,
+        }
+    }
+
+    /// Whether the object an ordinary form belongs to provides `name` to the form's
+    /// module: a method of the object's platform type, or an export the object module
+    /// declares. An unread object module is not recognition and answers `false`; silence
+    /// for absent-call verdicts comes from `implicit_self_surface_is_missing`.
+    fn form_owner_owns_method(
+        &self,
+        mdo_type: bsl_metadata::MdoType,
+        owner_name: &Name,
+        name: &Name,
+    ) -> bool {
+        let receiver = self.db.mk_this_object(
+            ConfigId::Root,
+            MdoRefFacet::new(mdo_type, owner_name.as_str().to_string()),
+        );
+        if crate::method_lookup::lookup_method_with_refinement(self.db, receiver, name, None)
+            .is_some()
+        {
+            return true;
+        }
+        match self.get_resolver().resolve_object_module_method(self.db, mdo_type, owner_name, name)
+        {
+            Ok(method) => method.is_export,
+            Err(_) => false,
         }
     }
 
@@ -7459,7 +7564,9 @@ impl<'db> InferenceContext<'db> {
             (ImplicitSelfSurface::Unreadable, Some(ModuleType::ManagerModule)) => false,
             (ImplicitSelfSurface::Receiver(_) | ImplicitSelfSurface::Unreadable, Some(_))
             | (
-                ImplicitSelfSurface::PlatformTypes(_) | ImplicitSelfSurface::PlatformPrefix(_),
+                ImplicitSelfSurface::PlatformTypes(_)
+                | ImplicitSelfSurface::PlatformPrefix(_)
+                | ImplicitSelfSurface::OrdinaryForm { .. },
                 Some(_),
             ) => true,
         }
@@ -7473,12 +7580,13 @@ impl<'db> InferenceContext<'db> {
     /// `None` direction accuses correct code.
     ///
     /// `Unreadable` is the honest answer wherever a receiver exists but its surface
-    /// cannot be produced. An ordinary form lives there: its `Form.bin` dialog is not
-    /// read, and its module also sees the exports of the main attribute's object
-    /// module, which nothing here enumerates. So does a form whose `Form.xml` failed
-    /// to load. A managed form module sees no object module at all — the object
-    /// lives on the server behind `РеквизитФормыВЗначение` — so its receiver is the
-    /// form and the extension its main attribute mixes in, and nothing more.
+    /// cannot be produced: an ordinary form without a typed main attribute in its
+    /// sidecar (no sidecar, schema below 14, or an unknown type), or a form whose
+    /// `Form.xml` failed to load. An ordinary form with a typed main attribute uses
+    /// `OrdinaryForm` (form types plus the main attribute's object and module exports).
+    /// A managed form module sees no object module at all — the object lives on the
+    /// server behind `РеквизитФормыВЗначение` — so its receiver is the form and the
+    /// extension its main attribute mixes in, and nothing more.
     fn implicit_self_surface(&self) -> ImplicitSelfSurface {
         use bsl_metadata::ModuleType;
 
@@ -7541,6 +7649,17 @@ impl<'db> InferenceContext<'db> {
                 Some(form) if form.is_managed() => ImplicitSelfSurface::PlatformTypes(
                     crate::form_self::managed_form_self_types(form),
                 ),
+                // Without a typed main attribute (no sidecar, schema below 14, a type the
+                // reader does not know) nothing is known about the owner: no guess.
+                Some(form) if form.is_ordinary() => {
+                    match crate::form_self::ordinary_form_owner(form) {
+                        Some(owner) => ImplicitSelfSurface::OrdinaryForm {
+                            types: crate::form_self::ordinary_form_self_types(),
+                            owner,
+                        },
+                        None => ImplicitSelfSurface::Unreadable,
+                    }
+                }
                 _ => ImplicitSelfSurface::Unreadable,
             },
 
@@ -7906,6 +8025,17 @@ impl<'db> InferenceContext<'db> {
         // Unknown and lands here — it is still a form attribute, not an
         // unresolved module, so stay silent per gradual typing.
         if crate::form_attr::resolve_form_attribute(self.db, &resolver, module_name).is_some() {
+            for arg in args {
+                self.infer_expr(*arg);
+            }
+            return BareReceiverDispatch::Resolved(self.db.unknown());
+        }
+
+        // An ordinary form module reads its own surface before the global metadata
+        // collections: a tabular section named `Документы` of the main attribute's
+        // object is that section, not `ДокументыМенеджер`. The read of such a name is
+        // untyped, so the call lands here and must not be judged against the collection.
+        if crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, module_name) {
             for arg in args {
                 self.infer_expr(*arg);
             }
