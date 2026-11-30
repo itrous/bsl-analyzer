@@ -210,6 +210,49 @@ pub(crate) fn ordinary_form_owner(form: &Form) -> Option<(MdoType, Name)> {
     }
 }
 
+/// What an ordinary form's typed main attribute holds when it is not an object:
+/// a platform list (`<Вид>Список.<Имя>`) or a register's record set / record manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OrdinaryFormReadMain {
+    /// A platform list (`СправочникСписок.<Имя>`): the properties the catalog files
+    /// under the list type's English head (`CatalogList`). The attributes of the
+    /// listed object are NOT in the surface: a list is not an object.
+    List { english_head: &'static str },
+    /// A register's record set or record manager: its fields come from the same
+    /// field lookup an object module uses.
+    Register { kind: hir_def::ty::MetadataKind, name: Name },
+}
+
+/// The non-object main attribute of an ordinary form (platform list, register record
+/// set, or information register record manager), when known.
+pub(crate) fn ordinary_form_read_main(form: &Form) -> Option<OrdinaryFormReadMain> {
+    if !form.is_ordinary() {
+        return None;
+    }
+    match form.main_attribute() {
+        Some(bsl_metadata::FormAttribute {
+            attr_type: AttributeType::Ref { mdo_type, name },
+            ..
+        }) => hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type)
+            .map(|kind| OrdinaryFormReadMain::Register { kind, name: Name::new(name) }),
+        Some(bsl_metadata::FormAttribute {
+            attr_type: AttributeType::InformationRegisterRecordManager { name },
+            ..
+        }) => Some(OrdinaryFormReadMain::Register {
+            kind: hir_def::ty::MetadataKind::InformationRegisterRecordManager,
+            name: Name::new(name),
+        }),
+        Some(bsl_metadata::FormAttribute {
+            attr_type: AttributeType::PlatformNamed(named),
+            ..
+        }) => named
+            .split_once('.')
+            .and_then(|(head, _)| PlatformDataInner::instance().platform_list_heads(head))
+            .map(|(_, english_head)| OrdinaryFormReadMain::List { english_head }),
+        _ => None,
+    }
+}
+
 /// Whether `name` is a property the platform catalog lists for any of the ordinary
 /// form's self types (`Форма` and its extensions).
 pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
@@ -221,9 +264,13 @@ pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
 
 /// Whether a bare value name in an ordinary form module belongs to the owner/platform
 /// surface beyond the form's own attributes (handled by `form_attr::resolve_form_attribute`):
-/// an attribute, tabular section, standard attribute, platform property, or exported
-/// variable of the main attribute's object (via `field_lookup::lookup_field`), or a
-/// platform property of the ordinary form types.
+/// - for an object main attribute: an attribute, tabular section, standard attribute,
+///   platform property, or exported variable of the object (via `field_lookup::lookup_field`),
+///   or a platform property of the ordinary form types;
+/// - for a platform list main attribute: a platform property of the ordinary form types
+///   or of the list type itself (never the listed object's attributes);
+/// - for a register record-set or record-manager main attribute: a platform property of
+///   the ordinary form types or a field of the register (via `field_lookup::lookup_field`).
 pub(crate) fn ordinary_form_surface_owns_name(
     db: &dyn HirDatabase,
     resolver: &Resolver,
@@ -235,15 +282,30 @@ pub(crate) fn ordinary_form_surface_owns_name(
         return false;
     }
     let Some(form) = metadata.form.as_deref() else { return false };
-    let Some((mdo_type, owner_name)) = ordinary_form_owner(form) else { return false };
-    if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
-        let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-        let receiver = db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
-        if crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some() {
-            return true;
+    if let Some((mdo_type, owner_name)) = ordinary_form_owner(form) {
+        if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
+            let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+            let receiver = db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
+            if crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some() {
+                return true;
+            }
+        }
+        return is_ordinary_form_platform_property(name.as_str());
+    }
+    let Some(main) = ordinary_form_read_main(form) else { return false };
+    if is_ordinary_form_platform_property(name.as_str()) {
+        return true;
+    }
+    match main {
+        OrdinaryFormReadMain::List { english_head } => PlatformDataInner::instance()
+            .find_prefixed_property(english_head, name.as_str())
+            .is_some(),
+        OrdinaryFormReadMain::Register { kind, name: register } => {
+            let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+            let receiver = db.metadata_ref(kind, register.as_str().to_string(), &RootConfigCtx);
+            crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some()
         }
     }
-    is_ordinary_form_platform_property(name.as_str())
 }
 
 #[cfg(test)]

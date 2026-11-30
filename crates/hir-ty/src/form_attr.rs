@@ -89,7 +89,9 @@ pub(crate) fn form_attribute_value_typeid(
             }) =>
         {
             let (mdo_type, name) = attr_type.as_reference_target()?;
-            let kind = MetadataKind::object_kind_for(mdo_type)?;
+            let kind = MetadataKind::object_kind_for(mdo_type).or_else(|| {
+                attr.is_main.then(|| MetadataKind::record_set_kind_for(mdo_type)).flatten()
+            })?;
             Some(db.metadata_ref(kind, name.to_string(), &RootConfigCtx))
         }
         AttributeType::Platform(
@@ -644,12 +646,35 @@ mod tests {
             (MdoType::Catalog, MetadataKind::CatalogObject),
             (MdoType::Document, MetadataKind::DocumentObject),
             (MdoType::ExternalDataProcessor, MetadataKind::ExternalDataProcessorObject),
+            (MdoType::InformationRegister, MetadataKind::InformationRegisterRecordSet),
+            (MdoType::AccumulationRegister, MetadataKind::AccumulationRegisterRecordSet),
+            (MdoType::AccountingRegister, MetadataKind::AccountingRegisterRecordSet),
+            (MdoType::CalculationRegister, MetadataKind::CalculationRegisterRecordSet),
         ] {
             let attr =
                 main_attr("Объект", AttributeType::Ref { mdo_type, name: "Имя".to_string() });
             let value = value_of(&db, &attr).expect("main attribute value");
             assert_metadata_ref(&db, value, kind, "Имя");
         }
+    }
+
+    #[test]
+    fn ordinary_form_record_set_main_attribute_lowers_to_record_set() {
+        let db = InMemoryDb::new();
+        let form = bsl_metadata::Form::new(
+            "Форма".to_string(),
+            bsl_metadata::FormType::Ordinary,
+            uuid::Uuid::nil(),
+        );
+        let attr = main_attr(
+            "НаборЗаписей",
+            AttributeType::Ref {
+                mdo_type: MdoType::InformationRegister,
+                name: "Курсы".to_string(),
+            },
+        );
+        let ty = lower_form_attribute_for_form(&db, &form, &attr, &ConfigsObjectResolver(&[]));
+        assert_metadata_ref(&db, ty, MetadataKind::InformationRegisterRecordSet, "Курсы");
     }
 
     #[test]

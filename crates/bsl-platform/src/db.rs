@@ -117,6 +117,9 @@ pub struct PlatformDataInner {
     /// Stable content identity of the served, overlay-applied corpus. Graph
     /// caches use it to invalidate when the process starts with another snapshot.
     snapshot_fingerprint: u64,
+    /// `(ru_head, en_head)` pairs of templated platform list types
+    /// (`СправочникСписок.<…>` / `CatalogList.<…>`) derived from `types`.
+    list_type_heads: Vec<(SmolStr, SmolStr)>,
 }
 
 struct HasherWriter<'a>(&'a mut blake3::Hasher);
@@ -444,6 +447,21 @@ impl PlatformDataInner {
             }
         }
 
+        let mut list_type_heads: Vec<(SmolStr, SmolStr)> = Vec::new();
+        for ty in &types {
+            let (Some((ru, _)), Some((en, _))) =
+                (ty.name.split_once('.'), ty.english_name.split_once('.'))
+            else {
+                continue;
+            };
+            if ru.ends_with("Список")
+                && en.ends_with("List")
+                && !list_type_heads.iter().any(|(existing_ru, _)| existing_ru == ru)
+            {
+                list_type_heads.push((SmolStr::new(ru), SmolStr::new(en)));
+            }
+        }
+
         Self {
             request,
             origin,
@@ -478,6 +496,7 @@ impl PlatformDataInner {
             member_surface_versions,
             served_platform_version,
             snapshot_fingerprint,
+            list_type_heads,
         }
     }
 
@@ -721,6 +740,39 @@ impl PlatformDataInner {
             .filter_map(|&idx| self.properties.get(idx))
             .filter(|p| p.type_name.fold_lower().starts_with(&full_prefix))
             .collect()
+    }
+
+    /// Finds a property on a templated/prefixed platform type (`CatalogList`, …)
+    /// by either its Russian name or the trailing member segment of its English
+    /// name, matched case-insensitively.
+    pub fn find_prefixed_property(
+        &self,
+        prefix: &str,
+        prop_name: &str,
+    ) -> Option<&PlatformProperty> {
+        self.get_manager_properties(prefix).into_iter().find(|prop| {
+            let english = prop
+                .english_name
+                .as_str()
+                .rsplit_once('.')
+                .map_or(prop.english_name.as_str(), |(_, tail)| tail);
+            stdx::case::eq_ignore_case(prop.name.as_str(), prop_name)
+                || stdx::case::eq_ignore_case(english, prop_name)
+        })
+    }
+
+    /// The Russian and English heads (`СправочникСписок`, `CatalogList`) of the
+    /// templated platform list type `spelling` names in either notation. Derived
+    /// from the served platform snapshot's types whose Russian head ends in
+    /// `Список` and English head in `List`.
+    pub fn platform_list_heads(&self, spelling: &str) -> Option<(&str, &str)> {
+        self.list_type_heads
+            .iter()
+            .find(|(ru, en)| {
+                stdx::case::eq_ignore_case(ru.as_str(), spelling)
+                    || stdx::case::eq_ignore_case(en.as_str(), spelling)
+            })
+            .map(|(ru, en)| (ru.as_str(), en.as_str()))
     }
 
     pub fn all_properties(&self) -> &[PlatformProperty] {
@@ -1601,6 +1653,30 @@ mod display_name_tests {
             templated.iter().any(|method| method_display_names(method).0 == "СоздатьЭлемент"),
             "СоздатьЭлемент обязан находиться среди шаблонных методов менеджера справочника"
         );
+    }
+
+    #[test]
+    fn platform_list_heads_and_prefixed_properties_follow_served_snapshot() {
+        let bundled =
+            PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None));
+        assert_eq!(
+            bundled.platform_list_heads("CatalogList"),
+            Some(("СправочникСписок", "CatalogList"))
+        );
+        assert_eq!(
+            bundled.platform_list_heads("справочниксписок"),
+            Some(("СправочникСписок", "CatalogList"))
+        );
+        assert_eq!(bundled.platform_list_heads("СправочникСсылка"), None);
+        assert!(bundled.find_prefixed_property("CatalogList", "Отбор").is_some());
+        assert!(bundled.find_prefixed_property("CatalogList", "Filter").is_some());
+        assert!(bundled.find_prefixed_property("CatalogList", "Наименование").is_none());
+
+        let none = PlatformDataInner::from_help(
+            PlatformHelp::without_io(&PlatformHelpRequest::None).expect("none help"),
+        );
+        assert_eq!(none.platform_list_heads("CatalogList"), None);
+        assert!(none.find_prefixed_property("CatalogList", "Отбор").is_none());
     }
 }
 

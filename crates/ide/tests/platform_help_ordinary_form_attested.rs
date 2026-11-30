@@ -114,9 +114,14 @@ fn install_attested_ordinary_form_help() {
     // Prefix-keyed metadata object types carry `<Object name>` placeholders in the
     // bundled extract; register bare prefix types here so the test can attest them
     // through the same member-surface gate production uses.
-    for (ru, en) in
-        [("ОбработкаОбъект", "DataProcessorObject"), ("СправочникОбъект", "CatalogObject")]
-    {
+    for (ru, en) in [
+        ("ОбработкаОбъект", "DataProcessorObject"),
+        ("СправочникОбъект", "CatalogObject"),
+        ("СправочникСписок", "CatalogList"),
+        ("ЖурналДокументовСписок", "DocumentJournalList"),
+        ("РегистрСведенийНаборЗаписей", "InformationRegisterRecordSet"),
+        ("РегистрСведенийМенеджерЗаписи", "InformationRegisterRecordManager"),
+    ] {
         for ty in &mut help.snapshot.types {
             if ty.xdto_name.as_deref().is_some_and(|xdto| xdto.eq_ignore_ascii_case(en)) {
                 ty.xdto_name = None;
@@ -143,7 +148,15 @@ fn install_attested_ordinary_form_help() {
                 || (ty.name.starts_with("Расширение формы ")
                     && !ty.name.contains("клиентского приложения")
                     && !ty.name.contains("тестируем"))
-                || matches!(ty.english_name.as_str(), "DataProcessorObject" | "CatalogObject")
+                || matches!(
+                    ty.english_name.as_str(),
+                    "DataProcessorObject"
+                        | "CatalogObject"
+                        | "CatalogList"
+                        | "DocumentJournalList"
+                        | "InformationRegisterRecordSet"
+                        | "InformationRegisterRecordManager"
+                )
         })
         .map(|ty| ty.english_name.to_string())
         .collect();
@@ -430,5 +443,180 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         )
         .is_empty(),
         "unread ObjectModule must block global call proof"
+    );
+
+    // 11. Attested list forms (both Russian and English list type spellings) resolve list
+    //     and form properties, report absent names and the listed object's attributes,
+    //     and keep bare calls silent.
+    let list_reads = "\
+Процедура Тест()
+    А = СовсемНеизвестноеИмя;
+    Б = РеквизитФормы;
+    В = Отбор;
+    Г = Порядок;
+    Д = Колонки;
+    Е = Модифицированность;
+    Ж = ЭтаФорма;
+    З = ВладелецФормы;
+    И = ПараметрОтборПоРегистратору;
+    К = Наименование;
+    Л = ТекущаяСтрока;
+    СовсемНеизвестныйВызов();
+КонецПроцедуры
+";
+    for form in ["ФормаСпискаСТипом", "ФормаСпискаАнглийская"]
+    {
+        let path = format!("Catalogs/Справочник1/Forms/{form}/Ext/Form/Module.bsl");
+        let (db, file_id) = setup_at_with(&path, list_reads, &[]);
+        assert_eq!(
+            absent_names(&db, file_id),
+            ["СовсемНеизвестноеИмя", "Наименование", "ТекущаяСтрока"].map(String::from).to_vec(),
+            "{form}"
+        );
+        assert!(
+            absent_bare_calls(&db, file_id).is_empty(),
+            "{form}: bare calls on a list form must stay silent even when attested"
+        );
+    }
+
+    // 12. Attested register forms resolve dimensions/fields and `Отбор` (for record sets
+    //     only), report missing names, and keep bare calls silent.
+    let register_reads = "\
+Процедура Тест()
+    А = СовсемНеизвестноеИмя;
+    Б = РеквизитФормы;
+    В = Справочник1;
+    Г = Период;
+    Д = Отбор;
+    Е = Модифицированность;
+    СовсемНеизвестныйВызов();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(
+        "Catalogs/Справочник1/Forms/ФормаЗаписиРегистра/Ext/Form/Module.bsl",
+        register_reads,
+        &[],
+    );
+    assert_eq!(
+        absent_names(&db, file_id),
+        ["СовсемНеизвестноеИмя", "Период", "Отбор"].map(String::from).to_vec()
+    );
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+
+    for form in ["ФормаНабораРегистра", "ФормаНабораАнглийская"]
+    {
+        let path = format!("Catalogs/Справочник1/Forms/{form}/Ext/Form/Module.bsl");
+        let (db, file_id) = setup_at_with(&path, register_reads, &[]);
+        assert_eq!(
+            absent_names(&db, file_id),
+            ["СовсемНеизвестноеИмя", "Период"].map(String::from).to_vec(),
+            "{form}"
+        );
+        assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
+    }
+
+    // 13. Controls without a list/register main attribute stay Unreadable even when attested.
+    for form in ["ФормаСпискаБезТипа", "ФормаСпискаСтрока"] {
+        let path = format!("Catalogs/Справочник1/Forms/{form}/Ext/Form/Module.bsl");
+        let (db, file_id) = setup_at_with(&path, list_reads, &[]);
+        assert!(absent_names(&db, file_id).is_empty(), "{form}");
+        assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
+    }
+
+    // 14. Assigning to a register dimension on an attested record-manager form resolves
+    //     to FormMember, and `unshadowed_platform_global_calls` stays blocked on list/register
+    //     forms whose call surface is unread.
+    let reg_assign = "Процедура Тест()\n    Справочник1 = Неопределено;\n    НачатьТранзакцию();\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(
+        "Catalogs/Справочник1/Forms/ФормаЗаписиРегистра/Ext/Form/Module.bsl",
+        reg_assign,
+        &[],
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("register assign method");
+    let target = body
+        .stmts_iter()
+        .find_map(|(_, stmt)| {
+            let Stmt::Assign { target, .. } = stmt else { return None };
+            Some(ExprId::from_idx(*target))
+        })
+        .expect("register assignment target");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    assert!(
+        matches!(
+            inference.assignment_target_resolution(target),
+            Some(BareNameResolution::Resolved { origin: BareNameOrigin::FormMember, .. })
+        ),
+        "assigning a register dimension on an attested ordinary form must stay FormMember: {:?}",
+        inference.assignment_target_resolution(target)
+    );
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "list/register ordinary forms must block global call proof"
+    );
+
+    // 15. A register record-set form respects RecordSetModule completeness:
+    //     - readable RecordSetModule without exported variables keeps absent verdicts;
+    //     - readable RecordSetModule with an exported variable stays silent (Indeterminate);
+    //     - unread RecordSetModule stays silent (Indeterminate).
+    let record_set_module = "InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl";
+    let record_set_form = "Catalogs/Справочник1/Forms/ФормаНабораРегистра/Ext/Form/Module.bsl";
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Процедура ПередЗаписью(Отказ, Замещение)\nКонецПроцедуры\n")],
+    );
+    assert_eq!(
+        absent_names(&db, file_id),
+        ["СовсемНеизвестноеИмя", "Период"].map(String::from).to_vec(),
+        "readable RecordSetModule without exported vars keeps attested absent verdicts"
+    );
+
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Перем ЭкспортнаяПеременнаяНабора Экспорт;\n")],
+    );
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "RecordSetModule with exported vars must withhold absent verdicts: {:?}",
+        absent_names(&db, file_id)
+    );
+
+    let (mut db, file_id) = setup_at_with(
+        record_set_form,
+        register_reads,
+        &[(record_set_module, "Процедура ПередЗаписью(Отказ, Замещение)\nКонецПроцедуры\n")],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "unread RecordSetModule must withhold absent verdicts: {:?}",
+        absent_names(&db, file_id)
+    );
+
+    // 16. Qualified calls on an ordinary record-set form's main attribute use the
+    //     RecordSet surface (e.g. `НаборЗаписей.Прочитать()` resolves without error).
+    let (db, file_id) = setup_at_with(
+        record_set_form,
+        "Процедура Тест()\n    НаборЗаписей.Прочитать();\n    Ф = НаборЗаписей.Отбор;\nКонецПроцедуры\n",
+        &[],
+    );
+    assert!(
+        unresolved_method_calls(&db, file_id).is_empty(),
+        "record-set main attribute must resolve Прочитать(): {:?}",
+        unresolved_method_calls(&db, file_id)
+    );
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "record-set main attribute reads must resolve: {:?}",
+        absent_names(&db, file_id)
     );
 }
