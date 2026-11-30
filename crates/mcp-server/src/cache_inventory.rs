@@ -1,0 +1,735 @@
+//! Reading the workspace cache family, and removing entries from it on an explicit request.
+//!
+//! The automatic sweep in [`crate::cache`] judges only what it can prove: a directory whose
+//! recorded tree is gone. Two digests of one tree that still exists prove nothing about which is
+//! current, so a superseded digest - the scope changes whenever the extension topology or the
+//! exclusions do - stays forever and nothing evicts it. That caution is deliberate and is not
+//! relaxed here. What is added is a way for a person to see the whole family and remove from it
+//! on purpose, where a wrong guess costs a rebuild rather than silence.
+//!
+//! The reported sweep verdict calls [`crate::cache::is_abandoned`] itself rather than restating
+//! its rule, so the two cannot drift. Selection for removal is a separate, broader rule: see
+//! [`select`].
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::cache::{
+    is_abandoned, tree_is_gone, SWEEP_ENTRY_LIMIT, SWEPT_DIR_PREFIX, WORKSPACE_MARKER_FILE,
+};
+use crate::workspace_lease::{inspect_lease_dir, LeaseSnapshot};
+
+/// A directory written more recently than this is never removed, whatever else it looks like.
+///
+/// `ensure` creates the directory before a lease exists inside it, so a run that is starting up
+/// is indistinguishable from a directory with no identity at all. The lease's own staleness
+/// window is 60 s; this leaves an order of magnitude of margin, and a directory that is really
+/// dead crosses the threshold by itself within the hour.
+pub const MIN_AGE_BEFORE_REMOVAL: Duration = Duration::from_secs(10 * 60);
+
+/// What the lease record in a cache directory says to an outside reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseState {
+    /// The owner restamped inside the staleness window: something is writing here now.
+    Live,
+    /// The owner stopped reporting. `workspace` is the tree it served, when the record names one
+    /// (a record written by an older program does not).
+    Stale { workspace: Option<PathBuf> },
+    /// No record, or one that will not read or parse.
+    Absent,
+}
+
+impl LeaseState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Stale { .. } => "stale",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+/// Whether a recorded tree can be shown to exist. An unanswerable check - access denied, or a
+/// volume that is not attached - is `Unknown`, never `Gone`: absence has to be proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeExistence {
+    Present,
+    Gone,
+    Unknown,
+}
+
+impl TreeExistence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Gone => "gone",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn of(tree: &Path) -> Self {
+        if tree_is_gone(tree) {
+            Self::Gone
+        } else if matches!(tree.try_exists(), Ok(true)) {
+            Self::Present
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Why an entry would be removed. Each variant is the sentence its removal line carries, so a
+/// person reading the plan never has to infer the rule that picked the directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneReason {
+    /// The marker, or the lease, names a tree and that tree is provably gone.
+    WorkspaceGone,
+    /// Nothing inside records which workspace it serves, and no writer holds it. This is the
+    /// case the automatic sweep refuses to judge.
+    Unidentified,
+    /// A `.swept-` name an interrupted automatic sweep claimed and did not finish.
+    SweepLeftover,
+    /// Named on the command line, which is the only thing that overrides a tree that still
+    /// exists.
+    NamedExplicitly,
+}
+
+impl PruneReason {
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::WorkspaceGone => "the workspace it was built for no longer exists",
+            Self::Unidentified => "nothing in it records which workspace it serves",
+            Self::SweepLeftover => "leftover of an interrupted automatic sweep",
+            Self::NamedExplicitly => "named on the command line with --dir",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceGone => "workspace-gone",
+            Self::Unidentified => "unidentified",
+            Self::SweepLeftover => "sweep-leftover",
+            Self::NamedExplicitly => "named",
+        }
+    }
+}
+
+/// Why an entry is kept. Printed as prominently as a removal: a refusal must never be silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepReason {
+    /// A fresh lease: a process is writing here.
+    LiveWriter,
+    /// The recorded tree still exists. This may be the cache that tree uses now, and nothing in
+    /// the directory says whether it is - the very ambiguity the automatic sweep refuses.
+    WorkspacePresent,
+    /// The existence check could not answer: an unattached volume, or a path we may not read.
+    WorkspaceUnknown,
+    /// Younger than [`MIN_AGE_BEFORE_REMOVAL`]: a run may be starting up in it.
+    WrittenRecently,
+    /// `--dir` was given and this entry was not among the names.
+    NotNamed,
+}
+
+impl KeepReason {
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::LiveWriter => "a live writer holds its lease",
+            Self::WorkspacePresent => {
+                "the workspace it records still exists, and nothing proves whether this is the \
+                 cache that workspace uses now; name it with --dir to remove it anyway"
+            }
+            Self::WorkspaceUnknown => {
+                "the workspace it records could not be checked (unattached volume, or no access); \
+                 name it with --dir to remove it anyway"
+            }
+            Self::WrittenRecently => "written too recently: a run may be starting up in it",
+            Self::NotNamed => "not among the directories named with --dir",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiveWriter => "live-writer",
+            Self::WorkspacePresent => "workspace-present",
+            Self::WorkspaceUnknown => "workspace-unknown",
+            Self::WrittenRecently => "written-recently",
+            Self::NotNamed => "not-named",
+        }
+    }
+}
+
+/// What `cache prune` would do with one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    Prune(PruneReason),
+    Keep(KeepReason),
+}
+
+impl Selection {
+    pub fn prune_reason(self) -> Option<PruneReason> {
+        match self {
+            Self::Prune(reason) => Some(reason),
+            Self::Keep(_) => None,
+        }
+    }
+
+    /// The reason either way, for an output that shows every entry on one footing.
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Prune(reason) => reason.explain(),
+            Self::Keep(reason) => reason.explain(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prune(reason) => reason.label(),
+            Self::Keep(reason) => reason.label(),
+        }
+    }
+}
+
+/// One directory of the family, with everything knowable about it from the outside.
+#[derive(Debug, Clone)]
+pub struct CacheEntry {
+    pub path: PathBuf,
+    /// Directory name: the scope digest, or a `.swept-` claim left by an interrupted sweep.
+    pub name: String,
+    pub size_bytes: u64,
+    pub files: u64,
+    /// Newest modification time found anywhere inside, or of the directory itself when empty.
+    pub modified: Option<SystemTime>,
+    /// Content of the `workspace.path` marker, when it has one that decodes.
+    pub marker: Option<PathBuf>,
+    /// Existence of the tree named by the marker, or by the lease when there is no marker.
+    /// `None` when no source names a tree at all.
+    pub tree: Option<TreeExistence>,
+    pub lease: LeaseState,
+    /// Whether the automatic sweep would remove this directory on its own: its own predicate
+    /// for an ordinary directory, and unconditionally for a `.swept-` claim, which the sweep
+    /// finishes before it asks anything about the contents.
+    pub sweep_would_remove: bool,
+    pub selection: Selection,
+}
+
+impl CacheEntry {
+    /// The tree this entry is about, from whichever source names one.
+    pub fn workspace(&self) -> Option<&Path> {
+        match (&self.marker, &self.lease) {
+            (Some(marker), _) => Some(marker),
+            (None, LeaseState::Stale { workspace: Some(tree) }) => Some(tree),
+            _ => None,
+        }
+    }
+}
+
+/// The family as a whole.
+#[derive(Debug, Clone)]
+pub struct FamilyInventory {
+    pub family: PathBuf,
+    /// Largest first, then by name: the directories worth acting on come first.
+    pub entries: Vec<CacheEntry>,
+    /// The family held more than [`SWEEP_ENTRY_LIMIT`] directories and the listing stops there,
+    /// as the automatic sweep's does.
+    pub truncated: bool,
+    /// Names passed with `--dir` that the family does not hold. Reported rather than ignored: a
+    /// typo must not read as "nothing to do".
+    pub unknown_names: Vec<String>,
+}
+
+impl FamilyInventory {
+    pub fn total_size(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.size_bytes).sum()
+    }
+
+    pub fn selected(&self) -> impl Iterator<Item = (&CacheEntry, PruneReason)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.selection.prune_reason().map(|reason| (entry, reason)))
+    }
+
+    pub fn reclaimable(&self) -> u64 {
+        self.selected().map(|(entry, _)| entry.size_bytes).sum()
+    }
+}
+
+/// Read every directory of `family`.
+///
+/// `named` restricts selection to those directory names, and is also the only thing that allows
+/// an entry whose tree still exists to be chosen.
+///
+/// A single unreadable entry never fails the read: it is reported with the size it was measured
+/// to and is still classified, because the files that identify a directory may be readable when
+/// its contents are not.
+pub fn read_family(
+    family: &Path,
+    named: &[String],
+    now: SystemTime,
+) -> io::Result<FamilyInventory> {
+    let read = std::fs::read_dir(family).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read the workspace cache family {}: {error}", family.display()),
+        )
+    })?;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for entry in read.flatten() {
+        if entries.len() >= SWEEP_ENTRY_LIMIT {
+            truncated = true;
+            break;
+        }
+        // `file_type` does not follow symlinks, so a link is skipped rather than descended into.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        entries.push(describe(&entry.path(), named, now));
+    }
+    entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name)));
+    let unknown_names = named
+        .iter()
+        .filter(|wanted| !entries.iter().any(|entry| entry.name == **wanted))
+        .cloned()
+        .collect();
+    Ok(FamilyInventory { family: family.to_path_buf(), entries, truncated, unknown_names })
+}
+
+fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let claimed = name.starts_with(SWEPT_DIR_PREFIX);
+    let (size_bytes, files, modified) = measure(path);
+    let marker = read_marker(path);
+    let lease = match inspect_lease_dir(path) {
+        LeaseSnapshot::Fresh => LeaseState::Live,
+        LeaseSnapshot::Stale { workspace } => LeaseState::Stale { workspace },
+        LeaseSnapshot::Unreadable => LeaseState::Absent,
+    };
+    let named_tree = marker.clone().or_else(|| match &lease {
+        LeaseState::Stale { workspace } => workspace.clone(),
+        _ => None,
+    });
+    let tree = named_tree.as_deref().map(TreeExistence::of);
+    let young = modified
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age < MIN_AGE_BEFORE_REMOVAL);
+    let selection = select(claimed, &lease, tree, young, &name, named);
+    CacheEntry {
+        path: path.to_path_buf(),
+        name,
+        size_bytes,
+        files,
+        modified,
+        marker,
+        tree,
+        lease,
+        sweep_would_remove: claimed || is_abandoned(path),
+        selection,
+    }
+}
+
+/// The selection rule, in the order its refusals have to apply.
+///
+/// A live writer and a too-young directory are refused before anything else is weighed: both
+/// mean something may be using the directory right now, and neither is a judgement about which
+/// digest is current. Past them, a tree that is provably gone and a directory that names no tree
+/// at all are both removable - the second is exactly what the automatic sweep cannot decide, and
+/// what this command exists for. A tree that still exists, or one whose existence cannot be
+/// checked, is kept unless its directory was named by hand.
+fn select(
+    claimed: bool,
+    lease: &LeaseState,
+    tree: Option<TreeExistence>,
+    young: bool,
+    name: &str,
+    named: &[String],
+) -> Selection {
+    if *lease == LeaseState::Live {
+        return Selection::Keep(KeepReason::LiveWriter);
+    }
+    if young {
+        return Selection::Keep(KeepReason::WrittenRecently);
+    }
+    let was_named = named.iter().any(|wanted| wanted == name);
+    if !named.is_empty() && !was_named {
+        return Selection::Keep(KeepReason::NotNamed);
+    }
+    if claimed {
+        return Selection::Prune(PruneReason::SweepLeftover);
+    }
+    match tree {
+        None => Selection::Prune(PruneReason::Unidentified),
+        Some(TreeExistence::Gone) => Selection::Prune(PruneReason::WorkspaceGone),
+        _ if was_named => Selection::Prune(PruneReason::NamedExplicitly),
+        Some(TreeExistence::Present) => Selection::Keep(KeepReason::WorkspacePresent),
+        Some(TreeExistence::Unknown) => Selection::Keep(KeepReason::WorkspaceUnknown),
+    }
+}
+
+fn read_marker(dir: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(dir.join(WORKSPACE_MARKER_FILE)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// Bytes, file count and the newest modification time inside `dir`. Symlinks are counted as
+/// entries and never followed, so a link out of the family is neither measured nor removed
+/// through it.
+fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>) {
+    let mut bytes = 0;
+    let mut files = 0;
+    let mut newest = std::fs::metadata(dir).and_then(|meta| meta.modified()).ok();
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            bytes += meta.len();
+            files += 1;
+        }
+        if let Ok(modified) = meta.modified() {
+            if newest.is_none_or(|current| modified > current) {
+                newest = Some(modified);
+            }
+        }
+    }
+    (bytes, files, newest)
+}
+
+/// Remove one selected entry, the way the automatic sweep does: claim it by a rename first, then
+/// delete the claim. A process that dies mid-removal leaves a `.swept-` name, which the next
+/// sweep - or the next run of this command - finishes; a half-emptied directory under its own
+/// name would no longer hold the files that identify it and would be kept forever.
+///
+/// Refuses an entry the read did not select, and anything that is not a direct child of
+/// `family`, so neither a crafted name nor a stale plan can reach outside the family.
+pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
+    if entry.selection.prune_reason().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} was not selected for removal: {}", entry.name, entry.selection.explain()),
+        ));
+    }
+    if entry.path.parent() != Some(family) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a direct child of the cache family {}",
+                entry.path.display(),
+                family.display()
+            ),
+        ));
+    }
+    let claimed = if entry.name.starts_with(SWEPT_DIR_PREFIX) {
+        entry.path.clone()
+    } else {
+        let claimed = family.join(format!("{SWEPT_DIR_PREFIX}{}", entry.name));
+        std::fs::rename(&entry.path, &claimed)?;
+        claimed
+    };
+    std::fs::remove_dir_all(&claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    /// A family directory holding whatever the test puts in it.
+    struct Family {
+        dir: tempfile::TempDir,
+    }
+
+    impl Family {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap() }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// A cache directory with a ten-byte database inside.
+        fn entry(&self, name: &str) -> PathBuf {
+            let dir = self.dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("bsl-graph.db"), b"0123456789").unwrap();
+            dir
+        }
+
+        fn read(&self) -> FamilyInventory {
+            read_family(self.path(), &[], later()).unwrap()
+        }
+
+        fn read_named(&self, named: &[&str]) -> FamilyInventory {
+            let named: Vec<String> = named.iter().map(|name| (*name).to_owned()).collect();
+            read_family(self.path(), &named, later()).unwrap()
+        }
+
+        /// Every path under the family with its size: a read has to leave this identical, and
+        /// a listing of names alone would not notice an emptied file.
+        fn snapshot(&self) -> Vec<String> {
+            let mut rows: Vec<String> = walkdir::WalkDir::new(self.path())
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or_default();
+                    format!("{} {size}", entry.path().display())
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// A reading taken long after the fixture was built, so the young-directory refusal never
+    /// stands in for the rule a test is about.
+    ///
+    /// The clock moves rather than the files: a directory's own mtime cannot be set through
+    /// `std` on Windows, and `measure` reports the newest time inside the directory, its own
+    /// included - so backdating the files it holds would not age it.
+    fn later() -> SystemTime {
+        SystemTime::now() + MIN_AGE_BEFORE_REMOVAL * 6
+    }
+
+    fn write_lease(dir: &Path, heartbeat_secs: u64, tree: Option<&Path>) {
+        let mut record = serde_json::json!({
+            "generation": 1, "token": 1, "pid": 1, "heartbeat_secs": heartbeat_secs,
+        });
+        if let Some(tree) = tree {
+            record["workspace"] = tree.to_string_lossy().into_owned().into();
+        }
+        std::fs::write(dir.join("writer.lease"), record.to_string()).unwrap();
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    fn only(inventory: &FamilyInventory) -> &CacheEntry {
+        assert_eq!(inventory.entries.len(), 1, "{:?}", inventory.entries);
+        &inventory.entries[0]
+    }
+
+    #[test]
+    fn a_directory_with_no_marker_and_no_lease_is_selected_though_the_sweep_keeps_it() {
+        let family = Family::new();
+        family.entry("a");
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.selection, Selection::Prune(PruneReason::Unidentified));
+        assert_eq!(entry.lease, LeaseState::Absent);
+        assert_eq!(entry.tree, None);
+        assert!(!entry.sweep_would_remove, "the automatic sweep must still refuse this one");
+        assert_eq!(entry.size_bytes, 10);
+        assert_eq!(entry.files, 1);
+    }
+
+    #[test]
+    fn a_live_lease_is_refused() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        write_lease(&dir, now_secs(), None);
+        let entry = &family.read().entries[0].clone();
+        assert_eq!(entry.selection, Selection::Keep(KeepReason::LiveWriter));
+        assert_eq!(entry.lease, LeaseState::Live);
+    }
+
+    #[test]
+    fn a_live_lease_is_refused_even_when_named() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        write_lease(&dir, now_secs(), None);
+        let inventory = family.read_named(&["a"]);
+        assert_eq!(only(&inventory).selection, Selection::Keep(KeepReason::LiveWriter));
+    }
+
+    #[test]
+    fn a_marker_whose_tree_still_exists_is_refused() {
+        let family = Family::new();
+        let tree = tempfile::tempdir().unwrap();
+        let dir = family.entry("a");
+        std::fs::write(dir.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
+            .unwrap();
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.selection, Selection::Keep(KeepReason::WorkspacePresent));
+        assert_eq!(entry.tree, Some(TreeExistence::Present));
+        assert_eq!(entry.workspace(), Some(tree.path()));
+    }
+
+    #[test]
+    fn a_marker_whose_tree_still_exists_is_removable_when_named() {
+        let family = Family::new();
+        let tree = tempfile::tempdir().unwrap();
+        let dir = family.entry("a");
+        std::fs::write(dir.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
+            .unwrap();
+        let inventory = family.read_named(&["a"]);
+        assert_eq!(only(&inventory).selection, Selection::Prune(PruneReason::NamedExplicitly));
+    }
+
+    #[test]
+    fn a_marker_whose_tree_is_gone_is_selected() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        let gone = family.path().join("no-such-tree");
+        std::fs::write(dir.join("workspace.path"), gone.to_string_lossy().as_bytes()).unwrap();
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone));
+        assert_eq!(entry.tree, Some(TreeExistence::Gone));
+        assert!(entry.sweep_would_remove, "the automatic sweep removes this one too");
+    }
+
+    #[test]
+    fn a_stale_lease_naming_a_gone_tree_is_selected_without_a_marker() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        let gone = family.path().join("no-such-tree");
+        write_lease(&dir, 1, Some(&gone));
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone));
+        assert_eq!(entry.marker, None);
+        assert_eq!(entry.workspace(), Some(gone.as_path()));
+    }
+
+    #[test]
+    fn a_recently_written_directory_is_refused() {
+        let family = Family::new();
+        family.entry("a");
+        // The real clock, not `later()`: the directory was created a moment ago, which is
+        // exactly the state this refusal is for.
+        let inventory = read_family(family.path(), &[], SystemTime::now()).unwrap();
+        assert_eq!(only(&inventory).selection, Selection::Keep(KeepReason::WrittenRecently));
+        // And the same directory read later is selected, so the refusal is the age and
+        // nothing else.
+        assert_eq!(only(&family.read()).selection, Selection::Prune(PruneReason::Unidentified));
+    }
+
+    #[test]
+    fn a_claimed_leftover_is_selected() {
+        let family = Family::new();
+        family.entry(".swept-a");
+        let inventory = family.read();
+        assert_eq!(only(&inventory).selection, Selection::Prune(PruneReason::SweepLeftover));
+    }
+
+    #[test]
+    fn naming_one_directory_refuses_the_others_by_name() {
+        let family = Family::new();
+        family.entry("a");
+        family.entry("b");
+        let inventory = family.read_named(&["a"]);
+        let selected: Vec<&str> =
+            inventory.selected().map(|(entry, _)| entry.name.as_str()).collect();
+        assert_eq!(selected, ["a"]);
+        let kept = inventory.entries.iter().find(|entry| entry.name == "b").unwrap();
+        assert_eq!(kept.selection, Selection::Keep(KeepReason::NotNamed));
+    }
+
+    #[test]
+    fn a_name_the_family_does_not_hold_is_reported() {
+        let family = Family::new();
+        family.entry("a");
+        let inventory = family.read_named(&["a", "nope"]);
+        assert_eq!(inventory.unknown_names, ["nope"]);
+    }
+
+    #[test]
+    fn reading_the_family_changes_nothing() {
+        let family = Family::new();
+        let tree = tempfile::tempdir().unwrap();
+        family.entry("gone-marker");
+        family.entry("unidentified");
+        let live = family.entry("live");
+        write_lease(&live, now_secs(), None);
+        let kept = family.entry("kept");
+        std::fs::write(kept.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
+            .unwrap();
+        let before = family.snapshot();
+        let inventory = family.read();
+        assert_eq!(inventory.entries.len(), 4);
+        assert_eq!(family.snapshot(), before, "a read must not touch the family");
+    }
+
+    #[test]
+    fn removal_takes_the_selected_directory_and_leaves_no_claim() {
+        let family = Family::new();
+        family.entry("a");
+        family.entry("b");
+        let inventory = family.read_named(&["a"]);
+        let (entry, _) = inventory.selected().next().unwrap();
+        remove_entry(family.path(), entry).unwrap();
+        assert_eq!(family.names(), ["b"]);
+    }
+
+    #[test]
+    fn removal_refuses_an_entry_the_read_kept() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        write_lease(&dir, now_secs(), None);
+        let inventory = family.read();
+        let error = remove_entry(family.path(), only(&inventory)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("a live writer holds its lease"), "{error}");
+        assert_eq!(family.names(), ["a"], "the refused directory must still be there");
+    }
+
+    #[test]
+    fn removal_refuses_an_entry_from_outside_the_family() {
+        let family = Family::new();
+        let other = Family::new();
+        other.entry("a");
+        let inventory = other.read();
+        let error = remove_entry(family.path(), only(&inventory)).unwrap_err();
+        assert!(error.to_string().contains("not a direct child"), "{error}");
+        assert_eq!(other.names(), ["a"]);
+    }
+
+    #[test]
+    fn a_file_in_the_family_is_not_an_entry() {
+        let family = Family::new();
+        std::fs::write(family.path().join("stray.txt"), b"x").unwrap();
+        assert!(family.read().entries.is_empty());
+    }
+
+    #[test]
+    fn a_missing_family_names_itself_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("workspaces/v1");
+        let error = read_family(&missing, &[], SystemTime::now()).unwrap_err();
+        assert!(error.to_string().contains("workspace cache family"), "{error}");
+        assert!(error.to_string().contains(&missing.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn totals_add_up_over_what_is_selected() {
+        let family = Family::new();
+        family.entry("a");
+        family.entry("b");
+        let live = family.entry("live");
+        write_lease(&live, now_secs(), None);
+        let inventory = family.read();
+        // Two ten-byte databases, and nothing from the directory a writer holds. The total
+        // is not pinned: the live directory also holds a lease record, whose length is not
+        // this test's subject.
+        assert_eq!(inventory.reclaimable(), 20, "the live one is not reclaimable");
+        assert_eq!(inventory.selected().count(), 2);
+        assert!(
+            inventory.total_size() > inventory.reclaimable(),
+            "the live directory must still be counted in the total: {} vs {}",
+            inventory.total_size(),
+            inventory.reclaimable()
+        );
+    }
+}
