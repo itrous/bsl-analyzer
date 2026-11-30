@@ -274,6 +274,7 @@ fn run_shared_initialized(
                 serde_json::json!([position_encoding.as_offset_encoding()]),
             );
         }
+        stamp_server_info(&mut value, build_stamp(build_info::commit(), build_info::committed()));
         connection
             .initialize_finish(initialize_id, value)
             .context("Failed to finish initialization")?;
@@ -2928,6 +2929,62 @@ mod build_stamp_tests {
         let mut value = before.clone();
         stamp_server_info(&mut value, build_stamp(Some("abc1234"), None));
         assert_eq!(value, before);
+    }
+
+    /// The editor's session takes the shared path (`rootUri` selects it), so the stamp has to
+    /// be in that answer too, not only in the one `main_loop` gives.
+    #[test]
+    fn a_shared_session_stamps_server_info_in_the_initialize_answer() {
+        let backend = mcp_server::SharedState::shared();
+        let handle = backend.workspace_handle();
+        let (server, client) = lsp_server::Connection::memory();
+        let session =
+            std::thread::spawn(move || crate::main_loop_shared(server, move || Ok(handle)));
+        let root = tempfile::tempdir().expect("create workspace");
+        client
+            .sender
+            .send(Message::Request(Request::new(
+                1.into(),
+                "initialize".to_owned(),
+                serde_json::json!({
+                    "capabilities": {},
+                    "rootUri": lsp_types::Url::from_directory_path(root.path()).unwrap(),
+                }),
+            )))
+            .unwrap();
+        let answer = client
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the shared session answers initialize");
+        let Message::Response(response) = answer else { panic!("not a response: {answer:?}") };
+        let result = response.result.expect("initialize result");
+        match build_stamp(build_info::commit(), build_info::committed()) {
+            Some(stamp) => {
+                assert_eq!(result["serverInfo"]["commit"], stamp["commit"]);
+                assert_eq!(result["serverInfo"]["committed"], stamp["committed"]);
+            }
+            None => assert!(result["serverInfo"].get("commit").is_none()),
+        }
+        assert_eq!(result["serverInfo"]["name"], "bsl-analyzer");
+        for message in [
+            Message::Notification(lsp_server::Notification::new(
+                "initialized".to_owned(),
+                serde_json::json!({}),
+            )),
+            Message::Request(Request::new(
+                2.into(),
+                "shutdown".to_owned(),
+                serde_json::Value::Null,
+            )),
+            Message::Notification(lsp_server::Notification::new(
+                "exit".to_owned(),
+                serde_json::Value::Null,
+            )),
+        ] {
+            client.sender.send(message).unwrap();
+        }
+        session.join().expect("the session thread").expect("the session ends cleanly");
+        drop(backend);
     }
 }
 
