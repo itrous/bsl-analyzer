@@ -2553,6 +2553,7 @@ mod tests {
     use crate::task_pool::TaskPool;
 
     mod call_hierarchy_trace_tests;
+    mod excluded_open_tests;
     mod finality_tests;
     mod inlay_hint_tests;
     mod position_race_tests;
@@ -2771,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_after_an_excluded_did_open_returns_an_error_without_creating_a_file() {
+    fn hover_after_an_excluded_did_open_answers_from_the_buffer() {
         let mut state = create_test_state();
         state.init_empty_source_root();
         let dir = tempfile::tempdir().unwrap();
@@ -2806,8 +2807,8 @@ mod tests {
             },
         );
 
-        assert!(result.is_err(), "an absent excluded document produced a hover result");
-        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden)).is_none());
+        assert!(result.is_ok(), "an opened excluded document was refused: {result:?}");
+        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden)).is_some());
         assert!(!state.request_tokens.values().any(|token| !token.is_cancelled()));
     }
 

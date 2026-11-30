@@ -850,13 +850,17 @@ impl GlobalState {
             return;
         }
         let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
+        let client_named = self.client_named_excluded_paths();
         let (excluded, watch_only): (Vec<VfsEntry>, Vec<VfsEntry>) = {
             let vfs = self.vfs.read();
             (0..vfs.num_file_ids())
                 .map(FileId)
                 .filter(|&file_id| vfs.exists(file_id))
                 .map(|file_id| (file_id, vfs.file_path(file_id).clone()))
-                .filter(|(_, path)| self.is_source_excluded(path.as_path(), &mut resolved))
+                .filter(|(_, path)| {
+                    self.is_source_excluded(path.as_path(), &mut resolved)
+                        && !client_named.contains(path.as_path())
+                })
                 .partition(|(_, path)| project_model::is_bsl_source_path(path.as_path()))
         };
         if !watch_only.is_empty() {
@@ -866,7 +870,9 @@ impl GlobalState {
             }
         }
         for uri in self.mem_docs.uris() {
-            if uri.to_file_path().is_ok_and(|path| self.is_source_excluded_resolved(&path)) {
+            if !self.client_named_excluded.contains(&uri)
+                && uri.to_file_path().is_ok_and(|path| self.is_source_excluded_resolved(&path))
+            {
                 crate::handlers::notification::withdraw_document_diagnostics(self, &uri);
             }
         }
@@ -936,6 +942,7 @@ impl GlobalState {
 
         let Some(allowed_roots) = self.workspace_allowed_roots() else { return };
         let open_paths = self.open_doc_paths();
+        let client_named = self.client_named_excluded_paths();
 
         let source_root_id = SourceRootId(0);
         let mut dropped_paths = Vec::new();
@@ -952,6 +959,7 @@ impl GlobalState {
                     vfs_path.as_path(),
                     Some(&allowed_roots),
                     &open_paths,
+                    &client_named,
                     &self.source_exclusions,
                     &mut resolved,
                 ) {
@@ -1006,6 +1014,12 @@ impl GlobalState {
         self.mem_docs.uris().into_iter().filter_map(|u| u.to_file_path().ok()).collect()
     }
 
+    /// Paths of the open documents the client named while `[source].exclude` covered
+    /// them: the exclusion does not apply to these, and to nothing else.
+    fn client_named_excluded_paths(&self) -> HashSet<PathBuf> {
+        self.client_named_excluded.iter().filter_map(|u| u.to_file_path().ok()).collect()
+    }
+
     /// Whether the editor currently has this path open as a document. Checks the
     /// `FileId` open-set (the authority `process_changes` uses to choose overlay
     /// vs disk) as well as the URL-keyed buffer set, because the file-watcher's
@@ -1034,6 +1048,7 @@ impl GlobalState {
 
         let allowed_roots = self.workspace_allowed_roots();
         let open_paths = self.open_doc_paths();
+        let client_named = self.client_named_excluded_paths();
 
         let vfs = self.vfs.read();
 
@@ -1058,6 +1073,7 @@ impl GlobalState {
                 path.as_path(),
                 allowed_roots.as_deref(),
                 &open_paths,
+                &client_named,
                 &self.source_exclusions,
                 &mut resolved,
             ) {
@@ -1266,7 +1282,7 @@ impl GlobalState {
         if !project_model::is_bsl_source_path(&path) {
             return Err(anyhow!("File is not BSL, LSP unsupported: {}", url));
         }
-        if self.is_source_excluded_resolved(&path) {
+        if self.is_source_excluded_resolved(&path) && !self.client_named_excluded.contains(url) {
             return Err(crate::excluded_document::excluded_from_project(url));
         }
 
@@ -1357,10 +1373,11 @@ fn path_in_workspace(
     path: &Path,
     allowed_roots: Option<&[PathBuf]>,
     open_paths: &HashSet<PathBuf>,
+    client_named_excluded: &HashSet<PathBuf>,
     exclusions: &stdx::path_exclusion::ExcludedPaths,
     resolved: &mut stdx::path_exclusion::ResolvedDirs,
 ) -> bool {
-    if exclusions.is_excluded_resolving(path, resolved) {
+    if exclusions.is_excluded_resolving(path, resolved) && !client_named_excluded.contains(path) {
         return false;
     }
     let Some(allowed_roots) = allowed_roots else { return true };

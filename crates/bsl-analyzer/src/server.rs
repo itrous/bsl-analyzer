@@ -8107,6 +8107,90 @@ mod tests {
         drop(backend);
     }
 
+    /// `[source].exclude` keeps a directory out of the shared index, but a buffer the client
+    /// opens there is analysed from the editor view, and leaves it again on didClose; a
+    /// sibling nobody opened never enters.
+    #[test]
+    fn a_shared_session_analyses_an_opened_excluded_buffer_and_drops_it_on_close() {
+        let root = tempfile::tempdir().expect("create shared workspace");
+        std::fs::write(
+            root.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
+        )
+        .expect("write project config");
+        let hidden = root.path().join("Hidden");
+        std::fs::create_dir(&hidden).expect("create the excluded directory");
+        let opened = hidden.join("Opened.bsl");
+        let sibling = hidden.join("Sibling.bsl");
+        std::fs::write(&opened, "Процедура НаДиске() КонецПроцедуры\n").expect("write source");
+        std::fs::write(&sibling, "Процедура Соседняя() КонецПроцедуры\n").expect("write source");
+
+        let project = mcp_server::project::at(root.path()).expect("load test workspace project");
+        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache = mcp_server::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(cache_parent.path()),
+            root.path(),
+            None,
+        )
+        .expect("create explicit disposable cache");
+        let backend = mcp_server::SharedState::shared_workspace_with_cache_and_prefixes(
+            root.path().to_path_buf(),
+            cache,
+            None,
+        )
+        .expect("create disk-only owner for test workspace");
+        let owner = backend.workspace_handle();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new_shared(sender, owner.clone());
+        state.vfs_done = true;
+        apply_shared_project(&mut state, root.path().to_path_buf(), project);
+
+        let buffer = "Процедура Буфер() КонецПроцедуры\n";
+        let uri = lsp_types::Url::from_file_path(&opened).unwrap();
+        crate::handlers::notification::handle_did_open(
+            &mut state,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_owned(),
+                    version: 1,
+                    text: buffer.to_owned(),
+                },
+            },
+        )
+        .expect("open the excluded document");
+
+        let file_id = crate::lsp::file_id(&state, &uri).expect("the opened URI has a FileId");
+        assert!(state.open_files.contains(&file_id));
+        let analysis = state.analysis_host.view().expect("open editor view").analysis();
+        assert_eq!(&*analysis.file_text(file_id), buffer, "analysed from the buffer");
+        drop(analysis);
+        let sibling_uri = lsp_types::Url::from_file_path(&sibling).unwrap();
+        assert!(
+            state.vfs_file_for_url(&sibling_uri).is_err(),
+            "the sibling of an opened excluded file stays out of the index"
+        );
+
+        crate::handlers::notification::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .expect("close the excluded document");
+        assert!(!state.open_files.contains(&file_id));
+        assert!(!state.mem_docs.contains(&uri));
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(state.vfs_file_for_url(&uri).is_err(), "the exclusion applies again");
+        let analysis = state.analysis_host.view().expect("editor view").analysis();
+        assert_ne!(&*analysis.file_text(file_id), buffer, "the buffer left the view");
+        drop(analysis);
+        drop(state);
+        drop(owner);
+        drop(backend);
+    }
+
     /// A shared session answers from one editor storage from the owner's first
     /// publication on. Opening a file and closing the last document are input changes to
     /// that storage: a fresh one would recompute the whole workspace on the next
