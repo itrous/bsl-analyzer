@@ -123,7 +123,24 @@ impl MdoProperties {
         self.dependence_on_calculation_types.as_deref().is_some_and(|dep| dep != "DontUse")
     }
 
+    /// Whether this catalog's `HierarchyType` states a hierarchy that has no folders
+    /// (`HierarchyOfItems`): its `ЭтоГруппа` is then refuted, whatever `Hierarchical` says.
+    fn hierarchy_type_refutes_folders(
+        &self,
+        template: MdoTemplateKind,
+        kind: StandardKind,
+    ) -> bool {
+        template == MdoTemplateKind::Catalog
+            && kind == StandardKind::IsFolder
+            && self.hierarchy_type.as_deref().is_some_and(|ty| ty != "HierarchyFoldersAndItems")
+    }
+
+    /// Conditional standard attributes whose governing property is present but MALFORMED
+    /// (`<Hierarchical>perhaps</Hierarchical>`): the object speaks about it and the parse cannot
+    /// read what it says. An extension overlay carrying such a name overrides the base's proof.
+    /// Disjoint from [`Self::known_absent_conditional_attributes`] (known absent wins).
     pub(crate) fn unknown_conditional_attributes(&self, template: MdoTemplateKind) -> Vec<String> {
+        let known_absent = self.known_absent_conditional_attributes(template);
         standard_attributes_for(template, ObjectView::Object)
             .iter()
             .filter_map(|spec| {
@@ -151,7 +168,44 @@ impl MdoProperties {
                     PresenceCondition::IsPeriodic
                     | PresenceCondition::DependsOnCalculationTypes => false,
                 };
-                malformed.then(|| spec.kind.russian_name().to_string())
+                let name = spec.kind.russian_name();
+                (malformed && !known_absent.iter().any(|known| known == name))
+                    .then(|| name.to_string())
+            })
+            .collect()
+    }
+
+    /// Conditional standard attributes whose governing property is NOT STATED at all. An
+    /// unstated property is neither "present" nor "refuted", so the attribute is missing from
+    /// the attribute list for want of evidence and cannot be proven absent from it. A catalog's
+    /// `ЭтоГруппа` is also undecided while `HierarchyType` is unstated, because only
+    /// `HierarchyFoldersAndItems` gives a catalog folders. Disjoint from the known-absent set
+    /// (known absent wins) and from the malformed set (a malformed property is stated).
+    pub(crate) fn unstated_conditional_attributes(&self, template: MdoTemplateKind) -> Vec<String> {
+        let known_absent = self.known_absent_conditional_attributes(template);
+        let malformed = self.unknown_conditional_attributes(template);
+        standard_attributes_for(template, ObjectView::Object)
+            .iter()
+            .filter_map(|spec| {
+                let unstated = match spec.condition {
+                    PresenceCondition::Always => false,
+                    PresenceCondition::HasCode => !self.code_length_explicitly_supplied,
+                    PresenceCondition::HasDescription => {
+                        !self.description_length_explicitly_supplied
+                    }
+                    PresenceCondition::HasNumber => !self.number_length_explicitly_supplied,
+                    PresenceCondition::Hierarchical => !self.hierarchical_explicitly_supplied,
+                    PresenceCondition::HasOwners => !self.owners_explicitly_supplied,
+                    PresenceCondition::IsPeriodic
+                    | PresenceCondition::DependsOnCalculationTypes => false,
+                } || (template == MdoTemplateKind::Catalog
+                    && spec.kind == StandardKind::IsFolder
+                    && self.hierarchy_type.is_none());
+                let name = spec.kind.russian_name();
+                (unstated
+                    && !known_absent.iter().any(|known| known == name)
+                    && !malformed.iter().any(|known| known == name))
+                .then(|| name.to_string())
             })
             .collect()
     }
@@ -176,7 +230,7 @@ impl MdoProperties {
                     PresenceCondition::DependsOnCalculationTypes => {
                         self.dependence_on_calculation_types.as_deref() == Some("DontUse")
                     }
-                };
+                } || self.hierarchy_type_refutes_folders(template, spec.kind);
                 refuted.then(|| spec.kind.russian_name().to_string())
             })
             .collect()

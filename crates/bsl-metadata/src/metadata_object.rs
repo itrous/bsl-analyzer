@@ -580,6 +580,12 @@ pub struct MetadataObject {
     /// could not be interpreted. This blocks inheriting an older absence proof.
     #[serde(default)]
     pub unknown_conditional_standard_attributes: Vec<String>,
+    /// Conditional standard attributes whose governing property the object's XML does not
+    /// state at all. The attribute is missing from `attributes` for want of evidence, so it
+    /// is neither present nor proven absent. Unlike the malformed list it says nothing about
+    /// the property, so an extension overlay carrying it overrides no base proof.
+    #[serde(default)]
+    pub unstated_conditional_standard_attributes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -983,6 +989,7 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            unstated_conditional_standard_attributes: Vec::new(),
         }
     }
 
@@ -1016,6 +1023,7 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            unstated_conditional_standard_attributes: Vec::new(),
         }
     }
 
@@ -1105,6 +1113,8 @@ impl MetadataObject {
         }
 
         for name in &overlay.unknown_conditional_standard_attributes {
+            self.unstated_conditional_standard_attributes
+                .retain(|existing| !stdx::case::eq_ignore_case(existing, name));
             self.known_absent_standard_attributes
                 .retain(|existing| !stdx::case::eq_ignore_case(existing, name));
             if !self
@@ -1116,6 +1126,8 @@ impl MetadataObject {
             }
         }
         for name in &overlay.known_absent_standard_attributes {
+            self.unstated_conditional_standard_attributes
+                .retain(|existing| !stdx::case::eq_ignore_case(existing, name));
             self.unknown_conditional_standard_attributes
                 .retain(|existing| !stdx::case::eq_ignore_case(existing, name));
             self.attributes.retain(|attribute| !stdx::case::eq_ignore_case(&attribute.name, name));
@@ -1131,6 +1143,8 @@ impl MetadataObject {
             self.known_absent_standard_attributes
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
             self.unknown_conditional_standard_attributes
+                .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
+            self.unstated_conditional_standard_attributes
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
         }
 
@@ -1247,19 +1261,34 @@ impl MetadataObject {
         }
         let Some(template) = object_standard_template(self.mdo_type) else { return false };
         let specs = standard_attributes_for(template, ObjectView::Object);
-        !self.unknown_conditional_standard_attributes.iter().any(|unknown| {
-            stdx::case::eq_ignore_case(unknown, name)
-                || specs.iter().any(|spec| {
-                    stdx::case::eq_ignore_case(spec.kind.russian_name(), unknown)
-                        && stdx::case::eq_ignore_case(spec.kind.english_name(), name)
-                })
-        }) && self.known_absent_standard_attributes.iter().any(|known| {
-            stdx::case::eq_ignore_case(known, name)
-                || specs.iter().any(|spec| {
-                    stdx::case::eq_ignore_case(spec.kind.russian_name(), known)
-                        && stdx::case::eq_ignore_case(spec.kind.english_name(), name)
-                })
-        })
+        !self.unknown_conditional_standard_attribute(name)
+            && self.known_absent_standard_attributes.iter().any(|known| {
+                stdx::case::eq_ignore_case(known, name)
+                    || specs.iter().any(|spec| {
+                        stdx::case::eq_ignore_case(spec.kind.russian_name(), known)
+                            && stdx::case::eq_ignore_case(spec.kind.english_name(), name)
+                    })
+            })
+    }
+
+    /// Whether `name` (either spelling) is a conditional standard attribute of this object's
+    /// kind whose presence the object's own XML does not decide: the property its presence
+    /// condition reads is malformed or not stated. Such a name is neither present nor proven
+    /// absent, so no absence verdict may be drawn from the configuration or from the platform
+    /// member surface that would otherwise conclude the name exists nowhere.
+    pub fn unknown_conditional_standard_attribute(&self, name: &str) -> bool {
+        let Some(template) = object_standard_template(self.mdo_type) else { return false };
+        let specs = standard_attributes_for(template, ObjectView::Object);
+        self.unknown_conditional_standard_attributes
+            .iter()
+            .chain(&self.unstated_conditional_standard_attributes)
+            .any(|unknown| {
+                stdx::case::eq_ignore_case(unknown, name)
+                    || specs.iter().any(|spec| {
+                        stdx::case::eq_ignore_case(spec.kind.russian_name(), unknown)
+                            && stdx::case::eq_ignore_case(spec.kind.english_name(), name)
+                    })
+            })
     }
 
     pub fn find_tabular_section(
@@ -1332,6 +1361,13 @@ impl MetadataObject {
             + self.register_records.iter().map(|(_, name)| name.capacity()).sum::<usize>();
         bytes += stdx::heap::vec_bytes::<String>(self.known_absent_standard_attributes.len())
             + self.known_absent_standard_attributes.iter().map(String::capacity).sum::<usize>();
+        bytes +=
+            stdx::heap::vec_bytes::<String>(self.unstated_conditional_standard_attributes.len())
+                + self
+                    .unstated_conditional_standard_attributes
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>();
         bytes +=
             stdx::heap::vec_bytes::<String>(self.unknown_conditional_standard_attributes.len())
                 + self
@@ -1427,6 +1463,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn parse_catalog_properties(properties: &str) -> MetadataObject {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Catalog uuid="aaaaaaaa-0000-0000-0000-000000000001"><Properties><Name>Тест</Name>{properties}</Properties></Catalog></MetaDataObject>"#
+        );
+        crate::xml_parser::parse_catalog_xml(&xml).unwrap()
+    }
+
+    fn lists(mdo: &MetadataObject, name: &str) -> (bool, bool) {
+        let in_list = |list: &[String]| list.iter().any(|item| item == name);
+        (
+            in_list(&mdo.unstated_conditional_standard_attributes)
+                || in_list(&mdo.unknown_conditional_standard_attributes),
+            in_list(&mdo.known_absent_standard_attributes),
+        )
+    }
+
+    #[test]
+    fn hierarchical_catalog_without_hierarchy_type_leaves_is_folder_undecided() {
+        let mdo = parse_catalog_properties(
+            "<Hierarchical>true</Hierarchical><CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength><Owners/>",
+        );
+        assert_eq!(lists(&mdo, "ЭтоГруппа"), (true, false));
+        assert!(mdo.unknown_conditional_standard_attribute("IsFolder"));
+        assert!(!mdo.absent_conditional_standard_attribute("ЭтоГруппа"));
+        // The other properties are stated, so the other conditional names are decided.
+        assert_eq!(lists(&mdo, "Код"), (false, false));
+        assert_eq!(lists(&mdo, "Родитель"), (false, false));
+    }
+
+    #[test]
+    fn hierarchy_folders_and_items_leaves_is_folder_neither_unknown_nor_absent() {
+        let mdo = parse_catalog_properties(
+            "<Hierarchical>true</Hierarchical><HierarchyType>HierarchyFoldersAndItems</HierarchyType><CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength><Owners/>",
+        );
+        assert_eq!(lists(&mdo, "ЭтоГруппа"), (false, false));
+        assert!(mdo.find_attribute("ЭтоГруппа").is_some());
+    }
+
+    #[test]
+    fn hierarchy_of_items_makes_is_folder_known_absent() {
+        let mdo = parse_catalog_properties(
+            "<Hierarchical>true</Hierarchical><HierarchyType>HierarchyOfItems</HierarchyType><CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength><Owners/>",
+        );
+        assert_eq!(lists(&mdo, "ЭтоГруппа"), (false, true));
+        assert!(mdo.absent_conditional_standard_attribute("ЭтоГруппа"));
+        // Only the folder flag is refuted: the parent of a hierarchy of items is still there.
+        assert!(mdo.find_attribute("Родитель").is_some());
+    }
+
+    #[test]
+    fn catalog_with_empty_properties_leaves_conditional_attributes_undecided() {
+        let mdo = parse_catalog_properties("");
+        for name in ["Код", "Родитель", "ЭтоГруппа"] {
+            assert_eq!(lists(&mdo, name), (true, false), "{name}");
+            assert!(!mdo.absent_conditional_standard_attribute(name), "{name}");
+        }
+        // `Always` names are not conditional and never listed.
+        assert_eq!(lists(&mdo, "Ссылка"), (false, false));
+    }
+
+    #[test]
+    fn a_stated_refutation_stays_known_absent_and_not_undecided() {
+        let mdo = parse_catalog_properties(
+            "<Hierarchical>false</Hierarchical><CodeLength>0</CodeLength><DescriptionLength>0</DescriptionLength><Owners/>",
+        );
+        for name in ["ЭтоГруппа", "Родитель", "Код", "Наименование", "Владелец"]
+        {
+            assert_eq!(lists(&mdo, name), (false, true), "{name}");
+            assert!(mdo.absent_conditional_standard_attribute(name), "{name}");
+        }
+        // A stated refutation wins over a missing HierarchyType: the two sets stay disjoint.
+        let flat_with_type = parse_catalog_properties(
+            "<Hierarchical>false</Hierarchical><HierarchyType>HierarchyOfItems</HierarchyType><CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength><Owners/>",
+        );
+        assert_eq!(lists(&flat_with_type, "ЭтоГруппа"), (false, true));
+    }
+
+    #[test]
+    fn an_overlay_that_states_nothing_keeps_the_undecided_and_the_proven_alike() {
+        let mut base = parse_catalog_properties("<CodeLength>9</CodeLength>");
+        let silent = parse_catalog_properties("");
+        base.apply_extension_overlay(&silent);
+        assert!(base.unknown_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!base.unknown_conditional_standard_attribute("Код"));
+
+        // The overlay stating the property decides the name.
+        let stating = parse_catalog_properties("<Hierarchical>false</Hierarchical>");
+        base.apply_extension_overlay(&stating);
+        assert!(!base.unknown_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(base.absent_conditional_standard_attribute("ЭтоГруппа"));
     }
 
     #[test]

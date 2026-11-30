@@ -170,6 +170,8 @@ fn parse_metadata_object_xml(xml: &str, mdo_type: MdoType) -> Result<MetadataObj
             properties.known_absent_conditional_attributes(template);
         mdo.unknown_conditional_standard_attributes =
             properties.unknown_conditional_attributes(template);
+        mdo.unstated_conditional_standard_attributes =
+            properties.unstated_conditional_attributes(template);
     }
     mdo.read_properties = super::read_properties::parse_read_properties(mdo_node);
     if let Some(uuid_str) = mdo_node.attribute("uuid") {

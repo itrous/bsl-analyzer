@@ -120,3 +120,28 @@ pub(crate) fn standard_member_known_absent(
     };
     mdo.absent_conditional_standard_attribute(name.as_str())
 }
+
+/// Whether the object module's own object declares `name` as a conditional standard
+/// attribute whose presence its XML does not decide (the governing property is not
+/// stated, e.g. a hierarchical catalog without `HierarchyType` for `ЭтоГруппа`). The
+/// attribute is then missing from the object's attribute list for want of evidence, not
+/// because it is absent, so the attested platform surface must not conclude the name
+/// exists nowhere: the bare-name gate defers on it. Unlike
+/// [`standard_member_known_absent`] this proves nothing about the name; it only withholds
+/// a proof from silence.
+pub(crate) fn standard_member_presence_unknown(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    let Some((mdo_type, mdo_name)) = crate::this_object::resolve_this_object_owner(db, resolver)
+    else {
+        return false;
+    };
+    let Some(module_id) = resolver.module_id() else { return false };
+    let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+    let Some(mdo) = obj_resolver.resolve_metadata_object(mdo_type, mdo_name.as_str()) else {
+        return false;
+    };
+    mdo.unknown_conditional_standard_attribute(name.as_str())
+}
