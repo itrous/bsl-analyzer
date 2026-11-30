@@ -600,6 +600,150 @@ fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
     }
 }
 
+/// The ordinary-form family of the thick client: `Форма` and the 31 `<owner> form
+/// extension` types a main attribute mixes into it. The family is attested for its
+/// methods alone, and the counts are part of the claim: each entry binds its
+/// attestation to the served member set (`members`), so a built-in corpus whose
+/// member list for one of these types moved would drop that attestation and leave
+/// the type open — which is what this test would then report as `NEITHER`.
+#[test]
+fn the_ordinary_form_family_is_attested_for_its_methods_only() {
+    /// Each row: the English canonical name, the Russian one, and the member counts
+    /// of the built-in facts the attestation of that type is bound to.
+    const ORDINARY_FORM_FAMILY: &[(&str, &str, usize, usize)] = &[
+        ("Form", "Форма", 20, 37),
+        ("Catalog item form extension", "Расширение формы элемента справочника", 1, 4),
+        ("Catalog list form extension", "Расширение формы списка справочника", 0, 4),
+        ("Enumeration list form extension", "Расширение формы списка перечисления", 0, 1),
+        ("Constant form extension", "Расширение формы констант", 1, 0),
+        ("Data processor form extension", "Расширение формы обработки", 0, 1),
+        ("Document form extension", "Расширение формы документа", 1, 6),
+        ("Document list form extension", "Расширение формы списка документов", 0, 1),
+        ("Document journal form extension", "Расширение формы журнала документов", 0, 1),
+        (
+            "Information register record form extension",
+            "Расширение формы записи регистра сведений",
+            1,
+            1,
+        ),
+        (
+            "Information register record list form extension",
+            "Расширение формы списка записей регистра сведений",
+            0,
+            3,
+        ),
+        (
+            "Information register record set form extension",
+            "Расширение формы набора записей регистра сведений",
+            1,
+            0,
+        ),
+        ("Filter criterion form extension", "Расширение формы критерия отбора", 0, 1),
+        (
+            "Accumulation register record list form extension",
+            "Расширение формы списка записей регистра накопления",
+            0,
+            2,
+        ),
+        (
+            "Accumulation register record set form extension",
+            "Расширение формы набора записей регистра накопления",
+            1,
+            0,
+        ),
+        ("Report form extension", "Расширение формы отчета", 0, 3),
+        (
+            "Characteristic type item form extension",
+            "Расширение формы элемента вида характеристик",
+            1,
+            4,
+        ),
+        (
+            "Characteristic type list form extension",
+            "Расширение формы списка видов характеристик",
+            0,
+            2,
+        ),
+        ("Chart of accounts item form extension", "Расширение формы элемента плана счетов", 1, 2),
+        ("Chart of accounts list form extension", "Расширение формы списка плана счетов", 0, 1),
+        (
+            "Accounting register record list form extension",
+            "Расширение формы списка записей регистра бухгалтерии",
+            0,
+            2,
+        ),
+        (
+            "Accounting register record set form extension",
+            "Расширение формы набора записей регистра бухгалтерии",
+            2,
+            0,
+        ),
+        ("Calculation type form extension", "Расширение формы вида расчета", 1, 2),
+        ("Calculation type list form extension", "Расширение формы списка видов расчета", 0, 1),
+        (
+            "Calculation register record list form extension",
+            "Расширение формы списка записей регистра расчета",
+            0,
+            2,
+        ),
+        (
+            "Calculation register record set form extension",
+            "Расширение формы набора записей регистра расчета",
+            1,
+            0,
+        ),
+        ("Node form extension", "Расширение формы узла", 1, 2),
+        ("Node list form extension", "Расширение формы списка узлов", 0, 1),
+        ("Business process list form extension", "Расширение формы списка бизнес-процессов", 0, 1),
+        ("Business process object form extension", "Расширение формы объекта бизнес-процесс", 1, 3),
+        ("Task form extension", "Расширение формы задачи", 1, 3),
+        ("Task list form extension", "Расширение формы списка задач", 0, 1),
+    ];
+
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    assert_eq!(ORDINARY_FORM_FAMILY.len(), 32, "the form itself and its 31 extensions");
+
+    for (english, russian, methods, properties) in ORDINARY_FORM_FAMILY {
+        assert_eq!(
+            surfaces_of(&data, russian),
+            METHODS_ONLY,
+            "{russian} is attested for its methods, and its properties stay open"
+        );
+        // The English spelling answers for every type of the family but the form
+        // itself: `Form` is also the XDTO name of `ФормаXML` / `XMLForm`, so the
+        // loader holds it as an ambiguous key and refuses the lookup. That costs
+        // nothing — an ordinary form module names its receiver `Форма` — and it is
+        // the cautious direction, so it is pinned rather than worked around.
+        let english_surfaces = if *english == "Form" { NEITHER } else { METHODS_ONLY };
+        assert_eq!(
+            surfaces_of(&data, english),
+            english_surfaces,
+            "{english} answers for the attested methods unless its spelling is ambiguous"
+        );
+        assert!(data.is_ambiguous_type_name(english) == (*english == "Form"));
+        assert_eq!(
+            data.get_type_methods(english).len(),
+            *methods,
+            "{english} carries the attested method count"
+        );
+        assert_eq!(
+            data.get_type_properties(english).len(),
+            *properties,
+            "{english} carries the attested property count"
+        );
+    }
+
+    // The managed form and its extensions are a separate family and nobody attests
+    // them, so a bare call in a managed form module stays unjudgeable.
+    for name in [
+        "ClientApplicationForm",
+        "ФормаКлиентскогоПриложения",
+        "Client application form extension for documents",
+    ] {
+        assert_eq!(surfaces_of(&data, name), NEITHER, "{name} is not attested");
+    }
+}
 /// The extension rules are only worth their names if they catch the corpus spellings and
 /// leave the types they must not touch alone. They are exercised on the corpus's own names,
 /// not on invented ones, and the controls are types that are NOT extended.
