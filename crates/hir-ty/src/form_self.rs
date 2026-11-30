@@ -1,5 +1,7 @@
 use bsl_metadata::{AttributeType, Form, MdoType, ModuleType, PlatformValueType};
 use bsl_platform::PlatformDataInner;
+use bsl_types::builders::Builders;
+use bsl_types::testing::RootConfigCtx;
 use hir_def::resolver::Resolver;
 use hir_def::Name;
 
@@ -190,11 +192,58 @@ pub fn is_form_self_property_name(name: &str) -> bool {
     PlatformDataInner::instance().get_property(FORM_TYPE_NAME, name).is_some()
 }
 
+/// The object `(mdo_type, name)` held by an ordinary form's typed main attribute, when
+/// known. Without a typed main attribute of an object-bearing metadata kind, nothing is
+/// guessed from the form's path.
+pub(crate) fn ordinary_form_owner(form: &Form) -> Option<(MdoType, Name)> {
+    if !form.is_ordinary() {
+        return None;
+    }
+    match form.main_attribute() {
+        Some(bsl_metadata::FormAttribute {
+            attr_type: AttributeType::Ref { mdo_type, name },
+            ..
+        }) if hir_def::ty::MetadataKind::object_kind_for(*mdo_type).is_some() => {
+            Some((*mdo_type, Name::new(name)))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `name` is a property the platform catalog lists for any of the ordinary
 /// form's self types (`Форма` and its extensions).
-pub(crate) fn is_ordinary_form_platform_property(types: &[&str], name: &str) -> bool {
+pub(crate) fn is_ordinary_form_platform_property(name: &str) -> bool {
     let data = PlatformDataInner::instance();
-    types.iter().any(|ty| data.get_property(ty, name).is_some())
+    std::iter::once(ORDINARY_FORM_TYPE_NAME)
+        .chain(ORDINARY_FORM_EXTENSION_TYPE_NAMES.iter().copied())
+        .any(|ty| data.get_property(ty, name).is_some())
+}
+
+/// Whether a bare value name in an ordinary form module belongs to the owner/platform
+/// surface beyond the form's own attributes (handled by `form_attr::resolve_form_attribute`):
+/// an attribute, tabular section, standard attribute, platform property, or exported
+/// variable of the main attribute's object (via `field_lookup::lookup_field`), or a
+/// platform property of the ordinary form types.
+pub(crate) fn ordinary_form_surface_owns_name(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    let Some(module_id) = resolver.module_id() else { return false };
+    let metadata = db.module_metadata(module_id);
+    if metadata.module_type != ModuleType::FormModule {
+        return false;
+    }
+    let Some(form) = metadata.form.as_deref() else { return false };
+    let Some((mdo_type, owner_name)) = ordinary_form_owner(form) else { return false };
+    if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
+        let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+        let receiver = db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
+        if crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some() {
+            return true;
+        }
+    }
+    is_ordinary_form_platform_property(name.as_str())
 }
 
 #[cfg(test)]

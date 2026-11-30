@@ -7,7 +7,10 @@ use bsl_platform::{
     install_platform_help, AttestedSurfaces, MemberSurfaceAttestation, PlatformHelp,
     PlatformHelpRequest, PlatformType,
 };
-use hir::{HirDatabase, InferenceDiagnostic};
+use hir::{
+    BareNameOrigin, BareNameResolution, DefDatabase, DefWithBodyId, ExprId, HirDatabase,
+    IdConversion, InferenceDiagnostic, ModuleId, Stmt,
+};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
 use smol_str::SmolStr;
@@ -174,6 +177,8 @@ const TYPED_ORDINARY_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяСТипом/Ext/Form/Module.bsl";
 const UNTYPED_ORDINARY_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяБезТипа/Ext/Form/Module.bsl";
+const COLLISION_FORM_MODULE: &str =
+    "Catalogs/Справочник1/Forms/ФормаОбычнаяКоллизия/Ext/Form/Module.bsl";
 const TYPED_READ_FORM_MODULE: &str =
     "Catalogs/Справочник1/Forms/ФормаОбычнаяЧтениеСТипом/Ext/Form/Module.bsl";
 const UNTYPED_READ_FORM_MODULE: &str =
@@ -327,5 +332,103 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     assert_eq!(
         unresolved_method_calls(&db, file_id),
         vec!["ПервыйОбщийМодуль.НетТакогоМетода".to_string()]
+    );
+
+    // 8. Assigning to an attribute of the main attribute's object resolves to FormMember
+    //    (not FlowLocal) even when the surface is attested complete.
+    let assign_code =
+        "Процедура Тест()\n    АдресСайта = \"https://example.com\";\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(TYPED_READ_FORM_MODULE, assign_code, &siblings);
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("assign method body");
+    let target = body
+        .stmts_iter()
+        .find_map(|(_, stmt)| {
+            let Stmt::Assign { target, .. } = stmt else { return None };
+            Some(ExprId::from_idx(*target))
+        })
+        .expect("assignment target");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    assert!(
+        matches!(
+            inference.assignment_target_resolution(target),
+            Some(BareNameResolution::Resolved { origin: BareNameOrigin::FormMember, .. })
+        ),
+        "assigning an object attribute on an attested ordinary form must stay FormMember: {:?}",
+        inference.assignment_target_resolution(target)
+    );
+
+    // 9. Assigning to a tabular section named like a global metadata collection must not
+    //    emit GlobalPropertyNotWritable.
+    let collision_assign = "Процедура Тест()\n    Документы = Неопределено;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(COLLISION_FORM_MODULE, collision_assign, &[]);
+    assert!(
+        db.infer(file_id)
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::GlobalPropertyNotWritable { .. })),
+        "tabular section shadowing Документы must not trigger GlobalPropertyNotWritable: {:?}",
+        db.infer(file_id).diagnostics
+    );
+
+    // 10. `unshadowed_platform_global_calls` respects OrdinaryForm shadowing and unread ObjectModule.
+    let global_call_code = "Процедура Тест()\n    НачатьТранзакцию();\nКонецПроцедуры\n";
+    // (a) Readable ObjectModule without shadow proves the global call.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("global call method");
+    assert!(
+        !hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "readable ObjectModule without a colliding export proves НачатьТранзакцию()"
+    );
+    // (b) ObjectModule exporting НачатьТранзакцию shadows the global call.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, "Процедура НачатьТранзакцию() Экспорт\nКонецПроцедуры\n")],
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("shadowed call method");
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "ObjectModule export shadowing НачатьТранзакцию must block global call proof"
+    );
+    // (c) Unread ObjectModule blocks proving any bare platform global call.
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        global_call_code,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, _) = bodies.iter_bodies().next().expect("unread call method");
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "unread ObjectModule must block global call proof"
     );
 }

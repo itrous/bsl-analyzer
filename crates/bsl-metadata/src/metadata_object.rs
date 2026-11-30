@@ -378,7 +378,17 @@ impl MdoType {
             Self::ChartOfCalculationTypes => Some("ПланВидовРасчетаОбъект"),
             Self::ExternalDataProcessor => Some("ВнешняяОбработкаОбъект"),
             Self::ExternalReport => Some("ВнешнийОтчетОбъект"),
-            _ => None,
+            Self::InformationRegister
+            | Self::AccumulationRegister
+            | Self::AccountingRegister
+            | Self::CalculationRegister
+            | Self::Enum
+            | Self::ExternalDataSource
+            | Self::Constant
+            | Self::CommonModule
+            | Self::EventSubscription
+            | Self::Subsystem
+            | Self::Role => None,
         }
     }
 

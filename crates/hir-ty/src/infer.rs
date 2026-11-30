@@ -2823,7 +2823,7 @@ impl<'db> InferenceContext<'db> {
         self.global_export_map();
         if !self.db.workspace_load_complete()
             || self.global_surface_incomplete
-            || matches!(self.implicit_self_surface(), ImplicitSelfSurface::Unreadable)
+            || self.implicit_self_surface_blocks_global_call_proof()
         {
             return FxHashSet::default();
         }
@@ -2843,7 +2843,7 @@ impl<'db> InferenceContext<'db> {
             .filter_map(|(callee, name, argument_count)| {
                 (platform_global_is_callable(&name)
                     && !self.is_call_name_shadowed(&name)
-                    && self.bare_receiver_global_method(&name, argument_count).is_none())
+                    && !self.bare_receiver_shadows_global_call(&name, argument_count))
                 .then_some(callee)
             })
             .collect()
@@ -6027,6 +6027,11 @@ impl<'db> InferenceContext<'db> {
         }
 
         if usage == BareNameUse::AssignmentTarget && !user_shadows && !body_binding_shadows {
+            if !self.in_method_without_form_context()
+                && crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, name)
+            {
+                return found(self.db.unknown(), BareNameOrigin::FormMember, all_env);
+            }
             if let Some(ty) =
                 crate::this_object_attr::resolve_this_object_member(self.db, &resolver, name)
             {
@@ -6103,7 +6108,7 @@ impl<'db> InferenceContext<'db> {
                 trace!("resolved {} as the ordinary form's controls", name);
                 return found(ty, BareNameOrigin::FormMember, all_env);
             }
-            if self.ordinary_form_surface_owns_name(&resolver, name) {
+            if crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, name) {
                 trace!("resolved {} on the ordinary form's surface", name);
                 return found(self.db.unknown(), BareNameOrigin::FormMember, all_env);
             }
@@ -7360,6 +7365,36 @@ impl<'db> InferenceContext<'db> {
         crate::method_lookup::lookup_method_with_refinement(self.db, receiver_ty, name, None)
     }
 
+    /// Whether the module's implicit receiver surface prevents proving that a bare call
+    /// targets a platform global function (because the receiver surface is unreadable or
+    /// its owner object module body was unread).
+    pub(crate) fn implicit_self_surface_blocks_global_call_proof(&self) -> bool {
+        match self.implicit_self_surface() {
+            ImplicitSelfSurface::None
+            | ImplicitSelfSurface::Receiver(_)
+            | ImplicitSelfSurface::PlatformTypes(_)
+            | ImplicitSelfSurface::PlatformPrefix(_) => false,
+            ImplicitSelfSurface::OrdinaryForm { owner, .. } => {
+                self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1)
+            }
+            ImplicitSelfSurface::Unreadable => true,
+        }
+    }
+
+    /// Whether the implicit receiver owns a method named `name` that shadows a bare
+    /// platform global call.
+    pub(crate) fn bare_receiver_shadows_global_call(
+        &self,
+        name: &Name,
+        argument_count: usize,
+    ) -> bool {
+        if self.bare_receiver_global_method(name, argument_count).is_some() {
+            return true;
+        }
+        matches!(self.implicit_self_surface(), ImplicitSelfSurface::OrdinaryForm { .. })
+            && self.implicit_receiver_owns_method(name)
+    }
+
     /// Whether a variable answers `name` as a value: a parameter or `Перем` of the
     /// body, an implicit local written in it, a module-level `Перем`, or an export
     /// variable of an application module.
@@ -7482,35 +7517,10 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// Whether a bare value read (or bare receiver) of `name` in an ordinary form module
-    /// lands on the owner/platform surface beyond the form's own attributes (already
-    /// resolved by `form_attr::resolve_form_attribute`): an attribute, tabular section,
-    /// standard attribute, platform property, or exported variable of the object the main
-    /// attribute holds (all via `field_lookup::lookup_field`), or a property the platform
-    /// lists for the ordinary form types. Only a typed main attribute makes this surface
-    /// readable; without one nothing here is known and the answer is `false`.
-    fn ordinary_form_surface_owns_name(&self, resolver: &Resolver, name: &Name) -> bool {
-        let Some(module_id) = resolver.module_id() else { return false };
-        let ImplicitSelfSurface::OrdinaryForm { types, owner } = self.implicit_self_surface()
-        else {
-            return false;
-        };
-        let (mdo_type, owner_name) = (owner.0, &owner.1);
-        if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
-            let obj_resolver =
-                crate::object_resolver::DbObjectResolver::new(self.db, module_id.file_id);
-            let receiver =
-                self.db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
-            if crate::field_lookup::lookup_field(self.db, &obj_resolver, receiver, name).is_some() {
-                return true;
-            }
-        }
-        crate::form_self::is_ordinary_form_platform_property(&types, name.as_str())
-    }
-
     /// Whether the object an ordinary form belongs to provides `name` to the form's
     /// module: a method of the object's platform type, or an export the object module
-    /// declares. An unread object module answers `true`: nothing can be concluded.
+    /// declares. An unread object module is not recognition and answers `false`; silence
+    /// for absent-call verdicts comes from `implicit_self_surface_is_missing`.
     fn form_owner_owns_method(
         &self,
         mdo_type: bsl_metadata::MdoType,
@@ -7529,7 +7539,6 @@ impl<'db> InferenceContext<'db> {
         match self.get_resolver().resolve_object_module_method(self.db, mdo_type, owner_name, name)
         {
             Ok(method) => method.is_export,
-            Err(hir_def::resolver::QualifiedMethodError::BodyUnread) => true,
             Err(_) => false,
         }
     }
@@ -7642,18 +7651,15 @@ impl<'db> InferenceContext<'db> {
                 ),
                 // Without a typed main attribute (no sidecar, schema below 14, a type the
                 // reader does not know) nothing is known about the owner: no guess.
-                Some(form) if form.is_ordinary() => match form.main_attribute() {
-                    Some(bsl_metadata::FormAttribute {
-                        attr_type: bsl_metadata::AttributeType::Ref { mdo_type, name },
-                        ..
-                    }) if hir_def::ty::MetadataKind::object_kind_for(*mdo_type).is_some() => {
-                        ImplicitSelfSurface::OrdinaryForm {
+                Some(form) if form.is_ordinary() => {
+                    match crate::form_self::ordinary_form_owner(form) {
+                        Some(owner) => ImplicitSelfSurface::OrdinaryForm {
                             types: crate::form_self::ordinary_form_self_types(),
-                            owner: (*mdo_type, Name::new(name)),
-                        }
+                            owner,
+                        },
+                        None => ImplicitSelfSurface::Unreadable,
                     }
-                    _ => ImplicitSelfSurface::Unreadable,
-                },
+                }
                 _ => ImplicitSelfSurface::Unreadable,
             },
 
@@ -8029,7 +8035,7 @@ impl<'db> InferenceContext<'db> {
         // collections: a tabular section named `Документы` of the main attribute's
         // object is that section, not `ДокументыМенеджер`. The read of such a name is
         // untyped, so the call lands here and must not be judged against the collection.
-        if self.ordinary_form_surface_owns_name(&resolver, module_name) {
+        if crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, module_name) {
             for arg in args {
                 self.infer_expr(*arg);
             }

@@ -208,7 +208,8 @@ fn bare_global_name_claim_with_owner(
         _ => {
             (has_form_context
                 && (crate::form_self::resolve_form_self_property(db, resolver, name).is_some()
-                    || crate::form_attr::resolve_form_attribute(db, resolver, name).is_some()))
+                    || crate::form_attr::resolve_form_attribute(db, resolver, name).is_some()
+                    || crate::form_self::ordinary_form_surface_owns_name(db, resolver, name)))
                 || crate::this_object_attr::resolve_this_object_member(db, resolver, name).is_some()
                 || crate::this_object_attr::resolve_this_record_set_member(db, resolver, name)
                     .is_some()
