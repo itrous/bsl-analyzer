@@ -311,16 +311,34 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     );
     assert_eq!(absent_names(&db, file_id), vec!["СовсемНеизвестноеИмя".to_string()]);
 
-    // 6. Without a typed main attribute or without a sidecar, the surface stays Unreadable
-    //    and reports neither calls nor reads even when platform types are attested.
-    for form_module in
-        [UNTYPED_ORDINARY_FORM_MODULE, UNTYPED_READ_FORM_MODULE, ORDINARY_FORM_MODULE]
-    {
+    // 6. Without a sidecar, the surface stays Unreadable and reports neither calls nor reads
+    //    even when platform types are attested. With a schema-14 sidecar that has no main
+    //    attribute, bare calls stay silent, own attributes and form-type properties resolve,
+    //    and owner-dependent or unknown reads are reported.
+    let (db, file_id) = setup_at_with(ORDINARY_FORM_MODULE, calls, &siblings);
+    assert!(absent_bare_calls(&db, file_id).is_empty(), "{ORDINARY_FORM_MODULE}");
+    let (db, file_id) = setup_at_with(ORDINARY_FORM_MODULE, reads, &siblings);
+    assert!(absent_names(&db, file_id).is_empty(), "{ORDINARY_FORM_MODULE}");
+
+    for form_module in [UNTYPED_ORDINARY_FORM_MODULE, UNTYPED_READ_FORM_MODULE] {
         let (db, file_id) = setup_at_with(form_module, calls, &siblings);
         assert!(absent_bare_calls(&db, file_id).is_empty(), "{form_module}");
-        let (db, file_id) = setup_at_with(form_module, reads, &siblings);
-        assert!(absent_names(&db, file_id).is_empty(), "{form_module}");
     }
+    let (db, file_id) = setup_at_with(UNTYPED_READ_FORM_MODULE, reads, &siblings);
+    assert_eq!(
+        absent_names(&db, file_id),
+        [
+            "СовсемНеизвестноеИмя",
+            "АдресСайта",
+            "НастройкиЭксель",
+            "ЭкспортнаяПеременнаяОбъекта",
+            "ЭкспортнаяПроцедураОбъекта",
+            "ЭкспортМенеджера",
+            "ЕщёОдноНеизвестноеИмя",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
 
     // 7. An unread ObjectModule makes bare misses Indeterminate (silent even when platform
     //    types are attested) without swallowing qualified calls to common modules.
@@ -515,13 +533,22 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
     }
 
-    // 13. Controls without a list/register main attribute stay Unreadable even when attested.
+    // 13. Sidecar-only forms (no main attribute or a plain scalar main attribute) resolve
+    //     their own attributes and form-type properties, report list/owner/unknown names,
+    //     and keep bare calls silent.
+    let own_surface_list_absent: Vec<String> =
+        ["СовсемНеизвестноеИмя", "Отбор", "Порядок", "Колонки", "Наименование", "ТекущаяСтрока"]
+            .map(String::from)
+            .to_vec();
     for form in ["ФормаСпискаБезТипа", "ФормаСпискаСтрока"] {
         let path = format!("Catalogs/Справочник1/Forms/{form}/Ext/Form/Module.bsl");
         let (db, file_id) = setup_at_with(&path, list_reads, &[]);
-        assert!(absent_names(&db, file_id).is_empty(), "{form}");
+        assert_eq!(absent_names(&db, file_id), own_surface_list_absent, "{form}");
         assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
     }
+    let (db, file_id) = setup_at_with(ORDINARY_FORM_MODULE, list_reads, &[]);
+    assert!(absent_names(&db, file_id).is_empty(), "no-sidecar form must stay Unreadable");
+    assert!(absent_bare_calls(&db, file_id).is_empty());
 
     // 14. Assigning to a register dimension on an attested record-manager form resolves
     //     to FormMember, and `unshadowed_platform_global_calls` stays blocked on list/register
@@ -618,5 +645,95 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         absent_names(&db, file_id).is_empty(),
         "record-set main attribute reads must resolve: {:?}",
         absent_names(&db, file_id)
+    );
+
+    // 17. Sidecar-only own surface:
+    //     - own attributes named like global collections win as call receivers and unknown
+    //       names are reported when the sidecar confirms no main attribute (schema 14+);
+    //     - a pre-schema-14 sidecar (`ФормаОбычнаяСОписанием`, schema 2) still resolves own
+    //       attributes and form-type properties, while withholding `UnresolvedName` because
+    //       it cannot prove the absence of a main attribute;
+    //     - assigning to an ordinary form platform property resolves to FormMember, and
+    //       `unshadowed_platform_global_calls` stays blocked on the unread call surface.
+    let own_only_collision =
+        "Catalogs/Справочник1/Forms/ФормаОбычнаяБезГлавногоКоллизия/Ext/Form/Module.bsl";
+    let collision_code = "\
+Процедура Тест()
+    А = Справочники.НайтиСтроки(Новый Структура(\"Значение\", 1));
+    Б = Отчеты.Количество();
+    В = Справочники;
+    Г = РеквизитФормы;
+    Д = СовсемНеизвестноеИмя;
+    СовсемНеизвестныйВызов();
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(own_only_collision, collision_code, &[]);
+    assert!(unresolved_method_calls(&db, file_id).is_empty());
+    assert_eq!(absent_names(&db, file_id), vec!["СовсемНеизвестноеИмя".to_string()]);
+    assert!(absent_bare_calls(&db, file_id).is_empty());
+
+    let schema2_form = "Catalogs/Справочник1/Forms/ФормаОбычнаяСОписанием/Ext/Form/Module.bsl";
+    let schema2_code = "\
+Процедура Тест()
+    А = Реквизит1;
+    Б = Модифицированность;
+    В = СовсемНеизвестноеИмя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at_with(schema2_form, schema2_code, &[]);
+    assert!(
+        absent_names(&db, file_id).is_empty(),
+        "schema < 14 sidecar must withhold UnresolvedName: {:?}",
+        absent_names(&db, file_id)
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("schema2 method");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    let mut resolved_schema2 = Vec::new();
+    for (_, stmt) in body.stmts_iter() {
+        let Stmt::Assign { value, .. } = stmt else { continue };
+        let value_id = ExprId::from_idx(*value);
+        if let hir::Expr::Path(name) = body.expr_idx(*value) {
+            if inference.bare_name_read_origin(value_id) == Some(BareNameOrigin::FormMember) {
+                resolved_schema2.push(name.as_str().to_string());
+            }
+        }
+    }
+    assert_eq!(
+        resolved_schema2,
+        vec!["Реквизит1".to_string(), "Модифицированность".to_string()],
+        "schema < 14 sidecar still resolves own attributes and form properties"
+    );
+
+    let own_assign = "Процедура Тест()\n    Модифицированность = Ложь;\n    НачатьТранзакцию();\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at_with(own_only_collision, own_assign, &[]);
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (method_id, body) = bodies.iter_bodies().next().expect("own assign method");
+    let target = body
+        .stmts_iter()
+        .find_map(|(_, stmt)| {
+            let Stmt::Assign { target, .. } = stmt else { return None };
+            Some(ExprId::from_idx(*target))
+        })
+        .expect("own assignment target");
+    let inference = hir::infer_owner(&db, file_id, DefWithBodyId::Method(method_id));
+    assert!(
+        matches!(
+            inference.assignment_target_resolution(target),
+            Some(BareNameResolution::Resolved { origin: BareNameOrigin::FormMember, .. })
+        ),
+        "assigning Модифицированность on a sidecar-only form must resolve to FormMember: {:?}",
+        inference.assignment_target_resolution(target)
+    );
+    assert!(
+        hir::unshadowed_platform_global_calls(
+            &db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            None,
+            None,
+        )
+        .is_empty(),
+        "sidecar-only ordinary form must block global call proof"
     );
 }

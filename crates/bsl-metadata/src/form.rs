@@ -263,6 +263,10 @@ pub struct Form {
     pub ordinary_dialog_known: bool,
     /// Whether the sidecar confirms the complete map of event and command bindings.
     pub ordinary_bindings_known: bool,
+    /// Whether the sidecar reports main-attribute ownership (either `schema >= 14` or an
+    /// explicit `is_main`/`main` attribute, without `attribute_types_unread`). When `false`,
+    /// an absent `main_attribute()` does not prove the form has no main attribute.
+    pub ordinary_main_attribute_known: bool,
     /// Why an existing sidecar was rejected. `None` both when the dialog was read and
     /// when there is no sidecar at all: the sidecar is optional, so its absence is a
     /// normal state and is not reported.
@@ -282,6 +286,7 @@ impl Form {
             has_base_form: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
+            ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
         }
     }
@@ -303,6 +308,7 @@ impl Form {
             has_base_form: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
+            ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
         }
     }
@@ -326,6 +332,7 @@ impl Form {
             has_base_form: false,
             ordinary_dialog_known: false,
             ordinary_bindings_known: false,
+            ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
         }
     }
@@ -396,6 +403,12 @@ impl Form {
     /// its bindings unread, and then a method may be bound to a control we cannot see.
     pub fn ordinary_bindings_known(&self) -> bool {
         self.ordinary_dialog_known && self.ordinary_bindings_known
+    }
+
+    /// Whether the sidecar confirms whether this ordinary form carries a main attribute
+    /// (schema 14+ or an explicit `main`/`is_main` marker, without `attribute_types_unread`).
+    pub fn ordinary_main_attribute_known(&self) -> bool {
+        self.ordinary_dialog_known && self.ordinary_main_attribute_known
     }
 
     /// An ORDINARY form whose dialog was not read: its handler bindings are unknown, so
@@ -469,6 +482,8 @@ impl Form {
             }
         }
         self.attributes = attributes;
+        self.ordinary_main_attribute_known =
+            inherited.ordinary_main_attribute_known && overlay.ordinary_main_attribute_known;
     }
 
     pub fn is_handler(&self, method_name: &str) -> bool {

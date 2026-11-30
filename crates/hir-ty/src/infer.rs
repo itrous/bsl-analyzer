@@ -545,10 +545,11 @@ enum ImplicitSelfSurface {
         types: Vec<&'static str>,
         owner: (bsl_metadata::MdoType, Name),
     },
-    /// The module of an ordinary form whose main attribute is a LIST or a register's
-    /// record set / record manager rather than an object. Only bare READS are judged
-    /// against it: a bare call keeps its earlier verdict (silent), exactly as for
-    /// `Unreadable`, and no object module is consulted.
+    /// The module of an ordinary form whose main attribute is a LIST, a register's
+    /// record set / record manager, or gives only the sidecar's own surface (`OwnOnly`)
+    /// rather than an object. Only bare READS are judged against it: a bare call keeps
+    /// its earlier verdict (silent), exactly as for `Unreadable`, and no object module
+    /// is consulted.
     OrdinaryFormRead {
         types: Vec<&'static str>,
         main: crate::form_self::OrdinaryFormReadMain,
@@ -6445,6 +6446,9 @@ impl<'db> InferenceContext<'db> {
                             );
                         platform_missing || record_set_module_gap
                     }
+                    crate::form_self::OrdinaryFormReadMain::OwnOnly { main_surface_complete } => {
+                        !main_surface_complete
+                    }
                 };
                 form_surface_missing || main_surface_missing
             }
@@ -7632,10 +7636,11 @@ impl<'db> InferenceContext<'db> {
     /// `None` direction accuses correct code.
     ///
     /// `Unreadable` is the honest answer wherever a receiver exists but its surface
-    /// cannot be produced: an ordinary form without a typed main attribute in its
-    /// sidecar (no sidecar, schema below 14, or an unknown type), or a form whose
-    /// `Form.xml` failed to load. An ordinary form with a typed main attribute uses
-    /// `OrdinaryForm` (form types plus the main attribute's object and module exports).
+    /// cannot be produced: an ordinary form whose sidecar was not read (absent, stale,
+    /// or rejected), or a form whose `Form.xml` failed to load. An ordinary form with a
+    /// typed object main attribute uses `OrdinaryForm` (form types plus the main
+    /// attribute's object and module exports); other ordinary forms with a read sidecar
+    /// use `OrdinaryFormRead` (list, register, or `OwnOnly`).
     /// A managed form module sees no object module at all — the object lives on the
     /// server behind `РеквизитФормыВЗначение` — so its receiver is the form and the
     /// extension its main attribute mixes in, and nothing more.
@@ -7701,8 +7706,7 @@ impl<'db> InferenceContext<'db> {
                 Some(form) if form.is_managed() => ImplicitSelfSurface::PlatformTypes(
                     crate::form_self::managed_form_self_types(form),
                 ),
-                // Without a typed main attribute (no sidecar, schema below 14, a type the
-                // reader does not know) nothing is known about the owner: no guess.
+                // Without a read sidecar (absent, stale, rejected) nothing is known: no guess.
                 Some(form) if form.is_ordinary() => {
                     if let Some(owner) = crate::form_self::ordinary_form_owner(form) {
                         ImplicitSelfSurface::OrdinaryForm {
