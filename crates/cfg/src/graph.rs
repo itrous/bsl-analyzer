@@ -204,6 +204,33 @@ impl ControlFlowGraph {
         reached
     }
 
+    /// The vertices that reach `target` along at least one edge accepted by `can_traverse`.
+    /// `target` itself is included only when a non-empty cycle over accepted edges returns
+    /// to it.
+    pub fn reaching_vertices(
+        &self,
+        target: NodeIndex,
+        can_traverse: impl Fn(&CfgEdgeType) -> bool,
+    ) -> FxHashSet<NodeIndex> {
+        let mut reached = FxHashSet::default();
+        let mut stack: Vec<NodeIndex> = self
+            .incoming_edges(target)
+            .filter(|(_, kind)| can_traverse(kind))
+            .map(|(source, _)| source)
+            .collect();
+        while let Some(vertex) = stack.pop() {
+            if !reached.insert(vertex) {
+                continue;
+            }
+            stack.extend(
+                self.incoming_edges(vertex)
+                    .filter(|(_, kind)| can_traverse(kind))
+                    .map(|(source, _)| source),
+            );
+        }
+        reached
+    }
+
     pub fn reverse_postorder(&self) -> Vec<NodeIndex> {
         let Some(start) = self.start else {
             return vec![];
@@ -287,6 +314,36 @@ mod tests {
         let reached = cfg.reachable_vertices(first, |_| true);
 
         assert_eq!(reached.len(), 2);
+    }
+
+    #[test]
+    fn reaching_vertices_skips_unexecutable_edges_and_excludes_acyclic_target() {
+        let mut cfg = ControlFlowGraph::new();
+        let entry = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let dead = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let target = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        cfg.add_edge(entry, target, CfgEdgeType::Exception);
+        cfg.add_edge(dead, target, CfgEdgeType::Unexecutable);
+
+        let reached = cfg.reaching_vertices(target, |kind| kind.is_executable());
+
+        assert!(reached.contains(&entry));
+        assert!(!reached.contains(&dead));
+        assert!(!reached.contains(&target));
+    }
+
+    #[test]
+    fn reaching_vertices_includes_target_on_a_cycle() {
+        let mut cfg = ControlFlowGraph::new();
+        let first = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        let second = cfg.add_vertex(CfgVertex::BasicBlock(BasicBlockVertex::new()));
+        cfg.add_edge(first, second, CfgEdgeType::Unconditional);
+        cfg.add_edge(second, first, CfgEdgeType::Exception);
+
+        let reached = cfg.reaching_vertices(first, |kind| kind.is_executable());
+
+        assert!(reached.contains(&first));
+        assert!(reached.contains(&second));
     }
 
     #[test]

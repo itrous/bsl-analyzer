@@ -1006,6 +1006,11 @@ impl ReachingDefsResult {
         &self.events
     }
 
+    /// The CFG basic block holding `stmt_id`, if it lives in one.
+    pub fn block_of_stmt(&self, stmt_id: hir_def::StmtId) -> Option<petgraph::graph::NodeIndex> {
+        self.stmt_to_block.get(&stmt_id).copied()
+    }
+
     pub fn defs_before_stmt(&self, stmt_id: hir_def::StmtId) -> Option<&ReachingDefs> {
         let block_idx = self.stmt_to_block.get(&stmt_id)?;
         self.block_in.get(block_idx)
