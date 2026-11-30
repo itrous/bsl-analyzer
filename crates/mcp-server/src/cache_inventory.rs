@@ -127,6 +127,9 @@ pub enum KeepReason {
     WorkspaceUnknown,
     /// Younger than [`MIN_AGE_BEFORE_REMOVAL`]: a run may be starting up in it.
     WrittenRecently,
+    /// No readable timestamp, or one in the future: the age cannot be established, which is
+    /// not evidence that nothing is using the directory.
+    AgeUnknown,
     /// `--dir` was given and this entry was not among the names.
     NotNamed,
 }
@@ -144,6 +147,10 @@ impl KeepReason {
                  name it with --dir to remove it anyway"
             }
             Self::WrittenRecently => "written too recently: a run may be starting up in it",
+            Self::AgeUnknown => {
+                "its last write could not be established (no readable timestamp, or one in \
+                 the future); name it with --dir to remove it anyway"
+            }
             Self::NotNamed => "not among the directories named with --dir",
         }
     }
@@ -154,6 +161,7 @@ impl KeepReason {
             Self::WorkspacePresent => "workspace-present",
             Self::WorkspaceUnknown => "workspace-unknown",
             Self::WrittenRecently => "written-recently",
+            Self::AgeUnknown => "age-unknown",
             Self::NotNamed => "not-named",
         }
     }
@@ -310,10 +318,15 @@ fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
         _ => None,
     });
     let tree = named_tree.as_deref().map(TreeExistence::of);
-    let young = modified
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age < MIN_AGE_BEFORE_REMOVAL);
-    let selection = select(claimed, &lease, tree, young, &name, named);
+    // An age that cannot be established is refused like a fresh one: a missing timestamp, or
+    // one in the future, says nothing about whether a run is using the directory. `--dir`
+    // remains the way through.
+    let age = match modified.map(|modified| now.duration_since(modified)) {
+        Some(Ok(age)) if age >= MIN_AGE_BEFORE_REMOVAL => Age::Old,
+        Some(Ok(_)) => Age::Young,
+        _ => Age::Unknown,
+    };
+    let selection = select(claimed, &lease, tree, age, &name, named);
     CacheEntry {
         path: path.to_path_buf(),
         name,
@@ -330,29 +343,48 @@ fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
 
 /// The selection rule, in the order its refusals have to apply.
 ///
-/// A live writer and a too-young directory are refused before anything else is weighed: both
-/// mean something may be using the directory right now, and neither is a judgement about which
-/// digest is current. Past them, a tree that is provably gone and a directory that names no tree
-/// at all are both removable - the second is exactly what the automatic sweep cannot decide, and
-/// what this command exists for. A tree that still exists, or one whose existence cannot be
-/// checked, is kept unless its directory was named by hand.
+/// A live writer and a too-young directory are refused before anything else is weighed, and
+/// `--dir` does not override either: both mean something may be using the directory right now,
+/// and neither is a judgement about which digest is current. Past them, a tree that is provably
+/// gone and a directory that names no tree at all are both removable - the second is exactly
+/// what the automatic sweep cannot decide, and what this command exists for. A tree that still
+/// exists, one whose existence cannot be checked, and a directory whose age cannot be measured
+/// are kept unless named by hand: each is an ambiguity a person can resolve and the tool
+/// cannot.
+/// How old a directory is, as far as its timestamps can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Age {
+    Old,
+    Young,
+    Unknown,
+}
+
 fn select(
     claimed: bool,
     lease: &LeaseState,
     tree: Option<TreeExistence>,
-    young: bool,
+    age: Age,
     name: &str,
     named: &[String],
 ) -> Selection {
+    // Not overridable by `--dir`: a fresh lease or a fresh write means a run may be using
+    // the directory this minute, and taking it would break that run rather than reclaim
+    // anything. Both clear by themselves within minutes.
     if *lease == LeaseState::Live {
         return Selection::Keep(KeepReason::LiveWriter);
     }
-    if young {
+    if age == Age::Young {
         return Selection::Keep(KeepReason::WrittenRecently);
     }
     let was_named = named.iter().any(|wanted| wanted == name);
     if !named.is_empty() && !was_named {
         return Selection::Keep(KeepReason::NotNamed);
+    }
+    // An age that cannot be measured is refused by default but DOES yield to `--dir`:
+    // unlike a fresh write it never resolves on its own, and refusing it outright would
+    // leave the directory unreclaimable for good.
+    if age == Age::Unknown && !was_named {
+        return Selection::Keep(KeepReason::AgeUnknown);
     }
     if claimed {
         return Selection::Prune(PruneReason::SweepLeftover);
@@ -614,6 +646,27 @@ mod tests {
         // And the same directory read later is selected, so the refusal is the age and
         // nothing else.
         assert_eq!(only(&family.read()).selection, Selection::Prune(PruneReason::Unidentified));
+    }
+
+    #[test]
+    fn a_directory_whose_age_cannot_be_established_is_refused() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        // A timestamp ahead of the reading: restored from an archive, or a skewed clock.
+        // The age is then unknown, which is not evidence that nothing is using it.
+        let ahead = later() + MIN_AGE_BEFORE_REMOVAL * 6;
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("bsl-graph.db"))
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
+        let inventory = family.read();
+        assert_eq!(only(&inventory).selection, Selection::Keep(KeepReason::AgeUnknown));
+        // Naming it lifts the age refusal; the reason then reported is the one the directory
+        // itself gives - it records no workspace at all.
+        let named = family.read_named(&["a"]);
+        assert_eq!(only(&named).selection, Selection::Prune(PruneReason::Unidentified));
     }
 
     #[test]
