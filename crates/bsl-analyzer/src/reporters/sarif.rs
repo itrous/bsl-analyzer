@@ -607,6 +607,7 @@ mod tests {
             message: "msg".to_string(),
             severity: severity.to_string(),
             start_line: 0,
+            start_line_platform: None,
             start_column: 0,
             end_line: 0,
             end_column: 0,
@@ -617,6 +618,7 @@ mod tests {
     fn diag_at(code: &str, start_line: usize, start_column: usize) -> DiagnosticOutput {
         DiagnosticOutput {
             start_line,
+            start_line_platform: None,
             start_column,
             end_line: start_line,
             end_column: start_column + 1,
@@ -638,6 +640,7 @@ mod tests {
                     message: "Line too long".to_string(),
                     severity: "Warning".to_string(),
                     start_line: 2,
+                    start_line_platform: None,
                     start_column: 4,
                     end_line: 2,
                     end_column: 15,
