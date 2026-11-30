@@ -79,7 +79,25 @@ pub fn session_log(dir: &Path) -> String {
         })
         .collect();
     logs.sort();
-    logs.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect::<Vec<_>>().join("\n")
+    logs.iter().map(|path| read_live_log(path)).collect::<Vec<_>>().join("\n")
+}
+
+/// The writer of these logs is a live analyzer process, and every caller of [`session_log`]
+/// polls: on Windows a read that lands on the region the writer holds fails with
+/// `ERROR_LOCK_VIOLATION` (os error 33) instead of returning the bytes written so far, which
+/// turns a passing assertion into a panic from inside a polling loop. The retry is bounded, so
+/// a path that is genuinely unreadable still panics, with its own error rather than a hang.
+fn read_live_log(path: &Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return text,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => panic!("reading {} kept failing: {error}", path.display()),
+        }
+    }
 }
 
 pub fn selected(code: &str) -> bool {
