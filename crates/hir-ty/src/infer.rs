@@ -309,6 +309,9 @@ pub enum BareNameGap {
     UnverifiedPlatformCatalog,
     UnsupportedTargetPlatform,
     MissingImplicitReceiverSurface,
+    /// The object's own XML does not state the property that decides whether this
+    /// conditional standard attribute exists (see `MetadataObject::unknown_conditional_standard_attribute`).
+    UnstatedConditionalStandardAttribute,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6504,6 +6507,15 @@ impl<'db> InferenceContext<'db> {
                 ))
         {
             return BareNameResolution::Absent;
+        }
+
+        // The conditional standard attribute the object's XML leaves undecided is not in
+        // its attribute list for want of evidence: the attested platform surface would
+        // conclude the name exists nowhere, a proof drawn from silence.
+        if crate::this_object_attr::standard_member_presence_unknown(self.db, &resolver, name) {
+            return BareNameResolution::Indeterminate {
+                gaps: vec![BareNameGap::UnstatedConditionalStandardAttribute],
+            };
         }
 
         self.bare_name_miss()

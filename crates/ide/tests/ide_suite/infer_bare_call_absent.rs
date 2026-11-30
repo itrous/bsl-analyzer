@@ -163,13 +163,18 @@ fn implicit_object_methods_are_not_absent() {
     );
 }
 
+/// The receiver of an object module is `ЭтотОбъект`, and the kind's method surface is now
+/// attested, so a bare call of a name neither the platform type nor the module owns is
+/// reported. Before the attestation this asserted silence: the surface a verdict rests on
+/// could not be completed, and a guess there is a false finding.
 #[test]
-fn an_object_module_does_not_claim_absence_without_a_complete_receiver_surface() {
+fn an_object_module_claims_absence_once_its_receiver_surface_is_attested() {
     let text = "Процедура Тест()\n    СовсемНеизвестныйВызов();\nКонецПроцедуры\n";
     let (db, file_id) = setup_at(CATALOG_OBJECT_MODULE, text);
-    assert!(
-        absent_bare_calls(&db, file_id).is_empty(),
-        "a metadata-backed receiver without attested member completeness cannot prove absence"
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec!["СовсемНеизвестныйВызов".to_string()],
+        "the name nothing owns is reported once the receiver's method surface is attested"
     );
 }
 

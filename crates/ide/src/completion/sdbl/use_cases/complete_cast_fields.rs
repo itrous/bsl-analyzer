@@ -183,6 +183,7 @@ mod tests {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            unstated_conditional_standard_attributes: Vec::new(),
         };
         config.add_metadata_object(document);
 

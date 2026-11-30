@@ -780,16 +780,33 @@ mod tests {
                     kind.collection
                 );
             }
+            // Flipped when the kinds' method surface was attested: these calls were silent
+            // only because the implicit receiver surface was unattested, and a name no
+            // method or attribute of the kind owns is now a proven miss.
+            // The data processor and report object modules stay silent: their object
+            // types joined the attested surface with their method list alone, and the
+            // implicit-receiver gate still finds no complete surface for them here. This
+            // silence has another cause than the one that flipped.
+            let attested = !matches!(kind.collection, "DataProcessors" | "Reports");
             for call in kind.absent_calls {
-                assert!(
-                    !is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
-                    "{}: an unattested implicit receiver surface cannot prove {call}() absent: {unresolved:?}",
+                // The fixture states no `Hierarchical`, so a catalog-like kind leaves its
+                // conditional `ЭтоГруппа` undecided: the gate defers on it, it does not prove it.
+                let undecided = *call == "ЭтоГруппа"
+                    && matches!(kind.collection, "Catalogs" | "ChartsOfCharacteristicTypes");
+                assert_eq!(
+                    is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
+                    attested && !undecided,
+                    "{}: the attested implicit receiver surface decides {call}() unless the \
+                     object's XML leaves the attribute undecided: {unresolved:?}",
                     kind.collection
                 );
             }
-            assert!(
-                !value_read_is_unresolved(&source, &diagnostics, "ЭтоНовый"),
-                "{}: incomplete field facts cannot prove the method spelling absent as a value: {unresolved:?}",
+            // Flipped for the same reason: a method spelling read as a value is absent
+            // once the field and method surfaces of the kind are both attested.
+            assert_eq!(
+                value_read_is_unresolved(&source, &diagnostics, "ЭтоНовый"),
+                attested,
+                "{}: a method is not a value, so its spelling read as one is absent: {unresolved:?}",
                 kind.collection
             );
             if kind.methods.contains(&"ЭтоНовый") {
@@ -840,14 +857,17 @@ mod tests {
             !unresolved.iter().any(|name| name == "ЭтоНовый"),
             "the parameter owns the value read: {diagnostics:?}"
         );
+        // Flipped when the kinds' method surface was attested: the call was silent only
+        // because the implicit receiver surface was unattested. The parameter binds the
+        // value read above, but it does not own a call of a name no method has.
         assert!(
-            !is_call_callee(
+            is_call_callee(
                 source,
                 &diagnostics,
                 DiagnosticCode::UnresolvedName,
                 "СовсемНеизвестныйВызов"
             ),
-            "an incomplete implicit receiver cannot prove the call absent: {diagnostics:?}"
+            "the attested implicit receiver proves a call nothing owns absent: {diagnostics:?}"
         );
         assert!(diagnostics.iter().all(|diag| diag.code != DiagnosticCode::UnresolvedBareCall));
     }
@@ -964,8 +984,8 @@ mod tests {
     }
 
     /// With `UnresolvedName` off, the call channel still owns the token. A
-    /// known method stays silent; an arbitrary call stays indeterminate while
-    /// the implicit receiver surface is incomplete.
+    /// known method stays silent; a call nothing owns is reported by the call
+    /// channel now that the object kind's implicit receiver surface is attested.
     #[test]
     fn default_profile_keeps_the_call_channel_for_an_object_module() {
         let source = "\
@@ -999,14 +1019,16 @@ mod tests {
             !is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedBareCall, "ЭтоНовый"),
             "the call channel already recognises ЭтоНовый(): {diagnostics:?}"
         );
+        // Flipped when the kinds' method surface was attested: the call channel deferred
+        // only because the implicit receiver surface was unattested.
         assert!(
-            !is_call_callee(
+            is_call_callee(
                 source,
                 &diagnostics,
                 DiagnosticCode::UnresolvedBareCall,
                 "СовсемНеизвестныйВызов",
             ),
-            "the call channel also defers when the implicit receiver surface is incomplete: {diagnostics:?}"
+            "the call channel reports a call the attested receiver surface does not own: {diagnostics:?}"
         );
         assert!(diagnostics.iter().all(|diag| diag.code != DiagnosticCode::UnresolvedName));
     }
@@ -1077,8 +1099,8 @@ mod tests {
     /// zero-length code's `Код`), is a proven miss: the configuration metadata decides
     /// it without any platform member-surface attestation. The attestation gate must
     /// keep covering everything else: a present conditional attribute stays resolved,
-    /// an unknown name stays indeterminate, and a bare call keeps the call channel's
-    /// silence.
+    /// a name nothing owns is reported by the attested surface, and so is a bare call
+    /// of a refuted attribute.
     #[test]
     fn conditional_standard_attribute_absent_by_local_metadata_is_a_proven_miss() {
         let source = "\
@@ -1119,13 +1141,18 @@ mod tests {
             !unresolved.iter().any(|token| token == "Наименование"),
             "a present conditional attribute stays resolved: {unresolved:?}"
         );
+        // Flipped when the kinds' method surface was attested: the name stayed silent
+        // only because the surface was unattested; nothing of the catalog owns it now.
         assert!(
-            !unresolved.iter().any(|token| token == "СовершенноНеизвестноеИмя"),
-            "an unknown name stays with the surface-attestation gap: {unresolved:?}"
+            unresolved.iter().any(|token| token == "СовершенноНеизвестноеИмя"),
+            "a name nothing owns is a proven miss on the attested surface: {unresolved:?}"
         );
+        // Flipped when the kinds' method surface was attested: the call was silent only
+        // because the implicit receiver surface was unattested. The attribute is refuted
+        // by the object's own properties and no method of the kind carries the name.
         assert!(
-            !is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedName, "ЭтоГруппа"),
-            "a bare call keeps the call channel's silence: {unresolved:?}"
+            is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedName, "ЭтоГруппа"),
+            "a bare call of a refuted attribute is a name nothing owns: {unresolved:?}"
         );
     }
 
@@ -1143,10 +1170,41 @@ mod tests {
             crate::diagnostics,
         );
         let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
-        assert!(
-            unresolved.is_empty(),
-            "missing properties are unknown and general surface gate stays conservative: {unresolved:?}"
+        // The unstated properties leave the conditional attributes undecided, so the
+        // attested surface must not conclude they exist nowhere (a proof from silence).
+        // The unknown name beside them is still reported (flipped when the kinds' method
+        // surface was attested): the deferral is per name, not a blanket silence.
+        assert_eq!(
+            unresolved,
+            ["СовершенноНеизвестноеИмя"],
+            "undecided conditional attributes defer, a name nothing owns is reported: {unresolved:?}"
         );
+    }
+
+    #[test]
+    fn hierarchy_of_items_refutes_is_folder_but_not_parent() {
+        let source = "\
+Процедура ПередЗаписью(Отказ)
+\tЗначение = ЭтоГруппа;
+\tЗначение2 = Родитель;
+КонецПроцедуры
+";
+        let fixture = test_fixture::CfeFixtureBuilder::new("").build();
+        write_catalog_xml(
+            fixture.root(),
+            "БезГрупп",
+            "<Hierarchical>true</Hierarchical><HierarchyType>HierarchyOfItems</HierarchyType>\
+             <CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength>",
+        );
+        let diagnostics = crate::test_utils::check_cfe_at_with_unreadable(
+            "Catalogs/БезГрупп/Ext/ObjectModule.bsl",
+            source,
+            fixture,
+            &[],
+            crate::diagnostics,
+        );
+        let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
+        assert_eq!(unresolved, ["ЭтоГруппа"], "a stated hierarchy without folders refutes it");
     }
 
     #[test]
