@@ -1,6 +1,7 @@
 //! Integration tests of `ide-diagnostics` that share no process state, built and run as one
 //! target: each file a module, so the crate links one test binary instead of one per file.
 
+mod alias_shadows_metadata_short_name;
 mod ambiguous_field_in_query;
 mod at_client_at_server_form_method;
 mod bilingual_parity;
