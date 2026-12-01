@@ -687,6 +687,36 @@ mod tests {
         }
     }
 
+    /// Reads of typed locals inside a dead `#Если` branch stay indeterminate, so field
+    /// checks on a closed structure do not fire `UnresolvedField` in code nothing compiles.
+    #[test]
+    fn dead_branch_typed_local_read_does_not_emit_unresolved_field() {
+        use crate::test_utils::{check_cfe_at_with_unreadable, check_with_cfe};
+
+        let server_source = "Процедура Тест()\n    Данные = Новый Структура(\"А\", 1);\n#Если Клиент Тогда\n    Х = Данные.Несуществующее;\n#КонецЕсли\nКонецПроцедуры\n";
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Проба", server_source);
+        let server_fields: Vec<_> = check_cfe_at_with_unreadable(
+            "CommonModules/Проба/Ext/Module.bsl",
+            server_source,
+            builder.build(),
+            &[],
+            crate::diagnostics,
+        )
+        .into_iter()
+        .filter(|diag| diag.code == DiagnosticCode::UnresolvedField)
+        .collect();
+        assert!(server_fields.is_empty(), "server dead branch: {server_fields:?}");
+
+        let unknown_source = "Процедура Тест()\n    Данные = Новый Структура(\"А\", 1);\n#Если Сервер И Не Сервер Тогда\n    Х = Данные.Несуществующее;\n#КонецЕсли\nКонецПроцедуры\n";
+        let unknown_fields: Vec<_> =
+            check_with_cfe(unknown_source, test_fixture::CfeFixtureBuilder::new("").build())
+                .into_iter()
+                .filter(|diag| diag.code == DiagnosticCode::UnresolvedField)
+                .collect();
+        assert!(unknown_fields.is_empty(), "unknown contradiction branch: {unknown_fields:?}");
+    }
+
     #[test]
     fn unread_application_module_keeps_unknown_name_indeterminate() {
         use crate::test_utils::check_with_cfe_unreadable;

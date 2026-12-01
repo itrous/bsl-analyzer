@@ -2430,16 +2430,16 @@ impl<'db> InferenceContext<'db> {
         {
             return;
         }
-        // The platform drops a `#Если` branch nothing compiles, so a name read there is
-        // never looked up. The name still resolves for completion and navigation (the
-        // verdict is recorded before this point); only the report is withheld.
+        // The platform drops a `#Если` branch nothing compiles, so unresolved name,
+        // bare-call, and unresolved-receiver diagnostics are withheld there.
         if self.in_dead_branch
             && matches!(
                 diag,
                 InferenceDiagnostic::UnresolvedName { .. }
                     | InferenceDiagnostic::UnresolvedBareCall { .. }
                     | InferenceDiagnostic::UnresolvedMethodCall {
-                        kind: UnresolvedMethodKind::ReceiverNameAbsent,
+                        kind: UnresolvedMethodKind::ReceiverNameAbsent
+                            | UnresolvedMethodKind::ReceiverNotResolved,
                         ..
                     }
             )
@@ -6162,6 +6162,11 @@ impl<'db> InferenceContext<'db> {
         use hir_def::resolver::Resolution;
 
         debug_assert!(matches!(usage, BareNameUse::ReadValue | BareNameUse::AssignmentTarget));
+        // The lowered body retains dead source for editor features, but reads in a branch
+        // nothing compiles stay indeterminate so neither name nor type diagnostics fire there.
+        if usage == BareNameUse::ReadValue && self.in_dead_branch {
+            return BareNameResolution::Indeterminate { gaps: Vec::new() };
+        }
         let resolver = self.get_resolver();
         let found =
             |ty, origin, availability| BareNameResolution::Resolved { ty, origin, availability };
