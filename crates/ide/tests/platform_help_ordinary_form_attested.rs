@@ -166,6 +166,9 @@ fn install_attested_ordinary_form_help() {
             type_name,
             verified_against_version: version.clone(),
             surfaces: AttestedSurfaces::BOTH,
+            // These entries name their types exactly, so there is no bare kind name to
+            // index beside them.
+            bare_aliases: Vec::new(),
         });
     }
 

@@ -14,6 +14,13 @@ pub struct PlatformType {
 }
 
 impl PlatformType {
+    /// Whether this corpus type is a placeholder-suffixed metadata family
+    /// (`СправочникОбъект.<Имя справочника>` / `CatalogObject.<Catalog name>`)
+    /// rather than a concrete standalone platform type.
+    pub fn is_templated(&self) -> bool {
+        self.name.contains('.') || self.english_name.contains('.')
+    }
+
     /// Heap bytes owned by this type, memoised by `bsl-platform`'s
     /// `platform_type_query` for Salsa's `heap_size` hook: its name/version/XDTO
     /// `SmolStr`s (spilled ones only) plus the element-type vec. `context` is
