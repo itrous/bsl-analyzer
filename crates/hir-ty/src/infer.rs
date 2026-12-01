@@ -362,8 +362,78 @@ struct BodyCompileScopes {
     assignments: FxHashMap<NormName, Vec<StmtId>>,
     bindings: FxHashMap<NormName, Vec<StmtId>>,
     statements: FxHashMap<StmtId, CompileEnvScope>,
-    impossible_statements: rustc_hash::FxHashSet<StmtId>,
     has_try: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PreprocBranchState {
+    definite: hir_def::execution_env::EnvFlags,
+    possible: hir_def::execution_env::EnvFlags,
+    in_dead_branch: bool,
+}
+
+/// Steps one `#Если`/`#ИначеЕсли`/`#Иначе` chain with a single dead-branch rule
+/// shared by pre-pass scope collection and inference traversal.
+struct PreprocBranchCursor {
+    parent_possible: hir_def::execution_env::EnvFlags,
+    parent_dead: bool,
+    remaining_definite: hir_def::execution_env::EnvFlags,
+    remaining_possible: hir_def::execution_env::EnvFlags,
+}
+
+impl PreprocBranchCursor {
+    fn new(
+        parent_definite: hir_def::execution_env::EnvFlags,
+        parent_possible: hir_def::execution_env::EnvFlags,
+        parent_dead: bool,
+    ) -> Self {
+        Self {
+            parent_possible,
+            parent_dead,
+            remaining_definite: parent_definite,
+            remaining_possible: parent_possible,
+        }
+    }
+
+    fn enter_condition(
+        &mut self,
+        condition: Option<&hir_def::preproc_condition::PreprocCondition>,
+    ) -> PreprocBranchState {
+        use hir_def::execution_env::EnvFlags;
+
+        let (definite, possible, contradiction) = match condition {
+            Some(cond) => (
+                cond.narrow_branch(&mut self.remaining_definite),
+                cond.possible_branch(&mut self.remaining_possible),
+                cond.is_contradiction(),
+            ),
+            // A branch without a lowered condition (broken alignment) poisons
+            // the rest of the chain, including `#Иначе`.
+            None => {
+                self.remaining_definite = EnvFlags::EMPTY;
+                (EnvFlags::EMPTY, self.remaining_possible, false)
+            }
+        };
+        // `contradiction` covers a body whose environment is unknown: a
+        // condition false under every valuation of its symbols
+        // (`Сервер И Не Сервер`) is dropped whatever the environment.
+        let in_dead_branch = self.parent_dead
+            || contradiction
+            || (!self.parent_possible.is_empty() && possible.is_empty());
+        PreprocBranchState { definite, possible, in_dead_branch }
+    }
+
+    fn enter_else(&self) -> PreprocBranchState {
+        // `#Иначе` of a dropped branch is live: nothing it follows was
+        // compiled, so it takes whatever is left.
+        let in_dead_branch = self.parent_dead
+            || (!self.parent_possible.is_empty() && self.remaining_possible.is_empty());
+        PreprocBranchState {
+            definite: self.remaining_definite,
+            possible: self.remaining_possible,
+            in_dead_branch,
+        }
+    }
 }
 
 fn collect_body_compile_scopes(
@@ -374,13 +444,9 @@ fn collect_body_compile_scopes(
     in_dead_branch: bool,
     scopes: &mut BodyCompileScopes,
 ) {
-    use hir_def::execution_env::EnvFlags;
-
     for &stmt_idx in stmts {
         let stmt_id = StmtId::from_idx(stmt_idx);
-        if in_dead_branch {
-            scopes.impossible_statements.insert(stmt_id);
-        } else {
+        if !in_dead_branch {
             scopes.statements.insert(
                 stmt_id,
                 CompileEnvScope { definite, possible: (!possible.is_empty()).then_some(possible) },
@@ -435,47 +501,35 @@ fn collect_body_compile_scopes(
                 }
             }
             Stmt::PreprocIf(preproc) => {
-                let parent_possible = possible;
-                let mut definite_remaining = definite;
-                let mut possible_remaining = possible;
-                let definite = preproc.condition.narrow_branch(&mut definite_remaining);
-                let possible = preproc.condition.possible_branch(&mut possible_remaining);
+                let mut cursor = PreprocBranchCursor::new(definite, possible, in_dead_branch);
+                let branch_state = cursor.enter_condition(Some(&preproc.condition));
                 collect_body_compile_scopes(
                     body,
                     &preproc.then_branch,
-                    definite,
-                    possible,
-                    in_dead_branch || (!parent_possible.is_empty() && possible.is_empty()),
+                    branch_state.definite,
+                    branch_state.possible,
+                    branch_state.in_dead_branch,
                     scopes,
                 );
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
-                    let (definite, possible) = match preproc.elsif_conditions.get(idx) {
-                        Some(condition) => (
-                            condition.narrow_branch(&mut definite_remaining),
-                            condition.possible_branch(&mut possible_remaining),
-                        ),
-                        None => {
-                            definite_remaining = EnvFlags::EMPTY;
-                            (EnvFlags::EMPTY, possible_remaining)
-                        }
-                    };
+                    let branch_state = cursor.enter_condition(preproc.elsif_conditions.get(idx));
                     collect_body_compile_scopes(
                         body,
                         branch,
-                        definite,
-                        possible,
-                        in_dead_branch || (!parent_possible.is_empty() && possible.is_empty()),
+                        branch_state.definite,
+                        branch_state.possible,
+                        branch_state.in_dead_branch,
                         scopes,
                     );
                 }
                 if let Some(branch) = &preproc.else_branch {
+                    let branch_state = cursor.enter_else();
                     collect_body_compile_scopes(
                         body,
                         branch,
-                        definite_remaining,
-                        possible_remaining,
-                        in_dead_branch
-                            || (!parent_possible.is_empty() && possible_remaining.is_empty()),
+                        branch_state.definite,
+                        branch_state.possible,
+                        branch_state.in_dead_branch,
                         scopes,
                     );
                 }
@@ -1124,8 +1178,6 @@ pub struct InferenceContext<'db> {
     body_binding_stmts: FxHashMap<NormName, Vec<StmtId>>,
     body_binding_scope_stmts: FxHashMap<BindingId, StmtId>,
     body_stmt_scopes: FxHashMap<StmtId, CompileEnvScope>,
-    /// Statements excluded by a known-impossible conditional-compilation path.
-    impossible_body_stmts: rustc_hash::FxHashSet<StmtId>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -1920,7 +1972,6 @@ impl<'db> InferenceContext<'db> {
             assignments: body_assignment_stmts,
             bindings: body_binding_stmts,
             statements: body_stmt_scopes,
-            impossible_statements: impossible_body_stmts,
             has_try: body_has_try,
         } = scopes;
         let body_binding_scope_stmts = body
@@ -1979,7 +2030,6 @@ impl<'db> InferenceContext<'db> {
             body_binding_stmts,
             body_binding_scope_stmts,
             body_stmt_scopes,
-            impossible_body_stmts,
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -5480,53 +5530,26 @@ impl<'db> InferenceContext<'db> {
                 // environments its condition compiles for; nesting works
                 // because each frame restores its own parent mask.
                 // Unknown conditions may leave an environment in several
-                // branches, but each branch still has to admit it. A branch
-                // is dead only when a known body leaves it none.
-                use hir_def::execution_env::EnvFlags;
+                // branches, but each branch still has to admit it.
                 let parent = self.body_env;
                 let parent_possible = self.possible_env;
                 let parent_uncompiled = self.in_uncompiled_branch;
                 let parent_dead = self.in_dead_branch;
-                let mut remaining = parent;
-                let mut possible_remaining = parent_possible;
-                // `contradiction` covers a body whose environment is unknown: a
-                // condition false under every valuation of its symbols
-                // (`Сервер И Не Сервер`) is dropped whatever the environment.
-                let enter =
-                    |this: &mut Self, mask: EnvFlags, possible: EnvFlags, contradiction: bool| {
-                        this.body_env = mask;
-                        this.possible_env = possible;
-                        this.in_uncompiled_branch = parent_uncompiled || mask.is_empty();
-                        this.in_dead_branch = parent_dead
-                            || contradiction
-                            || (!parent_possible.is_empty() && possible.is_empty());
-                    };
-                let mask = preproc.condition.narrow_branch(&mut remaining);
-                let taken = preproc.condition.possible_branch(&mut possible_remaining);
-                enter(self, mask, taken, preproc.condition.is_contradiction());
+                let mut cursor = PreprocBranchCursor::new(parent, parent_possible, parent_dead);
+                let enter = |this: &mut Self, state: PreprocBranchState| {
+                    this.body_env = state.definite;
+                    this.possible_env = state.possible;
+                    this.in_uncompiled_branch = parent_uncompiled || state.definite.is_empty();
+                    this.in_dead_branch = state.in_dead_branch;
+                };
+                enter(self, cursor.enter_condition(Some(&preproc.condition)));
                 self.infer_stmts(&preproc.then_branch);
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
-                    let (mask, taken, contradiction) = match preproc.elsif_conditions.get(idx) {
-                        Some(cond) => (
-                            cond.narrow_branch(&mut remaining),
-                            cond.possible_branch(&mut possible_remaining),
-                            cond.is_contradiction(),
-                        ),
-                        // A branch without a lowered condition (broken
-                        // alignment) poisons the rest of the chain,
-                        // including #Иначе.
-                        None => {
-                            remaining = EnvFlags::EMPTY;
-                            (EnvFlags::EMPTY, possible_remaining, false)
-                        }
-                    };
-                    enter(self, mask, taken, contradiction);
+                    enter(self, cursor.enter_condition(preproc.elsif_conditions.get(idx)));
                     self.infer_stmts(branch);
                 }
                 if let Some(else_branch) = &preproc.else_branch {
-                    // `#Иначе` of a dropped branch is live: nothing it follows
-                    // was compiled, so it takes whatever is left.
-                    enter(self, remaining, possible_remaining, false);
+                    enter(self, cursor.enter_else());
                     self.infer_stmts(else_branch);
                 }
                 self.body_env = parent;
@@ -6080,6 +6103,7 @@ impl<'db> InferenceContext<'db> {
             }
         }
         if usage == BareNameUse::ReadValue
+            && !self.in_dead_branch
             && matches!(
                 resolution,
                 BareNameResolution::Resolved {
@@ -6138,16 +6162,6 @@ impl<'db> InferenceContext<'db> {
         use hir_def::resolver::Resolution;
 
         debug_assert!(matches!(usage, BareNameUse::ReadValue | BareNameUse::AssignmentTarget));
-        // The lowered body retains dead source for editor features, but it cannot produce a
-        // runtime unresolved-name diagnostic.
-        if usage == BareNameUse::ReadValue
-            && self
-                .body
-                .enclosing_stmt(expr_id)
-                .is_some_and(|stmt| self.impossible_body_stmts.contains(&stmt))
-        {
-            return BareNameResolution::Indeterminate { gaps: Vec::new() };
-        }
         let resolver = self.get_resolver();
         let found =
             |ty, origin, availability| BareNameResolution::Resolved { ty, origin, availability };
@@ -9108,8 +9122,11 @@ fn effective_notify_body_env(
             declared_notify_method_env(&db.module_metadata(module), declaration, &options)
         }
         DefWithBodyId::ModuleCode => {
-            let env = execution_env::module_code_env(&db.module_metadata(module), &options);
-            (env, env)
+            let metadata = db.module_metadata(module);
+            (
+                execution_env::module_code_env(&metadata, &options),
+                execution_env::possible_module_code_env(&metadata, &options),
+            )
         }
     }
 }
@@ -9119,10 +9136,17 @@ fn declared_notify_method_env(
     declaration: &hir_def::module_interface::MethodDecl,
     options: &hir_def::execution_env::EnvOptions,
 ) -> (hir_def::execution_env::EnvFlags, hir_def::execution_env::EnvFlags) {
-    use hir_def::execution_env;
+    use hir_def::execution_env::{self, EnvFlags};
 
+    if declaration.preproc_contradiction {
+        return (EnvFlags::EMPTY, EnvFlags::EMPTY);
+    }
     let env = execution_env::body_env(metadata, &declaration.directives, options);
-    (env & declaration.preproc_env, env & (declaration.preproc_env | declaration.preproc_undecided))
+    let possible = execution_env::possible_body_env(metadata, &declaration.directives, options);
+    (
+        env & declaration.preproc_env,
+        possible & (declaration.preproc_env | declaration.preproc_undecided),
+    )
 }
 
 fn weaving_notify_body_env(
@@ -9139,8 +9163,11 @@ fn weaving_notify_body_env(
     let ext_module = hir_def::ModuleId::new(ext_file);
     let options = crate::method_environment::notify_env_options();
     let DefWithBodyId::Method(local_id) = owner else {
-        let env = execution_env::module_code_env(&db.module_metadata(ext_module), &options);
-        return (env, env);
+        let metadata = db.module_metadata(ext_module);
+        return (
+            execution_env::module_code_env(&metadata, &options),
+            execution_env::possible_module_code_env(&metadata, &options),
+        );
     };
 
     let ext_method = hir_def::MethodId { module: ext_module, local_id };

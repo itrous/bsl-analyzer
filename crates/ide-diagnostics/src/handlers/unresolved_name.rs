@@ -601,6 +601,92 @@ mod tests {
         assert!(forced.is_empty(), "{forced:?}");
     }
 
+    /// An assignment inside a contradictory `#Если` does not bind a local variable
+    /// after `#КонецЕсли`, even when the enclosing module's environment is unknown.
+    #[test]
+    fn contradiction_assignment_does_not_bind_outside_in_unknown_env_module() {
+        for server_module in [false, true] {
+            let messages = unresolved_in(
+                server_module,
+                "#Если Сервер И Не Сервер Тогда\n    ТолькоВМертвой = 1;\n    Внутри = ТолькоВМертвой;\n#КонецЕсли\n    Снаружи = ТолькоВМертвой;\n",
+            );
+            assert_eq!(
+                messages,
+                ["Имя 'ТолькоВМертвой' не определено"],
+                "assignment in contradiction branch must not escape (server={server_module}): {messages:?}"
+            );
+        }
+    }
+
+    /// A module-level contradictory `#Если` silences methods wrapped inside it even when
+    /// the module's environment is unknown, while `#Иначе` remains live.
+    #[test]
+    fn module_level_contradiction_silences_method_in_unknown_env_module() {
+        use crate::test_utils::check_with_cfe;
+
+        let source = r#"
+#Если Сервер И Не Сервер Тогда
+Процедура Мертвая()
+    Х = СкрытоеИмя;
+КонецПроцедуры
+#Иначе
+Процедура Живая()
+    Х = ЖивоеНетИмени;
+КонецПроцедуры
+#КонецЕсли
+"#;
+        let unresolved: Vec<String> =
+            check_with_cfe(source, test_fixture::CfeFixtureBuilder::new("").build())
+                .into_iter()
+                .filter(|diag| diag.code == DiagnosticCode::UnresolvedName)
+                .map(|diag| diag.message)
+                .collect();
+        assert_eq!(unresolved, ["Имя 'ЖивоеНетИмени' не определено"], "{unresolved:?}");
+    }
+
+    /// Distinct mobile runtime symbols are independent booleans: combining one with the
+    /// negation of another is satisfiable, not a contradiction.
+    #[test]
+    fn distinct_mobile_runtime_symbols_are_not_a_contradiction() {
+        let messages = unresolved_in(
+            false,
+            "#Если МобильноеПриложениеКлиент И Не МобильноеПриложениеСервер Тогда\n    Х = НетТакогоИмени;\n#КонецЕсли\n",
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("НетТакогоИмени"), "{messages:?}");
+    }
+
+    /// A qualified call on an absent receiver inside a dead branch emits neither
+    /// `UnresolvedName` nor `MissingCommonModuleMethod`.
+    #[test]
+    fn dead_branch_qualified_call_suppresses_unresolved_receiver_diagnostics() {
+        use crate::test_utils::{check_cfe_at_with_unreadable, check_with_cfe};
+
+        let source = "Процедура Тест()\n#Если Сервер И Не Сервер Тогда\n    НетТакогоМодуля.Метод();\n#КонецЕсли\nКонецПроцедуры\n";
+        let unknown_env = check_with_cfe(source, test_fixture::CfeFixtureBuilder::new("").build());
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Проба", source);
+        let server_env = check_cfe_at_with_unreadable(
+            "CommonModules/Проба/Ext/Module.bsl",
+            source,
+            builder.build(),
+            &[],
+            crate::diagnostics,
+        );
+        for (label, diagnostics) in [("unknown", unknown_env), ("server", server_env)] {
+            let matching: Vec<_> = diagnostics
+                .into_iter()
+                .filter(|diag| {
+                    matches!(
+                        diag.code,
+                        DiagnosticCode::UnresolvedName | DiagnosticCode::MissingCommonModuleMethod
+                    )
+                })
+                .collect();
+            assert!(matching.is_empty(), "{label}: {matching:?}");
+        }
+    }
+
     #[test]
     fn unread_application_module_keeps_unknown_name_indeterminate() {
         use crate::test_utils::check_with_cfe_unreadable;

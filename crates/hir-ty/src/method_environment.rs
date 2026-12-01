@@ -66,18 +66,17 @@ pub(crate) fn possible_method_env_with_metadata(
     options: &EnvOptions,
 ) -> Option<EnvFlags> {
     let decl = db.interface_method(method)?;
-    let context = db.file_compilation_context(method.module.file_id);
-    let narrow = context.as_ref().map_or_else(
-        || execution_env::body_env(metadata, &decl.directives, options),
-        |context| context.body_environment(metadata, &decl.directives),
-    );
-    if narrow.is_empty() {
-        return None;
+    if decl.preproc_contradiction {
+        return Some(EnvFlags::EMPTY);
     }
+    let context = db.file_compilation_context(method.module.file_id);
     let environment = context.as_ref().map_or_else(
         || execution_env::possible_body_env(metadata, &decl.directives, options),
         |context| context.possible_body_environment(metadata, &decl.directives),
     );
+    if environment.is_empty() {
+        return None;
+    }
     Some(environment & (decl.preproc_env | decl.preproc_undecided))
 }
 
@@ -405,6 +404,7 @@ mod tests {
             directives: directives.to_vec().into_boxed_slice(),
             preproc_env: EnvFlags::ALL,
             preproc_undecided: EnvFlags::EMPTY,
+            preproc_contradiction: false,
             docs: None,
             return_type_ref: None,
         }

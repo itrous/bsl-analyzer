@@ -1761,7 +1761,7 @@ fn owner_possible_in_any_build(
         }
         DefWithBodyId::ModuleCode => {
             let metadata = db.module_metadata(ModuleId::new(file_id));
-            let env = hir_def::execution_env::module_code_env(&metadata, &options);
+            let env = hir_def::execution_env::possible_module_code_env(&metadata, &options);
             if env.is_empty() && metadata.module_type == bsl_metadata::ModuleType::Unknown {
                 EnvFlags::ALL
             } else {

@@ -690,6 +690,7 @@ mod tests {
             directives: Box::new([]),
             preproc_env: hir_def::execution_env::EnvFlags::ALL,
             preproc_undecided: hir_def::execution_env::EnvFlags::EMPTY,
+            preproc_contradiction: false,
             docs: Some(std::sync::Arc::new(docs)),
             return_type_ref: None,
         }

@@ -19,7 +19,7 @@ use text_size::TextRange;
 
 use crate::conditional_tree::ConditionalTree;
 use crate::docs::{compute_variable_docs_with_node, MethodDocs, VariableDocs};
-use crate::execution_env::{conditional_env_tracking, EnvFlags};
+use crate::execution_env::{conditional_env_info, EnvFlags};
 use crate::item_tree::{AnnotationKind, ItemTree, ModItem, Param};
 use crate::ty::doc_types::{parse_method_doc_types, MethodTypeHints};
 use crate::type_ref::TypeRef;
@@ -61,6 +61,9 @@ pub struct MethodDecl {
     /// Environments those regions could not decide, so neither admitted nor
     /// ruled out; [`EnvFlags::EMPTY`] outside any region.
     pub preproc_undecided: EnvFlags,
+    /// Whether any enclosing module-level `#Если`/`#ИначеЕсли` condition is a
+    /// boolean contradiction (false under every valuation of its symbols).
+    pub preproc_contradiction: bool,
     pub docs: Option<Arc<MethodDocs>>,
     pub return_type_ref: Option<TypeRef>,
 }
@@ -181,7 +184,7 @@ impl ModuleInterface {
         is_export: bool,
         params: &[Param],
         directives: Box<[AnnotationKind]>,
-        (preproc_env, preproc_undecided): (EnvFlags, EnvFlags),
+        (preproc_env, preproc_undecided, preproc_contradiction): (EnvFlags, EnvFlags, bool),
         docs: Option<Arc<MethodDocs>>,
     ) -> MethodDecl {
         let hints = docs.as_deref().and_then(|d| parse_method_doc_types(&d.raw));
@@ -194,6 +197,7 @@ impl ModuleInterface {
             directives,
             preproc_env,
             preproc_undecided,
+            preproc_contradiction,
             return_type_ref: hints.as_ref().map(|h| h.ret.clone()),
             docs,
         }
@@ -309,7 +313,7 @@ impl ModuleInterface {
                         method.is_export(),
                         method.params(),
                         method.annotations().iter().map(|a| a.kind).collect(),
-                        (EnvFlags::ALL, EnvFlags::EMPTY),
+                        (EnvFlags::ALL, EnvFlags::EMPTY, false),
                         None,
                     );
                     interface.push_method(decl);
@@ -344,11 +348,15 @@ impl ModuleInterface {
     }
 }
 
-/// [`MethodDecl::preproc_env`] and [`MethodDecl::preproc_undecided`].
-fn preproc_env(conditionals: Option<&ConditionalTree>, range: TextRange) -> (EnvFlags, EnvFlags) {
+/// [`MethodDecl::preproc_env`], [`MethodDecl::preproc_undecided`], and
+/// [`MethodDecl::preproc_contradiction`].
+fn preproc_env(
+    conditionals: Option<&ConditionalTree>,
+    range: TextRange,
+) -> (EnvFlags, EnvFlags, bool) {
     match conditionals {
-        Some(tree) if !tree.is_empty() => conditional_env_tracking(tree, range),
-        _ => (EnvFlags::ALL, EnvFlags::EMPTY),
+        Some(tree) if !tree.is_empty() => conditional_env_info(tree, range),
+        _ => (EnvFlags::ALL, EnvFlags::EMPTY, false),
     }
 }
 
