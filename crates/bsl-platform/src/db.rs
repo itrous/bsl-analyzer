@@ -287,8 +287,11 @@ impl PlatformDataInner {
                 continue;
             };
             let english_key = attestation.type_name.fold_lower();
-            let mut named = types.iter().filter(|ty| ty.english_name.fold_lower() == english_key);
-            let Some(ty) = named.next() else { continue };
+            let mut named = types
+                .iter()
+                .enumerate()
+                .filter(|(_, ty)| ty.english_name.fold_lower() == english_key);
+            let Some((ty_idx, ty)) = named.next() else { continue };
             if named.next().is_some() {
                 continue;
             }
@@ -302,8 +305,13 @@ impl PlatformDataInner {
                 member_surface_versions.insert(folded, (version.clone(), attestation.surfaces));
             }
             for bare in &attestation.bare_aliases {
-                member_surface_versions
-                    .insert(bare.as_str().into(), (version.clone(), attestation.surfaces));
+                let folded: SmolStr = bare.fold_lower().into();
+                if ambiguous_type_names.contains(&folded)
+                    || types_by_name.get(&folded).is_some_and(|&existing| existing != ty_idx)
+                {
+                    continue;
+                }
+                member_surface_versions.insert(folded, (version.clone(), attestation.surfaces));
             }
         }
 

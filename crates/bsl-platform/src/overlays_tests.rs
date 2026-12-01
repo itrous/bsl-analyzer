@@ -746,6 +746,65 @@ fn an_exact_name_wins_over_the_prefix_rule_and_a_made_up_name_matches_nothing() 
 }
 
 #[test]
+fn an_ambiguous_exact_name_does_not_fall_through_to_a_dotted_prefix() {
+    let data = json!({
+        "types": [
+            {"name": "Тёзка", "english_name": "NamesakeA"},
+            {"name": "Тёзка", "english_name": "NamesakeB"},
+            {"name": "Тёзка.<Имя>", "english_name": "Prefixed.<Name>"}
+        ]
+    });
+    let attestations = parse_resolved_member_surface_attestations(
+        &data,
+        &attestation_overlay(json!([bare_attestation("Тёзка")])),
+    )
+    .unwrap();
+
+    assert!(attestations.is_empty(), "ambiguous exact names must be dropped, not redirected");
+}
+
+#[test]
+fn bare_prefix_rejects_shared_english_name_and_colliding_paired_aliases() {
+    let shared_english = json!({
+        "types": [
+            {"name": "ПервыйТип.<Имя>", "english_name": "Dup.<Name>"},
+            {"name": "ВторойТип.<Имя>", "english_name": "Dup.<Name>"}
+        ]
+    });
+    for query in ["Dup", "ПервыйТип"] {
+        let attestations = parse_resolved_member_surface_attestations(
+            &shared_english,
+            &attestation_overlay(json!([bare_attestation(query)])),
+        )
+        .unwrap();
+        assert!(attestations.is_empty(), "shared english_name must reject {query}");
+    }
+
+    let colliding = json!({
+        "types": [
+            {"name": "Альфа.<Имя>", "english_name": "Base.<Name>"},
+            {"name": "База", "english_name": "Base"},
+            {"name": "Гамма.<Имя>", "english_name": "Shared.<A>"},
+            {"name": "Дельта.<Имя>", "english_name": "Shared.<B>"},
+            {"name": "Эпсилон.<Имя>", "english_name": ".Broken"}
+        ]
+    });
+    let attestations = parse_resolved_member_surface_attestations(
+        &colliding,
+        &attestation_overlay(json!([
+            bare_attestation("Альфа"),
+            bare_attestation("Гамма"),
+            bare_attestation("Эпсилон")
+        ])),
+    )
+    .unwrap();
+    assert_eq!(attestations.len(), 3);
+    assert_eq!(attestations[0].bare_aliases, ["альфа"]);
+    assert_eq!(attestations[1].bare_aliases, ["гамма"]);
+    assert_eq!(attestations[2].bare_aliases, ["эпсилон"]);
+}
+
+#[test]
 fn an_attestation_for_an_absent_type_is_dropped() {
     let data = range_data();
     let mut entry = range_attestation();

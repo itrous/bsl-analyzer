@@ -409,42 +409,18 @@ fn properties_stay_open(ty: &bsl_platform::PlatformType) -> bool {
         || FORM_EXTENSION_TARGETS.iter().any(|(target, _)| *target == ty.english_name.as_str())
 }
 
-/// The curating rule of an attestation, held by a test rather than by prose in
-/// `OVERLAYS.md`, and it is a rule about surfaces. A type whose extract had to
-/// be patched has no surface the extract may call complete, so it is not
-/// attested at all. A type a configuration extends and a type that addresses its
-/// elements by name keep their properties open, while their methods are still the
-/// platform's own, so such a type may be attested for `["methods"]` only.
-///
-/// "A configuration extends" is three things, none of them a substring guess at a
-/// name. A type that IS an extension type (the corpus names it so, see
-/// [`is_extension_type`]) widens another type and has no complete surface of its own.
-/// A type an extension type WIDENS is listed in [`FORM_EXTENSION_TARGETS`]
-/// with the family that widens it: a managed form gains properties from its
-/// per-MDO extensions (`form_extension_property_names` in `crates/bsl-platform/src/db.rs`),
-/// and the extract knows nothing of them. The data-composition family is the third and is
-/// carried by name ([`is_data_composition_type`]). Neither a bare `form` in a name nor a
-/// type no extension family names is extended: a form button is a type of its own that no
-/// extension widens, so it may be attested for both surfaces.
-///
-/// The ceiling of this rule is the corpus: an extension no page describes would still slip
-/// through, which is why `FORM_EXTENSION_TARGETS` is a hand-kept list and not a
-/// proof, and why the corpus numbers behind it are pinned by
-/// [`the_form_extension_families_of_the_corpus_are_pinned`].
-///
-/// The second list is the same kind of ceiling for the name-addressed collections:
-/// the corpus does not say that `КоллекцияРисунковТабличногоДокумента` answers
-/// `Рисунки.<имя рисунка>` as a property, a live run does, so the names are kept here by
-/// hand. Each entry carries the type's English canonical name.
 /// The corpus type an attested name denotes: the type of exactly that name, or, failing
 /// that, the single type whose name has it before the first dot (the object kinds the
 /// corpus spells with a placeholder suffix, `СправочникОбъект.<Имя справочника>`). Two
 /// such types would be ambiguity and denote none, as in the overlay resolver.
-fn attested_type<'a>(data: &'a PlatformData, name: &str) -> Option<&'a bsl_platform::PlatformType> {
+fn attested_type_in_facts<'a>(
+    data: &'a PlatformData,
+    facts: &Value,
+    name: &str,
+) -> Option<&'a bsl_platform::PlatformType> {
     if let Some(ty) = data.get_type(name) {
         return Some(ty);
     }
-    let facts: Value = serde_json::from_str(FACTS).expect("facts JSON");
     let wanted = name.to_lowercase();
     let matches: Vec<&Value> = facts["types"]
         .as_array()
@@ -468,13 +444,28 @@ fn attested_type<'a>(data: &'a PlatformData, name: &str) -> Option<&'a bsl_platf
 #[test]
 fn an_attested_name_that_is_no_corpus_type_is_still_rejected() {
     // The control of the relaxed "must exist" check: a made-up name is neither a type by
-    // exact name nor the single-prefix of one, and a real kind prefix that names several
-    // types (`ВнешнийИсточникДанных` heads two) is not a pick either.
+    // exact name nor the single-prefix of one, and a prefix shared by two types in the
+    // facts is rejected as ambiguous rather than picking one.
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let data = PlatformData::from_help(help);
-    assert!(attested_type(&data, "СправочникОбъект").is_some(), "the single-prefix rule resolves");
-    assert!(attested_type(&data, "ВыдуманныйТипОбъект").is_none());
-    assert!(attested_type(&data, "ВнешнийИсточникДанных").is_none());
+    let facts: Value = serde_json::from_str(FACTS).expect("facts JSON");
+    assert!(
+        attested_type_in_facts(&data, &facts, "СправочникОбъект").is_some(),
+        "the single-prefix rule resolves"
+    );
+    assert!(attested_type_in_facts(&data, &facts, "ВыдуманныйТипОбъект").is_none());
+    assert!(attested_type_in_facts(&data, &facts, "ВнешнийИсточникДанных").is_none());
+
+    let ambiguous_facts = serde_json::json!({
+        "types": [
+            {"name": "СправочникОбъект.<Имя справочника>", "english_name": "CatalogObject.<Catalog name>"},
+            {"name": "СправочникОбъект.<Другой справочник>", "english_name": "CatalogObject.<Other catalog>"}
+        ]
+    });
+    assert!(
+        attested_type_in_facts(&data, &ambiguous_facts, "СправочникОбъект").is_none(),
+        "a prefix heading two types must be rejected as ambiguous"
+    );
 }
 
 #[test]
@@ -508,6 +499,33 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
     }
 }
 
+/// The curating rule of an attestation, held by a test rather than by prose in
+/// `OVERLAYS.md`, and it is a rule about surfaces. A type whose extract had to
+/// be patched has no surface the extract may call complete, so it is not
+/// attested at all. A type a configuration extends and a type that addresses its
+/// elements by name keep their properties open, while their methods are still the
+/// platform's own, so such a type may be attested for `["methods"]` only.
+///
+/// "A configuration extends" is three things, none of them a substring guess at a
+/// name. A type that IS an extension type (the corpus names it so, see
+/// [`is_extension_type`]) widens another type and has no complete surface of its own.
+/// A type an extension type WIDENS is listed in [`FORM_EXTENSION_TARGETS`]
+/// with the family that widens it: a managed form gains properties from its
+/// per-MDO extensions (`form_extension_property_names` in `crates/bsl-platform/src/db.rs`),
+/// and the extract knows nothing of them. The data-composition family is the third and is
+/// carried by name ([`is_data_composition_type`]). Neither a bare `form` in a name nor a
+/// type no extension family names is extended: a form button is a type of its own that no
+/// extension widens, so it may be attested for both surfaces.
+///
+/// The ceiling of this rule is the corpus: an extension no page describes would still slip
+/// through, which is why `FORM_EXTENSION_TARGETS` is a hand-kept list and not a
+/// proof, and why the corpus numbers behind it are pinned by
+/// [`the_form_extension_families_of_the_corpus_are_pinned`].
+///
+/// The second list is the same kind of ceiling for the name-addressed collections:
+/// the corpus does not say that `КоллекцияРисунковТабличногоДокумента` answers
+/// `Рисунки.<имя рисунка>` as a property, a live run does, so the names are kept here by
+/// hand. Each entry carries the type's English canonical name.
 #[test]
 fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
     const ELEMENTS_ADDRESSED_BY_NAME: &[&str] =
@@ -528,6 +546,7 @@ fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
 
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let data = PlatformData::from_help(help);
+    let facts: Value = serde_json::from_str(FACTS).expect("facts JSON");
     for name in ELEMENTS_ADDRESSED_BY_NAME {
         assert!(
             data.get_type(name).is_some(),
@@ -536,7 +555,7 @@ fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
     }
     for entry in entries {
         let name = entry["type"].as_str().expect("an attested type is named");
-        let ty = attested_type(&data, name)
+        let ty = attested_type_in_facts(&data, &facts, name)
             .unwrap_or_else(|| panic!("attested type {name} must exist in the built-in facts"));
         assert!(
             !synthesized.iter().any(|patched| *patched == ty.english_name.as_str()),

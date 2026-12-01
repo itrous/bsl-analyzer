@@ -629,6 +629,30 @@ fn platform_member_surfaces_are_complete(data: &bsl_platform::PlatformData, name
         && data.platform_type_member_surface_verified(name, MemberSurface::Fields)
 }
 
+/// Whether a standalone `TypeKind::PlatformObject` named `name` has an attested
+/// closed `surface` in `platform`.
+///
+/// Bare metadata-kind prefixes (`СправочникОбъект`, `CatalogObject`) and
+/// placeholder-suffixed corpus families (`СправочникОбъект.<Имя справочника>`)
+/// attest only the platform's own standard members for implicit-receiver checks
+/// where configuration metadata is resolved alongside it; a standalone
+/// `PlatformObject` of such a kind carries no concrete configuration object and
+/// is never a closed receiver.
+fn platform_object_surface_is_closed(
+    platform: &bsl_platform::PlatformData,
+    name: &str,
+    surface: MemberSurface,
+) -> bool {
+    let Some(platform_ty) = platform.get_type(name) else {
+        return false;
+    };
+    if platform_ty.is_templated() {
+        return false;
+    }
+    platform.platform_type_member_surface_verified(name, surface)
+        && !platform.is_ambiguous_type_name(name)
+}
+
 fn classify_bare_name_miss(
     mut gaps: Vec<BareNameGap>,
     platform_status: bsl_platform::PlatformCatalogStatus,
@@ -4505,8 +4529,7 @@ impl<'db> InferenceContext<'db> {
             return false;
         };
         let platform = bsl_platform::PlatformData::instance();
-        platform.platform_type_member_surface_verified(&name, surface)
-            && !platform.is_ambiguous_type_name(&name)
+        platform_object_surface_is_closed(platform, &name, surface)
     }
 
     /// A system enumeration (`РежимДиалогаВопрос`, `Символы`) whose value list is attested as
@@ -9856,5 +9879,41 @@ mod tests {
         assert_eq!(routed.owner(), DefWithBodyId::ModuleCode);
         assert_eq!(routed.type_id_of_expr(make_expr(1)), Some(db.date(DateComponent::DateTime)));
         assert_eq!(routed.var_types().get("у").copied(), Some(db.boolean()),);
+    }
+
+    #[test]
+    fn templated_object_kinds_are_not_closed_standalone_platform_objects() {
+        let help =
+            bsl_platform::PlatformHelp::without_io(&bsl_platform::PlatformHelpRequest::Bundled)
+                .unwrap();
+        let platform = bsl_platform::PlatformData::from_help(help);
+
+        // Control: a concrete attested platform type stays closed.
+        assert!(platform_object_surface_is_closed(
+            &platform,
+            "ОбластьЯчеекТабличногоДокумента",
+            MemberSurface::Fields,
+        ));
+
+        // Bare kind names and placeholder-suffixed families are attested for
+        // implicit-receiver checks, but a standalone `PlatformObject` of such a
+        // kind carries no configuration metadata and must stay open.
+        for name in [
+            "СправочникОбъект",
+            "CatalogObject",
+            "ДокументОбъект",
+            "DocumentObject",
+            "СправочникОбъект.&lt;Имя справочника&gt;",
+            "CatalogObject.&lt;Catalog name&gt;",
+        ] {
+            assert!(
+                platform.platform_type_member_surface_verified(name, MemberSurface::Fields),
+                "precondition: {name} must carry the fields attestation"
+            );
+            assert!(
+                !platform_object_surface_is_closed(&platform, name, MemberSurface::Fields),
+                "standalone PlatformObject({name}) must not be treated as a closed field receiver"
+            );
+        }
     }
 }

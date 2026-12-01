@@ -365,3 +365,51 @@ fn a_methods_only_entry_attests_the_methods_and_not_the_fields() {
     let fields_only = served_with_surfaces(Some(json!(["fields"])));
     assert!(surfaces_of(&fields_only, "NamedCollection") == (false, true));
 }
+
+#[test]
+fn bare_aliases_fold_case_and_never_override_an_exact_corpus_type() {
+    let corpus = serde_json::to_vec(&json!({
+        "types": [
+            {"name": "СправочникОбъект.<Имя>", "english_name": "CatalogObject.<Name>"},
+            {"name": "База", "english_name": "Base"}
+        ],
+        "methods": [],
+        "properties": []
+    }))
+    .unwrap();
+    let mut snapshot = PlatformSnapshot::from_corpus_json_with_overlays(
+        &corpus,
+        &json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
+            "type_member_surface_attestations": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    snapshot.member_surface_attestations.push(bsl_platform::MemberSurfaceAttestation {
+        type_name: "CatalogObject.<Name>".to_owned(),
+        verified_against_version: "8.3.27".to_owned(),
+        surfaces: bsl_platform::AttestedSurfaces::BOTH,
+        bare_aliases: vec!["CatalogObject".to_owned(), "Base".to_owned()],
+    });
+    let data = PlatformData::from_help(PlatformHelp::loaded(
+        PlatformHelpRequest::ExternalPath("bare_aliases.json".into()),
+        snapshot,
+        PlatformHelpOrigin {
+            source: PlatformHelpSourceKind::External,
+            location: Some("bare_aliases.json".to_owned()),
+            platform_version: Some("8.3.27".to_owned()),
+            digest: None,
+        },
+    ));
+
+    assert!(
+        data.platform_type_member_surface_verified("CatalogObject", MemberSurface::Fields),
+        "mixed-case bare_aliases must fold when indexed"
+    );
+    assert!(
+        !data.platform_type_member_surface_verified("Base", MemberSurface::Fields),
+        "bare_aliases must never attest an exact corpus type"
+    );
+}
