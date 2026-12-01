@@ -409,34 +409,46 @@ fn properties_stay_open(ty: &bsl_platform::PlatformType) -> bool {
         || FORM_EXTENSION_TARGETS.iter().any(|(target, _)| *target == ty.english_name.as_str())
 }
 
-/// The corpus type an attested name denotes: the type of exactly that name, or, failing
-/// that, the single type whose name has it before the first dot (the object kinds the
-/// corpus spells with a placeholder suffix, `СправочникОбъект.<Имя справочника>`). Two
-/// such types would be ambiguity and denote none, as in the overlay resolver.
+/// The corpus type an attested name denotes: the single type in `facts` of exactly
+/// that name (`name` or `english_name`), or, failing any exact match, the single type
+/// whose name has it before the first dot (the object kinds the corpus spells with a
+/// placeholder suffix, `СправочникОбъект.<Имя справочника>`). Matching against `facts`
+/// directly (rather than `data.get_type`, which also indexes `xdto_name` and homonyms)
+/// mirrors the overlay resolver's uniqueness rules.
 fn attested_type_in_facts<'a>(
     data: &'a PlatformData,
     facts: &Value,
     name: &str,
 ) -> Option<&'a bsl_platform::PlatformType> {
-    if let Some(ty) = data.get_type(name) {
-        return Some(ty);
-    }
+    let types = facts["types"].as_array().expect("types");
     let wanted = name.to_lowercase();
-    let matches: Vec<&Value> = facts["types"]
-        .as_array()
-        .expect("types")
+    let exact: Vec<&Value> = types
+        .iter()
+        .filter(|ty| {
+            ["name", "english_name"]
+                .iter()
+                .any(|field| ty[*field].as_str().is_some_and(|raw| raw.to_lowercase() == wanted))
+        })
+        .collect();
+    if !exact.is_empty() {
+        return match exact.as_slice() {
+            [only] => data.get_type(only["english_name"].as_str()?),
+            _ => None,
+        };
+    }
+    let matches: Vec<&Value> = types
         .iter()
         .filter(|ty| {
             ["name", "english_name"].iter().any(|field| {
                 ty[*field]
                     .as_str()
                     .and_then(|full| full.split_once('.'))
-                    .is_some_and(|(head, _)| head.to_lowercase() == wanted)
+                    .is_some_and(|(head, _)| !head.is_empty() && head.to_lowercase() == wanted)
             })
         })
         .collect();
     match matches.as_slice() {
-        [only] => data.get_type(only["name"].as_str()?),
+        [only] => data.get_type(only["english_name"].as_str()?),
         _ => None,
     }
 }
@@ -445,13 +457,17 @@ fn attested_type_in_facts<'a>(
 fn an_attested_name_that_is_no_corpus_type_is_still_rejected() {
     // The control of the relaxed "must exist" check: a made-up name is neither a type by
     // exact name nor the single-prefix of one, and a prefix shared by two types in the
-    // facts is rejected as ambiguous rather than picking one.
+    // facts is rejected as ambiguous rather than picking one (in both RU and EN).
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let data = PlatformData::from_help(help);
     let facts: Value = serde_json::from_str(FACTS).expect("facts JSON");
     assert!(
         attested_type_in_facts(&data, &facts, "СправочникОбъект").is_some(),
         "the single-prefix rule resolves"
+    );
+    assert!(
+        attested_type_in_facts(&data, &facts, "CatalogObject").is_some(),
+        "the English single-prefix rule resolves"
     );
     assert!(attested_type_in_facts(&data, &facts, "ВыдуманныйТипОбъект").is_none());
     assert!(attested_type_in_facts(&data, &facts, "ВнешнийИсточникДанных").is_none());
@@ -462,10 +478,12 @@ fn an_attested_name_that_is_no_corpus_type_is_still_rejected() {
             {"name": "СправочникОбъект.<Другой справочник>", "english_name": "CatalogObject.<Other catalog>"}
         ]
     });
-    assert!(
-        attested_type_in_facts(&data, &ambiguous_facts, "СправочникОбъект").is_none(),
-        "a prefix heading two types must be rejected as ambiguous"
-    );
+    for name in ["СправочникОбъект", "CatalogObject"] {
+        assert!(
+            attested_type_in_facts(&data, &ambiguous_facts, name).is_none(),
+            "a prefix heading two types must be rejected as ambiguous: {name}"
+        );
+    }
 }
 
 #[test]
