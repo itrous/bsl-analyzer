@@ -1,4 +1,4 @@
-use bsl_platform::{standard_attributes_for, MdoTemplateKind, ObjectView};
+use bsl_platform::{standard_attributes_for, MdoTemplateKind, ObjectView, StandardKind};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -697,64 +697,42 @@ impl StandardAttributeKind {
         }
     }
 
-    pub fn russian_name(&self) -> &'static str {
+    fn as_platform_kind(&self) -> StandardKind {
         match self {
-            Self::Code { .. } => "Код",
-            Self::Description { .. } => "Наименование",
-            Self::Ref => "Ссылка",
-            Self::DeletionMark => "ПометкаУдаления",
-            Self::IsFolder => "ЭтоГруппа",
-            Self::Owner => "Владелец",
-            Self::Parent => "Родитель",
-            Self::Predefined => "Предопределенный",
-            Self::PredefinedDataName => "ИмяПредопределенныхДанных",
-            Self::Number { .. } => "Номер",
-            Self::Date => "Дата",
-            Self::Posted => "Проведен",
-            Self::Started => "Стартован",
-            Self::Completed => "Завершен",
-            Self::HeadTask => "ВедущаяЗадача",
-            Self::Executed => "Выполнена",
-            Self::TaskBusinessProcess => "БизнесПроцесс",
-            Self::RoutePoint => "ТочкаМаршрута",
-            Self::ThisNode => "ЭтотУзел",
-            Self::ValueType => "ТипЗначения",
-            Self::Order => "Порядок",
-            Self::Active => "Активность",
-            Self::LineNumber => "НомерСтроки",
-            Self::Recorder => "Регистратор",
-            Self::Period => "Период",
+            Self::Code { .. } => StandardKind::Code,
+            Self::Description { .. } => StandardKind::Description,
+            Self::Ref => StandardKind::Ref,
+            Self::DeletionMark => StandardKind::DeletionMark,
+            Self::IsFolder => StandardKind::IsFolder,
+            Self::Owner => StandardKind::Owner,
+            Self::Parent => StandardKind::Parent,
+            Self::Predefined => StandardKind::Predefined,
+            Self::PredefinedDataName => StandardKind::PredefinedDataName,
+            Self::Number { .. } => StandardKind::Number,
+            Self::Date => StandardKind::Date,
+            Self::Posted => StandardKind::Posted,
+            Self::Started => StandardKind::Started,
+            Self::Completed => StandardKind::Completed,
+            Self::HeadTask => StandardKind::HeadTask,
+            Self::Executed => StandardKind::Executed,
+            Self::TaskBusinessProcess => StandardKind::TaskBusinessProcess,
+            Self::RoutePoint => StandardKind::RoutePoint,
+            Self::ThisNode => StandardKind::ThisNode,
+            Self::ValueType => StandardKind::ValueType,
+            Self::Order => StandardKind::Order,
+            Self::Active => StandardKind::Active,
+            Self::LineNumber => StandardKind::LineNumber,
+            Self::Recorder => StandardKind::Recorder,
+            Self::Period => StandardKind::Period,
         }
     }
 
+    pub fn russian_name(&self) -> &'static str {
+        self.as_platform_kind().russian_name()
+    }
+
     pub fn english_name(&self) -> &'static str {
-        match self {
-            Self::Code { .. } => "Code",
-            Self::Description { .. } => "Description",
-            Self::Ref => "Ref",
-            Self::DeletionMark => "DeletionMark",
-            Self::IsFolder => "IsFolder",
-            Self::Owner => "Owner",
-            Self::Parent => "Parent",
-            Self::Predefined => "Predefined",
-            Self::PredefinedDataName => "PredefinedDataName",
-            Self::Number { .. } => "Number",
-            Self::Date => "Date",
-            Self::Posted => "Posted",
-            Self::Started => "Started",
-            Self::Completed => "Completed",
-            Self::HeadTask => "HeadTask",
-            Self::Executed => "Executed",
-            Self::TaskBusinessProcess => "BusinessProcess",
-            Self::RoutePoint => "RoutePoint",
-            Self::ThisNode => "ThisNode",
-            Self::ValueType => "ValueType",
-            Self::Order => "Order",
-            Self::Active => "Active",
-            Self::LineNumber => "LineNumber",
-            Self::Recorder => "Recorder",
-            Self::Period => "Period",
-        }
+        self.as_platform_kind().english_name()
     }
 }
 
@@ -1621,6 +1599,8 @@ mod tests {
             );
         }
         assert!(is_standard_attribute_name("ссылка"), "case-insensitive");
+        assert!(is_standard_attribute_name("ВедущаяЗадача"));
+        assert!(!is_standard_attribute_name("ГлавнаяЗадача"));
         assert!(!is_standard_attribute_name("ИНН"));
     }
 

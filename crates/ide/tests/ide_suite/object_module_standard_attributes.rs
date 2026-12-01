@@ -6,6 +6,7 @@
 //! Configuration: `КассыККМ` is hierarchical and owned by `Организации`; `ПростойСправочник`
 //! is neither; `ПереоценкаТоваров` is a business process.
 
+use hir::{HirDatabase, InferenceDiagnostic};
 use ide::{Analysis, DiagnosticsConfig};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
@@ -102,10 +103,47 @@ fn unresolved(rel: &str, code: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The `UnresolvedField` field names emitted by type inference for `code` placed at `rel`.
+fn unresolved_fields(rel: &str, code: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    configuration(root);
+    write(root, rel, code);
+
+    let file_id = FileId(0);
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
+    let mut file_set = FileSet::default();
+    file_set.insert(file_id, VfsPath::new(root.join(rel).to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, code);
+
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, d)| match d {
+            InferenceDiagnostic::UnresolvedField { field_name, .. } => {
+                Some(field_name.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn read_of(name: &str) -> String {
     format!(
         "Процедура Тест()
     Значение = {name};
+КонецПроцедуры
+"
+    )
+}
+
+fn this_object_field_read(name: &str) -> String {
+    format!(
+        "Процедура Тест()
+    Значение = ЭтотОбъект.{name};
 КонецПроцедуры
 "
     )
@@ -148,7 +186,23 @@ fn business_process_sees_its_head_task() {
 }
 
 #[test]
-#[ignore = "the undeclared-name report this control asserts is swallowed by the attestation gate until #963 lands; on top of that branch it passes"]
+fn business_process_this_object_resolves_head_task_and_rejects_nonexistent_name() {
+    assert_eq!(
+        unresolved_fields(OBJECT_MODULE_OF_PROCESS, &this_object_field_read("ВедущаяЗадача")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        unresolved_fields(OBJECT_MODULE_OF_PROCESS, &this_object_field_read("ГлавнаяЗадача")),
+        vec!["ГлавнаяЗадача".to_string()]
+    );
+    assert_eq!(
+        unresolved_fields(OBJECT_MODULE_OF_CASH_DESK, &this_object_field_read("ВедущаяЗадача")),
+        vec!["ВедущаяЗадача".to_string()]
+    );
+}
+
+#[test]
+#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn business_process_does_not_accept_the_name_the_platform_does_not_have() {
     // The model used to carry `ГлавнаяЗадача`, which no platform version has.
     assert_eq!(
@@ -158,7 +212,7 @@ fn business_process_does_not_accept_the_name_the_platform_does_not_have() {
 }
 
 #[test]
-#[ignore = "the undeclared-name report this control asserts is swallowed by the attestation gate until #963 lands; on top of that branch it passes"]
+#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn catalog_does_not_see_a_business_process_attribute() {
     // The control for the head-task test: same bare name, but the object is a catalog.
     assert_eq!(
@@ -168,7 +222,7 @@ fn catalog_does_not_see_a_business_process_attribute() {
 }
 
 #[test]
-#[ignore = "the undeclared-name report this control asserts is swallowed by the attestation gate until #963 lands; on top of that branch it passes"]
+#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn name_that_is_no_attribute_is_still_reported() {
     assert_eq!(
         unresolved(
