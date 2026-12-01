@@ -10,7 +10,7 @@
 //! of them fails here instead of passing silently; it is deliberately not derived by
 //! filtering all rules on "has an override".
 
-use ide_diagnostics::{DiagnosticCode, DiagnosticsConfig, Severity};
+use ide_diagnostics::{get_metadata, DiagnosticCode, DiagnosticType, DiagnosticsConfig, Severity};
 
 #[test]
 fn standards_rules_keep_error_level_metadata_but_show_warning_in_the_editor() {
@@ -34,10 +34,21 @@ fn standards_rules_keep_error_level_metadata_but_show_warning_in_the_editor() {
         DiagnosticCode::MultilingualStringHasEmptyTranslation,
     ];
     for code in codes {
+        let meta = get_metadata(code).expect("metadata registered");
+        assert!(
+            matches!(meta.diagnostic_type, DiagnosticType::Error | DiagnosticType::Vulnerability),
+            "{code:?}: {:?}",
+            meta.diagnostic_type
+        );
+        assert_ne!(meta.calculate_severity(), Severity::Warning, "{code:?}");
+        assert_eq!(meta.lsp_severity_override, "warning", "{code:?}");
         assert_eq!(config.severity(code), Severity::Warning, "{code:?}");
     }
 
     // Control: a rule with no static override keeps its computed grade, so the loop above
     // cannot pass with an accessor that always answers `Warning`.
+    let control =
+        get_metadata(DiagnosticCode::DeletingCollectionItem).expect("metadata registered");
+    assert_eq!(control.lsp_severity_override, "");
     assert_eq!(config.severity(DiagnosticCode::DeletingCollectionItem), Severity::Major);
 }

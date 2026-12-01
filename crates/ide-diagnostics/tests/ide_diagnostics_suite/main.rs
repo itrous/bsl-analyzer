@@ -26,5 +26,6 @@ mod query_nested_in_select_list;
 mod register_recorder_field_in_query;
 mod register_records_element_member_checks;
 mod standalone_query_parity;
+mod standards_rules_show_warning_in_editor;
 mod unresolved_metadata_path;
 mod value_table_member_checks;
