@@ -6,6 +6,7 @@ mod at_client_at_server_form_method;
 mod bilingual_parity;
 mod builtin_function_name_as_declaration;
 mod common_attributes_in_query;
+mod constructed_receiver_member_checks;
 mod data_exchange_and_unused_method_fixes;
 mod derived_table_outer_alias;
 mod diagnostic_quick_fixes;
