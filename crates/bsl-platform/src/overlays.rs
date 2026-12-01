@@ -690,8 +690,15 @@ pub(crate) fn parse_resolved_member_surface_attestations(
     let mut resolved = Vec::new();
     for mut attestation in attestations {
         let folded_type = attestation.type_name.fold_lower();
-        let Some(canonical_name) = type_keys.get(folded_type.as_str()).cloned() else {
-            continue;
+        let canonical_name = match type_keys.get(folded_type.as_str()) {
+            Some(canonical) => canonical.clone(),
+            None => {
+                let Some((canonical, aliases)) = bare_prefix_type(data, &folded_type) else {
+                    continue;
+                };
+                attestation.bare_aliases = aliases;
+                canonical
+            }
         };
         if let Some(previous) =
             attested.insert(canonical_name.clone(), attestation.type_name.clone())
@@ -712,6 +719,54 @@ pub(crate) fn parse_resolved_member_surface_attestations(
         resolved.push(attestation);
     }
     Ok(resolved)
+}
+
+/// The corpus type a bare attested name stands for, by the single-prefix rule.
+///
+/// The analyzer names the object type of an object module by its kind alone
+/// (`СправочникОбъект`), while the corpus spells it with the placeholder for the
+/// configuration object (`СправочникОбъект.<Имя справочника>`). They are one type
+/// family, not two types, and that identity is stated here and nowhere else: a bare
+/// name matches when EXACTLY ONE corpus type has it as the segment before the first
+/// dot, in either spelling. Two or more such types is ambiguity and means no match,
+/// the verdict `is_ambiguous_type_name` gives a shared name; a pick would attest a
+/// namesake. Only the segment before the first dot counts, so how the corpus escapes
+/// the placeholder's angle brackets does not matter. The result is the matched type's
+/// English canonical name and the folded bare kind names of the family in BOTH
+/// spellings: the checker asks for the English one (`CatalogObject`), the entry is
+/// written with the Russian one.
+fn bare_prefix_type(data: &Value, folded_bare: &str) -> Option<(String, Vec<String>)> {
+    let mut matched: Option<(String, Vec<String>)> = None;
+    for ty in data.get("types").and_then(Value::as_array).into_iter().flatten() {
+        let Some(object) = ty.as_object() else { continue };
+        let Some(english_name) = object.get("english_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let head_matches = ["name", "english_name"].iter().any(|field| {
+            object
+                .get(*field)
+                .and_then(Value::as_str)
+                .and_then(|name| name.split_once('.'))
+                .is_some_and(|(head, _)| head.fold_lower() == folded_bare)
+        });
+        if !head_matches {
+            continue;
+        }
+        match &matched {
+            Some((existing, _)) if existing != english_name => return None,
+            Some(_) => {}
+            None => {
+                let heads = ["name", "english_name"]
+                    .iter()
+                    .filter_map(|field| object.get(*field).and_then(Value::as_str))
+                    .filter_map(|name| name.split_once('.'))
+                    .map(|(head, _)| head.fold_lower().to_string())
+                    .collect();
+                matched = Some((english_name.to_owned(), heads));
+            }
+        }
+    }
+    matched
 }
 
 fn member_surface_matches(data: &Value, canonical_type: &str, members: &AttestedMemberSet) -> bool {

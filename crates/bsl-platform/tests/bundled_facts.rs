@@ -436,6 +436,78 @@ fn properties_stay_open(ty: &bsl_platform::PlatformType) -> bool {
 /// the corpus does not say that `КоллекцияРисунковТабличногоДокумента` answers
 /// `Рисунки.<имя рисунка>` as a property, a live run does, so the names are kept here by
 /// hand. Each entry carries the type's English canonical name.
+/// The corpus type an attested name denotes: the type of exactly that name, or, failing
+/// that, the single type whose name has it before the first dot (the object kinds the
+/// corpus spells with a placeholder suffix, `СправочникОбъект.<Имя справочника>`). Two
+/// such types would be ambiguity and denote none, as in the overlay resolver.
+fn attested_type<'a>(data: &'a PlatformData, name: &str) -> Option<&'a bsl_platform::PlatformType> {
+    if let Some(ty) = data.get_type(name) {
+        return Some(ty);
+    }
+    let facts: Value = serde_json::from_str(FACTS).expect("facts JSON");
+    let wanted = name.to_lowercase();
+    let matches: Vec<&Value> = facts["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .filter(|ty| {
+            ["name", "english_name"].iter().any(|field| {
+                ty[*field]
+                    .as_str()
+                    .and_then(|full| full.split_once('.'))
+                    .is_some_and(|(head, _)| head.to_lowercase() == wanted)
+            })
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] => data.get_type(only["name"].as_str()?),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_attested_name_that_is_no_corpus_type_is_still_rejected() {
+    // The control of the relaxed "must exist" check: a made-up name is neither a type by
+    // exact name nor the single-prefix of one, and a real kind prefix that names several
+    // types (`ВнешнийИсточникДанных` heads two) is not a pick either.
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    assert!(attested_type(&data, "СправочникОбъект").is_some(), "the single-prefix rule resolves");
+    assert!(attested_type(&data, "ВыдуманныйТипОбъект").is_none());
+    assert!(attested_type(&data, "ВнешнийИсточникДанных").is_none());
+}
+
+#[test]
+fn the_object_kinds_are_attested_for_their_properties_only() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    for kind in [
+        "СправочникОбъект",
+        "ДокументОбъект",
+        "ПланВидовХарактеристикОбъект",
+        "ПланСчетовОбъект",
+        "ПланВидовРасчетаОбъект",
+        "ПланОбменаОбъект",
+        "БизнесПроцессОбъект",
+        "ЗадачаОбъект",
+    ] {
+        // The extract's method records for these types are all the literal `<Имя`, so the
+        // method surface must stay unattested: attesting it would make a real bare call fail.
+        assert_eq!(surfaces_of(&data, kind), (false, true), "{kind}");
+    }
+    // The checker's receiver gate asks for the English kind name, not the Russian one.
+    for kind in ["CatalogObject", "DocumentObject", "BusinessProcessObject", "TaskObject"] {
+        assert_eq!(surfaces_of(&data, kind), (false, true), "{kind}");
+    }
+    for kind in ["ОбработкаОбъект", "ОтчетОбъект"] {
+        assert_eq!(
+            surfaces_of(&data, kind),
+            NEITHER,
+            "{kind}: its property list is not a standard set"
+        );
+    }
+}
+
 #[test]
 fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
     const ELEMENTS_ADDRESSED_BY_NAME: &[&str] =
@@ -464,8 +536,7 @@ fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
     }
     for entry in entries {
         let name = entry["type"].as_str().expect("an attested type is named");
-        let ty = data
-            .get_type(name)
+        let ty = attested_type(&data, name)
             .unwrap_or_else(|| panic!("attested type {name} must exist in the built-in facts"));
         assert!(
             !synthesized.iter().any(|patched| *patched == ty.english_name.as_str()),
