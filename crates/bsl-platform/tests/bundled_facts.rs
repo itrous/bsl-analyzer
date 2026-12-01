@@ -278,6 +278,36 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     for name in ["ЗаписьJSON", "JSONWriter", "ТаблицаЗначений", "ValueTable"] {
         assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
     }
+    // Five value objects that no configuration extends and whose surface is not
+    // addressed by name: that is why both surfaces are attested.
+    for name in [
+        "ОписаниеТипов",
+        "TypeDescription",
+        "Цвет",
+        "Color",
+        "КвалификаторыЧисла",
+        "NumberQualifiers",
+        "КвалификаторыСтроки",
+        "StringQualifiers",
+        "ХранилищеЗначения",
+        "ValueStorage",
+    ] {
+        assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
+    }
+    assert_eq!(data.get_type_methods("TypeDescription").len(), 3);
+    assert_eq!(data.get_type_properties("TypeDescription").len(), 4);
+    assert_eq!(data.get_type_methods("Color").len(), 1);
+    assert_eq!(data.get_type_properties("Color").len(), 4);
+    assert!(data.get_type_methods("NumberQualifiers").is_empty());
+    assert_eq!(data.get_type_properties("NumberQualifiers").len(), 3);
+    assert!(data.get_type_methods("StringQualifiers").is_empty());
+    assert_eq!(data.get_type_properties("StringQualifiers").len(), 2);
+    assert_eq!(data.get_type_methods("ValueStorage").len(), 1);
+    assert!(data.get_type_properties("ValueStorage").is_empty());
+    // A member outside the surface is genuinely absent: a corpus that grew one
+    // would have to change the attestation.
+    assert!(data.get_property("TypeDescription", "НетТакогоСвойстваXYZ").is_none());
+    assert!(data.get_method("ValueStorage", "НетТакогоМетодаXYZ").is_none());
     // The collections that address their elements by name are attested for the
     // methods alone: an element name is answered as a property, so the property
     // surface stays open.
