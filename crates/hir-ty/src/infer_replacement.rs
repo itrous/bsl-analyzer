@@ -217,8 +217,8 @@ impl InferenceContext<'_> {
                 let metadata =
                     self.db.module_metadata(hir_def::ModuleId::new(self.context_file_id));
                 Some(context.as_ref().map_or_else(
-                    || execution_env::module_code_env(&metadata, &options),
-                    |context| context.module_environment(&metadata),
+                    || execution_env::possible_module_code_env(&metadata, &options),
+                    |context| context.possible_module_environment(&metadata),
                 ))
             }
         };

@@ -478,6 +478,28 @@ pub fn body_env(
     body_env_with_base(metadata, annotations, opts, module_base_env(metadata, opts))
 }
 
+/// [`body_env`] widened to every environment that may compile the body. Availability
+/// checks need the narrow answer; the verdict "the platform compiles this nowhere"
+/// needs this one, because a narrow model there silences a real finding.
+pub fn possible_body_env(
+    metadata: &ModuleMetadata,
+    annotations: &[AnnotationKind],
+    opts: &EnvOptions,
+) -> EnvFlags {
+    possible_body_env_with_base(metadata, annotations, opts, module_base_env(metadata, opts))
+}
+
+/// [`possible_body_env`] over a module base the caller already chose, e.g. the one of a
+/// file's selected configuration context.
+pub(crate) fn possible_body_env_with_base(
+    metadata: &ModuleMetadata,
+    annotations: &[AnnotationKind],
+    opts: &EnvOptions,
+    base: EnvFlags,
+) -> EnvFlags {
+    body_env_with_base(metadata, annotations, opts, widen_module_base_env(metadata, base))
+}
+
 pub(crate) fn body_env_with_base(
     metadata: &ModuleMetadata,
     annotations: &[AnnotationKind],
@@ -507,6 +529,29 @@ pub(crate) fn body_env_with_base(
 /// initializers), which never carries a directive.
 pub fn module_code_env(metadata: &ModuleMetadata, opts: &EnvOptions) -> EnvFlags {
     module_base_env(metadata, opts)
+}
+
+/// [`module_code_env`] widened the way [`possible_body_env`] describes.
+pub fn possible_module_code_env(metadata: &ModuleMetadata, opts: &EnvOptions) -> EnvFlags {
+    widen_module_base_env(metadata, module_base_env(metadata, opts))
+}
+
+/// [`module_base_env`] plus what its model leaves out on purpose. A `ServerCall`
+/// module is judged as running on the server only, which is right for the managed
+/// clients but not for «Клиент (обычное приложение)»: vendor modules carrying both
+/// flags hold client blocks written against the ordinary thick client's own API
+/// (`ЭлементыФормы`), so that client does compile them. `base` is whatever module
+/// environment applies (an empty one stays empty: the context is unknown).
+pub(crate) fn widen_module_base_env(metadata: &ModuleMetadata, base: EnvFlags) -> EnvFlags {
+    if base.is_empty() || metadata.module_type != ModuleType::CommonModule {
+        return base;
+    }
+    match &metadata.common_module {
+        Some(cm) if cm.is_server_call() && cm.is_client_ordinary_application() => {
+            base | EnvFlags::THICK_CLIENT_ORDINARY
+        }
+        _ => base,
+    }
 }
 
 /// [`body_env`] for a method of the item tree.
@@ -549,6 +594,16 @@ pub fn conditional_env_tracking(
     tree: &crate::conditional_tree::ConditionalTree,
     range: text_size::TextRange,
 ) -> (EnvFlags, EnvFlags) {
+    let (definite, undecided, _) = conditional_env_where(tree, |node| node.contains_range(range));
+    (definite, undecided)
+}
+
+/// [`conditional_env_tracking`] together with whether any enclosing `#Если` /
+/// `#ИначеЕсли` condition is a boolean contradiction (`Сервер И Не Сервер`).
+pub fn conditional_env_info(
+    tree: &crate::conditional_tree::ConditionalTree,
+    range: text_size::TextRange,
+) -> (EnvFlags, EnvFlags, bool) {
     conditional_env_where(tree, |node| node.contains_range(range))
 }
 
@@ -564,7 +619,7 @@ pub fn conditional_env_at(
 fn conditional_env_where(
     tree: &crate::conditional_tree::ConditionalTree,
     encloses: impl Fn(&text_size::TextRange) -> bool,
-) -> (EnvFlags, EnvFlags) {
+) -> (EnvFlags, EnvFlags, bool) {
     // The innermost enclosing node is the smallest containing range: an `If`
     // node's range covers its ElsIf/Else clauses, so depth alone cannot
     // distinguish the then-branch from a sibling clause.
@@ -580,7 +635,11 @@ fn conditional_env_where(
         }
     }
 
-    conditional_env_for_node(tree, node)
+    conditional_env_for_node_full(tree, node, &mut || true).unwrap_or((
+        EnvFlags::EMPTY,
+        EnvFlags::ALL,
+        false,
+    ))
 }
 
 /// Environment of an already located conditional node. Callers that index the tree
@@ -601,8 +660,18 @@ pub fn conditional_env_for_node_with_work(
     node: Option<crate::conditional_tree::ConditionalIdx>,
     spend: &mut dyn FnMut() -> bool,
 ) -> Option<(EnvFlags, EnvFlags)> {
+    let (definite, undecided, _) = conditional_env_for_node_full(tree, node, spend)?;
+    Some((definite, undecided))
+}
+
+fn conditional_env_for_node_full(
+    tree: &crate::conditional_tree::ConditionalTree,
+    node: Option<crate::conditional_tree::ConditionalIdx>,
+    spend: &mut dyn FnMut() -> bool,
+) -> Option<(EnvFlags, EnvFlags, bool)> {
     let mut env = EnvFlags::ALL;
     let mut possible = EnvFlags::ALL;
+    let mut contradiction = false;
     let mut cur = node;
     while let Some(idx) = cur {
         if !spend() {
@@ -613,7 +682,7 @@ pub fn conditional_env_for_node_with_work(
             // ElsIf/Else clauses always point at their chain's `If`.
             ConditionalKind::ElsIf | ConditionalKind::Else => match tree.parent(idx) {
                 Some(parent) => parent,
-                None => return Some((EnvFlags::EMPTY, EnvFlags::ALL)),
+                None => return Some((EnvFlags::EMPTY, EnvFlags::ALL, false)),
             },
         };
 
@@ -626,7 +695,7 @@ pub fn conditional_env_for_node_with_work(
                 return None;
             }
             let data = tree.conditional(branch);
-            let (branch_env, branch_possible) = match data.kind {
+            let (branch_env, branch_possible, branch_contradiction) = match data.kind {
                 ConditionalKind::If | ConditionalKind::ElsIf => {
                     let condition = data
                         .condition_text
@@ -635,19 +704,21 @@ pub fn conditional_env_for_node_with_work(
                     (
                         condition.narrow_branch(&mut remaining),
                         condition.possible_branch(&mut possible_remaining),
+                        condition.is_contradiction(),
                     )
                 }
-                ConditionalKind::Else => (remaining, possible_remaining),
+                ConditionalKind::Else => (remaining, possible_remaining, false),
             };
             if branch == idx {
                 env = env & branch_env;
                 possible = possible & branch_possible;
+                contradiction = contradiction || branch_contradiction;
                 break;
             }
         }
         cur = tree.parent(chain_if);
     }
-    Some((env, possible.without(env)))
+    Some((env, possible.without(env), contradiction))
 }
 
 fn is_compilation_directive(kind: &AnnotationKind) -> bool {
@@ -762,6 +833,31 @@ mod tests {
             .build();
         let md = common_metadata(cm);
         assert_eq!(body_env(&md, &[], &opts), EnvFlags::SERVER);
+    }
+
+    /// The checks keep judging a `ServerCall` module as server-only; only the verdict
+    /// "compiled nowhere" counts the ordinary client the module is flagged for, and
+    /// only that one (the managed clients stay out, as above).
+    #[test]
+    fn possible_env_of_a_server_call_module_adds_only_the_ordinary_client() {
+        let opts = EnvOptions::default();
+        let build = |ordinary: bool| {
+            bsl_metadata::CommonModuleBuilder::default()
+                .server(true)
+                .server_call(true)
+                .client_managed_application(true)
+                .client_ordinary_application(ordinary)
+                .build()
+        };
+        let with = common_metadata(build(true));
+        assert_eq!(body_env(&with, &[], &opts), EnvFlags::SERVER);
+        assert_eq!(
+            possible_body_env(&with, &[], &opts),
+            EnvFlags::SERVER | EnvFlags::THICK_CLIENT_ORDINARY
+        );
+        let without = common_metadata(build(false));
+        assert_eq!(body_env(&without, &[], &opts), EnvFlags::SERVER);
+        assert_eq!(possible_body_env(&without, &[], &opts), EnvFlags::SERVER);
     }
 
     #[test]

@@ -38,10 +38,14 @@ pub enum PreprocSymbol {
     ThickClientOrdinaryApplication,
     ThickClientManagedApplication,
     ExternalConnection,
-    /// `МобильноеПриложениеКлиент` / `МобильноеПриложениеСервер` /
-    /// `МобильныйАвтономныйСервер` — separate runtimes, none of the
-    /// modelled environments.
-    MobileAppRuntime,
+    /// `МобильноеПриложениеКлиент` — separate runtime, none of the modelled
+    /// environments, kept distinct from other mobile runtimes so boolean
+    /// satisfiability does not conflate them.
+    MobileAppClient,
+    /// `МобильноеПриложениеСервер` — separate runtime.
+    MobileAppServer,
+    /// `МобильныйАвтономныйСервер` — separate runtime.
+    MobileStandaloneServer,
     /// Anything else (OS symbols, future platform symbols) — orthogonal to
     /// or unknown for the environment model.
     Unrecognized,
@@ -65,9 +69,32 @@ impl PreprocSymbol {
             PreprocSymbolId::ThickClientOrdinaryApplication => ThickClientOrdinaryApplication,
             PreprocSymbolId::ThickClientManagedApplication => ThickClientManagedApplication,
             PreprocSymbolId::ExternalConnection => ExternalConnection,
-            PreprocSymbolId::MobileAppClient
-            | PreprocSymbolId::MobileAppServer
-            | PreprocSymbolId::MobileStandaloneServer => MobileAppRuntime,
+            PreprocSymbolId::MobileAppClient => MobileAppClient,
+            PreprocSymbolId::MobileAppServer => MobileAppServer,
+            PreprocSymbolId::MobileStandaloneServer => MobileStandaloneServer,
+        }
+    }
+
+    /// Number of symbol classes that take a bit in [`Self::valuation_bit`].
+    const MODELLED_COUNT: u32 = 11;
+
+    /// Bit of this class in a valuation; `None` for a symbol nothing is known
+    /// about.
+    fn valuation_bit(self) -> Option<u32> {
+        use PreprocSymbol::*;
+        match self {
+            Client => Some(0),
+            Server => Some(1),
+            ThinClient => Some(2),
+            WebClient => Some(3),
+            MobileClient => Some(4),
+            ThickClientOrdinaryApplication => Some(5),
+            ThickClientManagedApplication => Some(6),
+            ExternalConnection => Some(7),
+            MobileAppClient => Some(8),
+            MobileAppServer => Some(9),
+            MobileStandaloneServer => Some(10),
+            Unrecognized => None,
         }
     }
 
@@ -97,7 +124,7 @@ impl PreprocSymbol {
             ThickClientOrdinaryApplication => Some(env == EnvFlags::THICK_CLIENT_ORDINARY),
             ThickClientManagedApplication => Some(env == EnvFlags::THICK_CLIENT_MANAGED),
             ExternalConnection => Some(env == EnvFlags::EXTERNAL_CONNECTION),
-            MobileAppRuntime => Some(false),
+            MobileAppClient | MobileAppServer | MobileStandaloneServer => Some(false),
             Unrecognized => None,
         }
     }
@@ -161,19 +188,19 @@ impl PreprocCondition {
         }
     }
 
-    fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
+    fn eval_with_symbol(&self, eval_sym: &impl Fn(PreprocSymbol) -> Option<bool>) -> Option<bool> {
         match self {
-            PreprocCondition::Symbol(sym) => sym.eval(env, server),
-            PreprocCondition::Not(inner) => inner.eval_with(env, server).map(|v| !v),
+            PreprocCondition::Symbol(sym) => eval_sym(*sym),
+            PreprocCondition::Not(inner) => inner.eval_with_symbol(eval_sym).map(|v| !v),
             PreprocCondition::And(lhs, rhs) => {
-                match (lhs.eval_with(env, server), rhs.eval_with(env, server)) {
+                match (lhs.eval_with_symbol(eval_sym), rhs.eval_with_symbol(eval_sym)) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ => None,
                 }
             }
             PreprocCondition::Or(lhs, rhs) => {
-                match (lhs.eval_with(env, server), rhs.eval_with(env, server)) {
+                match (lhs.eval_with_symbol(eval_sym), rhs.eval_with_symbol(eval_sym)) {
                     (Some(true), _) | (_, Some(true)) => Some(true),
                     (Some(false), Some(false)) => Some(false),
                     _ => None,
@@ -181,6 +208,24 @@ impl PreprocCondition {
             }
             PreprocCondition::Unknown => None,
         }
+    }
+
+    fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
+        self.eval_with_symbol(&|sym| sym.eval(env, server))
+    }
+
+    /// The condition is false under every valuation of its symbols, whatever
+    /// environment the code runs in: `Сервер И Не Сервер`. The platform drops
+    /// such a branch before reading it. Symbols are taken as independent
+    /// booleans, so this is strictly narrower than "no modelled environment
+    /// compiles the branch" (`Сервер И ТонкийКлиент` is not one), and an
+    /// unrecognized symbol or a malformed condition keeps the verdict
+    /// undecided unless a recognized operand already forces `false`.
+    pub fn is_contradiction(&self) -> bool {
+        (0..1u16 << PreprocSymbol::MODELLED_COUNT).all(|valuation| {
+            self.eval_with_symbol(&|sym| sym.valuation_bit().map(|bit| valuation & (1 << bit) != 0))
+                == Some(false)
+        })
     }
 
     /// Environment mask of one `#Если`/`#ИначеЕсли` branch in a chain.
@@ -520,6 +565,33 @@ mod tests {
         assert_eq!(t("(Сервер И Не Сервер) ИЛИ Линукс", env), None);
         assert_eq!(t("Сервер И Не Сервер И Линукс", env), Some(false));
         assert_eq!(t("Сервер И Линукс", env), None);
+    }
+
+    /// A contradiction is false under every valuation of its symbols, not merely in
+    /// every modelled environment; each control differs from a contradiction in one
+    /// detail.
+    #[test]
+    fn contradiction_is_a_property_of_the_condition() {
+        let c = |text: &str| PreprocCondition::parse(text).is_contradiction();
+        assert!(c("Сервер И Не Сервер"));
+        assert!(c("Server And Not Server"));
+        assert!(c("НЕ (Сервер ИЛИ НЕ Сервер)"));
+        assert!(c("(Клиент ИЛИ ВебКлиент) И НЕ Клиент И НЕ ВебКлиент"));
+        assert!(c("Линукс И Сервер И Не Сервер"));
+        assert!(c("МобильноеПриложениеКлиент И Не МобильноеПриложениеКлиент"));
+
+        assert!(!c("Сервер"));
+        assert!(!c("Сервер И Не Клиент"));
+        // No modelled environment is both, yet the symbols are independent booleans.
+        assert!(!c("Сервер И ТонкийКлиент"));
+        // Distinct mobile runtimes remain independent symbols in valuations.
+        assert!(!c("МобильноеПриложениеКлиент И Не МобильноеПриложениеСервер"));
+        assert!(!c("MobileAppClient And Not MobileStandaloneServer"));
+        assert!(!c("Сервер ИЛИ НЕ Сервер"));
+        assert!(!c("Линукс И Не Сервер"));
+        assert!(!c("Линукс И Не Линукс"));
+        assert!(!PreprocCondition::Unknown.is_contradiction());
+        assert!(!c("Сервер И"));
     }
 
     #[test]

@@ -260,6 +260,7 @@ mod tests {
                 directives: Box::new([]),
                 preproc_env: crate::execution_env::EnvFlags::ALL,
                 preproc_undecided: crate::execution_env::EnvFlags::EMPTY,
+                preproc_contradiction: false,
                 docs: None,
                 return_type_ref: None,
             },
