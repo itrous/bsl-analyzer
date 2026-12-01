@@ -68,7 +68,7 @@ impl StandardKind {
             Self::Posted => "Проведен",
             Self::Started => "Стартован",
             Self::Completed => "Завершен",
-            Self::HeadTask => "ГлавнаяЗадача",
+            Self::HeadTask => "ВедущаяЗадача",
             Self::Executed => "Выполнена",
             Self::TaskBusinessProcess => "БизнесПроцесс",
             Self::RoutePoint => "ТочкаМаршрута",
@@ -751,6 +751,8 @@ mod tests {
         assert!(kinds.contains(&StandardKind::Started));
         assert!(kinds.contains(&StandardKind::Completed));
         assert!(kinds.contains(&StandardKind::HeadTask));
+        assert_eq!(StandardKind::HeadTask.russian_name(), "ВедущаяЗадача");
+        assert_eq!(StandardKind::HeadTask.english_name(), "HeadTask");
     }
 
     #[test]
