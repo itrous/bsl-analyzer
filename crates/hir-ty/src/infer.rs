@@ -4789,7 +4789,13 @@ impl<'db> InferenceContext<'db> {
                 walk.resolved.insert(expr, types.clone());
                 types
             }
-            Expr::New { type_name: Some(_), args } if args.is_empty() => {
+            // A named construction defines the value whatever its arguments: the type the
+            // inference recorded for the expression already accounts for them (a structure's
+            // keys come from its first argument), so the receiver is a leaf of the walk either
+            // way. The dynamic forms (`Новый("Имя")`, `Новый(Тип("Имя"))`) are not among these:
+            // their argument list is `(<Тип>, <МассивПараметров>)` rather than the
+            // constructor's own arguments, and the type name arrives as a value.
+            Expr::New { type_name: Some(_), .. } => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             _ => None,
