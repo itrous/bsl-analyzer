@@ -38,6 +38,7 @@ impl TestHarness {
         fs::create_dir_all(&bin_dir).expect("bin dir");
         fs::create_dir_all(&home_dir).expect("home dir");
         fs::create_dir_all(project_dir.join("src")).expect("project src dir");
+        install_log_helper(&bin_dir);
 
         Self { _temp: temp, bin_dir, home_dir, project_dir, log_path }
     }
@@ -68,7 +69,7 @@ impl TestHarness {
             return Vec::new();
         }
 
-        parse_invocations(&fs::read_to_string(&self.log_path).expect("log contents"))
+        parse_invocations(&read_log(&self.log_path))
     }
 
     fn source_dir(&self) -> PathBuf {
@@ -634,11 +635,43 @@ fn failing_stub() -> String {
 }
 
 #[cfg(unix)]
+fn install_log_helper(_bin_dir: &Path) {}
+
+#[cfg(unix)]
+fn read_log(path: &Path) -> String {
+    fs::read_to_string(path).expect("log contents")
+}
+
+#[cfg(unix)]
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(path).expect("metadata").permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).expect("chmod");
+}
+
+#[cfg(windows)]
+fn install_log_helper(bin_dir: &Path) {
+    // Runs under `cmd /u /v:off`, then enables delayed expansion inside the script so `!` in the
+    // script path itself is not interpreted while `!STUB_*!` values bypass cmd operator parsing
+    // (`&`, `^`, `|`, `<`, `>`) and are written as lossless UTF-16LE regardless of OEM code page.
+    let helper = "@echo off\n\
+setlocal EnableDelayedExpansion\n\
+echo PROGRAM=!STUB_PROG!\n\
+echo CWD=!STUB_CWD!\n\
+for /L %%i in (1,1,%STUB_N%) do echo ARG=!STUB_ARG_%%i!\n\
+echo ---\n"
+        .replace('\n', "\r\n");
+    fs::write(bin_dir.join("_log.cmd"), helper).expect("write log helper");
+}
+
+#[cfg(windows)]
+fn read_log(path: &Path) -> String {
+    let bytes = fs::read(path).expect("log contents");
+    let chunks = bytes.chunks_exact(2);
+    assert!(chunks.remainder().is_empty(), "UTF-16LE log must have even byte length");
+    let units: Vec<u16> = chunks.map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    String::from_utf16(&units).expect("UTF-16LE log contents")
 }
 
 #[cfg(windows)]
@@ -714,27 +747,34 @@ echo \"---\" >> \"$TEST_LOG\"\n\
     )
 }
 
-// Batch stubs. Every echo sits outside a parenthesised block (the client wordings contain
-// parentheses and quotes), the log writes put the redirect first so values get no trailing
-// space, and the arguments needed for branching are saved before the `shift` loop renumbers
-// them.
+// Batch stubs. Arguments are captured under DisableDelayedExpansion so `!`, `&`, `^`, `|`, `<`,
+// and `>` survive verbatim, then logged through `cmd /u` (`_log.cmd`) as UTF-16LE so non-ASCII
+// Windows paths (e.g. Cyrillic user profiles) round-trip without OEM code page corruption.
+// Branching uses `goto` labels rather than parenthesised blocks so special characters in client
+// wordings cannot break block parsing, and `A1..A3` are saved before `shift` renumbers arguments.
 #[cfg(windows)]
 fn cmd_script(body: &str) -> String {
     let text = format!(
         "@echo off\n\
-setlocal\n\
+setlocal DisableDelayedExpansion\n\
 set \"A1=%~1\"\n\
 set \"A2=%~2\"\n\
 set \"A3=%~3\"\n\
->>\"%TEST_LOG%\" echo PROGRAM=%~n0\n\
->>\"%TEST_LOG%\" echo CWD=%CD%\n\
+set \"STUB_PROG=%~n0\"\n\
+set \"STUB_CWD=%CD%\"\n\
+set \"STUB_LOGGER=%~dp0_log.cmd\"\n\
+if not defined ComSpec set \"ComSpec=cmd.exe\"\n\
+set \"STUB_N=0\"\n\
 :logloop\n\
 if \"%~1\"==\"\" goto logdone\n\
->>\"%TEST_LOG%\" echo ARG=%~1\n\
+set /a STUB_N+=1\n\
+set \"STUB_ARG_%STUB_N%=%~1\"\n\
 shift\n\
 goto logloop\n\
 :logdone\n\
->>\"%TEST_LOG%\" echo ---\n\
+setlocal EnableDelayedExpansion\n\
+>>\"!TEST_LOG!\" \"!ComSpec!\" /u /v:off /c \"\"!STUB_LOGGER!\"\"\n\
+endlocal\n\
 {body}"
     );
     text.replace('\n', "\r\n")
