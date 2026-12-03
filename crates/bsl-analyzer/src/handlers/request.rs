@@ -231,7 +231,10 @@ pub fn handle_find_references(
         file_id,
         offset.into(),
         params.context.include_declaration,
-        10_000,
+        ctx.project
+            .as_ref()
+            .map(|project| project.config.features.metadata_references_max_files.get())
+            .unwrap_or(10_000),
     );
     if let ide::ReferencesOutcome::Partial { reasons } = result.outcome {
         let known = result.hits.len();
@@ -257,8 +260,34 @@ pub fn handle_find_references(
     }
 
     let mut converter = ReferenceLocationConverter::new(ctx, file_id, text);
-    let lsp_locations: Vec<Location> =
-        locations.into_iter().map(|loc| converter.convert(loc)).collect::<Result<Vec<_>>>()?;
+    let lsp_locations: Vec<Location> = locations
+        .into_iter()
+        .map(|loc| {
+            if let Some(coordinates) = result.resolved.get(&(loc.file_id, loc.range)) {
+                let range = match ctx.position_encoding {
+                    crate::lsp::PositionEncoding::Utf8 => {
+                        let (start, end) = coordinates.utf8_range;
+                        lsp_types::Range::new(
+                            lsp_types::Position::new(start.line, start.col),
+                            lsp_types::Position::new(end.line, end.col),
+                        )
+                    }
+                    crate::lsp::PositionEncoding::Utf16 => {
+                        let range = coordinates
+                            .place
+                            .range
+                            .ok_or_else(|| anyhow::anyhow!("Failed to convert reference range"))?;
+                        lsp_types::Range::new(
+                            lsp_types::Position::new(range.start_line, range.start_character),
+                            lsp_types::Position::new(range.end_line, range.end_character),
+                        )
+                    }
+                };
+                return Ok(Location { uri: ctx.url_for_file_id(loc.file_id)?, range });
+            }
+            converter.convert(loc)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     if lsp_locations.is_empty() {
         Ok(None)
@@ -2950,6 +2979,32 @@ mod tests {
         assert!(
             locations.iter().any(|location| location.uri == uri),
             "the known BSL occurrence must survive the incomplete metadata coverage: {locations:?}",
+        );
+        assert!(locations
+            .iter()
+            .any(|location| location.uri == uri && location.range.start.character == character));
+        ctx.position_encoding = crate::lsp::PositionEncoding::Utf8;
+        let utf8 = handle_find_references(
+            &ctx,
+            ReferenceParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(1, byte_offset as u32),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: lsp_types::ReferenceContext { include_declaration: false },
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(utf8
+            .iter()
+            .any(|location| location.uri == uri
+                && location.range.start.character == byte_offset as u32));
+        assert!(
+            utf8.iter().all(|location| location.uri == uri),
+            "includeDeclaration=false excludes the XML declaration"
         );
     }
 

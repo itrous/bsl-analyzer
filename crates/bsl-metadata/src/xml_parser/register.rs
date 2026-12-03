@@ -86,6 +86,15 @@ fn parse_register_xml(xml: &str, mdo_type: MdoType) -> Result<Register> {
     let mut resources = Vec::new();
 
     if let Some(child_objects) = find_child(mdo, "ChildObjects") {
+        let count = |kind| {
+            child_objects
+                .children()
+                .filter(|child| child.is_element() && child.tag_name().name() == kind)
+                .count()
+        };
+        dimensions.reserve_exact(count("Dimension"));
+        resources.reserve_exact(count("Resource"));
+        attributes.reserve_exact(count("Attribute"));
         for child in child_objects.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
                 "Dimension" => {

@@ -1,5 +1,6 @@
 //! Discovery of form/template declarations and readable content within a source root.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use bsl_conventions::{ConventionalName, DirTree, EntryKind, XML_EXTENSION};
@@ -93,24 +94,28 @@ impl InspectionIdentity {
 /// Only declared form/template containers are traversed; arbitrary subtrees are not.
 pub fn discover(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
     let mut result = Vec::new();
+    let root_names = tree.child_names(root);
     for collection in COLLECTIONS {
-        let Some(directory) = bsl_conventions::find_stored_child_ci_in(tree, root, collection)
+        let Some(directory) =
+            bsl_conventions::find_stored_child_ci_with_names(tree, root, collection, &root_names)
         else {
             continue;
         };
         for object in tree.entries(&directory).into_iter().filter(|e| e.kind == EntryKind::Dir) {
+            let names = tree.child_names(&object.path);
             collect_container(
                 &object.path,
+                &names,
                 ConventionalName::Forms.canonical(),
                 true,
                 tree,
                 &mut result,
             );
-            collect_container(&object.path, "Templates", false, tree, &mut result);
+            collect_container(&object.path, &names, "Templates", false, tree, &mut result);
         }
     }
-    collect_container(root, "CommonForms", true, tree, &mut result);
-    collect_container(root, "CommonTemplates", false, tree, &mut result);
+    collect_container(root, &root_names, "CommonForms", true, tree, &mut result);
+    collect_container(root, &root_names, "CommonTemplates", false, tree, &mut result);
     result.sort();
     result.dedup();
     result
@@ -118,12 +123,15 @@ pub fn discover(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
 
 fn collect_container(
     parent: &Path,
+    names: &[OsString],
     name: &str,
     form: bool,
     tree: &dyn DirTree,
     result: &mut Vec<PathBuf>,
 ) {
-    let Some(container) = bsl_conventions::find_stored_child_ci_in(tree, parent, name) else {
+    let Some(container) =
+        bsl_conventions::find_stored_child_ci_with_names(tree, parent, name, names)
+    else {
         return;
     };
     for entry in tree.entries(&container) {
@@ -132,27 +140,43 @@ fn collect_container(
         {
             result.push(entry.path);
         } else if entry.kind == EntryKind::Dir {
-            let paths: &[&[&str]] = if form {
-                &[
-                    &[ConventionalName::Ext.canonical(), ConventionalName::FormXml.canonical()],
-                    &[ConventionalName::Ext.canonical(), ConventionalName::FormBin.canonical()],
-                    &[
-                        ConventionalName::Ext.canonical(),
-                        ConventionalName::Form.canonical(),
-                        ConventionalName::FormJson.canonical(),
-                    ],
-                ]
-            } else {
-                &[
-                    &[ConventionalName::Ext.canonical(), ConventionalName::TemplateXml.canonical()],
-                    &[ConventionalName::Ext.canonical(), ConventionalName::TemplateBin.canonical()],
-                ]
+            let Some(ext) = bsl_conventions::find_stored_child_ci_in(
+                tree,
+                &entry.path,
+                ConventionalName::Ext.canonical(),
+            ) else {
+                continue;
             };
-            for parts in paths {
-                if let Some(file) =
-                    bsl_conventions::resolve_stored_chain_ci_in(tree, &entry.path, parts)
-                {
-                    result.push(file);
+            let ext_names = tree.child_names(&ext);
+            let files = if form {
+                [ConventionalName::FormXml, ConventionalName::FormBin]
+            } else {
+                [ConventionalName::TemplateXml, ConventionalName::TemplateBin]
+            };
+            for file in files {
+                if let Some(path) = bsl_conventions::find_stored_child_ci_with_names(
+                    tree,
+                    &ext,
+                    file.canonical(),
+                    &ext_names,
+                ) {
+                    result.push(path);
+                }
+            }
+            if form {
+                if let Some(form_directory) = bsl_conventions::find_stored_child_ci_with_names(
+                    tree,
+                    &ext,
+                    ConventionalName::Form.canonical(),
+                    &ext_names,
+                ) {
+                    if let Some(path) = bsl_conventions::find_stored_child_ci_in(
+                        tree,
+                        &form_directory,
+                        ConventionalName::FormJson.canonical(),
+                    ) {
+                        result.push(path);
+                    }
                 }
             }
         }
@@ -274,6 +298,75 @@ mod tests {
         assert!(files.iter().all(|p| is_input(root, p)));
         assert!(is_input(root, &root.join("Documents/Removed/Forms/Gone/Ext/Form.xml")));
         assert!(!is_input(root, &root.join("Elsewhere/Forms/Gone/Ext/Form.xml")));
+    }
+
+    #[test]
+    fn sibling_discovery_reads_each_parent_listing_once() {
+        use std::{cell::RefCell, collections::HashMap};
+
+        struct Observed {
+            tree: bsl_conventions::PathSetTree,
+            listings: RefCell<HashMap<PathBuf, usize>>,
+        }
+        impl DirTree for Observed {
+            fn kind_of(&self, path: &Path) -> Option<EntryKind> {
+                self.tree.kind_of(path)
+            }
+            fn entries(&self, dir: &Path) -> Vec<bsl_conventions::TreeEntry> {
+                self.tree.entries(dir)
+            }
+            fn child_names(&self, dir: &Path) -> Vec<OsString> {
+                *self.listings.borrow_mut().entry(dir.to_owned()).or_default() += 1;
+                self.tree.child_names(dir)
+            }
+        }
+        let root = Path::new("/workspace");
+        let paths = [
+            "Documents/Order/Forms/Card/Ext/Form.xml",
+            "Documents/Order/Forms/Card/Ext/Form.bin",
+            "Documents/Order/Forms/Card/Ext/Form/Form.json",
+            "Documents/Order/Templates/Print/Ext/Template.xml",
+            "Documents/Order/Templates/Print/Ext/Template.bin",
+            "CommonForms/Shared/Ext/Form.xml",
+        ];
+        let mut expected = paths.map(|path| root.join(path)).to_vec();
+        let tree = Observed {
+            tree: bsl_conventions::PathSetTree::from_files(expected.clone()),
+            listings: RefCell::new(HashMap::new()),
+        };
+        expected.sort();
+        assert_eq!(discover(root, &tree), expected);
+        let listings = tree.listings.borrow();
+        for path in [
+            root.to_owned(),
+            root.join("Documents/Order"),
+            root.join("Documents/Order/Forms/Card/Ext"),
+            root.join("Documents/Order/Templates/Print/Ext"),
+            root.join("CommonForms/Shared/Ext"),
+        ] {
+            assert_eq!(listings.get(&path), Some(&1), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn reused_listings_keep_source_exclusions_on_missing_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for name in [
+            "Documents/Order/Forms/Card/Ext/Form.xml",
+            "Documents/Order/Forms/Card/Ext/Form.bin",
+            "Documents/Order/Templates/Print/Ext/Template.xml",
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let excluded = stdx::path_exclusion::ExcludedPaths::new([
+            root.join("Documents/Order/Forms/Card/Ext/Form.bin"),
+            root.join("Documents/Order/Templates"),
+        ]);
+        let tree = crate::ScopedFs::new(&excluded);
+        assert_eq!(discover(root, &tree), [root.join("Documents/Order/Forms/Card/Ext/Form.xml")]);
     }
 
     #[test]

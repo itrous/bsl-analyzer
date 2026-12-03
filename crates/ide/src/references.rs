@@ -292,6 +292,15 @@ pub enum BodySource {
     NameDictionary,
 }
 
+/// Compact locations retained after the semantic storage of a metadata batch is dropped.
+#[derive(Debug, Clone)]
+pub struct ReferenceCoordinates {
+    /// Path and UTF-16 ranges for MCP and the default LSP encoding.
+    pub place: crate::ResolvedPlace,
+    /// Byte columns for clients that negotiated UTF-8.
+    pub utf8_range: (line_index::LineCol, line_index::LineCol),
+}
+
 #[derive(Debug, Clone)]
 pub struct ReferencesResult {
     pub outcome: ReferencesOutcome,
@@ -299,6 +308,8 @@ pub struct ReferencesResult {
     /// Every reference that survived the area and kind filters, before any
     /// display limit. Empty for every outcome other than `Resolved`.
     pub hits: Vec<ReferenceHit>,
+    /// Coordinates projected before a disposable semantic batch is released.
+    pub resolved: rustc_hash::FxHashMap<(FileId, TextRange), ReferenceCoordinates>,
     /// Per-file counts over the same set as `hits`, most-populated first.
     pub per_file: Vec<(FileId, usize)>,
     /// The declarations found when the anchor is a qualified name — one when
@@ -338,6 +349,7 @@ impl ReferencesResult {
             anchor_candidates_capped: false,
             anchor_line: None,
             anchor_sites: Vec::new(),
+            resolved: Default::default(),
         }
     }
 }
@@ -486,6 +498,9 @@ fn resolve_by_name(
             begin_walk(db, declaration.file_id, symbol, req).with_declarations(declarations)
         }
         0 => {
+            if let Some(result) = metadata::by_name(db, name, req) {
+                return Anchored::Answered(result);
+            }
             let dictionary = resolve_by_dictionary(db, name, req, external);
             // The dictionary is holding a declaration this name can be walked from, so
             // the string is not "something no walk enumerates" however the card surface
@@ -494,9 +509,6 @@ fn resolve_by_name(
             // and it is right about the string — but the walk exists all the same.
             if dictionary.anchorable {
                 return dictionary.result;
-            }
-            if let Some(result) = metadata::by_name(db, name, req) {
-                return Anchored::Answered(result);
             }
             match classify_unreferenceable(db, name) {
                 Some(category) => Anchored::Answered(ReferencesResult::outcome_only(
@@ -1025,6 +1037,7 @@ pub fn finish_references(
         anchor_candidates_capped,
         anchor_line,
         anchor_sites: Vec::new(),
+        resolved: Default::default(),
     }
 }
 
@@ -1078,6 +1091,8 @@ pub fn find_references_at_rich(
     if let Some(result) = metadata::at(db, file_id, offset, &req) {
         return result;
     }
+    // The project setting limits metadata work; ordinary LSP symbols keep their cap.
+    let req = ReferencesRequest { max_files: 10_000, ..req };
     let Some(symbol) = symbol_at(db, file_id, offset) else {
         return ReferencesResult::outcome_only(ReferencesOutcome::NotFound, BodySource::Resident);
     };
@@ -1113,6 +1128,31 @@ mod tests {
         db.set_file_text(file_id, source);
 
         (db, file_id)
+    }
+
+    #[test]
+    fn metadata_lsp_limit_does_not_limit_an_ordinary_method_in_two_files() {
+        let mut db = RootDatabaseImpl::default();
+        let source = "Процедура Work() Экспорт\nКонецПроцедуры\n";
+        let mut files = FileSet::new();
+        for (file, path, text) in [
+            (FileId(0), "/root/CommonModules/Utility/Ext/Module.bsl", source),
+            (
+                FileId(1),
+                "/root/CommonModules/Caller/Ext/Module.bsl",
+                "Процедура Call()\n Utility.Work();\nКонецПроцедуры\n",
+            ),
+        ] {
+            files.insert(file, VfsPath::new(path));
+            db.set_file_source_root(file, SourceRootId(0));
+            db.set_file_text(file, text);
+        }
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+        let offset = TextSize::from(source.find("Work").unwrap() as u32);
+        let result = find_references_at_rich(&db, FileId(0), offset, true, 1);
+        assert!(result.hits.iter().any(|hit| hit.file_id == FileId(0)), "{result:#?}");
+        assert!(result.hits.iter().any(|hit| hit.file_id == FileId(1)), "{result:#?}");
+        assert!(!result.files_capped);
     }
 
     /// The reduction after the walk answers to the cancel too: ordering the hits and

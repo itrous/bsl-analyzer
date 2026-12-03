@@ -52,6 +52,16 @@ pub use scheduled_job::parse_scheduled_job_xml;
 pub use subsystem::parse_subsystem_xml;
 pub use web_service::parse_web_service_xml;
 
+/// The declared object's name, using the same top-level Properties/Name path as
+/// the complete object parsers. Useful for detecting a descriptor's name differing
+/// from its file stem without building the object's fields and rich properties.
+pub fn declared_metadata_name(xml: &str) -> Option<String> {
+    let doc = helpers::parse_xml(xml).ok()?;
+    let owner = helpers::find_mdo_element(&doc)?;
+    let properties = helpers::find_child(owner, "Properties")?;
+    Some(helpers::child_text(properties, "Name").unwrap_or("").to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,13 +12,52 @@ use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDataba
 
 /// Read a file's text from disk verbatim — no BOM stripping, no normalization.
 ///
-/// The single disk-read primitive shared by [`file_text_query`] and the
-/// out-of-Salsa metadata bootstrap that computes content revisions. Routing both
-/// through this function guarantees the bootstrap's `content_revision(read_disk_text(p))`
-/// hash matches what `file_text_query` recomputes on a later disk re-read, so a
-/// disk-backed file never spuriously fails [`verify_disk_revision`].
+/// Metadata bootstrap uses [`read_disk_revision`] with the same UTF-8 contract.
 pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
+}
+
+/// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
+/// the hash are identical to the ones used when Salsa later verifies the full text.
+pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
+    use crate::input::REVISION_CHUNK_BYTES;
+    use std::hash::Hasher;
+    use std::io::{Error, ErrorKind, Read};
+
+    let mut file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(Error::other)?;
+    if len <= REVISION_CHUNK_BYTES {
+        let mut text = String::with_capacity(len);
+        file.read_to_string(&mut text)?;
+        return Ok((content_revision(&text), text.len()));
+    }
+
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_usize(len);
+    // A code point split at a read boundary needs at most three preceding bytes.
+    let mut buf = vec![0; REVISION_CHUNK_BYTES + 3];
+    let mut carry = 0;
+    let mut remaining = len;
+    while remaining > 0 {
+        let count = remaining.min(REVISION_CHUNK_BYTES);
+        let end = carry + count;
+        file.read_exact(&mut buf[carry..end])?;
+        hasher.write(&buf[carry..end]);
+        remaining -= count;
+        carry = match std::str::from_utf8(&buf[..end]) {
+            Ok(_) => 0,
+            Err(error) if remaining > 0 && error.error_len().is_none() => {
+                let valid = error.valid_up_to();
+                buf.copy_within(valid..end, 0);
+                end - valid
+            }
+            Err(error) => return Err(Error::new(ErrorKind::InvalidData, error)),
+        };
+    }
+    if file.read(&mut buf[..1])? != 0 {
+        return Err(Error::new(ErrorKind::InvalidData, "file grew during revision read"));
+    }
+    Ok((hasher.finish(), len))
 }
 
 /// Decode in-memory file bytes to source text under the exact same contract as

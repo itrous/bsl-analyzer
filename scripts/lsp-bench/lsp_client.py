@@ -170,6 +170,7 @@ class LspClient:
                 elif "id" in message:
                     self._route_response(message, received_at)
                 else:
+                    message["received_at"] = received_at
                     self._handle_notification(message)
         except ProtocolError as exc:
             self.protocol_errors.append(str(exc))
@@ -285,13 +286,16 @@ class LspClient:
                     raise RequestTimeout(f"no {method} notification within {timeout}s")
                 self._notify_cond.wait(remaining)
 
-    def initialize(self, root_uri: str, capabilities: dict | None = None, timeout=None) -> Response:
+    def initialize(self, root_uri: str, capabilities: dict | None = None, timeout=None,
+                   initialization_options=None) -> Response:
         params = {
             "processId": os.getpid(),
             "rootUri": root_uri,
             "capabilities": capabilities or {},
             "workspaceFolders": [{"uri": root_uri, "name": "bench"}],
         }
+        if initialization_options is not None:
+            params["initializationOptions"] = initialization_options
         response = self.request("initialize", params, timeout)
         self.notify("initialized", {})
         return response

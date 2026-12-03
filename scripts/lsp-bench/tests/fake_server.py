@@ -138,6 +138,31 @@ def main():
                 return
             if scenario == "happy":
                 happy_handshake(wire)
+            if scenario.startswith("acceptance"):
+                wire.send({"jsonrpc": "2.0", "method": "$/progress", "params": {
+                    "token": "foreign", "value": {"kind": "end"}}})
+                if scenario != "acceptance_no_loading":
+                    for kind in ("begin", "end"):
+                        wire.send({"jsonrpc": "2.0", "method": "$/progress", "params": {
+                            "token": "loading-token", "value": {"kind": kind, "title": "Loading"}}})
+        elif method == "textDocument/didOpen" and scenario.startswith("acceptance"):
+            if scenario == "acceptance_exit":
+                return
+            uri = message["params"]["textDocument"]["uri"]
+            for other_uri, version in (("file:///wrong.bsl", 1), (uri, 0), (uri, 1)):
+                if scenario == "acceptance_wrong_uri":
+                    other_uri = "file:///wrong.bsl"
+                params = {"uri": other_uri, "diagnostics": [], "version": version}
+                if scenario == "acceptance_unversioned":
+                    params.pop("version")
+                wire.send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                           "params": params})
+        elif method in ("textDocument/references", "textDocument/documentSymbol"):
+            if scenario == "acceptance_references_timeout":
+                continue
+            if scenario == "acceptance_references_exit":
+                return
+            wire.respond(message, result=[])
         elif method == "textDocument/hover":
             if scenario == "timeout":
                 continue
@@ -148,7 +173,7 @@ def main():
             elif scenario == "cancel":
                 pending_cancel_target[message["id"]] = message
             else:
-                wire.respond(message, result={"contents": "ok"})
+                wire.respond(message, result={"contents": "Валюты" if scenario.startswith("acceptance") else "ok"})
         elif method == "$/cancelRequest":
             target = (message.get("params") or {}).get("id")
             if target in pending_cancel_target:

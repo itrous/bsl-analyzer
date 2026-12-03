@@ -25,11 +25,11 @@ impl FileId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct VfsPath(PathBuf);
+pub struct VfsPath(Arc<Path>);
 
 impl VfsPath {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        Self(Arc::from(path.into()))
     }
 
     pub fn as_path(&self) -> &Path {
@@ -37,26 +37,24 @@ impl VfsPath {
     }
 
     pub fn join(&self, path: impl AsRef<Path>) -> Self {
-        Self(self.0.join(path))
+        Self::from(self.0.join(path))
     }
 
-    /// Heap bytes owned by this path's inner buffer (a `PathBuf`, i.e.
-    /// `OsString` storage) — the per-path payload [`FileSet::estimated_heap_size`]
-    /// sums over its entries.
+    /// Approximate heap bytes of the shared allocation, including the two Arc counters.
     pub fn estimated_heap_size(&self) -> usize {
-        self.0.capacity()
+        self.0.as_os_str().len() + 2 * std::mem::size_of::<usize>()
     }
 }
 
 impl From<PathBuf> for VfsPath {
     fn from(path: PathBuf) -> Self {
-        Self(path)
+        Self(Arc::from(path))
     }
 }
 
 impl From<&Path> for VfsPath {
     fn from(path: &Path) -> Self {
-        Self(path.to_path_buf())
+        Self(Arc::from(path))
     }
 }
 

@@ -1886,6 +1886,9 @@ fn proven_signature_effect(
     }
     effect.receiver_to_result = transfers.contains(&CallValueEffect::ReceiverToResult);
     effect.clear_receiver = transfers.contains(&CallValueEffect::ClearReceiver);
+    effect.current_exception_to_result =
+        transfers.contains(&CallValueEffect::CurrentExceptionToResult);
+    effect.constructs_observable_state = is_constructor && !effect.arguments_to_result.is_empty();
     Some(effect)
 }
 
@@ -6007,9 +6010,8 @@ impl<'db> InferenceContext<'db> {
                 // Обе формы обязаны сходиться на одном типе, иначе `Новый Запрос`
                 // и `Новый("Запрос")` начали бы конфликтовать между собой.
                 let ctor_name = type_name.as_ref().map(Name::as_str).or(dynamic_name);
-                let is_query_ctor = ctor_name.is_some_and(|name| {
-                    crate::method_lookup::is_platform_name_str(name, "Запрос", "Query")
-                });
+                let is_query_ctor =
+                    ctor_name.is_some_and(crate::metadata_symbol::is_query_constructor_name);
                 if is_query_ctor {
                     let projections = match type_name {
                         Some(_) => self.try_synthesise_query_projections(args),
@@ -6586,7 +6588,7 @@ impl<'db> InferenceContext<'db> {
             gaps.push(BareNameGap::UnreadUserGlobalSurface);
         }
         if !self.db.workspace_load_complete()
-            || self.db.configurations(self.context_file_id).is_empty()
+            || !self.db.file_has_visible_config(self.context_file_id)
         {
             gaps.push(BareNameGap::MissingConfigurationRoot);
         }

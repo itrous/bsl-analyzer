@@ -216,11 +216,8 @@ fn find_manager_module_file(
     use bsl_conventions::SegmentMatch as M;
     let modes = [M::Ci, M::Exact, M::Ci, M::Ci];
 
-    for visible in ctx.visible_configurations() {
-        if !visible.config.configuration.has_metadata_object(mdo_type, mdo_name) {
-            continue;
-        }
-        let full_path = visible.root.join(&manager_module_path);
+    for root in ctx.metadata_object_roots(mdo_type, mdo_name) {
+        let full_path = root.join(&manager_module_path);
         if let Some(file_id) = ctx.resolve_vfs_path_ci(base_db::SourceRootId(0), &full_path, &modes)
         {
             return Some(file_id);

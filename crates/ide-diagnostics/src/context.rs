@@ -293,6 +293,20 @@ impl<'a> AnalysisContext<'a> {
         self.provider.visible_configurations(self.file_id)
     }
 
+    /// Names whose raw declarations mark a visible common module privileged.
+    pub fn privileged_common_module_names(&self) -> Vec<String> {
+        self.provider.privileged_common_module_names(self.file_id)
+    }
+
+    /// Ordered raw defining roots for one metadata object visible to this file.
+    pub fn metadata_object_roots(
+        &self,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Vec<std::path::PathBuf> {
+        self.provider.metadata_object_roots(self.file_id, kind, name)
+    }
+
     /// The `Ext/Module.bsl` bodies of the common module `name` visible to this file —
     /// base + its own extension, each carrying whether it could be read. For
     /// diagnostics that read the module body (handler method existence/export,
