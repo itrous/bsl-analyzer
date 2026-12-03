@@ -401,6 +401,66 @@
     {
       "target": {
         "kind": "function",
+        "name": "ErrorDescription"
+      },
+      "effect": "current_exception_to_result",
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, ErrorDescription().",
+      "rationale": "The result is the description of the currently handled exception."
+    },
+    {
+      "target": {
+        "kind": "function",
+        "name": "ErrorInfo"
+      },
+      "effect": "current_exception_to_result",
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, ErrorInfo().",
+      "rationale": "The result contains information about the currently handled exception."
+    },
+    {
+      "target": {
+        "kind": "function",
+        "name": "BriefErrorDescription"
+      },
+      "effect": "argument_to_result",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, BriefErrorDescription(ErrorInfo).",
+      "rationale": "The result is the brief description of the supplied error information."
+    },
+    {
+      "target": {
+        "kind": "function",
+        "name": "DetailErrorDescription"
+      },
+      "effect": "argument_to_result",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, DetailErrorDescription(ErrorInfo).",
+      "rationale": "The result is the detailed description of the supplied error information."
+    },
+    {
+      "target": {
+        "kind": "method",
+        "type": "ErrorProcessingManager",
+        "name": "BriefErrorDescription"
+      },
+      "effect": "argument_to_result",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, ErrorProcessingManager.BriefErrorDescription(ErrorInfo).",
+      "rationale": "The result is the brief description of the supplied error information."
+    },
+    {
+      "target": {
+        "kind": "method",
+        "type": "ErrorProcessingManager",
+        "name": "DetailErrorDescription"
+      },
+      "effect": "argument_to_result",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, ErrorProcessingManager.DetailErrorDescription(ErrorInfo).",
+      "rationale": "The result is the detailed description of the supplied error information."
+    },
+    {
+      "target": {
+        "kind": "function",
         "name": "String"
       },
       "effect": "argument_to_result",
@@ -437,6 +497,17 @@
       "parameter_index": 1,
       "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, StrConcat.",
       "rationale": "The separator can appear between elements in the result."
+    },
+    {
+      "target": {
+        "kind": "constructor",
+        "type": "FixedArray",
+        "variant": "На основании обычного массива"
+      },
+      "effect": "argument_to_result",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, FixedArray, based on an array.",
+      "rationale": "The new fixed array copies values from the array."
     },
     {
       "target": {

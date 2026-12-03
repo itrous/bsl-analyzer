@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use base_db::{content_revision, read_disk_text, SourceDatabase, SourceRoot, METADATA_SOURCE_ROOT};
+use base_db::{SourceDatabase, SourceRoot, METADATA_SOURCE_ROOT};
 use bsl_conventions::DirTree as _;
 use ide_db::metadata::{
     CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, EventSubscriptionEntry,
@@ -84,6 +84,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
 
     // Discover every root's structure WITHOUT the vfs lock — discovery walks
     // and stats the filesystem but never touches the vfs.
+    let discovery_start = Instant::now();
     let discoveries: Vec<RootDiscovery> = prepared_roots
         .iter()
         .map(|(kind, root_path, _)| {
@@ -125,6 +126,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         })
         .collect();
 
+    let discovery_elapsed = discovery_start.elapsed();
+
     // Gather every composing file that needs its content revision, then read
     // and hash them in parallel OFF the vfs lock. The text itself is not
     // retained — only `(path, revision)`. (`module_file` is BSL source owned by
@@ -155,21 +158,28 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             }
         }
     }
+    let fingerprint_start = Instant::now();
     inspection_inputs::bootstrap_fingerprints(
         db,
         discoveries.iter().flat_map(|d| d.read_metadata.iter().cloned()),
     );
+    let fingerprint_elapsed = fingerprint_start.elapsed();
+    let revision_start = Instant::now();
     to_read.retain(|path| !inspection_inputs::is_binary(path));
+    let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let revisions_by_path: HashMap<PathBuf, u64> = {
         use rayon::prelude::*;
         to_read
-            .par_iter()
+            .into_par_iter()
             .filter_map(|path| {
-                let text = read_disk_text(path).ok()?;
-                Some((path.clone(), content_revision(&text)))
+                let (revision, bytes) = base_db::read_disk_revision(&path).ok()?;
+                bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                Some((path, revision))
             })
             .collect()
     };
+
+    let revision_elapsed = revision_start.elapsed();
 
     let mut metadata_file_set = FileSet::new();
     let mut revisions: Vec<(FileId, u64)> = Vec::new();
@@ -418,6 +428,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         }
     });
 
+    let unique_files_read = revisions_by_path.len();
+    drop(revisions_by_path);
     let mdo_count: usize = listings.iter().map(|listing| listing.data.entries.len()).sum();
     let file_count = revisions.len();
 
@@ -435,6 +447,11 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     tracing::info!(
         mdo_count,
         file_count,
+        unique_files_read,
+        bytes_read = bytes_read.into_inner(),
+        discovery_ms = discovery_elapsed.as_millis() as u64,
+        fingerprint_ms = fingerprint_elapsed.as_millis() as u64,
+        revisions_ms = revision_elapsed.as_millis() as u64,
         elapsed_ms = start.elapsed().as_millis() as u64,
         "bootstrapped metadata substrate",
     );
@@ -937,8 +954,8 @@ fn intern_metadata_file(
 ) -> Option<FileId> {
     let revision = *revisions_by_path.get(path)?;
     let vfs_path = VfsPath::new(path.to_path_buf());
-    let file_id = vfs.alloc_file_id(vfs_path.clone());
-    file_set.insert(file_id, vfs_path);
+    let file_id = vfs.alloc_file_id(vfs_path);
+    file_set.insert(file_id, vfs.file_path(file_id).clone());
     revisions.push((file_id, revision));
     Some(file_id)
 }
@@ -975,9 +992,9 @@ fn enroll_refresh(
     let is_new = file_set.file_for_path(&vfs_path).is_none();
 
     if is_changed(changed, path) || is_new {
-        let revision = content_revision(&read_disk_text(path).ok()?);
-        let file_id = vfs.alloc_file_id(vfs_path.clone());
-        file_set.insert(file_id, vfs_path);
+        let (revision, _) = base_db::read_disk_revision(path).ok()?;
+        let file_id = vfs.alloc_file_id(vfs_path);
+        file_set.insert(file_id, vfs.file_path(file_id).clone());
         if is_new {
             new_file_ids.push(file_id);
         }

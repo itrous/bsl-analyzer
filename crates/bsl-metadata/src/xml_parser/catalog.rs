@@ -128,6 +128,28 @@ fn parse_metadata_object_xml(xml: &str, mdo_type: MdoType) -> Result<MetadataObj
 
     let mut ext_dimension_flags = Vec::new();
     if let Some(child_objects) = find_child(mdo_node, "ChildObjects") {
+        attributes.reserve_exact(
+            child_objects
+                .children()
+                .filter(|child| {
+                    child.is_element()
+                        && matches!(
+                            child.tag_name().name(),
+                            "Attribute"
+                                | "Resource"
+                                | "Dimension"
+                                | "AddressingAttribute"
+                                | "AccountingFlag"
+                        )
+                })
+                .count(),
+        );
+        tabular_sections.reserve_exact(
+            child_objects
+                .children()
+                .filter(|child| child.is_element() && child.tag_name().name() == "TabularSection")
+                .count(),
+        );
         for child in child_objects.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
                 // `AddressingAttribute` is a Task's addressing requisite
@@ -364,7 +386,12 @@ fn parse_tabular_section_node(node: roxmltree::Node<'_, '_>) -> Result<TabularSe
         return Ok(tabular_section);
     };
 
-    let mut ts_attributes = Vec::new();
+    let mut ts_attributes = Vec::with_capacity(
+        child_objects
+            .children()
+            .filter(|child| child.is_element() && child.tag_name().name() == "Attribute")
+            .count(),
+    );
     for attr_node in
         child_objects.children().filter(|n| n.is_element() && n.tag_name().name() == "Attribute")
     {

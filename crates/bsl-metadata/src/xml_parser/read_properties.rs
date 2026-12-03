@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use rustc_hash::FxHashSet;
+
 use crate::read_properties::{
     LocalizedString, MemberReadProperties, MetadataValue, ObjectReadProperties,
 };
@@ -70,14 +74,29 @@ pub(crate) fn parse_read_properties(mdo: roxmltree::Node<'_, '_>) -> ObjectReadP
             .flatten(),
         ..ObjectReadProperties::default()
     };
-    collect_members(mdo, &[], &mut result.members);
+    result.members.reserve_exact(count_members(mdo));
+    collect_members(mdo, &[], &mut result.members, &mut FxHashSet::default());
     result
+}
+
+fn count_members(node: roxmltree::Node<'_, '_>) -> usize {
+    let Some(children) = find_child(node, "ChildObjects") else { return 0 };
+    children
+        .children()
+        .filter(|child| child.is_element())
+        .filter_map(|child| {
+            let props = find_child(child, "Properties")?;
+            child_text(props, "Name")?;
+            Some(1 + count_members(child))
+        })
+        .sum()
 }
 
 fn collect_members(
     node: roxmltree::Node<'_, '_>,
     parent: &[String],
     members: &mut Vec<MemberReadProperties>,
+    choices: &mut FxHashSet<Arc<super::form_inspection::ChoiceProperties>>,
 ) {
     let Some(children) = find_child(node, "ChildObjects") else {
         return;
@@ -93,15 +112,23 @@ fn collect_members(
         path.extend([child.tag_name().name().to_string(), name.to_string()]);
         let synonym = parse_localized(props);
         let synonym_complete = synonym.as_ref().map(|_| true);
+        let choice = super::form_inspection::ChoiceProperties::from_node(props, "");
+        let choice = if let Some(shared) = choices.get(&choice) {
+            Arc::clone(shared)
+        } else {
+            let choice = Arc::new(choice);
+            choices.insert(Arc::clone(&choice));
+            choice
+        };
         members.push(MemberReadProperties {
             path: path.clone(),
             synonym,
             synonym_complete,
             use_mode: child_text(props, "Use").map(str::to_owned),
             fill_value: find_child(props, "FillValue").map(parse_value),
-            choice: super::form_inspection::ChoiceProperties::from_node(props, ""),
+            choice,
         });
-        collect_members(child, &path, members);
+        collect_members(child, &path, members, choices);
     }
 }
 
@@ -113,6 +140,65 @@ mod tests {
         format!(
             r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:primitive="http://www.w3.org/2001/XMLSchema" xmlns:own="http://v8.1c.ru/8.1/data/enterprise/current-config"><{kind} uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name>{properties}</Properties><ChildObjects>{children}</ChildObjects></{kind}></MetaDataObject>"#
         )
+    }
+
+    #[test]
+    fn shared_member_choices_keep_wire_shape_and_overlay_origins_independent() {
+        use std::sync::Arc;
+
+        let fields = r#"<Attribute><Properties><Name>First</Name><ChoiceParameters/>
+            <Type><v8:Type>primitive:string</v8:Type></Type>
+            <FillChecking>DontCheck</FillChecking></Properties></Attribute>
+            <Attribute><Properties><Name>Second</Name><ChoiceParameters/>
+            <Type><v8:Type>primitive:string</v8:Type></Type>
+            <FillChecking>DontCheck</FillChecking></Properties></Attribute>
+            <Attribute><Properties><Name>Third</Name><ChoiceParameters/>
+            <Type><v8:Type>primitive:string</v8:Type></Type>
+            <FillChecking>ShowError</FillChecking></Properties></Attribute>"#;
+        let mut base = parse_catalog_xml(&object("Catalog", "", fields)).unwrap().read_properties;
+        assert!(Arc::ptr_eq(&base.members[0].choice, &base.members[1].choice));
+        assert!(!Arc::ptr_eq(&base.members[0].choice, &base.members[2].choice));
+        base.set_source_origin(":Catalogs/Sample.xml");
+        assert!(Arc::ptr_eq(&base.members[0].choice, &base.members[1].choice));
+        let mut unshared = base.clone();
+        unshared.members[1].choice = Arc::new((*unshared.members[1].choice).clone());
+        assert_eq!(
+            unshared.estimated_heap_size() - base.estimated_heap_size(),
+            std::mem::size_of::<super::super::form_inspection::ChoiceProperties>()
+                + 2 * std::mem::size_of::<usize>()
+                + base.members[1].choice.estimated_heap_size()
+        );
+        let retained = base.clone();
+        let wire = serde_json::to_value(&base).unwrap();
+        assert_eq!(wire["members"][0]["choice"]["fill_checking"], "DontCheck");
+        assert_eq!(wire["members"][0]["choice"]["choice_parameters"]["name"], "ChoiceParameters");
+        assert_eq!(
+            wire["members"][0]["choice"]["property_origins"]["ChoiceParameters"],
+            ":Catalogs/Sample.xml"
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::read_properties::ObjectReadProperties>(wire).unwrap(),
+            base
+        );
+
+        let mut overlay = parse_catalog_xml(&object(
+            "Catalog",
+            "",
+            r#"<Attribute><Properties>
+            <Name>First</Name><Type><v8:Type>primitive:string</v8:Type></Type>
+            <FillChecking>ShowError</FillChecking></Properties></Attribute>"#,
+        ))
+        .unwrap()
+        .read_properties;
+        overlay.set_source_origin("Extra:Catalogs/Sample.xml");
+        base.apply_overlay(&overlay);
+        let changed = &base.members[0].choice;
+        assert_eq!(changed.fill_checking.as_deref(), Some("ShowError"));
+        assert_eq!(changed.property_origins["FillChecking"], "Extra:Catalogs/Sample.xml");
+        assert_eq!(changed.property_origins["ChoiceParameters"], ":Catalogs/Sample.xml");
+        assert!(Arc::ptr_eq(&base.members[1].choice, &retained.members[1].choice));
+        assert_eq!(retained.members[0].choice.fill_checking.as_deref(), Some("DontCheck"));
+        assert!(Arc::ptr_eq(&retained.members[0].choice, &retained.members[1].choice));
     }
 
     #[test]

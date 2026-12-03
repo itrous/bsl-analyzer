@@ -23,17 +23,37 @@ pub struct CallEffect {
     pub arguments_to_receiver: Option<Vec<usize>>,
     pub receiver_to_result: bool,
     pub clear_receiver: bool,
+    /// The result describes the currently handled exception.
+    pub current_exception_to_result: bool,
+    /// A proved collection constructor exposes state created by the handler.
+    pub constructs_observable_state: bool,
     /// Argument places the call cannot write back to.
     pub preserved_arguments: Vec<usize>,
 }
 
 type Origins = FxHashSet<StmtId>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Origin {
+    Exception(StmtId),
+    Outcome(StmtId),
+}
+
+impl Origin {
+    fn handler(self) -> StmtId {
+        match self {
+            Self::Exception(handler) | Self::Outcome(handler) => handler,
+        }
+    }
+}
+
+type ValueOrigins = FxHashSet<Origin>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OutcomeState {
     reachable: bool,
     condition: Option<bool>,
-    values: FxHashMap<SmolStr, Origins>,
+    values: FxHashMap<SmolStr, ValueOrigins>,
     observed: Origins,
     aliases: Arc<FxHashMap<SmolStr, FxHashSet<SmolStr>>>,
     call_effects: Arc<FxHashMap<ExprId, CallEffect>>,
@@ -44,7 +64,7 @@ fn within(candidate: &str, parent: &str) -> bool {
 }
 
 impl OutcomeState {
-    fn read(&self, place: &str) -> Origins {
+    fn read(&self, place: &str) -> ValueOrigins {
         self.values
             .iter()
             .filter(|(stored, _)| within(stored, place) || within(place, stored))
@@ -69,7 +89,7 @@ impl OutcomeState {
         self.values.retain(|stored, _| !roots.contains(stored.split('.').next().unwrap_or(stored)));
     }
 
-    fn write(&mut self, place: SmolStr, origins: Origins) {
+    fn write(&mut self, place: SmolStr, origins: ValueOrigins) {
         self.kill(&place);
         if !origins.is_empty() {
             self.values.insert(place, origins);
@@ -97,17 +117,17 @@ impl Lattice for OutcomeState {
 
 #[derive(Default)]
 struct Contexts {
-    stmts: FxHashMap<StmtId, Origins>,
-    headers: FxHashMap<ExprId, Origins>,
+    stmts: FxHashMap<StmtId, Option<StmtId>>,
+    headers: FxHashMap<ExprId, Option<StmtId>>,
     escaping_raises: FxHashSet<StmtId>,
     aliases: FxHashMap<SmolStr, FxHashSet<SmolStr>>,
 }
 
 impl Contexts {
-    fn collect(&mut self, body: &Body, stmts: &[StmtIdx], active: &Origins, caught: bool) {
+    fn collect(&mut self, body: &Body, stmts: &[StmtIdx], active: Option<StmtId>, caught: bool) {
         for &stmt in stmts {
             let id = StmtId::from_idx(stmt);
-            self.stmts.insert(id, active.clone());
+            self.stmts.insert(id, active);
             match body.stmt_idx(stmt) {
                 Stmt::Assign { target, value } => {
                     if let Some(target) = place(body, *target) {
@@ -126,15 +146,13 @@ impl Contexts {
                 }
                 Stmt::Try { body: protected, except } => {
                     self.collect(body, protected, active, true);
-                    let mut handling = active.clone();
-                    handling.insert(id);
-                    self.collect(body, except, &handling, caught);
+                    self.collect(body, except, Some(id), caught);
                 }
                 Stmt::If(branch) => {
-                    self.headers.insert(ExprId::from_idx(branch.condition), active.clone());
+                    self.headers.insert(ExprId::from_idx(branch.condition), active);
                     self.collect(body, &branch.then_branch, active, caught);
                     for (condition, stmts) in branch.elsif_branches.iter() {
-                        self.headers.insert(ExprId::from_idx(*condition), active.clone());
+                        self.headers.insert(ExprId::from_idx(*condition), active);
                         self.collect(body, stmts, active, caught);
                     }
                     if let Some(stmts) = &branch.else_branch {
@@ -142,16 +160,16 @@ impl Contexts {
                     }
                 }
                 Stmt::While { condition, body: stmts } => {
-                    self.headers.insert(ExprId::from_idx(*condition), active.clone());
+                    self.headers.insert(ExprId::from_idx(*condition), active);
                     self.collect(body, stmts, active, caught);
                 }
                 Stmt::For { from, to, body: stmts, .. } => {
-                    self.headers.insert(ExprId::from_idx(*from), active.clone());
-                    self.headers.insert(ExprId::from_idx(*to), active.clone());
+                    self.headers.insert(ExprId::from_idx(*from), active);
+                    self.headers.insert(ExprId::from_idx(*to), active);
                     self.collect(body, stmts, active, caught);
                 }
                 Stmt::ForEach { collection, body: stmts, .. } => {
-                    self.headers.insert(ExprId::from_idx(*collection), active.clone());
+                    self.headers.insert(ExprId::from_idx(*collection), active);
                     self.collect(body, stmts, active, caught);
                 }
                 Stmt::PreprocIf(branch) => {
@@ -216,14 +234,14 @@ fn evaluate_call(
     receiver: Option<ExprIdx>,
     args: &[ExprIdx],
     state: &mut OutcomeState,
-    active: &Origins,
-) -> Origins {
+    active: Option<StmtId>,
+) -> ValueOrigins {
     let effects = Arc::clone(&state.call_effects);
     let effect = effects.get(&ExprId::from_idx(call));
     let receiver_origins =
         receiver.map(|receiver| evaluate(body, receiver, state, active)).unwrap_or_default();
-    let mut result = Origins::default();
-    let mut stored = Origins::default();
+    let mut result = ValueOrigins::default();
+    let mut stored = ValueOrigins::default();
     for (position, &arg) in args.iter().enumerate() {
         let origins = evaluate(body, arg, state, active);
         if let Some(effect) = effect {
@@ -237,6 +255,12 @@ fn evaluate_call(
     }
 
     if let Some(effect) = effect {
+        if effect.current_exception_to_result {
+            result.extend(active.map(Origin::Exception));
+        }
+        if effect.constructs_observable_state {
+            result.extend(active.map(Origin::Outcome));
+        }
         let receiver_place = receiver.and_then(|receiver| place(body, receiver));
         if effect.receiver_to_result {
             result.extend(
@@ -248,7 +272,7 @@ fn evaluate_call(
                 state.kill(&place);
             }
         } else if effect.arguments_to_receiver.is_some() {
-            stored.extend(active);
+            stored.extend(active.map(Origin::Outcome));
             if let Some(place) = receiver_place.filter(|_| !stored.is_empty()) {
                 state.values.entry(place).or_default().extend(stored);
             }
@@ -268,16 +292,21 @@ fn evaluate_call(
     result
 }
 
-fn evaluate(body: &Body, expr: ExprIdx, state: &mut OutcomeState, active: &Origins) -> Origins {
+fn evaluate(
+    body: &Body,
+    expr: ExprIdx,
+    state: &mut OutcomeState,
+    active: Option<StmtId>,
+) -> ValueOrigins {
     match body.expr_idx(expr) {
         Expr::Path(_) | Expr::Field { .. } => {
             if let Some(place) = place(body, expr) {
                 state.read(&place)
             } else {
                 if let Expr::Field { base, .. } = body.expr_idx(expr) {
-                    evaluate(body, *base, state, active);
+                    return evaluate(body, *base, state, active);
                 }
-                Origins::default()
+                ValueOrigins::default()
             }
         }
         Expr::BinaryOp { lhs, rhs, op } => {
@@ -332,10 +361,21 @@ fn evaluate(body: &Body, expr: ExprIdx, state: &mut OutcomeState, active: &Origi
         Expr::Index { base, index } => {
             evaluate(body, *base, state, active);
             evaluate(body, *index, state, active);
-            Origins::default()
+            ValueOrigins::default()
         }
-        Expr::Missing | Expr::Literal(_) => Origins::default(),
+        Expr::Missing | Expr::Literal(_) => ValueOrigins::default(),
     }
+}
+
+fn updates_counter(body: &Body, target: &str, value: ExprIdx) -> bool {
+    let Expr::BinaryOp { lhs, rhs, op } = body.expr_idx(value) else { return false };
+    let nonzero_number = |expr| matches!(body.expr_idx(expr), Expr::Literal(Literal::Number(number)) if **number != 0.0);
+    (matches!(op, BinaryOp::Add | BinaryOp::Sub)
+        && place(body, *lhs).as_deref() == Some(target)
+        && nonzero_number(*rhs))
+        || (*op == BinaryOp::Add
+            && place(body, *rhs).as_deref() == Some(target)
+            && nonzero_number(*lhs))
 }
 
 struct OutcomeTransfer(Contexts);
@@ -348,28 +388,30 @@ impl Transfer<OutcomeState> for OutcomeTransfer {
         }
         state.condition = None;
         let id = StmtId::from_raw(stmt);
-        let active = self.0.stmts.get(&id).cloned().unwrap_or_default();
+        let active = self.0.stmts.get(&id).copied().flatten();
         match body.stmt(id) {
             Stmt::Assign { target, value } => {
-                let mut origins = evaluate(body, *value, &mut state, &active);
-                origins.extend(active);
+                let mut origins = evaluate(body, *value, &mut state, active);
                 if let Some(place) = place(body, *target) {
+                    if updates_counter(body, &place, *value) {
+                        origins.extend(active.map(Origin::Outcome));
+                    }
                     state.write(place, origins);
                 } else if let Some(place) = mutation_place(body, *target) {
                     state.kill(&place);
                 }
             }
             Stmt::Expr(expr) | Stmt::Execute { expr } => {
-                evaluate(body, *expr, &mut state, &active);
+                evaluate(body, *expr, &mut state, active);
             }
             Stmt::Return { value: Some(value) } => {
-                let origins = evaluate(body, *value, &mut state, &active);
-                state.observed.extend(origins.into_iter().chain(active));
+                let origins = evaluate(body, *value, &mut state, active);
+                state.observed.extend(origins.into_iter().map(Origin::handler));
             }
             Stmt::Raise { value: Some(value) } => {
-                let origins = evaluate(body, *value, &mut state, &active);
+                let origins = evaluate(body, *value, &mut state, active);
                 if self.0.escaping_raises.contains(&id) {
-                    state.observed.extend(origins);
+                    state.observed.extend(origins.into_iter().map(Origin::handler));
                 }
             }
             _ => {}
@@ -380,8 +422,8 @@ impl Transfer<OutcomeState> for OutcomeTransfer {
     fn transfer_expr(&self, expr: ExprId, state: &OutcomeState, body: &Body) -> OutcomeState {
         let mut state = state.clone();
         if state.reachable {
-            let active = self.0.headers.get(&expr).cloned().unwrap_or_default();
-            evaluate(body, expr.to_idx(), &mut state, &active);
+            let active = self.0.headers.get(&expr).copied().flatten();
+            evaluate(body, expr.to_idx(), &mut state, active);
             state.condition = literal_bool(body, expr.to_idx());
         }
         state
@@ -420,7 +462,7 @@ pub fn observable_catch_results(
     }
     let mut contexts = Contexts::default();
     let statements: Vec<_> = body.body_stmts().map(|id| id.to_idx()).collect();
-    contexts.collect(body, &statements, &Origins::default(), false);
+    contexts.collect(body, &statements, None, false);
     let exit = cfg.exit();
     let aliases = Arc::new(std::mem::take(&mut contexts.aliases));
     let mut solver = DataflowSolver::new(cfg, body.clone(), OutcomeTransfer(contexts));
@@ -442,7 +484,7 @@ pub fn observable_catch_results(
         for (place, origins) in &state.values {
             if (!binding.is_val && place.as_str() == root) || place.starts_with(&format!("{root}."))
             {
-                observed.extend(origins);
+                observed.extend(origins.iter().copied().map(Origin::handler));
             }
         }
     }
@@ -453,8 +495,8 @@ pub fn observable_catch_results(
 mod tests {
     use super::*;
 
-    fn origin() -> StmtId {
-        StmtId::from_raw(RawIdx::from_u32(0))
+    fn origin() -> Origin {
+        Origin::Exception(StmtId::from_raw(RawIdx::from_u32(0)))
     }
 
     #[test]
@@ -491,5 +533,29 @@ mod tests {
         state.kill("copy");
         assert!(state.read("errors").is_empty());
         assert_eq!(state.read("independent"), [origin()].into_iter().collect());
+    }
+
+    #[test]
+    fn collection_state_transfer_is_monotone() {
+        let mut body = Body::default();
+        let values = body.alloc_expr(Expr::Path(hir_def::Name::new("Values")));
+        let args = [values.to_idx()];
+        let call = body.alloc_expr(Expr::New { type_name: None, args: args.into() });
+        let effect = CallEffect {
+            arguments_to_result: vec![0],
+            preserved_arguments: vec![0],
+            constructs_observable_state: true,
+            ..CallEffect::default()
+        };
+        let mut less = OutcomeState {
+            call_effects: Arc::new([(call, effect)].into_iter().collect()),
+            ..OutcomeState::default()
+        };
+        let mut more = less.clone();
+        more.values.insert("values".into(), [origin()].into_iter().collect());
+        let handler = Some(StmtId::from_raw(RawIdx::from_u32(1)));
+        let less = evaluate_call(&body, call.to_idx(), None, &args, &mut less, handler);
+        let more = evaluate_call(&body, call.to_idx(), None, &args, &mut more, handler);
+        assert!(less.is_subset(&more), "{less:?} is not contained in {more:?}");
     }
 }

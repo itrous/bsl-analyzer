@@ -1313,7 +1313,7 @@ impl GlobalState {
         let analysis_guard = self.note_analysis_spawned();
         let spawned = self.task_pool.pool.try_spawn(move || {
             let _analysis_guard = analysis_guard;
-            let task = shared_metadata_warmup(|| analysis.warm_configuration_inventory());
+            let task = shared_metadata_warmup(|| analysis.warm_semantic_metadata());
             Task::DiskReadCompleted {
                 epoch: disk_read.epoch(),
                 task: Box::new(task),

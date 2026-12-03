@@ -246,9 +246,14 @@ pub fn module_metadata_query<'db>(
     // than the free `load_configuration` query, so the build-scoped config cache is
     // consulted and the configuration is not reloaded per batch database. The LSP
     // database has no cache attached and falls through to the salsa query.
-    let configuration = db.get_configuration(file_id);
-
-    metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
+    let configuration = if let Some(source) = db.source_module_metadata(file_id) {
+        metadata = source;
+        None
+    } else {
+        let configuration = db.get_configuration(file_id);
+        metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
+        configuration
+    };
 
     // `get_configuration` selects the raw config root that owns this path. For a
     // common module body in an extension that leaves the adopted metadata at its
@@ -285,13 +290,7 @@ pub fn module_metadata_query<'db>(
         metadata.integration_service = db.integration_service_for_file_id(file_id);
     }
 
-    if let Some(merged) = borrowed_form_with_base_attributes(
-        db,
-        file_id,
-        &file_path,
-        configuration.as_deref(),
-        &metadata,
-    ) {
+    if let Some(merged) = borrowed_form_with_base_attributes(db, file_id, &file_path, &metadata) {
         metadata.form = Some(merged);
     }
 
@@ -311,7 +310,6 @@ fn borrowed_form_with_base_attributes(
     db: &dyn RootDatabase,
     file_id: vfs::FileId,
     file_path: &std::path::Path,
-    configuration: Option<&bsl_metadata::Configuration>,
     metadata: &hir::ModuleMetadata,
 ) -> Option<Arc<bsl_metadata::Form>> {
     if metadata.module_type != bsl_metadata::ModuleType::FormModule {
@@ -329,7 +327,7 @@ fn borrowed_form_with_base_attributes(
 
     let key = hir::parse_form_module_path(&file_path.to_string_lossy())?;
     let (owner_type, owner_name) = key.owner?;
-    let owner = configuration?.find_metadata_object(owner_type, &owner_name)?;
+    let owner = db.source_metadata_object(file_id, owner_type, &owner_name)?;
     if owner.object_belonging() != bsl_metadata::ObjectBelonging::Adopted {
         return None;
     }

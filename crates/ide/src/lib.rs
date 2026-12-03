@@ -92,7 +92,8 @@ pub use reference_kind::{classify_reference_token, ReferenceKind};
 pub use references::{
     anchor_references, find_references_by_name, finish_references, walk_reference_file, AnchorSite,
     AnchorStaleReason, Anchored, BodySource, FileIdSet, ReferenceAnchor, ReferenceArea,
-    ReferenceHit, ReferenceWalk, ReferencesOutcome, ReferencesRequest, ReferencesResult,
+    ReferenceCoordinates, ReferenceHit, ReferenceWalk, ReferencesOutcome, ReferencesRequest,
+    ReferencesResult,
 };
 pub use rename::{prepare_rename, rename, RenameError, RenameTarget};
 pub use signature_help::{ParameterInfo, SignatureHelp, SignatureInformation};
@@ -436,6 +437,19 @@ impl Analysis {
         let _ = self.db.configurations_inventory();
     }
 
+    /// Warm the editor's visible global exports without materialising unrelated
+    /// metadata objects. Explicit inventory consumers keep their full warm-up.
+    pub fn warm_semantic_metadata(&self) {
+        use hir::ConfigsDatabase;
+        use ide_db::base_db::{SourceDatabase, BSL_SOURCE_ROOT};
+        let Some(source) = self.db.try_source_root_input(BSL_SOURCE_ROOT) else { return };
+        let root = source.root(&self.db);
+        if let Some(anchor) = root.iter().find(|&file| self.db.file_has_visible_config(file)) {
+            let _ = hir::Resolver::with_workspace_scope(hir::ModuleId::new(anchor))
+                .global_common_module_exports(&self.db);
+        }
+    }
+
     /// Memoise the symbol trees `module_members` folds, for `files`. The aggregate is
     /// one query over every workspace file, so a cold one builds with every file's
     /// syntax tree and text live until it answers; warmed in chunks with a trim between
@@ -652,7 +666,7 @@ pub struct WarmedDependencies {
     pub warmed: usize,
 }
 
-/// Discovery and warming of one file's dependencies, to run off the caller's thread.
+/// Discovery and declaration warming of one file's dependencies, off the caller's thread.
 pub struct WarmDependenciesTask<F> {
     db: RootDatabaseImpl,
     file_id: FileId,
@@ -680,7 +694,11 @@ where
             let deps = retain(discovered.as_ref().clone());
             let discover_ms = discover_start.elapsed().as_millis() as u64;
 
-            warm_files(&db, &deps);
+            // External calls need declarations; lowering every method here retains
+            // unrelated bodies. A requested body follows the ordinary query path.
+            for dependency in &deps {
+                let _ = db.symbol_tree(ModuleId::new(*dependency));
+            }
 
             WarmedDependencies { discover_ms, warmed: deps.len() }
         })
@@ -883,6 +901,54 @@ mod attached_scope_tests {
             matches!(outcome, Err(salsa::Cancelled::Local)),
             "the job warmed past a cancel that landed inside it: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn dependency_warming_keeps_unrequested_method_bodies_cold() {
+        use hir::{DefDatabase, MethodId, MethodIdInput, ModuleId};
+        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+        use ide_db::vfs::{file_set::FileSet, VfsPath};
+
+        let mut db = ide_db::RootDatabaseImpl::new_with_salsa_events();
+        let caller = super::FileId(0);
+        let dependency = super::FileId(1);
+        let mut files = FileSet::new();
+        files.insert(caller, VfsPath::new("/root/CommonModules/Caller/Ext/Module.bsl"));
+        files.insert(dependency, VfsPath::new("/root/CommonModules/Dependency/Ext/Module.bsl"));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+        for file in [caller, dependency] {
+            db.set_file_source_root(file, SourceRootId(0));
+        }
+        db.set_file_text(caller, "Процедура Caller()\nDependency.Target();\nКонецПроцедуры\n");
+        db.set_file_text(
+            dependency,
+            "Процедура Target() Экспорт\nА = 1;\nКонецПроцедуры\n\
+             Процедура Unrelated() Экспорт\nБ = 2;\nКонецПроцедуры\n",
+        );
+        let analysis = Analysis::from_database(db);
+        let db = analysis.database();
+        let warmed = analysis
+            .warm_dependencies_task(caller, |deps| {
+                assert_eq!(deps, vec![dependency], "use normal dependency discovery");
+                assert!(db.salsa_events_reset());
+                deps
+            })
+            .run();
+        assert_eq!(warmed.warmed, 1);
+        assert_eq!(db.salsa_family_churn("symbol_tree_query").unwrap().0, 1);
+        assert_eq!(db.salsa_family_churn("module_bodies_query").unwrap().0, 0);
+        assert_eq!(db.salsa_family_churn("method_lower_query").unwrap().0, 0);
+
+        let module = ModuleId::new(dependency);
+        let target = db.item_tree_ref(dependency).methods().next().unwrap().key();
+        let method = MethodId { module, local_id: target };
+        assert!(db.method_lower(MethodIdInput::new(db, method)).is_some());
+        assert_eq!(db.salsa_family_churn("method_lower_query").unwrap().0, 1);
+
+        // The explicit full warming command still prepares every body.
+        assert_eq!(analysis.warm_caches_task(&[dependency]).run(), 1);
+        assert_eq!(db.salsa_family_churn("module_bodies_query").unwrap().0, 1);
+        assert_eq!(db.salsa_family_churn("method_lower_query").unwrap().0, 2);
     }
 
     #[test]

@@ -171,6 +171,9 @@ fn anchor(
     external: &[&dyn ide::ExternalNameSource],
 ) -> Result<(ReferencesRequest, Option<Selection>, ide::Anchored), McpError> {
     let max_files = params.max_files.unwrap_or(DEFAULT_MAX_FILES).min(MAX_MAX_FILES);
+    if max_files == 0 {
+        return Err(McpError::invalid_params("max_files must be positive", None));
+    }
 
     let anchor = build_anchor(resident, params)?;
     // A position names its file outright, so there is no declaration to look for
@@ -447,6 +450,7 @@ fn metadata_reason_code(kind: &ide::metadata_rename::MetadataPreviewIssueKind) -
         MetadataPreviewIssueKind::FileLimit => "file_limit",
         MetadataPreviewIssueKind::UnreadFile => "unread_file",
         MetadataPreviewIssueKind::ParseErrors => "parse_errors",
+        MetadataPreviewIssueKind::UnverifiedSources => "unverified_sources",
         MetadataPreviewIssueKind::DynamicReference => "dynamic_reference",
         MetadataPreviewIssueKind::IncompleteQuery => "incomplete_query",
         MetadataPreviewIssueKind::UnresolvedReference(_) => "unresolved_metadata_identity",
@@ -557,7 +561,18 @@ fn render(
             let places: Vec<ide::ResolvedPlace> = shown
                 .iter()
                 .map(|hit| {
-                    ide::resolve_file_range(db, hit.file_id, Some(hit.range), hit.enclosing_range)
+                    result
+                        .resolved
+                        .get(&(hit.file_id, hit.range))
+                        .map(|coordinates| coordinates.place.clone())
+                        .unwrap_or_else(|| {
+                            ide::resolve_file_range(
+                                db,
+                                hit.file_id,
+                                Some(hit.range),
+                                hit.enclosing_range,
+                            )
+                        })
                 })
                 .collect();
             let mut items: Vec<Value> = places
@@ -1483,6 +1498,7 @@ mod tests {
             anchor_candidates_capped: false,
             anchor_line: None,
             anchor_sites: Vec::new(),
+            resolved: Default::default(),
         };
         let params = Params {
             symbol: Some("Catalog.Partners.Caption"),
@@ -1880,6 +1896,7 @@ mod tests {
             anchor_candidates_capped: false,
             anchor_line: None,
             anchor_sites: Vec::new(),
+            resolved: Default::default(),
         }
     }
 

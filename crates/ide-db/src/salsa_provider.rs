@@ -122,6 +122,23 @@ impl AnalysisProvider for SalsaProvider<'_> {
         Some(self.db.load_configuration(path_input))
     }
 
+    fn privileged_common_module_names(&self, file_id: FileId) -> Vec<String> {
+        self.db.privileged_common_module_names_from_inputs(file_id).unwrap_or_else(|| {
+            crate::provider::privileged_common_module_names(&self.visible_configurations(file_id))
+        })
+    }
+
+    fn metadata_object_roots(
+        &self,
+        file_id: FileId,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Vec<std::path::PathBuf> {
+        self.db.metadata_object_roots_from_inputs(file_id, kind, name).unwrap_or_else(|| {
+            crate::provider::metadata_object_roots(self.visible_configurations(file_id), kind, name)
+        })
+    }
+
     fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
         let load = |name: Option<String>, path: std::path::PathBuf| {
             let path_input = intern_configuration_path(

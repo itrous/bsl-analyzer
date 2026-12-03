@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::xml_parser::form_inspection::ChoiceProperties;
 use crate::AttributeType;
 
 /// All translations in the source; `None` means unread, an empty map means empty.
@@ -92,7 +96,8 @@ pub struct MemberReadProperties {
     pub synonym_complete: Option<bool>,
     pub use_mode: Option<String>,
     pub fill_value: Option<MetadataValue>,
-    pub choice: crate::xml_parser::form_inspection::ChoiceProperties,
+    /// Equal declarations share one value until an overlay changes a member.
+    pub choice: Arc<ChoiceProperties>,
 }
 
 /// Source facts which cannot be reconstructed from the object's field types.
@@ -117,10 +122,19 @@ pub struct ObjectReadProperties {
 
 impl ObjectReadProperties {
     pub fn set_source_origin(&mut self, origin: &str) {
+        let mut choices = FxHashMap::default();
         for member in &mut self.members {
-            for value in member.choice.property_origins.values_mut() {
-                *value = origin.into();
+            if member.choice.property_origins.values().all(|value| value == origin) {
+                continue;
             }
+            member.choice =
+                Arc::clone(choices.entry(Arc::clone(&member.choice)).or_insert_with(|| {
+                    let mut choice = (*member.choice).clone();
+                    for value in choice.property_origins.values_mut() {
+                        *value = origin.into();
+                    }
+                    Arc::new(choice)
+                }));
         }
         if !origin.is_empty() {
             for account in self.predefined_accounts.iter_mut().flatten() {
@@ -216,7 +230,9 @@ impl ObjectReadProperties {
                 if member.fill_value.is_some() {
                     base.fill_value.clone_from(&member.fill_value);
                 }
-                base.choice.apply_overlay(&member.choice);
+                if *member.choice != ChoiceProperties::default() {
+                    Arc::make_mut(&mut base.choice).apply_overlay(&member.choice);
+                }
             } else {
                 self.members.push(member.clone());
             }
@@ -235,6 +251,7 @@ impl ObjectReadProperties {
                     .sum()
             })
         }
+        let mut choices = FxHashSet::default();
         localized(&self.synonym)
             + self.exchange_plan_content.as_ref().map_or(0, |items| {
                 stdx::heap::vec_bytes::<crate::source_content::ExchangePlanItem>(items.len())
@@ -274,7 +291,13 @@ impl ObjectReadProperties {
                         + localized(&member.synonym)
                         + member.use_mode.as_ref().map_or(0, String::capacity)
                         + member.fill_value.as_ref().map_or(0, MetadataValue::estimated_heap_size)
-                        + member.choice.estimated_heap_size()
+                        + if choices.insert(Arc::as_ptr(&member.choice)) {
+                            std::mem::size_of::<ChoiceProperties>()
+                                + 2 * std::mem::size_of::<usize>()
+                                + member.choice.estimated_heap_size()
+                        } else {
+                            0
+                        }
                 })
                 .sum::<usize>()
     }

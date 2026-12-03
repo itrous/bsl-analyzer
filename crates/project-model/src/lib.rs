@@ -3570,6 +3570,12 @@ impl WorkspaceDiagnosticsScope {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeaturesConfig {
+    /// Unique BSL/XML files checked by one LSP metadata references request.
+    #[serde(
+        default = "default_metadata_references_max_files",
+        alias = "metadata_references_max_files"
+    )]
+    pub metadata_references_max_files: std::num::NonZeroUsize,
     #[serde(default = "default_true", alias = "type_narrowing")]
     pub type_narrowing: bool,
 
@@ -3594,12 +3600,17 @@ pub struct FeaturesConfig {
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self {
+            metadata_references_max_files: default_metadata_references_max_files(),
             type_narrowing: true,
             workspace_diagnostics: WorkspaceDiagnosticsScope::default(),
             map_key_types: true,
             checked_environments: None,
         }
     }
+}
+
+fn default_metadata_references_max_files() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(10_000).unwrap()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -8530,6 +8541,40 @@ include = ["main", "extension:Sales"]
             features.type_narrowing,
             "narrowing must default to enabled so fresh projects inherit the feature without opt-in"
         );
+    }
+
+    #[test]
+    fn metadata_references_limit_loads_default_aliases_and_rejects_invalid_values() {
+        assert_eq!(ProjectConfig::default().features.metadata_references_max_files.get(), 10_000);
+        for key in ["metadataReferencesMaxFiles", "metadata_references_max_files"] {
+            let config: ProjectConfig =
+                serde_json::from_str(&format!(r#"{{"features":{{"{key}":7}}}}"#)).unwrap();
+            assert_eq!(config.features.metadata_references_max_files.get(), 7);
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join("bsl-analyzer.toml"), format!("[features]\n{key} = 7\n"))
+                .unwrap();
+            assert_eq!(
+                ProjectConfig::load(dir.path())
+                    .unwrap()
+                    .unwrap()
+                    .features
+                    .metadata_references_max_files
+                    .get(),
+                7
+            );
+            for value in ["0", "-1", "1.5", "\"7\""] {
+                assert!(serde_json::from_str::<ProjectConfig>(&format!(
+                    r#"{{"features":{{"{key}":{value}}}}}"#
+                ))
+                .is_err());
+                fs::write(
+                    dir.path().join("bsl-analyzer.toml"),
+                    format!("[features]\n{key} = {value}\n"),
+                )
+                .unwrap();
+                assert!(ProjectConfig::load(dir.path()).is_err());
+            }
+        }
     }
 
     #[test]
