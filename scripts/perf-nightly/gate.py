@@ -66,6 +66,15 @@ PRECONDITION_MEM_KB = 13 * 1024 * 1024
 PRECONDITION_LOAD1 = 2.0
 PRECONDITION_POLL_S = 30.0
 BUSY_BUDGET_MIN = 60.0
+# Minimum span over which `/proc/stat` (quantized to 1/CLK_TCK = 10 ms) gives a
+# meaningful foreign-core rate: sub-half-second gaps like 3 ms `between_calls`
+# turn a single kernel tick into >3 cores, and ~0.2 s `finish` teardown after
+# SIGTERM sees kernel `exit_mmap` CPU whose PID has already left `/proc`.
+LOAD_MIN_WINDOW_S = 0.5
+# Sustained burst window for long stretches: rejects genuine multi-second
+# foreign load inside a calm mean without discarding a clean run over a single
+# 1 s tick/writeback spike under 30-core own load.
+LOAD_SUSTAINED_S = 10.0
 RESOLVE_ANSWERS = ("c-graph-resolve", *[f"c-graph-resolve-extra-{i}" for i in range(len(EXTRA_RESOLVE))],
                    "d-graph-resolve-3")
 SWEEP_ANSWER = "f-diagnostics-workspace"
@@ -172,30 +181,48 @@ def _over_limit(rate: float | None, limit: float) -> bool:
 
 def measure_window(name: str, probes: list[dict], origin: float, limit: float,
                    closed: bool) -> dict:
-    """One window over the probes that fall in it, origin included. Zero-dt
-    probes merge into the next positive span. An unmeasured rate stays None."""
+    """One window over the probes that fall in it, origin included.
+
+    Spans shorter than `LOAD_MIN_WINDOW_S` are below `/proc/stat` tick
+    resolution and stay unmeasured (`mean=None`, `max=None`, not contaminated).
+    Longer windows judge the whole-window mean and, once the span reaches
+    `LOAD_SUSTAINED_S`, every sliding interval of at least `LOAD_SUSTAINED_S`.
+    """
     start = probes[0]
-    end = probes[-1] if closed else None
+    last = probes[-1]
+    end = last if closed else None
     error = next((p["error"] for p in probes if p.get("error")), None)
-    rates: list[float] = []
-    anchor = start
+    ordered = [start]
     for probe in probes[1:]:
-        dt = probe["t"] - anchor["t"]
+        dt = probe["t"] - ordered[-1]["t"]
         if dt < 0:
             error = error or "clock went backwards"
-            anchor = probe
+            ordered.append(probe)
             continue
         if dt == 0:
             continue
-        rate = interval_cores(anchor.get("busy_s"), anchor.get("own_cpu_s"), probe.get("busy_s"),
-                              probe.get("own_cpu_s"), dt)
-        if rate is not None:
-            rates.append(rate)
-        anchor = probe
+        ordered.append(probe)
+    total_dt = last["t"] - start["t"]
+    rates: list[float] = []
     mean = None
-    if closed and end is not None and not error:
-        mean = interval_cores(start.get("busy_s"), start.get("own_cpu_s"), end.get("busy_s"),
-                              end.get("own_cpu_s"), end["t"] - start["t"])
+    if not error and total_dt >= LOAD_MIN_WINDOW_S:
+        whole = interval_cores(start.get("busy_s"), start.get("own_cpu_s"), last.get("busy_s"),
+                               last.get("own_cpu_s"), total_dt)
+        if closed:
+            mean = whole
+        if total_dt >= LOAD_SUSTAINED_S:
+            left = 0
+            for right in range(1, len(ordered)):
+                while left + 1 < right and ordered[right]["t"] - ordered[left + 1]["t"] >= LOAD_SUSTAINED_S:
+                    left += 1
+                dt = ordered[right]["t"] - ordered[left]["t"]
+                if dt >= LOAD_SUSTAINED_S:
+                    rate = interval_cores(ordered[left].get("busy_s"), ordered[left].get("own_cpu_s"),
+                                          ordered[right].get("busy_s"), ordered[right].get("own_cpu_s"), dt)
+                    if rate is not None:
+                        rates.append(rate)
+        elif whole is not None:
+            rates.append(whole)
     contaminated = _over_limit(mean, limit) or any(_over_limit(rate, limit) for rate in rates)
     return {"name": name, "start_t": start["t"], "end_t": None if end is None else end["t"],
             "samples": len(rates), "mean": mean, "max": max(rates) if rates else None,
