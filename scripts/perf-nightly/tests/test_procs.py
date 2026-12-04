@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from helpers import FOREIGN_PREFIX, FakeClock, event_driven_process_waits
 
@@ -275,6 +276,36 @@ class LoadSnapshots(unittest.TestCase):
         self.assertIsNone(probe["busy_s"])
         self.assertNotEqual(probe["busy_s"], 0)
         self.assertIn("stat unreadable", probe["error"])
+
+    def test_probe_reads_own_cpu_immediately_before_machine_busy(self):
+        fake_run_proc(self.root, 300, "run-h", 5000, rss_kb=1000, cpu_ticks=(200, 100))
+        order = []
+        orig_status = procs._status_fields
+        orig_cpu = procs._cpu_s
+
+        sampler = self.sampler(lambda: 10.0)
+        main_tid = threading.get_ident()
+
+        def rec_status(pid, fields, proc_root):
+            if threading.get_ident() == main_tid:
+                order.append(("status", pid))
+            return orig_status(pid, fields, proc_root)
+
+        def rec_cpu(pid, proc_root):
+            if threading.get_ident() == main_tid:
+                order.append(("cpu", pid))
+            return orig_cpu(pid, proc_root)
+
+        def rec_busy_main():
+            if threading.get_ident() == main_tid:
+                order.append(("busy", None))
+            return 10.0
+
+        sampler._busy = rec_busy_main
+        with patch.object(procs, "_status_fields", rec_status), \
+                patch.object(procs, "_cpu_s", rec_cpu):
+            sampler.probe()
+        self.assertEqual(order, [("status", 300), ("cpu", 300), ("busy", None)])
 
     def test_a_boundary_probe_waits_for_the_background_probe(self):
         fake_run_proc(self.root, 300, "run-h", 1000)

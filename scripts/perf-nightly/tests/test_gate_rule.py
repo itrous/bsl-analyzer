@@ -356,7 +356,7 @@ class MachineLoad(unittest.TestCase):
         self.assertEqual(gate.foreign_cores(1.0, 0.5, 0.0), math.inf)
         self.assertEqual(gate.foreign_cores(0.5, 0.5, 0.0), 0.0)
 
-    def test_interval_cores_keep_own_load_and_reject_a_spike_inside_a_calm_mean(self):
+    def test_interval_cores_keep_own_load_and_reject_a_sustained_burst_inside_a_calm_mean(self):
         limit = verdict.GATE_FOREIGN_CORES
         self.assertEqual(limit, 2.0)
         self.assertIsNone(gate.interval_cores(1.0, 0.0, 3.0, 1.0, 0.0))
@@ -367,18 +367,57 @@ class MachineLoad(unittest.TestCase):
         self.assertEqual(gate.interval_cores(0.0, 0.0, 5.0, 0.0, 1.0), 5.0)
         self.assertFalse(gate._over_limit(2.0, limit))
         self.assertTrue(gate._over_limit(2.01, limit))
-        probes = [{"t": float(i), "busy_s": float(i), "own_cpu_s": float(i), "error": None} for i in range(11)]
-        probes[3] = {"t": 3.0, "busy_s": probes[2]["busy_s"] + 4.0, "own_cpu_s": probes[2]["own_cpu_s"],
-                     "error": None}
-        for probe in probes[4:]:
-            probe["busy_s"] += 4.0
-            probe["own_cpu_s"] += 0.0
-        # Steady own load plus one 4-core second. The window mean stays under 2; the spike does not.
+        # 40 s window: steady own load plus a 10 s 3-core foreign burst (t=10..20).
+        # The whole-window mean stays under 2 (30/40 = 0.75); the sustained burst does not.
+        probes = []
+        busy = own = 0.0
+        for i in range(41):
+            probes.append({"t": float(i), "busy_s": busy, "own_cpu_s": own, "error": None})
+            own += 1.0
+            busy += 1.0 + (3.0 if 10 <= i < 20 else 0.0)
         window = gate.measure_window("graph_resolve", probes, 0.0, limit, closed=True)
         self.assertLess(window["mean"], limit)
         self.assertGreater(window["max"], limit)
         self.assertTrue(window["contaminated"])
         self.assertGreater(window["samples"], 1)
+
+    def test_single_second_spike_inside_calm_long_window_does_not_contaminate(self):
+        limit = verdict.GATE_FOREIGN_CORES
+        probes = []
+        busy = own = 0.0
+        for i in range(31):
+            probes.append({"t": float(i), "busy_s": busy, "own_cpu_s": own, "error": None})
+            own += 28.0
+            # One 1 s 2.9-core spike at t=15..16 (like the 98 s peak under 30-core own load),
+            # surrounded by a quiet 0.5-core background.
+            busy += 28.0 + (2.9 if i == 15 else 0.5)
+        window = gate.measure_window("graph_ready", probes, 0.0, limit, closed=True)
+        self.assertLess(window["mean"], limit)
+        self.assertLess(window["max"], limit)
+        self.assertFalse(window["contaminated"])
+
+    def test_sub_tick_between_calls_and_trailing_subinterval_do_not_contaminate(self):
+        limit = verdict.GATE_FOREIGN_CORES
+        # A 3.3 ms between_calls gap with a single 10 ms `/proc/stat` tick (0.01 / 0.0033 = 3.04 cores).
+        gap = [{"t": 173.038385, "busy_s": 21750.05, "own_cpu_s": 1855.87, "error": None},
+               {"t": 173.041676, "busy_s": 21750.06, "own_cpu_s": 1855.87, "error": None}]
+        window = gate.measure_window("between_calls", gap, 0.0, limit, closed=True)
+        self.assertEqual(window["samples"], 0)
+        self.assertIsNone(window["mean"])
+        self.assertIsNone(window["max"])
+        self.assertFalse(window["contaminated"])
+        # A 3.5 s call with a 3 ms trailing probe carrying one 10 ms tick stays clean.
+        call_probes = [
+            {"t": 0.0, "busy_s": 100.00, "own_cpu_s": 50.00, "error": None},
+            {"t": 1.0, "busy_s": 101.20, "own_cpu_s": 51.00, "error": None},
+            {"t": 2.0, "busy_s": 102.40, "own_cpu_s": 52.00, "error": None},
+            {"t": 3.5, "busy_s": 104.20, "own_cpu_s": 53.50, "error": None},
+            {"t": 3.503, "busy_s": 104.21, "own_cpu_s": 53.50, "error": None},
+        ]
+        call_win = gate.measure_window("graph_resolve_extra_0", call_probes, 0.0, limit, closed=True)
+        self.assertFalse(call_win["contaminated"])
+        self.assertLess(call_win["mean"], limit)
+        self.assertEqual(call_win["samples"], 1)
 
     def test_a_zero_dt_boundary_merges_into_the_following_window(self):
         class Sampler:

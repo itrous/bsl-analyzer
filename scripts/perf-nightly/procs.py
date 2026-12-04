@@ -108,14 +108,22 @@ def foreign(run_id: str | None = None, proc_root: str = "/proc",
     return found
 
 
-def _status_kb(pid: int, field: str, proc_root: str) -> int | None:
+def _status_fields(pid: int, fields: tuple[str, ...], proc_root: str) -> dict[str, int | None]:
+    found: dict[str, int | None] = {field: None for field in fields}
     status = _read(os.path.join(proc_root, str(pid), "status"))
     if status is None:
-        return None
+        return found
     for line in status.decode("ascii", "replace").splitlines():
-        if line.startswith(field + ":"):
-            return int(line.split()[1])
-    return None
+        name, sep, rest = line.partition(":")
+        if sep and name in found:
+            parts = rest.split()
+            if parts:
+                found[name] = int(parts[0])
+    return found
+
+
+def _status_kb(pid: int, field: str, proc_root: str) -> int | None:
+    return _status_fields(pid, (field,), proc_root)[field]
 
 
 def _cpu_s(pid: int, proc_root: str) -> float | None:
@@ -388,11 +396,24 @@ class Sampler:
         return rec, own
 
     def _read_unlocked(self) -> tuple[dict, dict]:
-        snap = snapshot(self.run_id, self.proc_root)
-        hwm = {str(pid): _status_kb(pid, "VmHWM", self.proc_root) for pid in snap["pids"]}
+        # Read memory fields before `/proc/<pid>/stat` so own CPU is taken
+        # immediately before `_note_unlocked` reads `/proc/stat`, minimizing
+        # skew under 30+ core own load.
+        pids = tracked(self.run_id, self.proc_root)
+        mem = {pid: _status_fields(pid, ("VmRSS", "VmHWM"), self.proc_root) for pid in pids}
+        cpu = {pid: _cpu_s(pid, self.proc_root) for pid in pids}
+        rss = {pid: mem[pid]["VmRSS"] for pid in pids}
+        hwm = {str(pid): mem[pid]["VmHWM"] for pid in pids}
+        snap = {
+            "pids": pids,
+            "rss_kb": sum(v for v in rss.values() if v is not None),
+            "rss_by_pid": {str(p): v for p, v in rss.items() if v is not None},
+            "cpu_s": sum(v for v in cpu.values() if v is not None),
+            "cpu_by_pid": {str(p): v for p, v in cpu.items() if v is not None},
+        }
         self.peak_rss_kb = max(self.peak_rss_kb, snap["rss_kb"])
-        for pid, cpu in snap["cpu_by_pid"].items():
-            self._cpu[pid] = max(cpu, self._cpu.get(pid, 0.0))
+        for pid, val in snap["cpu_by_pid"].items():
+            self._cpu[pid] = max(val, self._cpu.get(pid, 0.0))
         for pid, kb in hwm.items():
             if kb is not None:
                 self._hwm[pid] = max(kb, self._hwm.get(pid, 0))

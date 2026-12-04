@@ -1281,7 +1281,7 @@ class LoadWindows(GateCase):
                 self.assertGreater(hit["foreign_cores_max"] or hit["foreign_cores_mean"], verdict.GATE_FOREIGN_CORES)
 
     def test_a_short_call_between_ticks_still_has_boundary_probes(self):
-        self.script.values["call_wall"] = lambda run, call: 0.001 if call is None else None
+        self.script.values["call_wall"] = lambda run, call: gate.LOAD_MIN_WINDOW_S if call is None else None
         self.script.values["window_foreign"] = _at("symbol_info_1")
         _, record = self.run_until_busy()
         window = next(w for w in record["load_windows"] if w["name"] == "symbol_info_1")
@@ -1289,6 +1289,25 @@ class LoadWindows(GateCase):
         self.assertGreater(window["end_s"], window["start_s"])
         self.assertTrue(window["contaminated"])
         self.assertLess(window["end_s"] - window["start_s"], procs.SAMPLE_INTERVAL_S)
+
+    def test_a_sub_tick_gap_or_fast_teardown_does_not_contaminate(self):
+        # 3 ms between_calls gap and 0.2 s finish teardown stay below `/proc/stat`
+        # tick resolution (`LOAD_MIN_WINDOW_S`) and do not reject a quiet run.
+        real_stop = scenarios.stop_mcp
+
+        def short_stop(ctx, runs, sampler):
+            self.clock.advance(0.2)
+            return real_stop(ctx, runs, sampler)
+
+        self.enterContext(patch.object(scenarios, "stop_mcp", short_stop))
+        self.script.values["window_foreign"] = _at("finish", cores=3.5)
+        record = self.one_run("A", ready_only=True)
+        self.assertTrue(record["held"], record["errors"])
+        self.assertFalse(record["load_contaminated"])
+        finish = next(w for w in record["load_windows"] if w["name"] == "finish")
+        self.assertFalse(finish["contaminated"])
+        self.assertIsNone(finish["foreign_cores_mean"])
+        self.assertIsNone(finish["foreign_cores_max"])
 
     def test_one_late_spike_is_redone_and_its_numbers_do_not_decide(self):
         self.script.values["elapsed"] = lambda run, name: 80.0 if name == "references_3_other" and run.attempt == 1 \
