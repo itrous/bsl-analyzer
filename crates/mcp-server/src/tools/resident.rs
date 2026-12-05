@@ -36,7 +36,7 @@ pub(crate) fn status(
     // Which commit this binary came from, so an observation can be dated to the code that
     // produced it: the version number is the same across a day of builds. Absent when the
     // build could not determine it.
-    if let Some(build) = build_body(build_info::commit(), build_info::committed()) {
+    if let Some(build) = current_build() {
         body["build"] = build;
     }
     // The project is analyzed without its main configuration — the workspace is
@@ -83,8 +83,15 @@ pub(crate) fn status(
     structured(body)
 }
 
-/// The `build` object for a status body: which commit this binary came from. Pure, so
-/// the shape is testable without a second build — `status` passes what the binary knows.
+/// The `build` object of THIS binary, the one spelling shared by the `status` body and the
+/// freshness envelope of every contract tool: two copies could drift, and then the envelope
+/// and `status` would date the same answer to different code.
+pub(crate) fn current_build() -> Option<Value> {
+    build_body(build_info::commit(), build_info::committed())
+}
+
+/// The `build` object: which commit a binary came from. Pure, so the shape is testable
+/// without a second build — [`current_build`] passes what the binary knows.
 fn build_body(commit: Option<&str>, committed: Option<&str>) -> Option<Value> {
     let commit = commit?;
     let mut build = json!({ "commit": commit });

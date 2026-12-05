@@ -501,6 +501,14 @@ impl Freshness {
         if let Some(watch) = self.drift_watch {
             value["drift_watch"] = json!(watch.as_str());
         }
+        // An answer must be datable to the code that produced it: a long-lived resident
+        // outlives the binary on disk, so every other sign in this envelope can say "current"
+        // while the code that computed the answer predates the swap. The same object the
+        // `status` action publishes, from the same function; absent when the build could not
+        // determine its commit.
+        if let Some(build) = super::resident::current_build() {
+            value["build"] = build;
+        }
         value
     }
 }
@@ -820,12 +828,67 @@ mod tests {
     fn the_drift_watch_is_written_only_where_it_is_set() {
         let plain = Freshness::new(FreshnessSource::Resident, Completeness::complete()).to_value();
         assert!(plain.get("drift_watch").is_none(), "{plain}");
-        assert_eq!(plain.as_object().unwrap().len(), 5);
+        // Five fixed keys, plus `build` on a binary that knows its commit.
+        let expected = 5 + usize::from(build_info::commit().is_some());
+        assert_eq!(plain.as_object().unwrap().len(), expected, "{plain}");
 
         let watched = Freshness::new(FreshnessSource::Graph, Completeness::complete())
             .with_drift_watch(DriftWatch::Polling)
             .to_value();
         assert_eq!(watched["drift_watch"], "polling");
+    }
+
+    /// Both branches are expressed on purpose: the stamp is a compile-time property of the
+    /// test binary, so a test written for one branch would silently check nothing on a
+    /// build without git info.
+    #[test]
+    fn the_envelope_carries_the_build_when_the_binary_knows_it() {
+        let value = Freshness::new(FreshnessSource::Resident, Completeness::complete()).to_value();
+
+        match build_info::commit() {
+            Some(commit) => {
+                assert_eq!(value["build"]["commit"], commit, "{value}");
+                match build_info::committed() {
+                    Some(committed) => assert_eq!(value["build"]["committed"], committed),
+                    None => assert!(value["build"].get("committed").is_none(), "{value}"),
+                }
+            }
+            None => assert!(value.get("build").is_none(), "no stamp, no build key: {value}"),
+        }
+    }
+
+    /// The anti-drift control: the envelope and the resident `status` body date the answer to
+    /// the same code. Removing the key from the envelope, or from `status`, or changing either
+    /// spelling, breaks the equality.
+    #[test]
+    fn the_envelope_build_equals_the_status_build() {
+        use crate::diagnostics_state::StatusReport;
+
+        let report = StatusReport {
+            state: "ready",
+            generation: 1,
+            files: None,
+            unread_files: None,
+            reload: "none",
+            error: None,
+            elapsed_ms: None,
+            failed_age_ms: None,
+            attempts: 0,
+            retry_after_ms: None,
+            watch: None,
+        };
+        let status = super::super::resident::status(&report, None, None)
+            .structured_content
+            .expect("structuredContent");
+        let envelope =
+            Freshness::new(FreshnessSource::Resident, Completeness::complete()).to_value();
+
+        assert_eq!(
+            envelope.get("build"),
+            status.get("build"),
+            "the envelope and `status` disagree about the build that answered",
+        );
+        assert_eq!(envelope.get("build").is_some(), build_info::commit().is_some());
     }
 
     #[test]
