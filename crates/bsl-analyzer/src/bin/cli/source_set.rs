@@ -18,7 +18,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use project_model::{ExtensionDecl, ExternalDecl, SourceSetOverride, StructuredExtensionDecl};
+use project_model::{
+    ExtensionDecl, ExtensionNodeSpec, ExtensionTopology, ExternalDecl, ExternalObjectKind,
+    NodeKind, SourceSetOverride, StructuredExtensionDecl, TopologyError,
+};
 use stdx::case::fold_lower_per_char;
 
 /// Source-set flags shared by every command that builds a project from argv.
@@ -86,6 +89,7 @@ pub enum SourceSetArgsError {
     UnknownExternalDependsOnOwner { name: String },
     UnknownExternalDependsOnTarget { owner: String, name: String },
     NonUtf8SourceDir { path: PathBuf },
+    Topology(TopologyError),
 }
 
 impl fmt::Display for SourceSetArgsError {
@@ -157,6 +161,7 @@ impl fmt::Display for SourceSetArgsError {
                  config, because the path below the config directory is not valid UTF-8",
                 path.display()
             ),
+            Self::Topology(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -233,11 +238,69 @@ impl SourceSetArgs {
         self.no_externals || !self.externals.is_empty()
     }
 
+    /// Pure syntax, cross-reference, path-collision, and topology validation
+    /// that does not touch the filesystem. Runs the exact same parsing and
+    /// lexical deduplication as [`Self::resolve`] (via `resolve_inner(None)`)
+    /// plus `ExtensionTopology::build()` on the declared structured entries,
+    /// rejecting every spelling `mcp serve` would reject regardless of what is
+    /// on disk while leaving filesystem checks (`Configuration.xml`, symlink
+    /// canonicalization, ambiguous directory names, missing paths) to
+    /// `resolve()` and `Project::with_config()`.
+    pub fn validate_syntax(&self) -> Result<(), SourceSetArgsError> {
+        let resolved = self.resolve_inner(None)?;
+        let mut specs: Vec<ExtensionNodeSpec> = Vec::new();
+        for decl in resolved.extensions.into_iter().flatten() {
+            if let ExtensionDecl::Structured(structured) = decl {
+                if structured.path.contains('*') {
+                    return Err(SourceSetArgsError::Topology(
+                        TopologyError::GlobInStructuredEntry {
+                            name: structured.name,
+                            pattern: structured.path,
+                        },
+                    ));
+                }
+                let path = PathBuf::from(&structured.path);
+                specs.push(ExtensionNodeSpec {
+                    kind: NodeKind::Extension,
+                    name: structured.name,
+                    canonical_path: path.clone(),
+                    path,
+                    depends_on: Some(structured.depends_on),
+                    scope: structured.scope,
+                    structured: true,
+                });
+            }
+        }
+        for decl in resolved.externals.into_iter().flatten() {
+            let path = PathBuf::from(&decl.path);
+            specs.push(ExtensionNodeSpec {
+                kind: NodeKind::External(ExternalObjectKind::DataProcessor),
+                name: decl.name,
+                canonical_path: path.clone(),
+                path,
+                depends_on: decl.depends_on,
+                scope: None,
+                structured: true,
+            });
+        }
+        if !specs.is_empty() {
+            ExtensionTopology::build(Path::new(""), specs).map_err(SourceSetArgsError::Topology)?;
+        }
+        Ok(())
+    }
+
     /// Validates the flags and turns them into an override applied to the
     /// project config. `root` is the project root the relative paths resolve
     /// against — the same base the config file's own paths use.
     pub fn resolve(&self, root: &Path) -> Result<SourceSetOverride, SourceSetArgsError> {
-        let configuration_root = self.resolve_configuration_root(root)?;
+        self.resolve_inner(Some(root))
+    }
+
+    fn resolve_inner(&self, root: Option<&Path>) -> Result<SourceSetOverride, SourceSetArgsError> {
+        let configuration_root = match root {
+            Some(root) => self.resolve_configuration_root(root)?,
+            None => self.configuration_root.clone(),
+        };
         let externals = self.resolve_externals(root)?;
         let extensions = self.resolve_extensions(root)?;
         Ok(SourceSetOverride { configuration_root, extensions, externals })
@@ -253,7 +316,7 @@ impl SourceSetArgs {
     /// is built.
     fn resolve_externals(
         &self,
-        root: &Path,
+        root: Option<&Path>,
     ) -> Result<Option<Vec<ExternalDecl>>, SourceSetArgsError> {
         if !self.declares_externals() {
             // Nothing here can own a dependency, as with extensions.
@@ -268,31 +331,27 @@ impl SourceSetArgs {
             }
             return Ok(Some(Vec::new()));
         }
-        // Canonical path → the flag spelling that claimed it, across BOTH lists:
-        // the same directory as an extension and as an external would be two
-        // roots for one tree.
+        // Canonical (or lexical, when validating without disk access) path → the
+        // flag spelling that claimed it, across configuration root, extensions,
+        // and externals: the same directory cannot be both an external object
+        // and the main configuration or an extension.
         let mut claimed: HashMap<PathBuf, String> = HashMap::new();
+        if let Some(config_root) = self.configuration_root.as_deref() {
+            claimed.insert(
+                path_dedup_key(config_root, root),
+                format!("--configuration-root {config_root}"),
+            );
+        }
         for value in &self.extensions {
-            let (_, path) = split_extension_value(value, root)?;
+            let (_, path) = split_extension(value, root)?;
             if !path.contains('*') {
-                let resolved = root.join(&path);
-                claimed.insert(
-                    std::fs::canonicalize(&resolved).unwrap_or(resolved),
-                    format!("--extension {value}"),
-                );
+                claimed.insert(path_dedup_key(&path, root), format!("--extension {value}"));
             }
         }
         let mut decls = Vec::with_capacity(self.externals.len());
         for value in &self.externals {
-            let Some((name, path)) = value.split_once('=') else {
-                return Err(SourceSetArgsError::MalformedExternal { value: value.clone() });
-            };
-            let name = name.trim();
-            if name.is_empty() || path.is_empty() {
-                return Err(SourceSetArgsError::MalformedExternal { value: value.clone() });
-            }
-            let resolved = root.join(path);
-            let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let (name, path) = split_external_syntax(value)?;
+            let canonical = path_dedup_key(&path, root);
             if let Some(first) = claimed.get(&canonical) {
                 return Err(SourceSetArgsError::DuplicateExternalPath {
                     first: first.clone(),
@@ -301,12 +360,7 @@ impl SourceSetArgs {
                 });
             }
             claimed.insert(canonical, format!("--external {value}"));
-            decls.push(ExternalDecl {
-                configuration_root: None,
-                name: name.to_string(),
-                path: path.to_string(),
-                depends_on: None,
-            });
+            decls.push(ExternalDecl { configuration_root: None, name, path, depends_on: None });
         }
 
         // Targets must be names of named extensions, as for extension edges:
@@ -315,7 +369,7 @@ impl SourceSetArgs {
         let extension_names: std::collections::HashSet<String> = self
             .extensions
             .iter()
-            .filter_map(|value| split_extension_value(value, root).ok().and_then(|(name, _)| name))
+            .filter_map(|value| split_extension(value, root).ok().and_then(|(name, _)| name))
             .map(|name| fold_lower_per_char(&name))
             .collect();
         for (owner, targets) in self.parse_external_dependencies()? {
@@ -396,7 +450,7 @@ impl SourceSetArgs {
 
     fn resolve_extensions(
         &self,
-        root: &Path,
+        root: Option<&Path>,
     ) -> Result<Option<Vec<ExtensionDecl>>, SourceSetArgsError> {
         if !self.declares_extensions() || self.no_extensions {
             // Nothing here can own a dependency: either no extension was
@@ -412,11 +466,11 @@ impl SourceSetArgs {
         // Folded name → original spelling, matching how the topology compares names.
         let mut named: HashMap<String, String> = HashMap::new();
         let mut named_indices = HashMap::new();
-        // Canonical path → the spelling that claimed it, for the duplicate check.
+        // Canonical (or lexical, without disk) path → the spelling that claimed it.
         let mut claimed: HashMap<PathBuf, String> = HashMap::new();
 
         for value in &self.extensions {
-            let (name, path) = split_extension_value(value, root)?;
+            let (name, path) = split_extension(value, root)?;
             if let Some(ref name) = name {
                 let key = fold_lower_per_char(name);
                 if let Some(first) = named.get(&key) {
@@ -432,8 +486,7 @@ impl SourceSetArgs {
             // legitimate and left to the model's own de-duplication. Only
             // literal spellings are held to "name each directory once".
             if !path.contains('*') {
-                let resolved = root.join(&path);
-                let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                let canonical = path_dedup_key(&path, root);
                 if let Some(first) = claimed.get(&canonical) {
                     return Err(SourceSetArgsError::DuplicateExtensionPath {
                         first: first.clone(),
@@ -572,6 +625,70 @@ pub fn rebase_override(
 /// surrounding blanks cannot be meaningful; a path is a filesystem path, where
 /// they can — trimming it would quietly analyze a different directory than the
 /// one that was passed.
+fn split_external_syntax(value: &str) -> Result<(String, String), SourceSetArgsError> {
+    let Some((name, path)) = value.split_once('=') else {
+        return Err(SourceSetArgsError::MalformedExternal { value: value.to_string() });
+    };
+    let name = name.trim();
+    if name.is_empty() || path.is_empty() {
+        return Err(SourceSetArgsError::MalformedExternal { value: value.to_string() });
+    }
+    Ok((name.to_string(), path.to_string()))
+}
+
+fn split_extension_syntax(value: &str) -> Result<(Option<String>, String), SourceSetArgsError> {
+    match value.split_once('=') {
+        Some((name, path)) => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionName { value: value.to_string() });
+            }
+            if path.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
+            }
+            Ok((Some(name.to_string()), path.to_string()))
+        }
+        None => {
+            if value.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
+            }
+            Ok((None, value.to_string()))
+        }
+    }
+}
+
+fn path_dedup_key(path: &str, root: Option<&Path>) -> PathBuf {
+    if let Some(root) = root {
+        let resolved = root.join(path);
+        return std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    }
+    // Lexical component normalization matching `root.join(path)` when the path
+    // does not exist on disk: drop `.` (`CurDir`) segments so `./shared` and
+    // `shared` collide, while keeping `..` untouched (a symlink under `..` may
+    // resolve elsewhere).
+    let mut out = PathBuf::new();
+    for component in Path::new(path).components() {
+        if !matches!(component, std::path::Component::CurDir) {
+            out.push(component);
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn split_extension(
+    value: &str,
+    root: Option<&Path>,
+) -> Result<(Option<String>, String), SourceSetArgsError> {
+    match root {
+        Some(root) => split_extension_value(value, root),
+        None => split_extension_syntax(value),
+    }
+}
+
 fn split_extension_value(
     value: &str,
     root: &Path,
@@ -585,24 +702,7 @@ fn split_extension_value(
     {
         return Err(SourceSetArgsError::AmbiguousExtensionValue { value: value.to_string() });
     }
-    match value.split_once('=') {
-        Some((name, path)) => {
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionName { value: value.to_string() });
-            }
-            if path.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
-            }
-            Ok((Some(name.to_string()), path.to_string()))
-        }
-        _ => {
-            if value.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
-            }
-            Ok((None, value.to_string()))
-        }
-    }
+    split_extension_syntax(value)
 }
 
 fn is_extension_dir(root: &Path, rel: &str) -> bool {

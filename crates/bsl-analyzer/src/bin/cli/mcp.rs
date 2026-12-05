@@ -403,6 +403,18 @@ pub struct McpInstallArgs {
     #[arg(short = 's', long = "source-dir")]
     source_dir: Option<PathBuf>,
 
+    /// Written verbatim into the installed `mcp serve` argv (made absolute against the
+    /// project directory), so the installed server keeps its derived data where the
+    /// install asked instead of in the OS cache directory.
+    #[arg(long = "cache-dir", value_name = "PATH")]
+    cache_dir: Option<PathBuf>,
+
+    /// Written verbatim into the installed `mcp serve` argv, so the installed server
+    /// shapes its workspace the way the install asked — a project whose configuration is
+    /// not at the project root cannot be served by a config that omits these.
+    #[command(flatten)]
+    source_set: super::source_set::SourceSetArgs,
+
     #[arg(long)]
     onec_url: Option<String>,
 
@@ -1212,6 +1224,102 @@ fn broker_idle_ttl() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// The `mcp serve` flags an install records to shape the workspace its server will serve.
+///
+/// `--cache-dir` is made absolute against the project directory: the installed config is
+/// read by a client whose working directory is not ours, and `mcp serve` resolves a
+/// relative cache dir against the process cwd, so a relative value would scatter
+/// multi-gigabyte databases wherever the client happened to start. The same reason keeps
+/// the recorded binary path absolute. `--configuration-root` stays as typed: its own
+/// contract is "relative to the project root". The source-set flags are rendered by
+/// [`SourceSetArgs::to_args`], the one place that knows their spelling and the
+/// `--option=value` form that survives a hyphen-leading value.
+fn render_workspace_args(
+    cache_dir: Option<&Path>,
+    project_dir: &Path,
+    source_set: &super::source_set::SourceSetArgs,
+) -> io::Result<Vec<String>> {
+    let mut args = Vec::new();
+    if let Some(dir) = cache_dir {
+        let resolved = project_dir.join(dir);
+        // Joining a Windows drive-relative path (`C:cache`) onto `project_dir`
+        // replaces the base without adding a root, leaving a relative path that
+        // `mcp serve` would resolve against the client's per-drive cwd.
+        if !resolved.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cache-dir {} does not resolve to an absolute path (use an explicit root, not a drive-relative path)",
+                    dir.display()
+                ),
+            ));
+        }
+        // Client configs (TOML/JSON) store UTF-8 strings; lossy conversion would
+        // silently record U+FFFD and create gigabyte cache databases under a path
+        // the caller never asked for.
+        let rendered = resolved.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cache-dir {} resolves to a non-UTF-8 path that cannot be recorded in a client config",
+                    dir.display()
+                ),
+            )
+        })?;
+        args.push("--cache-dir".to_owned());
+        args.push(rendered.to_owned());
+    }
+    args.extend(source_set.to_args());
+    Ok(args)
+}
+
+/// Refuses workspace-shaping flags that `mcp serve` would reject regardless of disk state
+/// (wrong preset, empty `--cache-dir`, or syntactically/structurally invalid source-set
+/// values). A config whose argv `mcp serve` rejects is a config whose client silently fails
+/// to start, so the refusal has to happen before anything is written. Pure on purpose:
+/// filesystem-dependent source-set checks stay with `mcp serve`, and all refusals here are
+/// testable without touching the filesystem.
+fn validate_workspace_flags(
+    preset: InstallPresetCli,
+    cache_dir: Option<&Path>,
+    source_set: &super::source_set::SourceSetArgs,
+) -> Result<(), io::Error> {
+    if cache_dir.is_some() || !source_set.is_empty() {
+        match preset {
+            // Same refusal `mcp serve` gives this combination.
+            InstallPresetCli::Reference => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "reference profile does not accept --cache-dir/source-set flags \
+                     (--configuration-root/--extension/--extension-depends-on/--no-extensions/...); \
+                     install '--preset workspace' to shape a workspace",
+                ));
+            }
+            // Mirrors --enable-tool: the recommended set writes both servers, and these
+            // flags belong to one of them only.
+            InstallPresetCli::Recommended => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--cache-dir/source-set flags are not used with '--preset recommended'; \
+                     install '--preset workspace' to shape a workspace",
+                ));
+            }
+            InstallPresetCli::Workspace => {}
+        }
+    }
+    // An unset shell variable expands to an empty argument; `mcp serve` refuses it, so the
+    // install must not write a config that records it.
+    if cache_dir.is_some_and(|dir| dir.as_os_str().is_empty()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--cache-dir must not be empty"));
+    }
+    // Reject malformed or dangling source-set values that `mcp serve` always refuses at
+    // startup regardless of what exists on disk.
+    source_set
+        .validate_syntax()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(())
+}
+
 fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     use bsl_analyzer::mcp_install::{
         self, default_server_name, InstallPreset, InstallRequest, InstallScope, InstallTarget,
@@ -1255,6 +1363,10 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
     }
     let enable_tools = args.enable_tools;
 
+    validate_workspace_flags(args.preset, args.cache_dir.as_deref(), &args.source_set)?;
+    let workspace_args =
+        render_workspace_args(args.cache_dir.as_deref(), &project_dir, &args.source_set)?;
+
     let requests = match args.preset {
         InstallPresetCli::Workspace => vec![InstallRequest {
             target,
@@ -1268,6 +1380,7 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
             onec_password: password,
             env,
             enable_tools,
+            workspace_args,
             force: args.force,
             dry_run: args.dry_run,
         }],
@@ -1283,6 +1396,8 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
             onec_password: password,
             env,
             enable_tools,
+            // Refused above when any were given, so this is always empty.
+            workspace_args: Vec::new(),
             force: args.force,
             dry_run: args.dry_run,
         }],
@@ -1310,6 +1425,7 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
                     onec_password: password.clone(),
                     env: env.clone(),
                     enable_tools: Vec::new(),
+                    workspace_args: Vec::new(),
                     force: args.force,
                     dry_run: args.dry_run,
                 },
@@ -1325,6 +1441,7 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
                     onec_password: password,
                     env,
                     enable_tools: Vec::new(),
+                    workspace_args: Vec::new(),
                     force: args.force,
                     dry_run: args.dry_run,
                 },
@@ -3037,6 +3154,473 @@ mod tests {
         assert!(validate_serve_args(&args)
             .expect("reference without 1C options remains valid")
             .is_none());
+    }
+
+    /// Control: an install that asked for no workspace flags must render the argv it
+    /// rendered before the feature existed. A suite that only proves the new flags appear
+    /// cannot show that an untouched install is unchanged.
+    #[test]
+    fn render_workspace_args_is_empty_when_nothing_was_asked_for() {
+        let project = stdx::test_temp::root();
+
+        let args = super::render_workspace_args(None, project, &Default::default()).unwrap();
+
+        assert!(args.is_empty(), "args: {args:?}");
+    }
+
+    /// A relative cache dir recorded as typed would be resolved by `mcp serve` against the
+    /// client's working directory and scatter databases there; an absolute one must stay
+    /// untouched, or an explicit location would be rewritten.
+    #[test]
+    fn render_workspace_args_anchors_a_relative_cache_dir_at_the_project() {
+        let project = stdx::test_temp::root().join("render-project");
+        let absolute = stdx::test_temp::root().join("render-absolute-cache");
+
+        let relative = super::render_workspace_args(
+            Some(Path::new("cache/bsl")),
+            &project,
+            &Default::default(),
+        )
+        .unwrap();
+        let kept =
+            super::render_workspace_args(Some(absolute.as_path()), &project, &Default::default())
+                .unwrap();
+
+        assert_eq!(
+            relative,
+            vec![
+                "--cache-dir".to_owned(),
+                project.join("cache/bsl").to_string_lossy().into_owned()
+            ]
+        );
+        assert_eq!(kept, vec!["--cache-dir".to_owned(), absolute.to_string_lossy().into_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_workspace_args_refuses_non_utf8_cache_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let project = stdx::test_temp::root().join("render-project");
+        let bad_rel = Path::new(OsStr::from_bytes(b"cache/\xff"));
+        let bad_project = project.join(OsStr::from_bytes(b"proj-\xff"));
+
+        for (cache, base) in [(bad_rel, project.as_path()), (Path::new("cache"), &bad_project)] {
+            let err = super::render_workspace_args(Some(cache), base, &Default::default())
+                .expect_err("non-UTF-8 --cache-dir must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("non-UTF-8"), "message: {err}");
+        }
+
+        // Control: an absolute valid UTF-8 --cache-dir does not depend on project_dir.
+        let abs_utf8 = stdx::test_temp::root().join("utf8-cache");
+        let kept = super::render_workspace_args(Some(&abs_utf8), &bad_project, &Default::default())
+            .unwrap();
+        assert_eq!(kept, vec!["--cache-dir".to_owned(), abs_utf8.to_str().unwrap().to_owned()]);
+    }
+
+    /// A resolved `--cache-dir` that is still not absolute (such as a Windows drive-relative
+    /// `C:cache`, where `Path::join` discards the base without adding a root) must be refused
+    /// instead of recording a relative path that scatters databases under the client's cwd.
+    #[test]
+    fn render_workspace_args_refuses_non_absolute_resolved_cache_dir() {
+        let err = super::render_workspace_args(
+            Some(Path::new("cache/bsl")),
+            Path::new("relative-project"),
+            &Default::default(),
+        )
+        .expect_err("non-absolute resolved --cache-dir must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("absolute path"), "message: {err}");
+
+        #[cfg(windows)]
+        {
+            let err = super::render_workspace_args(
+                Some(Path::new("C:cache")),
+                Path::new(r"C:\proj"),
+                &Default::default(),
+            )
+            .expect_err("drive-relative --cache-dir must be refused on Windows");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// `--configuration-root` is documented as relative to the project root; joining it onto
+    /// the install directory would record a path the server cannot resolve from its root.
+    #[test]
+    fn render_workspace_args_passes_the_configuration_root_through_unchanged() {
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("src/cf".to_owned()),
+            ..Default::default()
+        };
+
+        let args =
+            super::render_workspace_args(None, stdx::test_temp::root(), &source_set).unwrap();
+
+        assert_eq!(args, vec!["--configuration-root=src/cf".to_owned()]);
+    }
+
+    /// Repeatable flags carry one occurrence per value in the order given (a later
+    /// `--extension-depends-on` may refer to an earlier `--extension`), and the switches are
+    /// bare.
+    #[test]
+    fn render_workspace_args_renders_repeatable_and_bare_flags_in_order() {
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            extensions: vec!["a=ext/a".to_owned(), "b=ext/b".to_owned()],
+            extension_depends_on: vec!["b=a".to_owned()],
+            externals: vec!["x=epf/x".to_owned(), "y=epf/y".to_owned()],
+            external_depends_on: vec!["x=a".to_owned()],
+            no_externals: false,
+            ..Default::default()
+        };
+        let none = crate::cli::source_set::SourceSetArgs {
+            no_extensions: true,
+            no_externals: true,
+            ..Default::default()
+        };
+
+        let args =
+            super::render_workspace_args(None, stdx::test_temp::root(), &source_set).unwrap();
+        let bare = super::render_workspace_args(None, stdx::test_temp::root(), &none).unwrap();
+
+        assert_eq!(
+            args,
+            [
+                "--extension=a=ext/a",
+                "--extension=b=ext/b",
+                "--extension-depends-on=b=a",
+                "--external=x=epf/x",
+                "--external=y=epf/y",
+                "--external-depends-on=x=a",
+            ]
+        );
+        assert_eq!(bare, ["--no-extensions", "--no-externals"]);
+    }
+
+    fn source_set_with_root() -> crate::cli::source_set::SourceSetArgs {
+        crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("src/cf".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// The reference server has no workspace; an install that recorded source-set flags for
+    /// it would write a config `mcp serve` refuses to start from.
+    #[test]
+    fn install_refuses_source_set_flags_for_the_reference_preset() {
+        let err = super::validate_workspace_flags(
+            super::InstallPresetCli::Reference,
+            None,
+            &source_set_with_root(),
+        )
+        .expect_err("reference must refuse source-set flags");
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--configuration-root"), "message: {err}");
+    }
+
+    #[test]
+    fn install_refuses_cache_dir_for_the_reference_preset() {
+        let err = super::validate_workspace_flags(
+            super::InstallPresetCli::Reference,
+            Some(Path::new("cache")),
+            &Default::default(),
+        )
+        .expect_err("reference must refuse --cache-dir");
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--cache-dir"), "message: {err}");
+    }
+
+    /// The recommended preset writes both servers, so a flag meant for one of them cannot be
+    /// applied honestly; either flag kind must be refused rather than silently dropped.
+    #[test]
+    fn install_refuses_either_flag_kind_for_the_recommended_preset() {
+        let with_source_set = super::validate_workspace_flags(
+            super::InstallPresetCli::Recommended,
+            None,
+            &source_set_with_root(),
+        );
+        let with_cache_dir = super::validate_workspace_flags(
+            super::InstallPresetCli::Recommended,
+            Some(Path::new("cache")),
+            &Default::default(),
+        );
+
+        for result in [with_source_set, with_cache_dir] {
+            let err = result.expect_err("recommended must refuse workspace flags");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("'--preset recommended'"), "message: {err}");
+        }
+    }
+
+    /// An unset shell variable expands to an empty argument, which `mcp serve` refuses.
+    #[test]
+    fn install_refuses_an_empty_cache_dir() {
+        let err = super::validate_workspace_flags(
+            super::InstallPresetCli::Workspace,
+            Some(Path::new("")),
+            &Default::default(),
+        )
+        .expect_err("an empty --cache-dir must be refused");
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("must not be empty"), "message: {err}");
+    }
+
+    /// Control: the guard rejects only what it is meant to. The workspace preset accepts
+    /// both flag kinds (including valid cross-referenced extensions and externals), and
+    /// every preset accepts an install that asked for neither.
+    #[test]
+    fn install_accepts_what_the_guard_is_not_meant_to_refuse() {
+        use super::InstallPresetCli::{Recommended, Reference, Workspace};
+
+        let rich_source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("src/cf".to_owned()),
+            extensions: vec![
+                "A=ext/a".to_owned(),
+                "B=ext/b".to_owned(),
+                "bare".to_owned(),
+                "cfe/*".to_owned(),
+            ],
+            extension_depends_on: vec!["b=A".to_owned()],
+            externals: vec!["E=epf/e".to_owned(), "F=epf/f".to_owned()],
+            external_depends_on: vec!["e=A".to_owned(), "F=".to_owned()],
+            ..Default::default()
+        };
+        assert!(super::validate_workspace_flags(
+            Workspace,
+            Some(Path::new("cache")),
+            &rich_source_set,
+        )
+        .is_ok());
+        for preset in [Workspace, Reference, Recommended] {
+            assert!(
+                super::validate_workspace_flags(preset, None, &Default::default()).is_ok(),
+                "{preset:?} must accept an install without workspace flags"
+            );
+        }
+    }
+
+    /// Source-set spellings that `mcp serve` unconditionally rejects regardless of the
+    /// filesystem must be refused before any client config is written.
+    #[test]
+    fn install_refuses_malformed_and_dangling_source_set_values() {
+        use super::InstallPresetCli::Workspace;
+        use crate::cli::source_set::SourceSetArgs;
+
+        let cases: &[(&str, SourceSetArgs)] = &[
+            (
+                "bare external without NAME=PATH",
+                SourceSetArgs { externals: vec!["data/cache".to_owned()], ..Default::default() },
+            ),
+            (
+                "external with empty name",
+                SourceSetArgs { externals: vec!["=epf/a".to_owned()], ..Default::default() },
+            ),
+            (
+                "external with empty path",
+                SourceSetArgs { externals: vec!["E=".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension with empty name",
+                SourceSetArgs { extensions: vec!["=ext/a".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension with empty path",
+                SourceSetArgs { extensions: vec!["A=".to_owned()], ..Default::default() },
+            ),
+            (
+                "duplicate extension name (case-insensitive)",
+                SourceSetArgs {
+                    extensions: vec!["Ext=ext/a".to_owned(), "ext=ext/b".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on without any --extension",
+                SourceSetArgs {
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on with --no-extensions",
+                SourceSetArgs {
+                    no_extensions: true,
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on with undeclared target",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on targeting a bare extension",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned(), "legacy".to_owned()],
+                    extension_depends_on: vec!["T=legacy".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external-depends-on without any --external",
+                SourceSetArgs { external_depends_on: vec!["E=A".to_owned()], ..Default::default() },
+            ),
+            (
+                "external-depends-on with --no-externals",
+                SourceSetArgs {
+                    no_externals: true,
+                    external_depends_on: vec!["E=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external-depends-on with undeclared extension target",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension with empty bare path",
+                SourceSetArgs { extensions: vec![String::new()], ..Default::default() },
+            ),
+            (
+                "malformed extension-depends-on without =",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "malformed extension-depends-on with empty target",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T=".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "malformed external-depends-on",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "glob in named extension path",
+                SourceSetArgs { extensions: vec!["A=ext/*".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension self-reference",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    extension_depends_on: vec!["A=a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate extension dependency edge",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned()],
+                    extension_depends_on: vec!["A=B,b".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate external dependency edge",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E=A".to_owned(), "e=a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension dependency cycle",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned()],
+                    extension_depends_on: vec!["A=B".to_owned(), "B=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate name across extension and external",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    externals: vec!["a=epf/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate external name (case-insensitive)",
+                SourceSetArgs {
+                    externals: vec!["E=epf/1".to_owned(), "e=epf/2".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "two named extensions pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=./ext/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bare and named extension pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["ext/a".to_owned(), "A=ext/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "two bare extensions pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["ext/a".to_owned(), "./ext/a/".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "two externals pointing at the same path",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned(), "F=./epf/e".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension and external pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["A=shared".to_owned()],
+                    externals: vec!["E=./shared".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external pointing at configuration-root",
+                SourceSetArgs {
+                    configuration_root: Some("src/cf".to_owned()),
+                    externals: vec!["E=./src/cf".to_owned()],
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, source_set) in cases {
+            let Err(err) = super::validate_workspace_flags(Workspace, None, source_set) else {
+                panic!("{label} must be refused");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{label}: {err}");
+        }
     }
 
     fn serve_args(mode: McpServeMode, port: Option<u16>) -> McpServeArgs {
