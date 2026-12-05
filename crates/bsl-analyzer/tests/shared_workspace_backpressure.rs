@@ -345,7 +345,6 @@ fn private_process_snapshot(
 }
 
 fn observe_private_image(image: &Path, deadline: Instant) -> std::io::Result<bool> {
-    let observer = Pid::from_u32(std::process::id());
     let system = private_process_snapshot(ProcessesToUpdate::All, deadline)?;
     for process in system.processes().values() {
         if Instant::now() >= deadline {
@@ -354,26 +353,7 @@ fn observe_private_image(image: &Path, deadline: Instant) -> std::io::Result<boo
                 "private executable observation timed out",
             ));
         }
-        let matched =
-            private_process_image_matches(process.name(), process.exe(), process.status(), image);
-        // Status and image are separate OS reads; confirm absence if exit raced the image read.
-        let matched =
-            if matched.is_err() && process.exe().is_none_or(|path| path.as_os_str().is_empty()) {
-                let pids = [process.pid(), observer];
-                let current = private_process_snapshot(ProcessesToUpdate::Some(&pids), deadline)?;
-                match current.process(process.pid()) {
-                    None => false,
-                    Some(current) => private_process_image_matches(
-                        current.name(),
-                        current.exe(),
-                        current.status(),
-                        image,
-                    )?,
-                }
-            } else {
-                matched?
-            };
-        if matched {
+        if private_process_image_matches(process.name(), process.exe(), process.status(), image)? {
             return Ok(true);
         }
     }
@@ -399,14 +379,11 @@ fn private_process_image_matches(
         return Ok(false);
     }
     let Some(executable) = executable.filter(|path| !path.as_os_str().is_empty()) else {
-        // Windows withholds the image of a process that is being torn down; the random
-        // private name alone still identifies it, so it counts as running until it is gone.
-        #[cfg(windows)]
+        // A process that is being torn down withholds its image for a moment: Windows while
+        // the image is still mapped, Linux while the exit tears `/proc/<pid>/exe` down. The
+        // random private name alone still identifies it, so it counts as running until it is
+        // gone; a teardown that never comes is still caught by the wait's deadline.
         return Ok(true);
-        #[cfg(not(windows))]
-        return Err(std::io::Error::other(format!(
-            "private executable candidate has no image; status={status:?}"
-        )));
     };
     let actual = resolve(executable)?;
     #[cfg(windows)]
@@ -416,7 +393,7 @@ fn private_process_image_matches(
 }
 
 #[test]
-fn private_image_observation_refuses_unknown_own_image_and_ignores_other_names() {
+fn private_image_observation_matches_only_the_own_image_and_tolerates_a_withheld_one() {
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("bp-private");
     std::fs::write(&image, "private executable identity").unwrap();
@@ -430,12 +407,11 @@ fn private_image_observation_refuses_unknown_own_image_and_ignores_other_names()
     )
     .unwrap());
     for missing in [None, Some(Path::new(""))] {
-        let observed = private_process_image_matches(own, missing, ProcessStatus::Run, &image);
-        if cfg!(windows) {
-            assert!(observed.unwrap(), "a private name without an image is still running");
-        } else {
-            assert!(observed.is_err());
-        }
+        assert!(
+            private_process_image_matches(own, missing, ProcessStatus::Run, &image)
+                .expect("a transiently unreadable image is still a running private process"),
+            "a private name without a readable image is still running"
+        );
     }
     assert!(!private_process_image_matches(own, None, ProcessStatus::Zombie, &image).unwrap());
     assert!(private_process_image_matches(own, Some(&image), ProcessStatus::Run, &image).unwrap());
