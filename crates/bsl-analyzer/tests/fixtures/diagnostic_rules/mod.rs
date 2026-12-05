@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const MODULE: &str = include_str!("Module.bsl");
 pub const WARNING: &str = "invalid value for diagnostic code";
@@ -66,6 +67,36 @@ pub fn log_template(dir: &Path) -> PathBuf {
     dir.join("analyzer-{pid}.log")
 }
 
+/// How long a read of a live child's log may keep retrying before the test fails. A log writer
+/// on Windows holds a mandatory lock on its file for the duration of a write, so only that
+/// short window — not a stalled writer — is tolerated.
+const LOG_READ_BUDGET: Duration = Duration::from_secs(10);
+
+/// Reads one `analyzer-*.log` while its child is still running. The Windows log writer locks
+/// the whole file for every write, and a read that lands in that window fails with
+/// `ERROR_LOCK_VIOLATION`; a log listed by [`session_log`] can also be gone for a moment. Both
+/// are retried within [`LOG_READ_BUDGET`]; any other error, and one that outlasts the budget,
+/// is returned to the caller.
+fn read_live_log(path: &Path) -> std::io::Result<String> {
+    let deadline = Instant::now() + LOG_READ_BUDGET;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return Ok(text),
+            Err(error) if is_transient_log_error(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_transient_log_error(error: &std::io::Error) -> bool {
+    // Windows `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`, raised by a mandatory lock
+    // of the live writer.
+    matches!(error.raw_os_error(), Some(32) | Some(33))
+        || error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// Everything every process that logged into `dir` through [`log_template`] has written. The
 /// logs only grow, so a count over them never goes down.
 pub fn session_log(dir: &Path) -> String {
@@ -79,7 +110,7 @@ pub fn session_log(dir: &Path) -> String {
         })
         .collect();
     logs.sort();
-    logs.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect::<Vec<_>>().join("\n")
+    logs.iter().map(|path| read_live_log(path).unwrap()).collect::<Vec<_>>().join("\n")
 }
 
 pub fn selected(code: &str) -> bool {
@@ -168,4 +199,21 @@ pub fn warning_count(log: &str) -> usize {
         }
     }
     warnings.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_writer_lock_and_a_vanished_log_are_retried() {
+        for code in [32, 33] {
+            assert!(
+                is_transient_log_error(&std::io::Error::from_raw_os_error(code)),
+                "Windows sharing/lock violation {code}"
+            );
+        }
+        assert!(is_transient_log_error(&std::io::ErrorKind::NotFound.into()));
+        assert!(!is_transient_log_error(&std::io::ErrorKind::PermissionDenied.into()));
+    }
 }
