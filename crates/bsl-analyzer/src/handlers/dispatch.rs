@@ -466,10 +466,11 @@ impl RequestDispatcher<'_> {
                 }
                 let path = uri.to_file_path().ok()?;
                 if !project_model::is_bsl_source_path(&path)
-                    || state
-                        .project
-                        .as_ref()
-                        .is_some_and(|project| project.is_source_excluded(&path))
+                    || (!state.client_named_excluded.contains(uri)
+                        && state
+                            .project
+                            .as_ref()
+                            .is_some_and(|project| project.is_source_excluded(&path)))
                 {
                     return None;
                 }
