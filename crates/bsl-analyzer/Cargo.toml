@@ -43,6 +43,7 @@ stdx.workspace = true
 intern.workspace = true
 profile.workspace = true
 mcp-server.workspace = true
+build-info.workspace = true
 bsl-debug.workspace = true
 onec-client.workspace = true
 bsl-search.workspace = true
