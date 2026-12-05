@@ -681,31 +681,69 @@ fn is_temp_family(base: &Path) -> bool {
     base.file_name().is_some_and(|name| *name == *temp_workspace_cache_dir())
 }
 
-/// The temp family can be built on: absent, or a real directory that is private to this user.
+/// Why the temp family cannot be built on, or `Ok` when it is absent or a private directory.
 /// Anything else (another user's directory, a symlink planted in the shared temp dir) means the
 /// throwaway base is not ours, and the OS cache directory serves instead of failing startup.
 /// This is decided once, when the layout is resolved: a family that turns unusable after that is
 /// refused by `ensure`, which never builds under a base it cannot prove private.
 #[cfg(unix)]
-fn temp_family_is_usable(path: &Path) -> bool {
+fn temp_family_check(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => is_private_dir(&meta),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => private_dir_reason(&meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("probe failed: {error}")),
     }
 }
 
+/// Windows reports one undifferentiated refusal for "wrong owner" and "DACL not protected", so
+/// the reason carries the OS error text and names what the check demands rather than guessing
+/// which of the two failed.
 #[cfg(windows)]
-fn temp_family_is_usable(path: &Path) -> bool {
+fn temp_family_check(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => crate::cache_windows::verify_private_directory(path, &meta).is_ok(),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => crate::cache_windows::verify_private_directory(path, &meta).map_err(|error| {
+            format!(
+                "privacy check failed (requires a real directory owned by the current user with a protected DACL): {error}"
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("probe failed: {error}")),
     }
 }
 
 /// Elsewhere `ensure_private_dir` checks no ownership either, so there is nothing to decline on.
 #[cfg(not(any(unix, windows)))]
-fn temp_family_is_usable(_path: &Path) -> bool {
-    true
+fn temp_family_check(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Why `default_base` did not return the temp family for a workspace that lives under the temp dir.
+#[derive(Debug, PartialEq, Eq)]
+enum FamilyFallbackReason {
+    PathsUnresolved(String),
+    WorkspaceIsTempRoot,
+    WorkspaceInsideFamily,
+    FamilyRejected(String),
+}
+
+impl std::fmt::Display for FamilyFallbackReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PathsUnresolved(error) => {
+                write!(f, "temp dir or workspace path cannot be resolved: {error}")
+            }
+            Self::WorkspaceIsTempRoot => f.write_str("workspace is the temp dir itself"),
+            Self::WorkspaceInsideFamily => f.write_str("workspace lies inside the cache family"),
+            Self::FamilyRejected(why) => write!(f, "family directory rejected: {why}"),
+        }
+    }
+}
+
+/// A substituted placement: the temp family `candidate` that was expected, and why it was not used.
+#[derive(Debug, PartialEq, Eq)]
+struct FamilyFallback {
+    candidate: PathBuf,
+    reason: FamilyFallbackReason,
 }
 
 /// Pick the default cache base for a workspace nobody named a cache directory for.
@@ -713,7 +751,28 @@ fn temp_family_is_usable(_path: &Path) -> bool {
 /// A workspace under the OS temp dir dies with the run that made it, so its derived cache is
 /// put under the temp dir too: in the user's real cache it would leave one entry per run that
 /// only the sweep ever removes. Anything else keeps the OS cache directory.
+///
+/// A substitution of the temp family is reported: the family check can reject a directory that
+/// nobody ever repairs, and without a trace the OS-cache placement looks like a broken setting.
 fn default_base(temp_dir: &Path, workspace_root: &Path) -> std::io::Result<PathBuf> {
+    let (base, fallback) = choose_default_base(temp_dir, workspace_root)?;
+    if let Some(FamilyFallback { candidate, reason }) = fallback {
+        tracing::warn!(
+            candidate = %candidate.display(),
+            chosen = %base.display(),
+            reason = %reason,
+            "workspace cache fell back from the temp family"
+        );
+    }
+    Ok(base)
+}
+
+/// The decision of `default_base` with the substitution returned instead of logged, so it can be
+/// asserted on every platform. A workspace outside the temp dir is routine, not a fallback.
+fn choose_default_base(
+    temp_dir: &Path,
+    workspace_root: &Path,
+) -> std::io::Result<(PathBuf, Option<FamilyFallback>)> {
     let os_cache = || {
         dirs::cache_dir()
             .ok_or_else(|| {
@@ -721,22 +780,45 @@ fn default_base(temp_dir: &Path, workspace_root: &Path) -> std::io::Result<PathB
             })
             .map(|dir| dir.join("bsl-analyzer"))
     };
-    let (Ok(temp), Ok(workspace)) =
-        (canonicalize_nearest(temp_dir), canonicalize_nearest(workspace_root))
-    else {
-        return os_cache();
+    let declined = |candidate: PathBuf, reason: FamilyFallbackReason| {
+        os_cache().map(|base| (base, Some(FamilyFallback { candidate, reason })))
     };
+    let declared_candidate = temp_dir.join(temp_workspace_cache_dir());
+    let temp = match canonicalize_nearest(temp_dir) {
+        Ok(temp) => temp,
+        Err(error) => {
+            return declined(
+                declared_candidate,
+                FamilyFallbackReason::PathsUnresolved(error.to_string()),
+            )
+        }
+    };
+    let workspace = match canonicalize_nearest(workspace_root) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return declined(
+                declared_candidate,
+                FamilyFallbackReason::PathsUnresolved(error.to_string()),
+            )
+        }
+    };
+    let candidate = temp.join(temp_workspace_cache_dir());
+    if !workspace.starts_with(&temp) {
+        return Ok((os_cache()?, None));
+    }
     // Equality, not just containment: a workspace that IS the temp dir would hold its own
     // cache, which the placement checks rightly refuse for a default base.
-    if !workspace.starts_with(&temp) || workspace == temp {
-        return os_cache();
+    if workspace == temp {
+        return declined(candidate, FamilyFallbackReason::WorkspaceIsTempRoot);
     }
-    let candidate = temp.join(temp_workspace_cache_dir());
     // A workspace rooted inside the throwaway family itself would again contain its own cache.
-    if workspace.starts_with(&candidate) || !temp_family_is_usable(&candidate) {
-        return os_cache();
+    if workspace.starts_with(&candidate) {
+        return declined(candidate, FamilyFallbackReason::WorkspaceInsideFamily);
     }
-    Ok(candidate)
+    match temp_family_check(&candidate) {
+        Ok(()) => Ok((candidate, None)),
+        Err(why) => declined(candidate, FamilyFallbackReason::FamilyRejected(why)),
+    }
 }
 
 fn validate_base_ancestor(declared: &Path, resolved: &Path) -> std::io::Result<()> {
@@ -766,11 +848,26 @@ fn invalid(message: impl std::fmt::Display) -> std::io::Error {
 /// never reports a link as one) owned by the effective user with mode 0700.
 #[cfg(unix)]
 fn is_private_dir(meta: &std::fs::Metadata) -> bool {
+    private_dir_reason(meta).is_ok()
+}
+
+/// The same rule, stated so a caller can repeat WHY it refused: the placement warning names the
+/// half that failed, and keeping one function means the reason cannot drift from the verdict.
+#[cfg(unix)]
+fn private_dir_reason(meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    meta.file_type().is_dir()
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        && meta.uid() == unsafe { libc::geteuid() }
-        && meta.permissions().mode() & 0o777 == 0o700
+    if !meta.file_type().is_dir() {
+        return Err("not a real directory (a symlink or a file)".to_owned());
+    }
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("owned by uid {}, not by this user", meta.uid()));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode != 0o700 {
+        return Err(format!("mode is {mode:o}, expected 700"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1521,6 +1618,128 @@ mod tests {
         std::os::unix::fs::symlink(temp.path().join("elsewhere"), &family).unwrap();
         std::fs::create_dir(temp.path().join("elsewhere")).unwrap();
         assert_eq!(default_base(temp.path(), &workspace).unwrap(), os_cache);
+    }
+
+    /// Runs `f` and returns the WARN-or-worse events it emitted, each as `name=value ` fields.
+    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        struct Warnings(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() > tracing::Level::WARN {
+                    return;
+                }
+                struct Fields(String);
+                impl tracing::field::Visit for Fields {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.push_str(&format!("{}={value:?} ", field.name()));
+                    }
+                }
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let result = test_utils::with_subscriber(
+            tracing_subscriber::registry().with(Warnings(events.clone())),
+            f,
+        );
+        let events = events.lock().unwrap().clone();
+        (result, events)
+    }
+
+    #[test]
+    fn default_base_reports_a_workspace_inside_the_cache_family() {
+        let temp = tempfile::tempdir().unwrap();
+        let inside = temp.path().join(temp_workspace_cache_dir()).join("ws");
+        std::fs::create_dir_all(&inside).unwrap();
+        let candidate = temp.path().canonicalize().unwrap().join(temp_workspace_cache_dir());
+        let os_cache = dirs::cache_dir().unwrap().join("bsl-analyzer");
+
+        let (decision, _) = capture_warnings(|| choose_default_base(temp.path(), &inside));
+        let (base, fallback) = decision.unwrap();
+        assert_eq!(base, os_cache);
+        assert_eq!(
+            fallback,
+            Some(FamilyFallback {
+                candidate: candidate.clone(),
+                reason: FamilyFallbackReason::WorkspaceInsideFamily,
+            })
+        );
+
+        let (_, warnings) = capture_warnings(|| default_base(temp.path(), &inside).unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // `%` fields are recorded through Display, so the paths appear unescaped.
+        for needle in [
+            candidate.display().to_string(),
+            os_cache.display().to_string(),
+            "workspace lies inside the cache family".to_owned(),
+        ] {
+            assert!(warnings[0].contains(&needle), "{needle} not in {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn default_base_control_usable_family_and_non_temp_workspace_do_not_warn() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let candidate = temp.path().canonicalize().unwrap().join(temp_workspace_cache_dir());
+
+        let ((base, fallback), warnings) =
+            capture_warnings(|| choose_default_base(temp.path(), &workspace).unwrap());
+        assert_eq!((base, fallback), (candidate.clone(), None));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (base, warnings) = capture_warnings(|| default_base(temp.path(), &workspace).unwrap());
+        assert_eq!(base, candidate);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // A workspace outside the temp dir is routine OS-cache placement, not a substitution.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (base, warnings) =
+            capture_warnings(|| default_base(temp.path(), elsewhere.path()).unwrap());
+        assert_eq!(base, dirs::cache_dir().unwrap().join("bsl-analyzer"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_base_reports_a_rejected_family_with_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let family = temp.path().join(temp_workspace_cache_dir());
+        std::fs::create_dir(&family).unwrap();
+        std::fs::set_permissions(&family, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (base, warnings) = capture_warnings(|| default_base(temp.path(), &workspace).unwrap());
+        assert_eq!(base, dirs::cache_dir().unwrap().join("bsl-analyzer"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("family directory rejected: mode is 755, expected 700"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("candidate="), "{warnings:?}");
+        assert!(warnings[0].contains("chosen="), "{warnings:?}");
+
+        // Control: the same directory once private is used, silently.
+        std::fs::set_permissions(&family, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (base, warnings) = capture_warnings(|| default_base(temp.path(), &workspace).unwrap());
+        assert_eq!(base, family.canonicalize().unwrap());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[cfg(unix)]
