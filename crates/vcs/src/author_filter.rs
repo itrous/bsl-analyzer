@@ -356,22 +356,32 @@ impl AuthorFilter {
     }
 
     fn workdir_relative(&self, abs_path: &Path) -> Option<PathBuf> {
-        if let Ok(rel) = abs_path.strip_prefix(&self.workdir) {
-            return Some(rel.to_path_buf());
+        // `repo_workdir` canonicalizes, so on Windows the workdir carries the verbatim
+        // prefix (`\\?\C:\...`) while a caller's path usually does not (libgit2 hands
+        // out `C:/...`, walks and watchers `C:\...`). `strip_prefix` compares prefix
+        // components, so the plain spelling must be tried against the plain workdir too,
+        // otherwise every file looks outside the repository and every line is kept.
+        let plain_workdir = stdx::path_exclusion::simplify_verbatim(self.workdir.clone());
+        let strip = |path: &Path| {
+            path.strip_prefix(&self.workdir)
+                .or_else(|_| path.strip_prefix(&plain_workdir))
+                .ok()
+                .map(Path::to_path_buf)
+        };
+        if let Some(rel) = strip(abs_path) {
+            return Some(rel);
         }
         // A caller that went through `canonicalize` holds the Windows verbatim
-        // spelling (`\\?\C:\...`) while libgit2 spells its workdir plainly, and
-        // `strip_prefix` compares components: the same file then looks like a file
-        // outside the repository, and every line of it comes back kept. Simplifying is
-        // lexical, so this costs nothing and runs before the stat below.
+        // spelling while the workdir may be plain; simplifying is lexical, so this
+        // costs nothing and runs before the stat below.
         let simplified = stdx::path_exclusion::simplify_verbatim(abs_path.to_path_buf());
-        if let Ok(rel) = simplified.strip_prefix(&self.workdir) {
-            return Some(rel.to_path_buf());
+        if let Some(rel) = strip(&simplified) {
+            return Some(rel);
         }
         // The workdir is a realpath while callers may hold a lexical path
         // (symlinked analysis roots) — retry against the canonical file path.
         let canonical = stdx::path_exclusion::resolve(abs_path).ok()?;
-        canonical.strip_prefix(&self.workdir).ok().map(Path::to_path_buf)
+        strip(&canonical)
     }
 }
 
@@ -487,6 +497,19 @@ mod tests {
             assert_eq!(keep.ignored_line_count(), expected_ignored, "{file}");
             assert_eq!(keep.range_survives(1, 1), expected_survives, "{file}");
         }
+    }
+
+    #[test]
+    fn lexical_path_in_libgit2_spelling_resolves_against_canonical_workdir() {
+        // The workdir is canonicalized (verbatim `\\?\C:\...` on Windows) while libgit2
+        // spells the same directory `C:/...`; the two must still name one file.
+        let t = TestRepo::new();
+        t.write("Vendor.bsl", &vendor_file());
+        t.commit_as(VENDOR.0, VENDOR.1, "vendor");
+
+        let f = filter(&t, &[VENDOR.0]);
+        let lexical = t.root().join("Vendor.bsl");
+        assert_eq!(f.workdir_relative(&lexical), Some(PathBuf::from("Vendor.bsl")));
     }
 
     #[test]
