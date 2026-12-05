@@ -18,7 +18,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use project_model::{ExtensionDecl, ExternalDecl, SourceSetOverride, StructuredExtensionDecl};
+use project_model::{
+    ExtensionDecl, ExtensionNodeSpec, ExtensionTopology, ExternalDecl, ExternalObjectKind,
+    NodeKind, SourceSetOverride, StructuredExtensionDecl, TopologyError,
+};
 use stdx::case::fold_lower_per_char;
 
 /// Source-set flags shared by every command that builds a project from argv.
@@ -86,6 +89,7 @@ pub enum SourceSetArgsError {
     UnknownExternalDependsOnOwner { name: String },
     UnknownExternalDependsOnTarget { owner: String, name: String },
     NonUtf8SourceDir { path: PathBuf },
+    Topology(TopologyError),
 }
 
 impl fmt::Display for SourceSetArgsError {
@@ -157,6 +161,7 @@ impl fmt::Display for SourceSetArgsError {
                  config, because the path below the config directory is not valid UTF-8",
                 path.display()
             ),
+            Self::Topology(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -233,45 +238,64 @@ impl SourceSetArgs {
         self.no_externals || !self.externals.is_empty()
     }
 
-    /// Pure syntax and cross-reference validation that does not touch the
-    /// filesystem. Rejects every spelling `resolve()` would reject regardless of
-    /// what is on disk (malformed `NAME=PATH`, empty names/paths, duplicate
-    /// extension names, dangling or malformed `*-depends-on` references), while
-    /// leaving filesystem checks (`Configuration.xml`, canonical path
-    /// deduplication, ambiguous directory names) to `resolve()`.
+    /// Pure syntax, cross-reference, and topology validation that does not touch
+    /// the filesystem. Rejects every spelling `resolve()` and
+    /// `ExtensionTopology::build()` would reject regardless of what is on disk
+    /// (malformed `NAME=PATH`, empty names/paths, glob in a named extension,
+    /// duplicate names across extensions and externals, dangling/duplicate/self/
+    /// cyclic `*-depends-on` edges), while leaving filesystem checks
+    /// (`Configuration.xml`, canonical path deduplication, ambiguous directory
+    /// names) to `resolve()` and `Project::with_config()`.
     pub fn validate_syntax(&self) -> Result<(), SourceSetArgsError> {
-        let mut named_extensions: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut specs: Vec<ExtensionNodeSpec> = Vec::new();
+        let mut named_extensions: HashMap<String, (String, usize)> = HashMap::new();
         if !self.declares_extensions() || self.no_extensions {
             if let Some((owner, _)) = self.parse_dependencies()?.into_iter().next() {
                 return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
             }
         } else {
             for value in &self.extensions {
-                let (name, _path) = split_extension_syntax(value)?;
+                let (name, path) = split_extension_syntax(value)?;
                 if let Some(name) = name {
+                    if path.contains('*') {
+                        return Err(SourceSetArgsError::Topology(
+                            TopologyError::GlobInStructuredEntry { name, pattern: path },
+                        ));
+                    }
                     let key = fold_lower_per_char(&name);
-                    if let Some(first) = named_extensions.get(&key) {
+                    if let Some((first, _)) = named_extensions.get(&key) {
                         return Err(SourceSetArgsError::DuplicateExtensionName {
                             first: first.clone(),
                             second: name,
                         });
                     }
-                    named_extensions.insert(key, name);
+                    let idx = specs.len();
+                    named_extensions.insert(key, (name.clone(), idx));
+                    specs.push(ExtensionNodeSpec {
+                        kind: NodeKind::Extension,
+                        name,
+                        path: PathBuf::from(&path),
+                        canonical_path: PathBuf::from(&path),
+                        depends_on: Some(Vec::new()),
+                        scope: None,
+                        structured: true,
+                    });
                 }
             }
             for (owner, targets) in self.parse_dependencies()? {
-                if !named_extensions.contains_key(&fold_lower_per_char(&owner)) {
+                let Some(&(_, owner_idx)) = named_extensions.get(&fold_lower_per_char(&owner))
+                else {
                     return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
-                }
-                for target in targets {
-                    if !named_extensions.contains_key(&fold_lower_per_char(&target)) {
+                };
+                for target in &targets {
+                    if !named_extensions.contains_key(&fold_lower_per_char(target)) {
                         return Err(SourceSetArgsError::UnknownDependsOnTarget {
                             owner,
-                            name: target,
+                            name: target.clone(),
                         });
                     }
                 }
+                specs[owner_idx].depends_on.get_or_insert_with(Vec::new).extend(targets);
             }
         }
 
@@ -280,25 +304,42 @@ impl SourceSetArgs {
                 return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
             }
         } else {
-            let mut external_names: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut external_indices: HashMap<String, usize> = HashMap::new();
             for value in &self.externals {
-                let (name, _path) = split_external_syntax(value)?;
-                external_names.insert(fold_lower_per_char(&name));
+                let (name, path) = split_external_syntax(value)?;
+                let idx = specs.len();
+                // Keep the first index for edge binding; any duplicate name still
+                // enters `specs` so `ExtensionTopology::build` refuses it in the
+                // shared extension∪external namespace.
+                external_indices.entry(fold_lower_per_char(&name)).or_insert(idx);
+                specs.push(ExtensionNodeSpec {
+                    kind: NodeKind::External(ExternalObjectKind::DataProcessor),
+                    name,
+                    path: PathBuf::from(&path),
+                    canonical_path: PathBuf::from(&path),
+                    depends_on: None,
+                    scope: None,
+                    structured: true,
+                });
             }
             for (owner, targets) in self.parse_external_dependencies()? {
-                if !external_names.contains(&fold_lower_per_char(&owner)) {
+                let Some(&owner_idx) = external_indices.get(&fold_lower_per_char(&owner)) else {
                     return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
-                }
-                for target in targets {
-                    if !named_extensions.contains_key(&fold_lower_per_char(&target)) {
+                };
+                for target in &targets {
+                    if !named_extensions.contains_key(&fold_lower_per_char(target)) {
                         return Err(SourceSetArgsError::UnknownExternalDependsOnTarget {
                             owner,
-                            name: target,
+                            name: target.clone(),
                         });
                     }
                 }
+                specs[owner_idx].depends_on.get_or_insert_with(Vec::new).extend(targets);
             }
+        }
+
+        if !specs.is_empty() {
+            ExtensionTopology::build(Path::new(""), specs).map_err(SourceSetArgsError::Topology)?;
         }
 
         Ok(())

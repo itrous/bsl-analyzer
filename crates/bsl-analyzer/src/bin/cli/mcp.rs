@@ -1238,14 +1238,27 @@ fn render_workspace_args(
     cache_dir: Option<&Path>,
     project_dir: &Path,
     source_set: &super::source_set::SourceSetArgs,
-) -> Vec<String> {
+) -> io::Result<Vec<String>> {
     let mut args = Vec::new();
     if let Some(dir) = cache_dir {
+        let resolved = project_dir.join(dir);
+        // Client configs (TOML/JSON) store UTF-8 strings; lossy conversion would
+        // silently record U+FFFD and create gigabyte cache databases under a path
+        // the caller never asked for.
+        let rendered = resolved.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cache-dir {} resolves to a non-UTF-8 path that cannot be recorded in a client config",
+                    dir.display()
+                ),
+            )
+        })?;
         args.push("--cache-dir".to_owned());
-        args.push(project_dir.join(dir).to_string_lossy().into_owned());
+        args.push(rendered.to_owned());
     }
     args.extend(source_set.to_args());
-    args
+    Ok(args)
 }
 
 /// Refuses workspace-shaping flags that `mcp serve` would reject regardless of disk state
@@ -1340,7 +1353,7 @@ fn run_mcp_install(args: McpInstallArgs) -> Result<(), Box<dyn Error + Send + Sy
 
     validate_workspace_flags(args.preset, args.cache_dir.as_deref(), &args.source_set)?;
     let workspace_args =
-        render_workspace_args(args.cache_dir.as_deref(), &project_dir, &args.source_set);
+        render_workspace_args(args.cache_dir.as_deref(), &project_dir, &args.source_set)?;
 
     let requests = match args.preset {
         InstallPresetCli::Workspace => vec![InstallRequest {
@@ -3138,7 +3151,7 @@ mod tests {
     fn render_workspace_args_is_empty_when_nothing_was_asked_for() {
         let project = stdx::test_temp::root();
 
-        let args = super::render_workspace_args(None, project, &Default::default());
+        let args = super::render_workspace_args(None, project, &Default::default()).unwrap();
 
         assert!(args.is_empty(), "args: {args:?}");
     }
@@ -3155,9 +3168,11 @@ mod tests {
             Some(Path::new("cache/bsl")),
             &project,
             &Default::default(),
-        );
+        )
+        .unwrap();
         let kept =
-            super::render_workspace_args(Some(absolute.as_path()), &project, &Default::default());
+            super::render_workspace_args(Some(absolute.as_path()), &project, &Default::default())
+                .unwrap();
 
         assert_eq!(
             relative,
@@ -3169,6 +3184,30 @@ mod tests {
         assert_eq!(kept, vec!["--cache-dir".to_owned(), absolute.to_string_lossy().into_owned()]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn render_workspace_args_refuses_non_utf8_cache_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let project = stdx::test_temp::root().join("render-project");
+        let bad_rel = Path::new(OsStr::from_bytes(b"cache/\xff"));
+        let bad_project = project.join(OsStr::from_bytes(b"proj-\xff"));
+
+        for (cache, base) in [(bad_rel, project.as_path()), (Path::new("cache"), &bad_project)] {
+            let err = super::render_workspace_args(Some(cache), base, &Default::default())
+                .expect_err("non-UTF-8 --cache-dir must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("non-UTF-8"), "message: {err}");
+        }
+
+        // Control: an absolute valid UTF-8 --cache-dir does not depend on project_dir.
+        let abs_utf8 = stdx::test_temp::root().join("utf8-cache");
+        let kept = super::render_workspace_args(Some(&abs_utf8), &bad_project, &Default::default())
+            .unwrap();
+        assert_eq!(kept, vec!["--cache-dir".to_owned(), abs_utf8.to_str().unwrap().to_owned()]);
+    }
+
     /// `--configuration-root` is documented as relative to the project root; joining it onto
     /// the install directory would record a path the server cannot resolve from its root.
     #[test]
@@ -3178,7 +3217,8 @@ mod tests {
             ..Default::default()
         };
 
-        let args = super::render_workspace_args(None, stdx::test_temp::root(), &source_set);
+        let args =
+            super::render_workspace_args(None, stdx::test_temp::root(), &source_set).unwrap();
 
         assert_eq!(args, vec!["--configuration-root=src/cf".to_owned()]);
     }
@@ -3202,8 +3242,9 @@ mod tests {
             ..Default::default()
         };
 
-        let args = super::render_workspace_args(None, stdx::test_temp::root(), &source_set);
-        let bare = super::render_workspace_args(None, stdx::test_temp::root(), &none);
+        let args =
+            super::render_workspace_args(None, stdx::test_temp::root(), &source_set).unwrap();
+        let bare = super::render_workspace_args(None, stdx::test_temp::root(), &none).unwrap();
 
         assert_eq!(
             args,
@@ -3299,7 +3340,12 @@ mod tests {
 
         let rich_source_set = crate::cli::source_set::SourceSetArgs {
             configuration_root: Some("src/cf".to_owned()),
-            extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned(), "bare".to_owned()],
+            extensions: vec![
+                "A=ext/a".to_owned(),
+                "B=ext/b".to_owned(),
+                "bare".to_owned(),
+                "cfe/*".to_owned(),
+            ],
             extension_depends_on: vec!["b=A".to_owned()],
             externals: vec!["E=epf/e".to_owned(), "F=epf/f".to_owned()],
             external_depends_on: vec!["e=A".to_owned(), "F=".to_owned()],
@@ -3430,6 +3476,58 @@ mod tests {
                 SourceSetArgs {
                     externals: vec!["E=epf/e".to_owned()],
                     external_depends_on: vec!["E".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "glob in named extension path",
+                SourceSetArgs { extensions: vec!["A=ext/*".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension self-reference",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    extension_depends_on: vec!["A=a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate extension dependency edge",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned()],
+                    extension_depends_on: vec!["A=B,b".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate external dependency edge",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E=A".to_owned(), "e=a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension dependency cycle",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned()],
+                    extension_depends_on: vec!["A=B".to_owned(), "B=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate name across extension and external",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned()],
+                    externals: vec!["a=epf/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate external name (case-insensitive)",
+                SourceSetArgs {
+                    externals: vec!["E=epf/1".to_owned(), "e=epf/2".to_owned()],
                     ..Default::default()
                 },
             ),

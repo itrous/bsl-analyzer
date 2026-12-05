@@ -221,7 +221,11 @@ fn workspace_flags_reach_the_server_args_written_into_the_client_config() {
 /// time before any client config file is written.
 #[test]
 fn install_refuses_unstartable_source_set_flags_before_writing_config() {
-    for extra in [&["--external", "data/cache"][..], &["--extension-depends-on", "T=A"][..]] {
+    for extra in [
+        &["--external", "data/cache"][..],
+        &["--extension-depends-on", "T=A"][..],
+        &["--extension", "A=ext/*"][..],
+    ] {
         let harness = TestHarness::new();
         harness.install_stub("codex", &failing_stub());
 
