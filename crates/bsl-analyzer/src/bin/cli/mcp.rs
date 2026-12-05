@@ -3129,9 +3129,9 @@ mod tests {
     /// cannot show that an untouched install is unchanged.
     #[test]
     fn render_workspace_args_is_empty_when_nothing_was_asked_for() {
-        let project = std::env::temp_dir();
+        let project = stdx::test_temp::root();
 
-        let args = super::render_workspace_args(None, &project, &Default::default());
+        let args = super::render_workspace_args(None, project, &Default::default());
 
         assert!(args.is_empty(), "args: {args:?}");
     }
@@ -3141,8 +3141,8 @@ mod tests {
     /// untouched, or an explicit location would be rewritten.
     #[test]
     fn render_workspace_args_anchors_a_relative_cache_dir_at_the_project() {
-        let project = std::env::temp_dir().join("render-project");
-        let absolute = std::env::temp_dir().join("render-absolute-cache");
+        let project = stdx::test_temp::root().join("render-project");
+        let absolute = stdx::test_temp::root().join("render-absolute-cache");
 
         let relative = super::render_workspace_args(
             Some(Path::new("cache/bsl")),
@@ -3171,7 +3171,7 @@ mod tests {
             ..Default::default()
         };
 
-        let args = super::render_workspace_args(None, &std::env::temp_dir(), &source_set);
+        let args = super::render_workspace_args(None, stdx::test_temp::root(), &source_set);
 
         assert_eq!(args, vec!["--configuration-root=src/cf".to_owned()]);
     }
@@ -3195,8 +3195,8 @@ mod tests {
             ..Default::default()
         };
 
-        let args = super::render_workspace_args(None, &std::env::temp_dir(), &source_set);
-        let bare = super::render_workspace_args(None, &std::env::temp_dir(), &none);
+        let args = super::render_workspace_args(None, stdx::test_temp::root(), &source_set);
+        let bare = super::render_workspace_args(None, stdx::test_temp::root(), &none);
 
         assert_eq!(
             args,
