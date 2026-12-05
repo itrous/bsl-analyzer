@@ -739,4 +739,57 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         .is_empty(),
         "sidecar-only ordinary form must block global call proof"
     );
+
+    // 18. `replacement_applicability` judges a bare global target on an ordinary form
+    //     surface. Before OrdinaryForm existed the surface was Unreadable here and the
+    //     function bailed out with Unknown for every target; now it continues, so the
+    //     shadow test is the one that answers. (a) and (b) differ in one detail only:
+    //     what the owner's object module declares.
+    let replacement_body = "Процедура Тест()
+    А = 1;
+КонецПроцедуры
+";
+    let applicability = |db: &RootDatabaseImpl, file_id: FileId, target: &str| {
+        let bodies = db.module_bodies(ModuleId::new(file_id));
+        let (method_id, _) = bodies.iter_bodies().next().expect("replacement method");
+        hir::replacement_applicability(
+            db,
+            file_id,
+            DefWithBodyId::Method(method_id),
+            target,
+            None,
+            None,
+        )
+    };
+    // (a) A readable owner module that does not own the name: the verdict is reached,
+    //     not withheld - the Unreadable bail would have answered Unknown.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        replacement_body,
+        &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_OBJECT_BODY)],
+    );
+    assert_eq!(
+        applicability(&db, file_id, "НачатьТранзакцию"),
+        hir::ReplacementApplicability::Applicable,
+        "an ordinary form with a readable owner module must get a real verdict"
+    );
+    // (b) The owner module exports the same name, so the replacement would resolve to it
+    //     instead of the platform global. Only the OrdinaryForm branch of
+    //     `bare_receiver_shadows_global_call` sees this: `bare_receiver_global_method`
+    //     answers None for every surface but `Receiver`.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        replacement_body,
+        &[(
+            DATA_PROCESSOR_OBJECT_MODULE,
+            "Процедура НачатьТранзакцию() Экспорт
+КонецПроцедуры
+",
+        )],
+    );
+    assert_eq!(
+        applicability(&db, file_id, "НачатьТранзакцию"),
+        hir::ReplacementApplicability::Unavailable,
+        "an owner-module export must make the bare global replacement unavailable"
+    );
 }
