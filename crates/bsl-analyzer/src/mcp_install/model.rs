@@ -93,8 +93,9 @@ pub struct InstallRequest {
     /// enabling one is a decision of whoever installs, never of a preset.
     pub enable_tools: Vec<String>,
     /// Rendered argv fragments (`["--cache-dir", "<abs>", "--configuration-root=src/cf"]`)
-    /// that shape the workspace the installed server serves. Empty unless asked for; the
-    /// reference preset refuses them, because a reference server has no workspace.
+    /// that shape the workspace the installed server serves. Applied only to the workspace
+    /// preset (ignored by the reference preset, which has no workspace; the CLI refuses
+    /// workspace flags for reference/recommended installs).
     pub workspace_args: Vec<String>,
     pub force: bool,
     pub dry_run: bool,

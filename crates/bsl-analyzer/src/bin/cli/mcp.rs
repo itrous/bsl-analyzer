@@ -3531,6 +3531,42 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "two named extensions pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["A=ext/a".to_owned(), "B=./ext/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bare and named extension pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["ext/a".to_owned(), "A=ext/a".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "two bare extensions pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["ext/a".to_owned(), "./ext/a/".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "two externals pointing at the same path",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned(), "F=./epf/e".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension and external pointing at the same path",
+                SourceSetArgs {
+                    extensions: vec!["A=shared".to_owned()],
+                    externals: vec!["E=./shared".to_owned()],
+                    ..Default::default()
+                },
+            ),
         ];
 
         for (label, source_set) in cases {

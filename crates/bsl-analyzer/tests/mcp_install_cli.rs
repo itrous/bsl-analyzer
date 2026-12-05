@@ -225,6 +225,7 @@ fn install_refuses_unstartable_source_set_flags_before_writing_config() {
         &["--external", "data/cache"][..],
         &["--extension-depends-on", "T=A"][..],
         &["--extension", "A=ext/*"][..],
+        &["--extension", "A=ext/a", "--extension", "B=ext/a"][..],
     ] {
         let harness = TestHarness::new();
         harness.install_stub("codex", &failing_stub());

@@ -238,110 +238,54 @@ impl SourceSetArgs {
         self.no_externals || !self.externals.is_empty()
     }
 
-    /// Pure syntax, cross-reference, and topology validation that does not touch
-    /// the filesystem. Rejects every spelling `resolve()` and
-    /// `ExtensionTopology::build()` would reject regardless of what is on disk
-    /// (malformed `NAME=PATH`, empty names/paths, glob in a named extension,
-    /// duplicate names across extensions and externals, dangling/duplicate/self/
-    /// cyclic `*-depends-on` edges), while leaving filesystem checks
-    /// (`Configuration.xml`, canonical path deduplication, ambiguous directory
-    /// names) to `resolve()` and `Project::with_config()`.
+    /// Pure syntax, cross-reference, path-collision, and topology validation
+    /// that does not touch the filesystem. Runs the exact same parsing and
+    /// lexical deduplication as [`Self::resolve`] (via `resolve_inner(None)`)
+    /// plus `ExtensionTopology::build()` on the declared structured entries,
+    /// rejecting every spelling `mcp serve` would reject regardless of what is
+    /// on disk while leaving filesystem checks (`Configuration.xml`, symlink
+    /// canonicalization, ambiguous directory names, missing paths) to
+    /// `resolve()` and `Project::with_config()`.
     pub fn validate_syntax(&self) -> Result<(), SourceSetArgsError> {
+        let resolved = self.resolve_inner(None)?;
         let mut specs: Vec<ExtensionNodeSpec> = Vec::new();
-        let mut named_extensions: HashMap<String, (String, usize)> = HashMap::new();
-        if !self.declares_extensions() || self.no_extensions {
-            if let Some((owner, _)) = self.parse_dependencies()?.into_iter().next() {
-                return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
-            }
-        } else {
-            for value in &self.extensions {
-                let (name, path) = split_extension_syntax(value)?;
-                if let Some(name) = name {
-                    if path.contains('*') {
-                        return Err(SourceSetArgsError::Topology(
-                            TopologyError::GlobInStructuredEntry { name, pattern: path },
-                        ));
-                    }
-                    let key = fold_lower_per_char(&name);
-                    if let Some((first, _)) = named_extensions.get(&key) {
-                        return Err(SourceSetArgsError::DuplicateExtensionName {
-                            first: first.clone(),
-                            second: name,
-                        });
-                    }
-                    let idx = specs.len();
-                    named_extensions.insert(key, (name.clone(), idx));
-                    specs.push(ExtensionNodeSpec {
-                        kind: NodeKind::Extension,
-                        name,
-                        path: PathBuf::from(&path),
-                        canonical_path: PathBuf::from(&path),
-                        depends_on: Some(Vec::new()),
-                        scope: None,
-                        structured: true,
-                    });
+        for decl in resolved.extensions.into_iter().flatten() {
+            if let ExtensionDecl::Structured(structured) = decl {
+                if structured.path.contains('*') {
+                    return Err(SourceSetArgsError::Topology(
+                        TopologyError::GlobInStructuredEntry {
+                            name: structured.name,
+                            pattern: structured.path,
+                        },
+                    ));
                 }
-            }
-            for (owner, targets) in self.parse_dependencies()? {
-                let Some(&(_, owner_idx)) = named_extensions.get(&fold_lower_per_char(&owner))
-                else {
-                    return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
-                };
-                for target in &targets {
-                    if !named_extensions.contains_key(&fold_lower_per_char(target)) {
-                        return Err(SourceSetArgsError::UnknownDependsOnTarget {
-                            owner,
-                            name: target.clone(),
-                        });
-                    }
-                }
-                specs[owner_idx].depends_on.get_or_insert_with(Vec::new).extend(targets);
-            }
-        }
-
-        if !self.declares_externals() || self.no_externals {
-            if let Some((owner, _)) = self.parse_external_dependencies()?.into_iter().next() {
-                return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
-            }
-        } else {
-            let mut external_indices: HashMap<String, usize> = HashMap::new();
-            for value in &self.externals {
-                let (name, path) = split_external_syntax(value)?;
-                let idx = specs.len();
-                // Keep the first index for edge binding; any duplicate name still
-                // enters `specs` so `ExtensionTopology::build` refuses it in the
-                // shared extension∪external namespace.
-                external_indices.entry(fold_lower_per_char(&name)).or_insert(idx);
+                let path = PathBuf::from(&structured.path);
                 specs.push(ExtensionNodeSpec {
-                    kind: NodeKind::External(ExternalObjectKind::DataProcessor),
-                    name,
-                    path: PathBuf::from(&path),
-                    canonical_path: PathBuf::from(&path),
-                    depends_on: None,
-                    scope: None,
+                    kind: NodeKind::Extension,
+                    name: structured.name,
+                    canonical_path: path.clone(),
+                    path,
+                    depends_on: Some(structured.depends_on),
+                    scope: structured.scope,
                     structured: true,
                 });
             }
-            for (owner, targets) in self.parse_external_dependencies()? {
-                let Some(&owner_idx) = external_indices.get(&fold_lower_per_char(&owner)) else {
-                    return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
-                };
-                for target in &targets {
-                    if !named_extensions.contains_key(&fold_lower_per_char(target)) {
-                        return Err(SourceSetArgsError::UnknownExternalDependsOnTarget {
-                            owner,
-                            name: target.clone(),
-                        });
-                    }
-                }
-                specs[owner_idx].depends_on.get_or_insert_with(Vec::new).extend(targets);
-            }
         }
-
+        for decl in resolved.externals.into_iter().flatten() {
+            let path = PathBuf::from(&decl.path);
+            specs.push(ExtensionNodeSpec {
+                kind: NodeKind::External(ExternalObjectKind::DataProcessor),
+                name: decl.name,
+                canonical_path: path.clone(),
+                path,
+                depends_on: decl.depends_on,
+                scope: None,
+                structured: true,
+            });
+        }
         if !specs.is_empty() {
             ExtensionTopology::build(Path::new(""), specs).map_err(SourceSetArgsError::Topology)?;
         }
-
         Ok(())
     }
 
@@ -349,7 +293,14 @@ impl SourceSetArgs {
     /// project config. `root` is the project root the relative paths resolve
     /// against — the same base the config file's own paths use.
     pub fn resolve(&self, root: &Path) -> Result<SourceSetOverride, SourceSetArgsError> {
-        let configuration_root = self.resolve_configuration_root(root)?;
+        self.resolve_inner(Some(root))
+    }
+
+    fn resolve_inner(&self, root: Option<&Path>) -> Result<SourceSetOverride, SourceSetArgsError> {
+        let configuration_root = match root {
+            Some(root) => self.resolve_configuration_root(root)?,
+            None => self.configuration_root.clone(),
+        };
         let externals = self.resolve_externals(root)?;
         let extensions = self.resolve_extensions(root)?;
         Ok(SourceSetOverride { configuration_root, extensions, externals })
@@ -365,7 +316,7 @@ impl SourceSetArgs {
     /// is built.
     fn resolve_externals(
         &self,
-        root: &Path,
+        root: Option<&Path>,
     ) -> Result<Option<Vec<ExternalDecl>>, SourceSetArgsError> {
         if !self.declares_externals() {
             // Nothing here can own a dependency, as with extensions.
@@ -380,25 +331,20 @@ impl SourceSetArgs {
             }
             return Ok(Some(Vec::new()));
         }
-        // Canonical path → the flag spelling that claimed it, across BOTH lists:
-        // the same directory as an extension and as an external would be two
-        // roots for one tree.
+        // Canonical (or lexical, when validating without disk access) path → the
+        // flag spelling that claimed it, across BOTH lists: the same directory as
+        // an extension and as an external would be two roots for one tree.
         let mut claimed: HashMap<PathBuf, String> = HashMap::new();
         for value in &self.extensions {
-            let (_, path) = split_extension_value(value, root)?;
+            let (_, path) = split_extension(value, root)?;
             if !path.contains('*') {
-                let resolved = root.join(&path);
-                claimed.insert(
-                    std::fs::canonicalize(&resolved).unwrap_or(resolved),
-                    format!("--extension {value}"),
-                );
+                claimed.insert(path_dedup_key(&path, root), format!("--extension {value}"));
             }
         }
         let mut decls = Vec::with_capacity(self.externals.len());
         for value in &self.externals {
             let (name, path) = split_external_syntax(value)?;
-            let resolved = root.join(&path);
-            let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let canonical = path_dedup_key(&path, root);
             if let Some(first) = claimed.get(&canonical) {
                 return Err(SourceSetArgsError::DuplicateExternalPath {
                     first: first.clone(),
@@ -416,7 +362,7 @@ impl SourceSetArgs {
         let extension_names: std::collections::HashSet<String> = self
             .extensions
             .iter()
-            .filter_map(|value| split_extension_value(value, root).ok().and_then(|(name, _)| name))
+            .filter_map(|value| split_extension(value, root).ok().and_then(|(name, _)| name))
             .map(|name| fold_lower_per_char(&name))
             .collect();
         for (owner, targets) in self.parse_external_dependencies()? {
@@ -497,7 +443,7 @@ impl SourceSetArgs {
 
     fn resolve_extensions(
         &self,
-        root: &Path,
+        root: Option<&Path>,
     ) -> Result<Option<Vec<ExtensionDecl>>, SourceSetArgsError> {
         if !self.declares_extensions() || self.no_extensions {
             // Nothing here can own a dependency: either no extension was
@@ -513,11 +459,11 @@ impl SourceSetArgs {
         // Folded name → original spelling, matching how the topology compares names.
         let mut named: HashMap<String, String> = HashMap::new();
         let mut named_indices = HashMap::new();
-        // Canonical path → the spelling that claimed it, for the duplicate check.
+        // Canonical (or lexical, without disk) path → the spelling that claimed it.
         let mut claimed: HashMap<PathBuf, String> = HashMap::new();
 
         for value in &self.extensions {
-            let (name, path) = split_extension_value(value, root)?;
+            let (name, path) = split_extension(value, root)?;
             if let Some(ref name) = name {
                 let key = fold_lower_per_char(name);
                 if let Some(first) = named.get(&key) {
@@ -533,8 +479,7 @@ impl SourceSetArgs {
             // legitimate and left to the model's own de-duplication. Only
             // literal spellings are held to "name each directory once".
             if !path.contains('*') {
-                let resolved = root.join(&path);
-                let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                let canonical = path_dedup_key(&path, root);
                 if let Some(first) = claimed.get(&canonical) {
                     return Err(SourceSetArgsError::DuplicateExtensionPath {
                         first: first.clone(),
@@ -702,6 +647,38 @@ fn split_extension_syntax(value: &str) -> Result<(Option<String>, String), Sourc
             }
             Ok((None, value.to_string()))
         }
+    }
+}
+
+fn path_dedup_key(path: &str, root: Option<&Path>) -> PathBuf {
+    if let Some(root) = root {
+        let resolved = root.join(path);
+        return std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    }
+    // Lexical component normalization matching `root.join(path)` when the path
+    // does not exist on disk: drop `.` (`CurDir`) segments so `./shared` and
+    // `shared` collide, while keeping `..` untouched (a symlink under `..` may
+    // resolve elsewhere).
+    let mut out = PathBuf::new();
+    for component in Path::new(path).components() {
+        if !matches!(component, std::path::Component::CurDir) {
+            out.push(component);
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn split_extension(
+    value: &str,
+    root: Option<&Path>,
+) -> Result<(Option<String>, String), SourceSetArgsError> {
+    match root {
+        Some(root) => split_extension_value(value, root),
+        None => split_extension_syntax(value),
     }
 }
 
