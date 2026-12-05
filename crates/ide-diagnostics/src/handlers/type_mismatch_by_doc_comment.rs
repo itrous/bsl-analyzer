@@ -25,7 +25,7 @@ pub fn from_hir(
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    let locale = ctx.locale();
+    let locale = ctx.russian_sentence_locale();
     let expected_label = ctx.kernel_type_display(expected, locale);
     let actual_label = ctx.kernel_type_display(actual, locale);
     // Distinct internal types can share a display name (e.g. a doc-derived

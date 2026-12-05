@@ -37,7 +37,7 @@ pub fn from_hir(
     if !ctx.kernel_types_overlap(expected, actual) {
         return None;
     }
-    let locale = ctx.locale();
+    let locale = ctx.russian_sentence_locale();
     let expected_label = ctx.kernel_type_display(expected, locale);
     let actual_label = ctx.kernel_type_display(actual, locale);
     let message = format!(
