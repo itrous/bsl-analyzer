@@ -1188,6 +1188,10 @@ pub fn build_workspace_graph_rows(
     // Build the index batch-by-batch: it must cover every resolution target, but
     // only one batch's item trees are resident while it is assembled.
     let mut index = GraphIndex::new();
+    // Semantic notify projections the screen computed, kept for the call-edge phase of
+    // this same build: it runs in a fresh database, and re-inferring every candidate
+    // module there would count the same semantic pass twice.
+    let mut notify_reuse = hir::graph_index::NotifyProjectionReuse::default();
     for (i, &batch) in batches.iter().enumerate() {
         note("index", i, batch);
         let db = open_batch(batch);
@@ -1196,13 +1200,15 @@ pub fn build_workspace_graph_rows(
         // this safety check does not require another workspace-wide load, and run the
         // per-module reads on the build pool — sequentially they dominated the cold
         // index phase. The batch's first affected module is still the one reported.
-        if let Some(module) = screen_batch_notify_projection(&pool, &db, batch) {
+        let screen = screen_batch_notify_projection(&pool, &db, batch);
+        if let Some(module) = screen.incomplete {
             dropper.finish()?;
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("notify projection incomplete for module {module:?}; refusing persistent graph build"),
             )));
         }
+        notify_reuse.extend(screen.projections);
         index.add_batch(&pool, &db, batch);
         dropper.send(db)?;
         clear_node_caches(&pool);
@@ -1301,7 +1307,7 @@ pub fn build_workspace_graph_rows(
     for (i, &batch) in batches.iter().enumerate() {
         note("call_edges", i, batch);
         let db = open_batch(batch);
-        let proj = project_batch_call_edges(&pool, &db, batch, &index, &mut state);
+        let proj = project_batch_call_edges(&pool, &db, batch, &index, &mut state, &notify_reuse);
         if let Some(module) = proj.notify_projection_incomplete.first() {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1577,7 +1583,8 @@ pub fn reproject_changed_modules(
     note("reproject_edges", 0, changed);
     let db = open_batch(changed);
     let mut state = GraphBuildState::new();
-    let call_proj = project_batch_call_edges(&pool, &db, changed, &index, &mut state);
+    let call_proj =
+        project_batch_call_edges(&pool, &db, changed, &index, &mut state, &Default::default());
     if let Some(module) = call_proj.notify_projection_incomplete.first() {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -3462,7 +3469,16 @@ mod tests {
     pub(super) const ROOT: SourceRootId = SourceRootId(0);
 
     pub(super) fn workspace(files: &[(&str, &str)]) -> Analysis {
-        let mut db = RootDatabaseImpl::new();
+        workspace_on(RootDatabaseImpl::new(), files)
+    }
+
+    /// Like [`workspace`], but the database records salsa events, so a test can see
+    /// which query bodies actually executed.
+    fn workspace_with_salsa_events(files: &[(&str, &str)]) -> Analysis {
+        workspace_on(RootDatabaseImpl::new_with_salsa_events(), files)
+    }
+
+    fn workspace_on(mut db: RootDatabaseImpl, files: &[(&str, &str)]) -> Analysis {
         let mut file_set = FileSet::new();
         for (i, (path, _)) in files.iter().enumerate() {
             file_set.insert(FileId(i as u32), VfsPath::new(*path));
@@ -3474,6 +3490,16 @@ mod tests {
             db.set_file_text(fid, text);
         }
         Analysis::from_database(db)
+    }
+
+    /// Executions of the semantic notify projection query in `db` so far.
+    fn semantic_notify_projection_executions(db: &RootDatabaseImpl) -> u64 {
+        db.salsa_event_report()
+            .expect("the test database records salsa events")
+            .into_iter()
+            .filter(|row| row.name.contains("semantic_notify_facts"))
+            .map(|row| row.execute)
+            .sum()
     }
 
     fn exhausted_notify_projection_code() -> String {
@@ -3549,6 +3575,90 @@ mod tests {
     }
 
     #[test]
+    fn notify_screen_projects_only_modules_that_can_name_a_constructor() {
+        let analysis = workspace_with_salsa_events(&[
+            ("/src/CommonModules/Без/Ext/Module.bsl", "Процедура Тест()\nКонецПроцедуры\n"),
+            (
+                "/src/CommonModules/С/Ext/Module.bsl",
+                "Процедура Тест()\n\
+                 О = Новый ОписаниеОповещения(\"Обработчик\", ЭтотОбъект);\n\
+                 КонецПроцедуры\n\
+                 Процедура Обработчик(Параметр)\n\
+                 КонецПроцедуры\n",
+            ),
+        ]);
+        let silent = ModuleId::new(FileId(0));
+        let candidate = ModuleId::new(FileId(1));
+        let modules = [silent, candidate];
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+
+        let screen = screen_batch_notify_projection(&pool, analysis.database(), &modules);
+
+        assert!(screen.incomplete.is_none());
+        assert_eq!(screen.projections.len(), 1, "only a constructor-naming module is projected");
+        let (module, projection) = &screen.projections[0];
+        assert_eq!(*module, candidate);
+        assert_eq!(projection.notify_regs.len(), 1);
+        assert!(!projection.notify_projection_incomplete);
+        assert_eq!(
+            semantic_notify_projection_executions(analysis.database()),
+            1,
+            "a module that names no callback-description constructor must not run the \
+             semantic projection"
+        );
+    }
+
+    #[test]
+    fn call_edges_reuse_the_index_phase_notify_projection() {
+        let files: [(&str, &str); 1] = [(
+            "/src/CommonModules/С/Ext/Module.bsl",
+            "Процедура Регистрация()\n\
+             О = Новый ОписаниеОповещения(\"Обработчик\", ЭтотОбъект);\n\
+             КонецПроцедуры\n\
+             Процедура Обработчик(Параметр)\n\
+             КонецПроцедуры\n",
+        )];
+        let module = ModuleId::new(FileId(0));
+        let modules = [module];
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+
+        // The index phase screens in its own database and keeps what it projected.
+        let index_analysis = workspace_with_salsa_events(&files);
+        let index = GraphIndex::build(index_analysis.database(), &modules);
+        let screen = screen_batch_notify_projection(&pool, index_analysis.database(), &modules);
+        let reuse = hir::graph_index::NotifyProjectionReuse::from_iter(screen.projections);
+
+        // The call-edge phase opens a fresh database, as the real build does.
+        let edges_analysis = workspace_with_salsa_events(&files);
+        let mut state = GraphBuildState::new();
+        let reused = project_batch_call_edges(
+            &pool,
+            edges_analysis.database(),
+            &modules,
+            &index,
+            &mut state,
+            &reuse,
+        );
+        assert_eq!(
+            semantic_notify_projection_executions(edges_analysis.database()),
+            0,
+            "the call-edge phase must not re-infer a projection the index screen already holds"
+        );
+
+        let mut state = GraphBuildState::new();
+        let recomputed = project_batch_call_edges(
+            &pool,
+            edges_analysis.database(),
+            &modules,
+            &index,
+            &mut state,
+            &Default::default(),
+        );
+        assert_eq!(reused.edges, recomputed.edges);
+        assert_eq!(reused.notify_projection_incomplete, recomputed.notify_projection_incomplete);
+    }
+
+    #[test]
     fn call_batch_projection_reports_exhausted_notify_projection() {
         let analysis = exhausted_notify_projection_workspace();
         let module = ModuleId::new(FileId(0));
@@ -3557,8 +3667,14 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
         let mut state = GraphBuildState::new();
 
-        let projection =
-            project_batch_call_edges(&pool, analysis.database(), &modules, &index, &mut state);
+        let projection = project_batch_call_edges(
+            &pool,
+            analysis.database(),
+            &modules,
+            &index,
+            &mut state,
+            &Default::default(),
+        );
 
         assert_eq!(projection.notify_projection_incomplete, vec![module]);
     }

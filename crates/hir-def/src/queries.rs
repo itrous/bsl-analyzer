@@ -470,6 +470,37 @@ fn skip_trivia(mut text: &str) -> &str {
     }
 }
 
+/// Whether the file's text names a callback-description constructor type in any letter
+/// case. `Новый <spelling>(…)` and `Новый("<spelling>", …)` are the only shapes that can
+/// become a notify candidate, so a file that names no spelling holds none - and without
+/// one the semantic notify projection produces no registrations and cannot report
+/// incompleteness (it only clears `name_literal_ref_sites`). The graph build's completeness
+/// screen uses this to skip the whole body-lowering projection for most modules of a
+/// workspace.
+///
+/// shortcut: the soundness of the skip rests on every candidate naming one of the
+/// spellings [`bsl_platform::callback_description_type_spelling_keys`] lists, because
+/// the text scan runs before the bodies the candidate detection walks. A candidate
+/// source with a different spelling — or one recovered without a name in the text —
+/// must extend that fact list, or this prefilter has to move to a structural check.
+#[salsa::tracked]
+pub fn file_mentions_notify_constructor_query<'db>(
+    db: &'db dyn DefDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> bool {
+    let text = base_db::file_text_unmemoized(db, file_id_input.file_id(db));
+    mentions_notify_constructor(&text)
+}
+
+/// The text test behind [`file_mentions_notify_constructor_query`]: the spellings come
+/// from the same facts [`crate::call_graph::is_notify_constructor_candidate`] matches
+/// against, folded once, and the text is folded on the fly so no per-file copy is made.
+fn mentions_notify_constructor(text: &str) -> bool {
+    bsl_platform::callback_description_type_spelling_keys()
+        .iter()
+        .any(|key| stdx::case::contains_ignore_case(text, key))
+}
+
 #[salsa::tracked(lru = 256, heap_size = heap_estimate::module_call_summary_heap, returns(clone))]
 pub fn module_call_summary_query<'db>(
     db: &'db dyn DefDatabase,
@@ -1539,6 +1570,51 @@ mod handler_binding_prefilter_tests {
             "",
         ] {
             assert_eq!(mentions_handler_binding(text), over_folded_copy(text), "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod notify_constructor_prefilter_tests {
+    use super::mentions_notify_constructor;
+
+    /// The pre-filter over a lowercased copy of the whole text.
+    fn over_folded_copy(text: &str) -> bool {
+        let text = stdx::case::fold_lower_per_char(text);
+        bsl_platform::callback_description_type_spelling_keys()
+            .iter()
+            .any(|key| text.contains(key.as_str()))
+    }
+
+    #[test]
+    fn folding_on_the_fly_answers_what_the_folded_copy_answers() {
+        for text in [
+            "Описание = Новый ОписаниеОповещения(\"Обработчик\", ЭтотОбъект);",
+            "Описание = Новый описаниеОПОВЕЩЕНИЯ(\"Обработчик\", ЭтотОбъект);",
+            "Описание = Новый(\"CallbackDescription\", Параметры);",
+            "Описание = Новый callbackdescription(\"Обработчик\", ЭтотОбъект);",
+            "Описание = Новый NotifyDescription(\"Обработчик\", ЭтотОбъект);",
+            "// Про ОписаниеОповещения здесь только комментарий.",
+            "Процедура Тест()\nКонецПроцедуры\n",
+            "Сообщить(\"Описание оповещения\");",
+            "İ.ОПИСАНИЕОПОВЕЩЕНИЯ(1);",
+        ] {
+            assert_eq!(mentions_notify_constructor(text), over_folded_copy(text), "{text:?}");
+        }
+    }
+
+    /// Every spelling the candidate detection accepts must be found by the scan; a
+    /// comment is the only over-approximation (the screen then reads the semantic
+    /// summary, which sees no candidate), a real constructor must never be missed.
+    #[test]
+    fn every_accepted_spelling_is_mentioned() {
+        for key in bsl_platform::callback_description_type_spelling_keys() {
+            assert!(
+                bsl_platform::is_callback_description_type_name(key),
+                "the scan key {key:?} is not an accepted spelling"
+            );
+            let text = format!("Описание = Новый {key}(\"Обработчик\", ЭтотОбъект);");
+            assert!(mentions_notify_constructor(&text), "{key:?}");
         }
     }
 }

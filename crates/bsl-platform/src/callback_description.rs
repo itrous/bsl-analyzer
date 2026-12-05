@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use smol_str::SmolStr;
-use stdx::case::CaseExt;
+use stdx::case::{fold_lower_per_char, CaseExt};
 
 use crate::{MethodParam, PlatformDataInner, PlatformSnapshot};
 
@@ -68,6 +68,26 @@ pub fn is_callback_description_compatibility_type_name(name: &str) -> bool {
 pub fn is_callback_description_type_name(name: &str) -> bool {
     is_callback_description_compatibility_type_name(name)
         || facts().type_names[1].fold_lower() == name.fold_lower()
+}
+
+/// Every source spelling [`is_callback_description_type_name`] accepts, folded the way
+/// [`stdx::case::contains_ignore_case`] expects a needle. A text scan over a module can
+/// therefore answer "could this file name a callback-description constructor" without
+/// lowering it, and the answer follows this fact set instead of a second spelling list.
+pub fn callback_description_type_spelling_keys() -> &'static [SmolStr] {
+    static KEYS: OnceLock<Vec<SmolStr>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let names = &facts().type_names;
+        let mut keys: Vec<SmolStr> =
+            names.iter().map(|name| SmolStr::from(fold_lower_per_char(name))).collect();
+        keys.extend(
+            crate::db::LEGACY_ENGLISH_TYPE_ALIASES
+                .iter()
+                .filter(|(russian, _)| russian.fold_lower() == names[0].fold_lower())
+                .map(|(_, legacy)| SmolStr::from(fold_lower_per_char(legacy))),
+        );
+        keys
+    })
 }
 
 /// Whether the served platform facts can drive the same callback normalization as `hir-ty`.

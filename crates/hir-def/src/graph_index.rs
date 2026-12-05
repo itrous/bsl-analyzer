@@ -17,6 +17,7 @@
 
 use intern::NormName;
 use std::path::Path;
+use std::sync::Arc;
 use stdx::case::CaseExt;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -363,6 +364,55 @@ impl GraphIndex {
     }
 }
 
+/// The semantic notify projection one module produced, compact enough to carry from a
+/// build's index phase into its call-edge phase. `notify_regs` and the completeness
+/// verdict are the only semantic fields the edge projection reads out of a summary;
+/// everything else it reads is the syntactic summary's, unchanged by the semantic pass.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NotifyProjection {
+    pub notify_regs: Vec<crate::call_graph::NotifyReg>,
+    pub notify_projection_incomplete: bool,
+}
+
+/// One build's semantic notify projections, keyed by module. A build has one snapshot,
+/// so the same module key names the same file revision; the map is local to the build
+/// that screened it and must not be reused by another.
+pub type NotifyProjectionReuse = FxHashMap<ModuleId, NotifyProjection>;
+
+/// The module's syntactic call summary — item tree, lowered bodies and metadata, with no
+/// notify inference. The workspace database overrides the `module_call_summary` trait
+/// method with the semantic projection, so the explicit query call is how this layer
+/// reaches the syntactic summary that projection is derived from and falls back to.
+fn syntactic_module_call_summary(
+    db: &dyn ConfigsDatabase,
+    module: ModuleId,
+) -> Arc<crate::call_graph::ModuleCallSummary> {
+    crate::queries::module_call_summary_query(db, base_db::FileIdInput::new(db, module.file_id))
+}
+
+/// The summary the edge projection resolves: the syntactic one, with the index phase's
+/// semantic registrations and completeness applied when this build kept them for the
+/// module — that projection must not be recomputed in a fresh phase database. Modules
+/// the index screen skipped, and builds that keep no reuse map, still read the semantic
+/// summary where the syntactic one cannot be trusted to answer for it.
+fn summary_for_edge_projection<DB: ConfigsDatabase>(
+    db: &DB,
+    module: ModuleId,
+    reuse: &NotifyProjectionReuse,
+) -> Arc<crate::call_graph::ModuleCallSummary> {
+    let syntactic = syntactic_module_call_summary(db, module);
+    if let Some(projection) = reuse.get(&module) {
+        let mut summary = (*syntactic).clone();
+        summary.notify_regs.clone_from(&projection.notify_regs);
+        summary.notify_projection_incomplete = projection.notify_projection_incomplete;
+        return Arc::new(summary);
+    }
+    if syntactic.needs_semantic_notify_projection() {
+        return db.module_call_summary(module);
+    }
+    syntactic
+}
+
 /// Resolve a module's raw call edges against `index`, producing the same
 /// [`ResolvedModuleSummary`] the Salsa `resolved_module_summary_query` would — but
 /// with method lookup served from the resident index rather than the target
@@ -374,7 +424,12 @@ pub fn resolve_module_summary_via_index(
     module: ModuleId,
     index: &GraphIndex,
 ) -> ResolvedModuleSummary {
-    let summary = db.module_call_summary(module);
+    let syntactic = syntactic_module_call_summary(db, module);
+    let summary = if syntactic.needs_semantic_notify_projection() {
+        db.module_call_summary(module)
+    } else {
+        syntactic
+    };
     resolve_summary_via_index(db, module, &summary, index)
 }
 
@@ -853,8 +908,8 @@ pub fn workspace_call_graph_via_index(
 /// A qualified/manager call whose target MODULE resolved but whose METHOD did not
 /// resolve to an exported method — the call sites a reverse index must remember so an
 /// incremental rebuild can find the callers that would newly resolve if the target
-/// gains (or exports) that method. Re-walks the Salsa-cached `module_call_summary`
-/// (a memo hit in the build's batch db — no re-lowering) and re-runs only the cheap
+/// gains (or exports) that method. Reads only the summary its caller already resolved
+/// (the index phase's reuse entry or the module's own memo) and re-runs only the cheap
 /// locate+find resolution prefix, deliberately NOT touching the edge projection so
 /// edge output stays byte-identical. The `Err` (module-not-found) cases are omitted:
 /// a target module appearing requires a file/`.xml` add, which forces a full rebuild.
@@ -863,11 +918,11 @@ pub fn workspace_call_graph_via_index(
 pub fn extract_unresolved_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
+    summary: &crate::call_graph::ModuleCallSummary,
     index: &GraphIndex,
 ) -> Vec<(ModuleId, String)> {
     use crate::call_graph::CallTarget;
 
-    let summary = db.module_call_summary(module);
     let resolver = Resolver::with_workspace_scope(module);
     let mut out = Vec::new();
     for edge in &summary.call_edges {
@@ -1055,7 +1110,8 @@ pub fn project_batch_edges<DB: ConfigsDatabase + Clone + Send>(
     index: &GraphIndex,
     state: &mut GraphBuildState,
 ) -> Vec<WorkspaceCallEdge> {
-    let mut edges = project_batch_call_edges(pool, db, batch, index, state).edges;
+    let mut edges =
+        project_batch_call_edges(pool, db, batch, index, state, &Default::default()).edges;
     edges.extend(project_batch_query_edges(pool, db, batch, state));
     edges
 }
@@ -1065,26 +1121,32 @@ pub fn project_batch_edges<DB: ConfigsDatabase + Clone + Send>(
 /// across every batch before [`project_batch_query_edges`] to match the fold's
 /// global Pass-2-then-Pass-3 canonicalization order. `state.mdo_canonical` is
 /// shared and updated as new metadata-object spellings are first seen.
+///
+/// `reuse` holds the [semantic notify projections](NotifyProjection) the index screen
+/// of this same build already produced; passing them keeps the projection from being
+/// recomputed in this phase's fresh database. An empty map is correct everywhere but
+/// a build that screened its modules.
 pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
     pool: &rayon::ThreadPool,
     db: &DB,
     batch: &[ModuleId],
     index: &GraphIndex,
     state: &mut GraphBuildState,
+    reuse: &NotifyProjectionReuse,
 ) -> BatchCallProjection {
     // Resolve every module's summary in parallel, then project edges sequentially in
     // `batch` order so the shared `mdo_canonical` sees objects first-seen in the
     // exact order the fold does — parallelising only the read-only resolution keeps
     // the canonicalization deterministic. The unresolved-call refs are gathered in the
-    // same parallel pass (a `module_call_summary` memo hit), so the index upkeep adds
-    // no extra body lowering; edge projection is unchanged → edge output is identical.
+    // same parallel pass from the resolved summary (a memo hit), so the index upkeep
+    // adds no extra body lowering; edge projection is unchanged → edge output is identical.
     let results: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
-        let summary = resolve_module_summary_via_index(db, module, index);
-        let notify_projection_incomplete =
-            db.module_call_summary(module).notify_projection_incomplete;
-        let unresolved = extract_unresolved_refs(db, module, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module);
-        (summary, notify_projection_incomplete, unresolved, unresolved_declared_common)
+        let raw = summary_for_edge_projection(db, module, reuse);
+        let resolved = resolve_summary_via_index(db, module, &raw, index);
+        let notify_projection_incomplete = raw.notify_projection_incomplete;
+        let unresolved = extract_unresolved_refs(db, module, &raw, index);
+        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        (resolved, notify_projection_incomplete, unresolved, unresolved_declared_common)
     });
 
     let mut edges = Vec::new();
@@ -1114,24 +1176,63 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
     }
 }
 
-/// The notify-projection screen for one batch: `Some(module)` when a module's summary
-/// read only part of its notify registrations, naming the first such module in
-/// `batch` order. The reads run on `pool`, so the screen does not hold the build
-/// driver thread while the pool idles; gathering the results back in `batch` order
-/// keeps the answer deterministic. Each job checks the revision cancellation token,
-/// so a cancelled build stops screening instead of walking every module.
+/// The notify-projection screen for one batch. A module is screened only when its text
+/// can name a callback-description constructor at all: the semantic projection filters,
+/// normalizes and projects syntactic constructor candidates, so a module without one
+/// produces no registrations and cannot be incomplete. An index-phase read of the full
+/// semantic projection for every module used to dominate the cold graph build. The screen returns the projections it computed (`batch` order) so the
+/// call-edge phase of the same build reuses them instead of re-inferring each candidate
+/// module, and the first module in `batch` order whose projection stopped at its work
+/// budget. The reads run on `pool`, so the screen does not hold the build driver thread
+/// while the pool idles; gathering the results in `batch` order keeps the answer
+/// deterministic. Each job checks the revision cancellation token, so a cancelled build
+/// stops screening instead of walking every module.
+pub struct BatchNotifyScreen {
+    /// The first module in `batch` order whose notify projection is incomplete.
+    pub incomplete: Option<ModuleId>,
+    /// The semantic projections the screen produced, ready for [`project_batch_call_edges`].
+    pub projections: Vec<(ModuleId, NotifyProjection)>,
+}
+
 pub fn screen_batch_notify_projection<DB: ConfigsDatabase + Clone + Send>(
     pool: &rayon::ThreadPool,
     db: &DB,
     batch: &[ModuleId],
-) -> Option<ModuleId> {
-    parallel_per_module(pool, db, batch, |db, module| {
-        db.unwind_if_revision_cancelled();
-        db.module_call_summary(module).notify_projection_incomplete
+) -> BatchNotifyScreen {
+    let screened: Vec<Option<NotifyProjection>> =
+        parallel_per_module(pool, db, batch, |db, module| {
+            db.unwind_if_revision_cancelled();
+            screen_module_notify_projection(db, module)
+        });
+    let mut incomplete = None;
+    let mut projections = Vec::new();
+    for (&module, projection) in batch.iter().zip(screened) {
+        let Some(projection) = projection else { continue };
+        if projection.notify_projection_incomplete && incomplete.is_none() {
+            incomplete = Some(module);
+        }
+        projections.push((module, projection));
+    }
+    BatchNotifyScreen { incomplete, projections }
+}
+
+/// One module's screen: `None` when no semantic projection could say anything the
+/// syntactic summary does not already say.
+fn screen_module_notify_projection(
+    db: &dyn ConfigsDatabase,
+    module: ModuleId,
+) -> Option<NotifyProjection> {
+    if !crate::queries::file_mentions_notify_constructor_query(
+        db,
+        base_db::FileIdInput::new(db, module.file_id),
+    ) {
+        return None;
+    }
+    let semantic = db.module_call_summary(module);
+    Some(NotifyProjection {
+        notify_regs: semantic.notify_regs.clone(),
+        notify_projection_incomplete: semantic.notify_projection_incomplete,
     })
-    .into_iter()
-    .zip(batch)
-    .find_map(|(incomplete, &module)| incomplete.then_some(module))
 }
 
 /// Keep a reverse reference for a qualified call only when its common-module
@@ -1141,6 +1242,7 @@ pub fn screen_batch_notify_projection<DB: ConfigsDatabase + Clone + Send>(
 fn extract_missing_common_module_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
+    summary: &crate::call_graph::ModuleCallSummary,
 ) -> Vec<(ModuleId, String, String)> {
     use crate::call_graph::CallTarget;
 
@@ -1150,7 +1252,7 @@ fn extract_missing_common_module_refs(
     };
     let resolver = Resolver::with_workspace_scope(module);
     let mut refs = Vec::new();
-    for edge in &db.module_call_summary(module).call_edges {
+    for edge in &summary.call_edges {
         let CallTarget::QualifiedModule { module_name, method_name } = &edge.target else {
             continue;
         };

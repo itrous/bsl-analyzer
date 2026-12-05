@@ -118,6 +118,21 @@ impl ForeignHandlerBindings {
 }
 
 impl ModuleCallSummary {
+    /// Whether `hir-ty`'s semantic notify projection can differ from this syntactic
+    /// summary in the fields its consumers read. The semantic pass filters, normalizes
+    /// and projects only the syntactic `notify_candidates`; with none it produces no
+    /// registrations, clears `name_literal_ref_sites`, and can only have stopped early on
+    /// an incompleteness this summary already records — so its call edges, idle handlers
+    /// and completeness are this summary's, and a consumer that reads only those may skip
+    /// it. Consumers that would otherwise pay the semantic projection (body inference)
+    /// for every module read this first. A new source of semantic incompleteness that is
+    /// not driven by a syntactic candidate must extend it, or the projection is skipped
+    /// for a module it would have marked; a consumer that needs name-literal sites must
+    /// not rely on this predicate at all.
+    pub fn needs_semantic_notify_projection(&self) -> bool {
+        !self.notify_candidates.is_empty() || self.notify_projection_incomplete
+    }
+
     /// The subset of this summary that can still influence method-only call pairs
     /// (see [`crate::call_hierarchy_index::MethodCallPair::from_resolved_edge`]):
     /// method-caller edges whose target shape can resolve to a user method

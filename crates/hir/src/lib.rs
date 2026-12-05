@@ -1060,6 +1060,90 @@ mod tests {
     }
 
     #[test]
+    fn notify_constructor_mention_prefilter_covers_every_candidate_and_absence_rules_out_stops() {
+        // The graph build's index screen skips the semantic projection for a module whose
+        // text names no callback-description constructor. The skip is sound only if such
+        // a module can carry neither a syntactic candidate nor a semantic stop, so both
+        // directions are pinned here: a candidate module is always mentioned (the screen
+        // must not skip it), and a module that is not mentioned completes under a zero
+        // work budget — no source of semantic incompleteness may live outside the
+        // candidate-driven pass.
+        let cases = [
+            ("Процедура Тест()\nКонецПроцедуры\n", false),
+            (
+                "// Про ОписаниеОповещения здесь только комментарий.\nПроцедура Тест()\nКонецПроцедуры\n",
+                false,
+            ),
+            (
+                "Процедура Тест()\nО = Новый ОписаниеОповещения(\"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n",
+                true,
+            ),
+            (
+                "Процедура Тест()\nО = Новый(\"CallbackDescription\", Параметры);\nКонецПроцедуры\n",
+                true,
+            ),
+            (
+                "Процедура Тест()\nО = Новый NotifyDescription(\"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n",
+                true,
+            ),
+        ];
+        for (source, has_candidate) in cases {
+            let (db, file_id) = create_db_with_file(source);
+            let input = base_db::FileIdInput::new(&db, file_id);
+            let syntactic = module_call_summary_query(&db, input);
+            assert_eq!(
+                !syntactic.notify_candidates.is_empty() || syntactic.notify_projection_incomplete,
+                has_candidate,
+                "the fixture's syntactic summary: {source}"
+            );
+            let mentions = hir_def::queries::file_mentions_notify_constructor_query(&db, input);
+            if has_candidate {
+                assert!(
+                    mentions,
+                    "the prefilter must not skip a module that holds a candidate: {source}"
+                );
+            }
+            if !mentions {
+                let facts = semantic_notify_facts_with_work_limit(&db, input, 0);
+                assert!(
+                    !facts.summary.notify_projection_incomplete,
+                    "a module the prefilter skips must not be able to stop the projection: {source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_free_semantic_projection_only_clears_name_literal_sites() {
+        // The skip in `needs_semantic_notify_projection` is justified by the fields the
+        // edge projection reads, not by whole-summary equality: a candidate-free module
+        // loses its `name_literal_ref_sites` in the semantic pass while its call edges,
+        // idle handlers and completeness stay the same.
+        let source = r#"
+Процедура Обработчик()
+КонецПроцедуры
+
+Процедура Тест()
+Х = "Обработчик";
+КонецПроцедуры
+"#;
+        let (db, file_id) = create_db_with_file(source);
+        let input = base_db::FileIdInput::new(&db, file_id);
+        let syntactic = module_call_summary_query(&db, input);
+        assert!(syntactic.notify_candidates.is_empty());
+        assert!(!syntactic.notify_projection_incomplete);
+        assert!(!syntactic.needs_semantic_notify_projection());
+        assert_eq!(syntactic.name_literal_ref_sites.len(), 1, "the literal names a local method");
+
+        let semantic = semantic_module_call_summary_query(&db, input);
+        assert!(!semantic.notify_projection_incomplete);
+        assert!(semantic.notify_regs.is_empty());
+        assert_eq!(semantic.name_literal_ref_sites.len(), 0);
+        assert_eq!(semantic.call_edges, syntactic.call_edges);
+        assert_eq!(semantic.idle_handler_regs, syntactic.idle_handler_regs);
+    }
+
+    #[test]
     fn named_dynamic_array_gap_does_not_mark_budget_exhaustion() {
         let source = r#"
 Процедура Зарегистрировать(Параметры, Флаг)
