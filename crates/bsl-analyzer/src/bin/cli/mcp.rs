@@ -1242,6 +1242,18 @@ fn render_workspace_args(
     let mut args = Vec::new();
     if let Some(dir) = cache_dir {
         let resolved = project_dir.join(dir);
+        // Joining a Windows drive-relative path (`C:cache`) onto `project_dir`
+        // replaces the base without adding a root, leaving a relative path that
+        // `mcp serve` would resolve against the client's per-drive cwd.
+        if !resolved.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--cache-dir {} does not resolve to an absolute path (use an explicit root, not a drive-relative path)",
+                    dir.display()
+                ),
+            ));
+        }
         // Client configs (TOML/JSON) store UTF-8 strings; lossy conversion would
         // silently record U+FFFD and create gigabyte cache databases under a path
         // the caller never asked for.
@@ -3208,6 +3220,32 @@ mod tests {
         assert_eq!(kept, vec!["--cache-dir".to_owned(), abs_utf8.to_str().unwrap().to_owned()]);
     }
 
+    /// A resolved `--cache-dir` that is still not absolute (such as a Windows drive-relative
+    /// `C:cache`, where `Path::join` discards the base without adding a root) must be refused
+    /// instead of recording a relative path that scatters databases under the client's cwd.
+    #[test]
+    fn render_workspace_args_refuses_non_absolute_resolved_cache_dir() {
+        let err = super::render_workspace_args(
+            Some(Path::new("cache/bsl")),
+            Path::new("relative-project"),
+            &Default::default(),
+        )
+        .expect_err("non-absolute resolved --cache-dir must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("absolute path"), "message: {err}");
+
+        #[cfg(windows)]
+        {
+            let err = super::render_workspace_args(
+                Some(Path::new("C:cache")),
+                Path::new(r"C:\proj"),
+                &Default::default(),
+            )
+            .expect_err("drive-relative --cache-dir must be refused on Windows");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
     /// `--configuration-root` is documented as relative to the project root; joining it onto
     /// the install directory would record a path the server cannot resolve from its root.
     #[test]
@@ -3564,6 +3602,14 @@ mod tests {
                 SourceSetArgs {
                     extensions: vec!["A=shared".to_owned()],
                     externals: vec!["E=./shared".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external pointing at configuration-root",
+                SourceSetArgs {
+                    configuration_root: Some("src/cf".to_owned()),
+                    externals: vec!["E=./src/cf".to_owned()],
                     ..Default::default()
                 },
             ),

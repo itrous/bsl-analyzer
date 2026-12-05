@@ -332,9 +332,16 @@ impl SourceSetArgs {
             return Ok(Some(Vec::new()));
         }
         // Canonical (or lexical, when validating without disk access) path → the
-        // flag spelling that claimed it, across BOTH lists: the same directory as
-        // an extension and as an external would be two roots for one tree.
+        // flag spelling that claimed it, across configuration root, extensions,
+        // and externals: the same directory cannot be both an external object
+        // and the main configuration or an extension.
         let mut claimed: HashMap<PathBuf, String> = HashMap::new();
+        if let Some(config_root) = self.configuration_root.as_deref() {
+            claimed.insert(
+                path_dedup_key(config_root, root),
+                format!("--configuration-root {config_root}"),
+            );
+        }
         for value in &self.extensions {
             let (_, path) = split_extension(value, root)?;
             if !path.contains('*') {
