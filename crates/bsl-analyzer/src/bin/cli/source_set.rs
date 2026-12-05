@@ -233,6 +233,77 @@ impl SourceSetArgs {
         self.no_externals || !self.externals.is_empty()
     }
 
+    /// Pure syntax and cross-reference validation that does not touch the
+    /// filesystem. Rejects every spelling `resolve()` would reject regardless of
+    /// what is on disk (malformed `NAME=PATH`, empty names/paths, duplicate
+    /// extension names, dangling or malformed `*-depends-on` references), while
+    /// leaving filesystem checks (`Configuration.xml`, canonical path
+    /// deduplication, ambiguous directory names) to `resolve()`.
+    pub fn validate_syntax(&self) -> Result<(), SourceSetArgsError> {
+        let mut named_extensions: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if !self.declares_extensions() || self.no_extensions {
+            if let Some((owner, _)) = self.parse_dependencies()?.into_iter().next() {
+                return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
+            }
+        } else {
+            for value in &self.extensions {
+                let (name, _path) = split_extension_syntax(value)?;
+                if let Some(name) = name {
+                    let key = fold_lower_per_char(&name);
+                    if let Some(first) = named_extensions.get(&key) {
+                        return Err(SourceSetArgsError::DuplicateExtensionName {
+                            first: first.clone(),
+                            second: name,
+                        });
+                    }
+                    named_extensions.insert(key, name);
+                }
+            }
+            for (owner, targets) in self.parse_dependencies()? {
+                if !named_extensions.contains_key(&fold_lower_per_char(&owner)) {
+                    return Err(SourceSetArgsError::UnknownDependsOnOwner { name: owner });
+                }
+                for target in targets {
+                    if !named_extensions.contains_key(&fold_lower_per_char(&target)) {
+                        return Err(SourceSetArgsError::UnknownDependsOnTarget {
+                            owner,
+                            name: target,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !self.declares_externals() || self.no_externals {
+            if let Some((owner, _)) = self.parse_external_dependencies()?.into_iter().next() {
+                return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
+            }
+        } else {
+            let mut external_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for value in &self.externals {
+                let (name, _path) = split_external_syntax(value)?;
+                external_names.insert(fold_lower_per_char(&name));
+            }
+            for (owner, targets) in self.parse_external_dependencies()? {
+                if !external_names.contains(&fold_lower_per_char(&owner)) {
+                    return Err(SourceSetArgsError::UnknownExternalDependsOnOwner { name: owner });
+                }
+                for target in targets {
+                    if !named_extensions.contains_key(&fold_lower_per_char(&target)) {
+                        return Err(SourceSetArgsError::UnknownExternalDependsOnTarget {
+                            owner,
+                            name: target,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Validates the flags and turns them into an override applied to the
     /// project config. `root` is the project root the relative paths resolve
     /// against — the same base the config file's own paths use.
@@ -284,14 +355,8 @@ impl SourceSetArgs {
         }
         let mut decls = Vec::with_capacity(self.externals.len());
         for value in &self.externals {
-            let Some((name, path)) = value.split_once('=') else {
-                return Err(SourceSetArgsError::MalformedExternal { value: value.clone() });
-            };
-            let name = name.trim();
-            if name.is_empty() || path.is_empty() {
-                return Err(SourceSetArgsError::MalformedExternal { value: value.clone() });
-            }
-            let resolved = root.join(path);
+            let (name, path) = split_external_syntax(value)?;
+            let resolved = root.join(&path);
             let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
             if let Some(first) = claimed.get(&canonical) {
                 return Err(SourceSetArgsError::DuplicateExternalPath {
@@ -301,12 +366,7 @@ impl SourceSetArgs {
                 });
             }
             claimed.insert(canonical, format!("--external {value}"));
-            decls.push(ExternalDecl {
-                configuration_root: None,
-                name: name.to_string(),
-                path: path.to_string(),
-                depends_on: None,
-            });
+            decls.push(ExternalDecl { configuration_root: None, name, path, depends_on: None });
         }
 
         // Targets must be names of named extensions, as for extension edges:
@@ -572,6 +632,38 @@ pub fn rebase_override(
 /// surrounding blanks cannot be meaningful; a path is a filesystem path, where
 /// they can — trimming it would quietly analyze a different directory than the
 /// one that was passed.
+fn split_external_syntax(value: &str) -> Result<(String, String), SourceSetArgsError> {
+    let Some((name, path)) = value.split_once('=') else {
+        return Err(SourceSetArgsError::MalformedExternal { value: value.to_string() });
+    };
+    let name = name.trim();
+    if name.is_empty() || path.is_empty() {
+        return Err(SourceSetArgsError::MalformedExternal { value: value.to_string() });
+    }
+    Ok((name.to_string(), path.to_string()))
+}
+
+fn split_extension_syntax(value: &str) -> Result<(Option<String>, String), SourceSetArgsError> {
+    match value.split_once('=') {
+        Some((name, path)) => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionName { value: value.to_string() });
+            }
+            if path.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
+            }
+            Ok((Some(name.to_string()), path.to_string()))
+        }
+        None => {
+            if value.is_empty() {
+                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
+            }
+            Ok((None, value.to_string()))
+        }
+    }
+}
+
 fn split_extension_value(
     value: &str,
     root: &Path,
@@ -585,24 +677,7 @@ fn split_extension_value(
     {
         return Err(SourceSetArgsError::AmbiguousExtensionValue { value: value.to_string() });
     }
-    match value.split_once('=') {
-        Some((name, path)) => {
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionName { value: value.to_string() });
-            }
-            if path.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
-            }
-            Ok((Some(name.to_string()), path.to_string()))
-        }
-        _ => {
-            if value.is_empty() {
-                return Err(SourceSetArgsError::EmptyExtensionPath { value: value.to_string() });
-            }
-            Ok((None, value.to_string()))
-        }
-    }
+    split_extension_syntax(value)
 }
 
 fn is_extension_dir(root: &Path, rel: &str) -> bool {

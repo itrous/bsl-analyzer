@@ -1248,10 +1248,12 @@ fn render_workspace_args(
     args
 }
 
-/// Refuses workspace-shaping flags that `mcp serve` would reject for the preset being
-/// installed. A config whose argv `mcp serve` rejects is a config whose client silently
-/// fails to start, so the refusal has to happen before anything is written. Pure on
-/// purpose: the refusals are testable without touching the filesystem.
+/// Refuses workspace-shaping flags that `mcp serve` would reject regardless of disk state
+/// (wrong preset, empty `--cache-dir`, or syntactically/structurally invalid source-set
+/// values). A config whose argv `mcp serve` rejects is a config whose client silently fails
+/// to start, so the refusal has to happen before anything is written. Pure on purpose:
+/// filesystem-dependent source-set checks stay with `mcp serve`, and all refusals here are
+/// testable without touching the filesystem.
 fn validate_workspace_flags(
     preset: InstallPresetCli,
     cache_dir: Option<&Path>,
@@ -1285,6 +1287,11 @@ fn validate_workspace_flags(
     if cache_dir.is_some_and(|dir| dir.as_os_str().is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "--cache-dir must not be empty"));
     }
+    // Reject malformed or dangling source-set values that `mcp serve` always refuses at
+    // startup regardless of what exists on disk.
+    source_set
+        .validate_syntax()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(())
 }
 
@@ -3284,15 +3291,24 @@ mod tests {
     }
 
     /// Control: the guard rejects only what it is meant to. The workspace preset accepts
-    /// both flag kinds, and every preset accepts an install that asked for neither.
+    /// both flag kinds (including valid cross-referenced extensions and externals), and
+    /// every preset accepts an install that asked for neither.
     #[test]
     fn install_accepts_what_the_guard_is_not_meant_to_refuse() {
         use super::InstallPresetCli::{Recommended, Reference, Workspace};
 
+        let rich_source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("src/cf".to_owned()),
+            extensions: vec!["A=ext/a".to_owned(), "B=ext/b".to_owned(), "bare".to_owned()],
+            extension_depends_on: vec!["b=A".to_owned()],
+            externals: vec!["E=epf/e".to_owned(), "F=epf/f".to_owned()],
+            external_depends_on: vec!["e=A".to_owned(), "F=".to_owned()],
+            ..Default::default()
+        };
         assert!(super::validate_workspace_flags(
             Workspace,
             Some(Path::new("cache")),
-            &source_set_with_root()
+            &rich_source_set,
         )
         .is_ok());
         for preset in [Workspace, Reference, Recommended] {
@@ -3300,6 +3316,130 @@ mod tests {
                 super::validate_workspace_flags(preset, None, &Default::default()).is_ok(),
                 "{preset:?} must accept an install without workspace flags"
             );
+        }
+    }
+
+    /// Source-set spellings that `mcp serve` unconditionally rejects regardless of the
+    /// filesystem must be refused before any client config is written.
+    #[test]
+    fn install_refuses_malformed_and_dangling_source_set_values() {
+        use super::InstallPresetCli::Workspace;
+        use crate::cli::source_set::SourceSetArgs;
+
+        let cases: &[(&str, SourceSetArgs)] = &[
+            (
+                "bare external without NAME=PATH",
+                SourceSetArgs { externals: vec!["data/cache".to_owned()], ..Default::default() },
+            ),
+            (
+                "external with empty name",
+                SourceSetArgs { externals: vec!["=epf/a".to_owned()], ..Default::default() },
+            ),
+            (
+                "external with empty path",
+                SourceSetArgs { externals: vec!["E=".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension with empty name",
+                SourceSetArgs { extensions: vec!["=ext/a".to_owned()], ..Default::default() },
+            ),
+            (
+                "extension with empty path",
+                SourceSetArgs { extensions: vec!["A=".to_owned()], ..Default::default() },
+            ),
+            (
+                "duplicate extension name (case-insensitive)",
+                SourceSetArgs {
+                    extensions: vec!["Ext=ext/a".to_owned(), "ext=ext/b".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on without any --extension",
+                SourceSetArgs {
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on with --no-extensions",
+                SourceSetArgs {
+                    no_extensions: true,
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on with undeclared target",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension-depends-on targeting a bare extension",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned(), "legacy".to_owned()],
+                    extension_depends_on: vec!["T=legacy".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external-depends-on without any --external",
+                SourceSetArgs { external_depends_on: vec!["E=A".to_owned()], ..Default::default() },
+            ),
+            (
+                "external-depends-on with --no-externals",
+                SourceSetArgs {
+                    no_externals: true,
+                    external_depends_on: vec!["E=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "external-depends-on with undeclared extension target",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E=A".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "extension with empty bare path",
+                SourceSetArgs { extensions: vec![String::new()], ..Default::default() },
+            ),
+            (
+                "malformed extension-depends-on without =",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "malformed extension-depends-on with empty target",
+                SourceSetArgs {
+                    extensions: vec!["T=ext/t".to_owned()],
+                    extension_depends_on: vec!["T=".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "malformed external-depends-on",
+                SourceSetArgs {
+                    externals: vec!["E=epf/e".to_owned()],
+                    external_depends_on: vec!["E".to_owned()],
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, source_set) in cases {
+            let Err(err) = super::validate_workspace_flags(Workspace, None, source_set) else {
+                panic!("{label} must be refused");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{label}: {err}");
         }
     }
 

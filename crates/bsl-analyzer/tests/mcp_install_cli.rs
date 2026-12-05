@@ -217,6 +217,38 @@ fn workspace_flags_reach_the_server_args_written_into_the_client_config() {
     assert!(args.contains(&"--configuration-root=app/config"), "args: {args:?}");
 }
 
+/// Source-set values that `mcp serve` unconditionally rejects must be refused at install
+/// time before any client config file is written.
+#[test]
+fn install_refuses_unstartable_source_set_flags_before_writing_config() {
+    for extra in [&["--external", "data/cache"][..], &["--extension-depends-on", "T=A"][..]] {
+        let harness = TestHarness::new();
+        harness.install_stub("codex", &failing_stub());
+
+        let source_dir = harness.source_dir();
+        let mut args = vec![
+            "mcp",
+            "install",
+            "--target",
+            "codex",
+            "--scope",
+            "project",
+            "--source-dir",
+            source_dir.to_str().expect("utf-8 path"),
+        ];
+        args.extend_from_slice(extra);
+
+        let output = harness.command().args(args).output().expect("run binary");
+
+        assert!(!output.status.success(), "{extra:?} must be refused");
+        assert!(
+            !harness.project_dir.join(".codex/config.toml").exists(),
+            "{extra:?} must not write a config on refusal"
+        );
+        assert!(harness.invocations().is_empty(), "nothing must be invoked on refusal");
+    }
+}
+
 #[test]
 fn codex_user_reference_force_uses_cli_and_passes_env() {
     let harness = TestHarness::new();
