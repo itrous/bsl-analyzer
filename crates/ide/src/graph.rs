@@ -25,8 +25,8 @@ use hir::graph_index::{
     project_batch_form_edges, project_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
     project_workspace_role_edges, project_workspace_subscription_edges,
-    project_workspace_subsystem_edges, EdgeRow, GraphBuildState, GraphIndex, GraphRowEncoder,
-    NodeRow,
+    project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
+    GraphIndex, GraphRowEncoder, NodeRow,
 };
 use hir::{
     module_key_for_path, ConfigsDatabase, DefDatabase, GraphNode, MethodId, ModuleId, ModuleIndex,
@@ -1193,12 +1193,10 @@ pub fn build_workspace_graph_rows(
         let db = open_batch(batch);
         // Screen before any sink write: a partial projection cannot establish that
         // absent notify edges are really absent. Reuse the index pass's database so
-        // this safety check does not require another workspace-wide load.
-        if let Some(module) = batch
-            .iter()
-            .copied()
-            .find(|module| db.module_call_summary(*module).notify_projection_incomplete)
-        {
+        // this safety check does not require another workspace-wide load, and run the
+        // per-module reads on the build pool — sequentially they dominated the cold
+        // index phase. The batch's first affected module is still the one reported.
+        if let Some(module) = screen_batch_notify_projection(&pool, &db, batch) {
             dropper.finish()?;
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -3478,13 +3476,18 @@ mod tests {
         Analysis::from_database(db)
     }
 
-    fn exhausted_notify_projection_workspace() -> Analysis {
+    fn exhausted_notify_projection_code() -> String {
         // These writes exhaust the lower alias resolver's bounded walk.
         let mut code = String::from("Процедура Тест()\nПерем А;\n");
         for _ in 0..5_000 {
             code.push_str("А = НеизвестноеЗначение;\n");
         }
         code.push_str("О = Новый(\"CallbackDescription\", А);\nКонецПроцедуры\n");
+        code
+    }
+
+    fn exhausted_notify_projection_workspace() -> Analysis {
+        let code = exhausted_notify_projection_code();
         workspace(&[("/src/CommonModules/Тест/Ext/Module.bsl", &code)])
     }
 
@@ -3675,6 +3678,56 @@ mod tests {
         );
 
         assert!(result.is_err(), "incomplete notify projection must reject graph build");
+        assert!(persisted_rows.is_empty(), "a rejected build must not publish even a row prefix");
+    }
+
+    #[test]
+    fn persistent_graph_build_screens_every_batch_module() {
+        let code = exhausted_notify_projection_code();
+        let analysis = workspace(&[
+            ("/src/CommonModules/Первый/Ext/Module.bsl", "Процедура Тест()\nКонецПроцедуры\n"),
+            ("/src/CommonModules/Тест/Ext/Module.bsl", &code),
+        ]);
+        let complete = ModuleId::new(FileId(0));
+        let incomplete = ModuleId::new(FileId(1));
+        assert!(!analysis.database().module_call_summary(complete).notify_projection_incomplete);
+        assert!(
+            analysis.database().module_call_summary(incomplete).notify_projection_incomplete,
+            "the fixture's second module must exhaust the projection"
+        );
+        let modules = [complete, incomplete];
+        let batches = [modules.as_slice()];
+        let paths = FxHashMap::from_iter([
+            (complete.file_id, "CommonModules/Первый/Ext/Module.bsl".to_owned()),
+            (incomplete.file_id, "CommonModules/Тест/Ext/Module.bsl".to_owned()),
+        ]);
+        let mdo_files = hir::graph_index::MdoFiles::default();
+        let mut open_batch = |_: &[ModuleId]| analysis.database().clone();
+        let mut persisted_rows = Vec::new();
+        let mut sink = |nodes: &[NodeRow], edges: &[EdgeRow]| {
+            persisted_rows.push((nodes.len(), edges.len()));
+            Ok(())
+        };
+
+        let result = build_workspace_graph_rows(
+            &modules,
+            &paths,
+            None,
+            &mdo_files,
+            &batches,
+            &mut open_batch,
+            &mut sink,
+            None,
+            None,
+        );
+
+        let error = result.expect_err(
+            "a truncated projection after the batch's first module must still reject the build",
+        );
+        assert!(
+            error.to_string().contains(&format!("{incomplete:?}")),
+            "the rejection names the affected module: {error}"
+        );
         assert!(persisted_rows.is_empty(), "a rejected build must not publish even a row prefix");
     }
 

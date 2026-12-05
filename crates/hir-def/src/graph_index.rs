@@ -1114,6 +1114,26 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
     }
 }
 
+/// The notify-projection screen for one batch: `Some(module)` when a module's summary
+/// read only part of its notify registrations, naming the first such module in
+/// `batch` order. The reads run on `pool`, so the screen does not hold the build
+/// driver thread while the pool idles; gathering the results back in `batch` order
+/// keeps the answer deterministic. Each job checks the revision cancellation token,
+/// so a cancelled build stops screening instead of walking every module.
+pub fn screen_batch_notify_projection<DB: ConfigsDatabase + Clone + Send>(
+    pool: &rayon::ThreadPool,
+    db: &DB,
+    batch: &[ModuleId],
+) -> Option<ModuleId> {
+    parallel_per_module(pool, db, batch, |db, module| {
+        db.unwind_if_revision_cancelled();
+        db.module_call_summary(module).notify_projection_incomplete
+    })
+    .into_iter()
+    .zip(batch)
+    .find_map(|(incomplete, &module)| incomplete.then_some(module))
+}
+
 /// Keep a reverse reference for a qualified call only when its common-module
 /// receiver is declared by metadata but currently has no usable source body.
 /// `CallTarget::QualifiedModule` is produced by semantic call lowering, so this
