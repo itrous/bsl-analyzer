@@ -1116,6 +1116,84 @@ pub fn project_batch_edges<DB: ConfigsDatabase + Clone + Send>(
     edges
 }
 
+/// Read-only query references collected for one batch during the call-edge pass,
+/// ready to project in Pass 3 through [`project_collected_batch_query_edges`]
+/// without reopening or re-lowering the batch's bodies.
+pub struct BatchQueryRefs(Vec<crate::queries::ModuleQueryRefs>);
+
+/// Like [`project_batch_call_edges`], and also collects each module's read-only SDBL
+/// query references in the same parallel pass while `module_bodies_ref` is already
+/// resident in this batch's database. Projecting the returned [`BatchQueryRefs`]
+/// after every batch's call pass preserves the exact global Pass-2-then-Pass-3
+/// canonicalization order without lowering the workspace's bodies a second time.
+pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Send>(
+    pool: &rayon::ThreadPool,
+    db: &DB,
+    batch: &[ModuleId],
+    index: &GraphIndex,
+    state: &mut GraphBuildState,
+    reuse: &NotifyProjectionReuse,
+) -> (BatchCallProjection, BatchQueryRefs) {
+    let results: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
+        let raw = summary_for_edge_projection(db, module, reuse);
+        let resolved = resolve_summary_via_index(db, module, &raw, index);
+        let notify_projection_incomplete = raw.notify_projection_incomplete;
+        let unresolved = extract_unresolved_refs(db, module, &raw, index);
+        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
+        (resolved, notify_projection_incomplete, unresolved, unresolved_declared_common, query_refs)
+    });
+
+    let mut edges = Vec::new();
+    let mut notify_projection_incomplete = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut unresolved_declared_common = Vec::new();
+    let mut query_refs = Vec::with_capacity(results.len());
+    let dispatch = |node: &GraphNode| index.dispatch(node);
+    for (summary, incomplete, unres, declared, qrefs) in results {
+        if incomplete {
+            notify_projection_incomplete.push(summary.module);
+        }
+        edges.extend(crate::queries::project_module_call_edges(
+            &summary,
+            &dispatch,
+            &mut state.mdo_canonical,
+        ));
+        for (target, method_lower) in unres {
+            unresolved.push((summary.module, target, method_lower));
+        }
+        unresolved_declared_common.extend(declared);
+        query_refs.push(qrefs);
+    }
+    (
+        BatchCallProjection {
+            edges,
+            notify_projection_incomplete,
+            unresolved,
+            unresolved_declared_common,
+        },
+        BatchQueryRefs(query_refs),
+    )
+}
+
+/// Project SDBL `query_ref` edges from [`BatchQueryRefs`] previously gathered during
+/// the call-edge pass. Pure in-memory canonicalization/dedup in exact Pass-3 order.
+pub fn project_collected_batch_query_edges(
+    collected: &BatchQueryRefs,
+    state: &mut GraphBuildState,
+) -> Vec<WorkspaceCallEdge> {
+    let mut edges = Vec::new();
+    for refs in &collected.0 {
+        edges.extend(crate::queries::project_collected_query_edges(
+            refs,
+            &mut state.mdo_canonical,
+            &mut state.seen_query_ref,
+            &mut state.seen_query_attr,
+        ));
+    }
+    edges
+}
+
 /// A batch's resolved call/manager edges, resolving cross-module targets through
 /// the resident `index` (so the batch database needs only its own texts). Run this
 /// across every batch before [`project_batch_query_edges`] to match the fold's
@@ -1222,6 +1300,9 @@ fn screen_module_notify_projection(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
 ) -> Option<NotifyProjection> {
+    if let Some(screened) = db.screen_module_notify_projection(module) {
+        return screened;
+    }
     if !crate::queries::file_mentions_notify_constructor_query(
         db,
         base_db::FileIdInput::new(db, module.file_id),
@@ -1309,7 +1390,7 @@ where
 /// items run largest first by `size`, every worker taking the next-largest from one
 /// cursor — a greedy longest-first schedule, which a split-and-steal `par_iter` over
 /// a sorted list would not give (it hands each worker a contiguous run of the list).
-fn map_in_order_largest_first<S, T, R>(
+pub fn map_in_order_largest_first<S, T, R>(
     pool: &rayon::ThreadPool,
     seed: S,
     items: &[T],

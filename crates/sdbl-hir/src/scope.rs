@@ -350,6 +350,23 @@ impl<'a> Scope<'a> {
         Vec::new()
     }
 
+    /// Allocation-free check equivalent to `!self.qualified_head_collision(head).is_empty()`.
+    pub(crate) fn has_qualified_head_collision(&self, head: &str) -> bool {
+        let head_lower = head.fold_lower();
+        for frame in self.alias_visible_frames() {
+            if !frame.tables.contains_key(&head_lower) {
+                continue;
+            }
+            return frame.tables.values().any(|table| {
+                table.metadata.as_ref().is_some_and(|resolved| {
+                    resolved.fields().iter().any(|f| f.matches_name(head))
+                        && !resolved.column_is_provisional(head)
+                })
+            });
+        }
+        false
+    }
+
     pub fn find_field_def(
         &self,
         table_alias: Option<&str>,

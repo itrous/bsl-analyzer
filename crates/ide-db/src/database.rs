@@ -3533,6 +3533,13 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::file_compilation_context(self, file_id)
     }
 
+    fn screen_module_notify_projection(
+        &self,
+        module: ModuleId,
+    ) -> Option<Option<hir::graph_index::NotifyProjection>> {
+        Some(hir::screen_module_notify_projection(self, module.file_id))
+    }
+
     fn configurations(&self, file_id: FileId) -> Vec<hir::VisibleConfig> {
         RootDatabase::get_all_configurations(self, file_id)
             .into_iter()

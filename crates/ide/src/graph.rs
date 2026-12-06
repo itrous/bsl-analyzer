@@ -22,7 +22,8 @@ use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
 use hir::graph_index::{
     display_scope, encode_scope, form_qualified_prefix, form_scope, project_batch_call_edges,
-    project_batch_form_edges, project_batch_query_edges, project_form_binding_edges,
+    project_batch_call_edges_with_query_refs, project_batch_form_edges, project_batch_query_edges,
+    project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
     project_workspace_role_edges, project_workspace_subscription_edges,
     project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
@@ -902,6 +903,7 @@ fn accumulate_method_edges(
 /// signature; module-header chunks carry no context, mirroring the standalone
 /// indexer. Holds only this batch's chunk text, then hands it to `fused`.
 fn emit_fused_chunks(
+    pool: &rayon::ThreadPool,
     db: &RootDatabaseImpl,
     batch: &[ModuleId],
     paths: &FxHashMap<FileId, String>,
@@ -909,69 +911,103 @@ fn emit_fused_chunks(
     facts: &mut FxHashMap<MethodId, MethodEdgeFacts>,
     fused: &mut dyn FusedChunkSink,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut rows: Vec<ChunkRow> = Vec::new();
-    for &module in batch {
-        let Some(path) = paths.get(&module.file_id) else { continue };
-        let file_id = module.file_id;
+    struct PendingMethodCtx {
+        name_lower: String,
+        dispatch: Vec<&'static str>,
+        name_start: syntax::TextSize,
+        sig_end: syntax::TextSize,
+        calls: Vec<String>,
+        reads: Vec<String>,
+    }
 
-        // Render each method's outbound context once, keyed by lowercased name so a
-        // split method's parts (which share a base name) all resolve to it.
-        let mut ctx_by_name: FxHashMap<String, String> = FxHashMap::default();
-        if let Some(entries) = index.module_method_entries(module) {
-            for entry in entries {
-                let mid = MethodId { module, local_id: entry.local_id };
-                let dispatch = index
-                    .dispatch(&GraphNode::Method(mid))
-                    .map(dispatch_labels)
-                    .unwrap_or_default();
-                let signature =
-                    signature_line(db, file_id, entry.name_range.start(), entry.sig_end);
-                // Take (not borrow) the method's facts: each method is rendered exactly
-                // once, in its own batch's query pass, so removing it here bounds the
-                // accumulator to the methods not yet emitted instead of holding every
-                // method's calls/reads for the whole build.
-                let (mut calls, mut reads) = match facts.remove(&mid) {
-                    Some(f) => (f.calls, f.reads),
-                    None => (Vec::new(), Vec::new()),
-                };
-                calls.sort();
-                calls.dedup();
-                reads.sort();
-                reads.dedup();
-                // The build refuses a module whose notify projection stopped, so the
-                // projected edges were complete when the graph was published.
+    // Drain each module's outbound edge facts sequentially from `facts` before the
+    // parallel region so parsing and chunking can fan out across `pool` while
+    // keeping output order identical to `batch`.
+    let per_module: Vec<(ModuleId, String, Vec<PendingMethodCtx>)> = batch
+        .iter()
+        .filter_map(|&module| {
+            let path = paths.get(&module.file_id)?.clone();
+            let mut methods = Vec::new();
+            if let Some(entries) = index.module_method_entries(module) {
+                methods.reserve(entries.len());
+                for entry in entries {
+                    let mid = MethodId { module, local_id: entry.local_id };
+                    let dispatch = index
+                        .dispatch(&GraphNode::Method(mid))
+                        .map(dispatch_labels)
+                        .unwrap_or_default();
+                    let (mut calls, mut reads) = match facts.remove(&mid) {
+                        Some(f) => (f.calls, f.reads),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    calls.sort();
+                    calls.dedup();
+                    reads.sort();
+                    reads.dedup();
+                    methods.push(PendingMethodCtx {
+                        name_lower: entry.name.as_str().fold_lower(),
+                        dispatch,
+                        name_start: entry.name_range.start(),
+                        sig_end: entry.sig_end,
+                        calls,
+                        reads,
+                    });
+                }
+            }
+            Some((module, path, methods))
+        })
+        .collect();
+
+    let per_module_rows: Vec<Vec<ChunkRow>> = hir::graph_index::map_in_order_largest_first(
+        pool,
+        db.clone(),
+        &per_module,
+        |(module, _, _)| db.file_text(module.file_id).len(),
+        |db, (module, path, methods)| {
+            let file_id = module.file_id;
+            let mut ctx_by_name: FxHashMap<&str, String> = FxHashMap::default();
+            for m in methods {
+                let signature = signature_line(db, file_id, m.name_start, m.sig_end);
                 let ctx = GraphContext {
-                    dispatch,
+                    dispatch: m.dispatch.clone(),
                     signature,
                     notify_projection_incomplete: false,
-                    calls,
-                    reads,
+                    calls: m.calls.clone(),
+                    reads: m.reads.clone(),
                 };
-                ctx_by_name.insert(entry.name.as_str().fold_lower(), ctx.render());
+                ctx_by_name.insert(m.name_lower.as_str(), ctx.render());
             }
-        }
 
-        let parse = db.parse(file_id);
-        let source = db.file_text(file_id);
-        for chunk in Chunker::chunk_parsed(&parse.syntax_node(), &source) {
-            let graph_context = match chunk.kind {
-                ChunkKind::Procedure | ChunkKind::Function => {
-                    ctx_by_name.get(&base_chunk_name(&chunk.name).fold_lower()).cloned()
-                }
-                ChunkKind::ModuleHeader => None,
-            };
-            rows.push(ChunkRow {
-                path: path.clone(),
-                symbol: chunk.name,
-                kind: chunk.kind,
-                is_export: chunk.is_export,
-                annotations: chunk.annotations,
-                line_start: chunk.line_start,
-                line_end: chunk.line_end,
-                text: chunk.text,
-                graph_context,
-            });
-        }
+            let parse = db.parse(file_id);
+            let source = db.file_text(file_id);
+            let mut out = Vec::new();
+            for chunk in Chunker::chunk_parsed(&parse.syntax_node(), &source) {
+                let graph_context = match chunk.kind {
+                    ChunkKind::Procedure | ChunkKind::Function => {
+                        ctx_by_name.get(base_chunk_name(&chunk.name).fold_lower().as_str()).cloned()
+                    }
+                    ChunkKind::ModuleHeader => None,
+                };
+                out.push(ChunkRow {
+                    path: path.clone(),
+                    symbol: chunk.name,
+                    kind: chunk.kind,
+                    is_export: chunk.is_export,
+                    annotations: chunk.annotations,
+                    line_start: chunk.line_start,
+                    line_end: chunk.line_end,
+                    text: chunk.text,
+                    graph_context,
+                });
+            }
+            out
+        },
+    );
+
+    let total_rows: usize = per_module_rows.iter().map(Vec::len).sum();
+    let mut rows = Vec::with_capacity(total_rows);
+    for module_rows in per_module_rows {
+        rows.extend(module_rows);
     }
     fused.emit_chunks(&rows)
 }
@@ -1304,16 +1340,25 @@ pub fn build_workspace_graph_rows(
     let mut method_edge_facts: FxHashMap<MethodId, MethodEdgeFacts> = FxHashMap::default();
 
     let mut unresolved_calls: Vec<(String, String, String)> = Vec::new();
+    let mut collected_query_refs = Vec::with_capacity(batches.len());
     for (i, &batch) in batches.iter().enumerate() {
         note("call_edges", i, batch);
         let db = open_batch(batch);
-        let proj = project_batch_call_edges(&pool, &db, batch, &index, &mut state, &notify_reuse);
+        let (proj, query_refs) = project_batch_call_edges_with_query_refs(
+            &pool,
+            &db,
+            batch,
+            &index,
+            &mut state,
+            &notify_reuse,
+        );
         if let Some(module) = proj.notify_projection_incomplete.first() {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("notify projection incomplete for module {module:?}; refusing persistent graph build"),
             )));
         }
+        collected_query_refs.push(query_refs);
         if fused.is_some() {
             accumulate_method_edges(&proj.edges, &mut method_edge_facts, &index);
         }
@@ -1331,10 +1376,9 @@ pub fn build_workspace_graph_rows(
         dropper.send(db)?;
         clear_node_caches(&pool);
     }
-    for (i, &batch) in batches.iter().enumerate() {
+    for (i, (&batch, query_refs)) in batches.iter().zip(collected_query_refs).enumerate() {
         note("query_edges", i, batch);
-        let db = open_batch(batch);
-        let edges = project_batch_query_edges(&pool, &db, batch, &mut state);
+        let edges = project_collected_batch_query_edges(&query_refs, &mut state);
         if fused.is_some() {
             accumulate_method_edges(&edges, &mut method_edge_facts, &index);
         }
@@ -1342,14 +1386,14 @@ pub fn build_workspace_graph_rows(
         // Phase 2 of the fused chunk pass: every batch's call/manager edges are now
         // accumulated and this batch's query reads were just folded in, so each
         // method in this batch has its complete outbound fact set. Chunk the batch's
-        // modules (one parse, the batch db is still open), attach the rendered
-        // context to method chunks, and stream the rows — holding only this batch's
-        // chunk text.
+        // modules (parse only — no body lowering or SDBL), attach the rendered
+        // context to method chunks, and stream the rows.
         if let Some(fused) = fused.as_deref_mut() {
-            emit_fused_chunks(&db, batch, paths, &index, &mut method_edge_facts, fused)?;
+            let db = open_batch(batch);
+            emit_fused_chunks(&pool, &db, batch, paths, &index, &mut method_edge_facts, fused)?;
+            dropper.send(db)?;
+            clear_node_caches(&pool);
         }
-        dropper.send(db)?;
-        clear_node_caches(&pool);
     }
     summary.unresolved_calls = unresolved_calls;
 
@@ -3551,8 +3595,9 @@ mod tests {
         )
         .expect("complete projection builds");
         assert_eq!(
-            opens, 9,
-            "notify screening reuses the index pass instead of reopening the batch"
+            opens, 8,
+            "notify screening reuses the index pass and query_edges reuses call_edges's \
+             lowered bodies instead of reopening the batch when no fused chunk sink is attached"
         );
 
         opens = 0;
@@ -3656,6 +3701,47 @@ mod tests {
         );
         assert_eq!(reused.edges, recomputed.edges);
         assert_eq!(reused.notify_projection_incomplete, recomputed.notify_projection_incomplete);
+    }
+
+    #[test]
+    fn fused_call_and_query_collection_matches_separate_query_pass() {
+        let analysis = workspace(&[(
+            "/src/CommonModules/Отчет/Ext/Module.bsl",
+            "Процедура Прочитать()\n\
+             Запрос = Новый Запрос;\n\
+             Запрос.Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т\";\n\
+             КонецПроцедуры\n",
+        )]);
+        let module = ModuleId::new(FileId(0));
+        let modules = [module];
+        let index = GraphIndex::build(analysis.database(), &modules);
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+
+        let mut fused_state = GraphBuildState::new();
+        let (fused_call, query_refs) = project_batch_call_edges_with_query_refs(
+            &pool,
+            analysis.database(),
+            &modules,
+            &index,
+            &mut fused_state,
+            &Default::default(),
+        );
+        let fused_query = project_collected_batch_query_edges(&query_refs, &mut fused_state);
+
+        let mut sep_state = GraphBuildState::new();
+        let sep_call = project_batch_call_edges(
+            &pool,
+            analysis.database(),
+            &modules,
+            &index,
+            &mut sep_state,
+            &Default::default(),
+        );
+        let sep_query =
+            project_batch_query_edges(&pool, analysis.database(), &modules, &mut sep_state);
+
+        assert_eq!(fused_call.edges, sep_call.edges);
+        assert_eq!(fused_query, sep_query);
     }
 
     #[test]

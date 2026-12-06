@@ -65,12 +65,24 @@ fn change_identity(_: &std::fs::Metadata) -> Option<ChangeIdentity> {
     None
 }
 
+/// UTF-8 text revision derived from the bytes read during scanning, matching
+/// [`base_db::content_revision`] so [`GraphBatchSnapshot`] can reuse it without
+/// re-reading every `.bsl` file from disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextRevision {
+    Valid(u64),
+    InvalidUtf8,
+}
+
 /// A content hash together with the stat identity it was taken under and when it was taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Observation {
     pub(crate) stat: StatIdentity,
     pub(crate) hash: [u8; 32],
     pub(crate) observed_at_ns: u128,
+    /// Present when this process read the `.bsl` bytes; `None` for non-`.bsl` files or
+    /// observations seeded from SQLite.
+    pub(crate) text_revision: Option<TextRevision>,
 }
 
 impl Observation {
@@ -87,6 +99,8 @@ pub(crate) struct ContentRead {
     pub(crate) hash: Option<[u8; 32]>,
     /// When the bytes behind `hash` were read; `None` for an unreadable file.
     pub(crate) observed_at_ns: Option<u128>,
+    /// UTF-8 revision computed from the same bytes for `.bsl` files.
+    pub(crate) text_revision: Option<TextRevision>,
     /// Whether this call read the file rather than reusing a remembered hash.
     pub(crate) read: bool,
 }
@@ -108,6 +122,7 @@ pub(crate) fn content_of(canonical: &Path, stat: StatIdentity) -> ContentRead {
         return ContentRead {
             hash: Some(observation.hash),
             observed_at_ns: Some(observation.observed_at_ns),
+            text_revision: observation.text_revision,
             read: false,
         };
     }
@@ -117,13 +132,27 @@ pub(crate) fn content_of(canonical: &Path, stat: StatIdentity) -> ContentRead {
     match std::fs::read(canonical) {
         Ok(bytes) => {
             let hash = *blake3::hash(&bytes).as_bytes();
-            super::state::lock_recover(memory())
-                .insert(canonical.to_path_buf(), Observation { stat, hash, observed_at_ns });
-            ContentRead { hash: Some(hash), observed_at_ns: Some(observed_at_ns), read: true }
+            let text_revision =
+                bsl_conventions::has_extension(canonical, bsl_conventions::BSL_EXTENSION).then(
+                    || match std::str::from_utf8(&bytes) {
+                        Ok(text) => TextRevision::Valid(base_db::content_revision(text)),
+                        Err(_) => TextRevision::InvalidUtf8,
+                    },
+                );
+            super::state::lock_recover(memory()).insert(
+                canonical.to_path_buf(),
+                Observation { stat, hash, observed_at_ns, text_revision },
+            );
+            ContentRead {
+                hash: Some(hash),
+                observed_at_ns: Some(observed_at_ns),
+                text_revision,
+                read: true,
+            }
         }
         Err(_) => {
             super::state::lock_recover(memory()).remove(canonical);
-            ContentRead { hash: None, observed_at_ns: None, read: true }
+            ContentRead { hash: None, observed_at_ns: None, text_revision: None, read: true }
         }
     }
 }
@@ -173,8 +202,12 @@ mod tests {
     fn a_hash_taken_inside_the_racy_window_is_not_trusted() {
         let window = RACY_WINDOW.as_nanos();
         let mtime = 1_000 * window;
-        let observed =
-            |observed_at_ns| Observation { stat: stat(7, mtime), hash: [1; 32], observed_at_ns };
+        let observed = |observed_at_ns| Observation {
+            stat: stat(7, mtime),
+            hash: [1; 32],
+            observed_at_ns,
+            text_revision: None,
+        };
         assert!(!observed(mtime).trusted_for(&stat(7, mtime)), "taken in the same tick");
         assert!(!observed(mtime + window).trusted_for(&stat(7, mtime)), "on the window edge");
         assert!(observed(mtime + window + 1).trusted_for(&stat(7, mtime)), "past the window");

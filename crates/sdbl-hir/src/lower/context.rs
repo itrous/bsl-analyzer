@@ -14,10 +14,24 @@ pub struct LoweringContext<'a> {
     pub(super) diagnostics: Vec<SdblDiagnostic>,
 
     pub(super) source_map: SdblSourceMap,
+
+    /// When true, skip semantic-token recording, metadata-column source-map
+    /// extraction, and diagnostic-only passes: only the lowered `SdblHir`
+    /// structure (tables, columns, dereference chains, referenced objects)
+    /// is kept for graph construction.
+    pub(super) graph_only: bool,
 }
 
 impl<'a> LoweringContext<'a> {
     pub fn new(resolver: Option<&'a dyn QueryMetadataResolver>) -> Self {
+        Self::with_mode(resolver, false)
+    }
+
+    pub(super) fn new_for_graph(resolver: Option<&'a dyn QueryMetadataResolver>) -> Self {
+        Self::with_mode(resolver, true)
+    }
+
+    fn with_mode(resolver: Option<&'a dyn QueryMetadataResolver>, graph_only: bool) -> Self {
         Self {
             scope: match resolver {
                 Some(resolver) => Scope::new_with_resolver(resolver),
@@ -26,10 +40,14 @@ impl<'a> LoweringContext<'a> {
             resolver,
             diagnostics: Vec::new(),
             source_map: SdblSourceMap::new(),
+            graph_only,
         }
     }
 
     pub(super) fn record_token(&mut self, token: &SyntaxToken, category: TokenCategory) {
+        if self.graph_only {
+            return;
+        }
         let info = TokenInfo::new(token.text_range(), token.kind(), token.text().to_string());
         self.source_map.add_token(info, category);
     }
@@ -41,6 +59,9 @@ impl<'a> LoweringContext<'a> {
         ru_text: &str,
         category: TokenCategory,
     ) {
+        if self.graph_only {
+            return;
+        }
         for element in node.descendants_with_tokens() {
             if let Some(token) = element.as_token() {
                 if token.kind() == SyntaxKind::IDENT {

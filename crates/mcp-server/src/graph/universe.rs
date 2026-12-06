@@ -267,6 +267,7 @@ pub(crate) fn file_stats_with_content_errors(set: &SourceSet, roots: &[PathBuf])
             content_hash: content.hash,
             stat,
             observed_at_ns: content.observed_at_ns,
+            text_revision: content.text_revision,
         });
     }
     // Only a walk that listed everything can tell a deleted file from one it could not see.
@@ -676,6 +677,7 @@ mod tests {
                 content_hash: content.hash,
                 stat,
                 observed_at_ns: content.observed_at_ns,
+                text_revision: content.text_revision,
             });
         }
         ContentScan { stats, content_unreadable, hashed }

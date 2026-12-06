@@ -140,6 +140,27 @@ pub(crate) fn lower_body_queries(
     result
 }
 
+/// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
+/// metadata-column source maps, and SDBL diagnostics while keeping the lowered
+/// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
+pub(crate) fn lower_body_queries_for_graph(
+    db: &dyn ConfigsDatabase,
+    file_id: FileId,
+    body: &crate::Body,
+) -> Vec<sdbl_hir::SdblPackage> {
+    let mut result = Vec::new();
+    let mut resolver_ref: Option<Option<&dyn QueryMetadataResolver>> = None;
+    let resolver = DbSdblResolver { db, file_id };
+    for (_expr_id, _literal, query) in body.sdbl_exprs() {
+        let Some(sdbl_ast) = &query.query_ast else { continue };
+        let resolver_ref = *resolver_ref.get_or_insert_with(|| {
+            db.file_has_visible_config(file_id).then_some(&resolver as &dyn QueryMetadataResolver)
+        });
+        result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref));
+    }
+    result
+}
+
 pub type MethodSdblHir = Arc<Vec<(ExprId, Arc<sdbl_hir::SdblPackage>)>>;
 
 fn method_sdbl_hir_heap(v: &MethodSdblHir) -> usize {

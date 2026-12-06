@@ -48,6 +48,25 @@ pub fn lower_sdbl_to_hir_with_resolver(
     sdbl_ast: &Parse<syntax::SyntaxNode>,
     resolver: Option<&dyn QueryMetadataResolver>,
 ) -> crate::hir::SdblPackage {
+    lower_sdbl_to_hir_impl(sdbl_ast, resolver, false)
+}
+
+/// Lower SDBL for graph edge extraction: produces the exact same `SdblHir`
+/// tables, attributes, dereference chains, and referenced objects as
+/// [`lower_sdbl_to_hir_with_resolver`], while skipping IDE-only semantic tokens,
+/// metadata-column source maps, and diagnostic passes.
+pub fn lower_sdbl_to_hir_for_graph(
+    sdbl_ast: &Parse<syntax::SyntaxNode>,
+    resolver: Option<&dyn QueryMetadataResolver>,
+) -> crate::hir::SdblPackage {
+    lower_sdbl_to_hir_impl(sdbl_ast, resolver, true)
+}
+
+fn lower_sdbl_to_hir_impl(
+    sdbl_ast: &Parse<syntax::SyntaxNode>,
+    resolver: Option<&dyn QueryMetadataResolver>,
+    graph_only: bool,
+) -> crate::hir::SdblPackage {
     let _span = tracing::debug_span!("lower_sdbl_to_hir").entered();
 
     let root = sdbl_ast.syntax_node();
@@ -57,7 +76,11 @@ pub fn lower_sdbl_to_hir_with_resolver(
         return crate::hir::SdblPackage::empty();
     };
 
-    let mut ctx = LoweringContext::new(resolver);
+    let mut ctx = if graph_only {
+        LoweringContext::new_for_graph(resolver)
+    } else {
+        LoweringContext::new(resolver)
+    };
 
     let mut sdbl_queries = Vec::new();
     let mut parameter_sources = Vec::new();
@@ -226,7 +249,9 @@ pub fn lower_sdbl_to_hir_with_resolver(
         return crate::hir::SdblPackage::empty();
     }
 
-    ctx.source_map.finalize();
+    if !ctx.graph_only {
+        ctx.source_map.finalize();
+    }
 
     crate::hir::SdblPackage { queries: sdbl_queries, parameter_sources, source_map: ctx.source_map }
 }
@@ -340,24 +365,26 @@ impl LoweringContext<'_> {
             range,
         };
 
-        self.check_joins_for_unprotected_fields(&hir, query);
-        self.check_schedule_data_for_unprotected_fields(&hir);
+        if !self.graph_only {
+            self.check_joins_for_unprotected_fields(&hir, query);
+            self.check_schedule_data_for_unprotected_fields(&hir);
 
-        if check_field_aliases {
-            self.check_alias_without_as_keyword(&hir);
+            if check_field_aliases {
+                self.check_alias_without_as_keyword(&hir);
+            }
+
+            self.check_nested_fields_by_dot(&hir);
+
+            self.check_register_recorder_fields(&hir);
+
+            self.check_ref_overuse(&hir);
+
+            self.check_order_by_document_date(&hir);
+
+            self.check_unlimited_string_usage(&hir);
+
+            hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }
-
-        self.check_nested_fields_by_dot(&hir);
-
-        self.check_register_recorder_fields(&hir);
-
-        self.check_ref_overuse(&hir);
-
-        self.check_order_by_document_date(&hir);
-
-        self.check_unlimited_string_usage(&hir);
-
-        hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
 
         hir
     }

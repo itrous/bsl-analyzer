@@ -580,6 +580,190 @@ fn collect_body_compile_scopes(
     }
 }
 
+fn find_enclosing_stmts_for_targets(
+    body: &Body,
+    stmts: &[StmtIdx],
+    targets: &FxHashSet<ExprId>,
+    out: &mut FxHashMap<ExprId, StmtId>,
+) {
+    for &stmt_idx in stmts {
+        if out.len() == targets.len() {
+            return;
+        }
+        let stmt_id = StmtId::from_idx(stmt_idx);
+        match body.stmt_idx(stmt_idx) {
+            Stmt::Expr(expr) => find_target_exprs(body, *expr, stmt_id, targets, out),
+            Stmt::Assign { target, value } => {
+                find_target_exprs(body, *target, stmt_id, targets, out);
+                find_target_exprs(body, *value, stmt_id, targets, out);
+            }
+            Stmt::Return { value } | Stmt::Raise { value } => {
+                if let Some(expr) = value {
+                    find_target_exprs(body, *expr, stmt_id, targets, out);
+                }
+            }
+            Stmt::Execute { expr } => find_target_exprs(body, *expr, stmt_id, targets, out),
+            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                find_target_exprs(body, *event, stmt_id, targets, out);
+                find_target_exprs(body, *handler, stmt_id, targets, out);
+            }
+            Stmt::If(if_stmt) => {
+                find_target_exprs(body, if_stmt.condition, stmt_id, targets, out);
+                find_enclosing_stmts_for_targets(body, &if_stmt.then_branch, targets, out);
+                for (cond, branch) in if_stmt.elsif_branches.iter() {
+                    find_target_exprs(body, *cond, stmt_id, targets, out);
+                    find_enclosing_stmts_for_targets(body, branch, targets, out);
+                }
+                if let Some(branch) = &if_stmt.else_branch {
+                    find_enclosing_stmts_for_targets(body, branch, targets, out);
+                }
+            }
+            Stmt::PreprocIf(preproc) => {
+                find_enclosing_stmts_for_targets(body, &preproc.then_branch, targets, out);
+                for (_, _, branch) in preproc.elsif_branches.iter() {
+                    find_enclosing_stmts_for_targets(body, branch, targets, out);
+                }
+                if let Some(branch) = &preproc.else_branch {
+                    find_enclosing_stmts_for_targets(body, branch, targets, out);
+                }
+            }
+            Stmt::While { condition, body: nested } => {
+                find_target_exprs(body, *condition, stmt_id, targets, out);
+                find_enclosing_stmts_for_targets(body, nested, targets, out);
+            }
+            Stmt::For { from, to, body: nested, .. } => {
+                find_target_exprs(body, *from, stmt_id, targets, out);
+                find_target_exprs(body, *to, stmt_id, targets, out);
+                find_enclosing_stmts_for_targets(body, nested, targets, out);
+            }
+            Stmt::ForEach { collection, body: nested, .. } => {
+                find_target_exprs(body, *collection, stmt_id, targets, out);
+                find_enclosing_stmts_for_targets(body, nested, targets, out);
+            }
+            Stmt::Try { body: protected, except } => {
+                find_enclosing_stmts_for_targets(body, protected, targets, out);
+                find_enclosing_stmts_for_targets(body, except, targets, out);
+            }
+            Stmt::VarDecl { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Goto(_)
+            | Stmt::Label(_) => {}
+        }
+    }
+}
+
+fn find_target_exprs(
+    body: &Body,
+    expr: ExprIdx,
+    stmt_id: StmtId,
+    targets: &FxHashSet<ExprId>,
+    out: &mut FxHashMap<ExprId, StmtId>,
+) {
+    if out.len() == targets.len() {
+        return;
+    }
+    let expr_id = ExprId::from_idx(expr);
+    if targets.contains(&expr_id) {
+        out.entry(expr_id).or_insert(stmt_id);
+    }
+    match body.expr_idx(expr) {
+        Expr::Missing | Expr::Literal(_) | Expr::Path(_) => {}
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            find_target_exprs(body, *lhs, stmt_id, targets, out);
+            find_target_exprs(body, *rhs, stmt_id, targets, out);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => {
+            find_target_exprs(body, *expr, stmt_id, targets, out);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            find_target_exprs(body, *condition, stmt_id, targets, out);
+            find_target_exprs(body, *then_expr, stmt_id, targets, out);
+            find_target_exprs(body, *else_expr, stmt_id, targets, out);
+        }
+        Expr::Call { callee, args } => {
+            find_target_exprs(body, *callee, stmt_id, targets, out);
+            for &arg in args.iter() {
+                find_target_exprs(body, arg, stmt_id, targets, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            find_target_exprs(body, *receiver, stmt_id, targets, out);
+            for &arg in args.iter() {
+                find_target_exprs(body, arg, stmt_id, targets, out);
+            }
+        }
+        Expr::Index { base, index } => {
+            find_target_exprs(body, *base, stmt_id, targets, out);
+            find_target_exprs(body, *index, stmt_id, targets, out);
+        }
+        Expr::Field { base, .. } => {
+            find_target_exprs(body, *base, stmt_id, targets, out);
+        }
+        Expr::New { args, .. } | Expr::Array(args) => {
+            for &arg in args.iter() {
+                find_target_exprs(body, arg, stmt_id, targets, out);
+            }
+        }
+    }
+}
+
+fn collect_dead_stmts_in_order(
+    body: &Body,
+    stmts: &[StmtIdx],
+    live_scopes: &FxHashMap<StmtId, CompileEnvScope>,
+    dead: &mut Vec<StmtId>,
+) {
+    for &stmt_idx in stmts {
+        let stmt_id = StmtId::from_idx(stmt_idx);
+        if !live_scopes.contains_key(&stmt_id) {
+            dead.push(stmt_id);
+        }
+        match body.stmt_idx(stmt_idx) {
+            Stmt::If(if_stmt) => {
+                collect_dead_stmts_in_order(body, &if_stmt.then_branch, live_scopes, dead);
+                for (_, branch) in if_stmt.elsif_branches.iter() {
+                    collect_dead_stmts_in_order(body, branch, live_scopes, dead);
+                }
+                if let Some(branch) = &if_stmt.else_branch {
+                    collect_dead_stmts_in_order(body, branch, live_scopes, dead);
+                }
+            }
+            Stmt::PreprocIf(preproc) => {
+                collect_dead_stmts_in_order(body, &preproc.then_branch, live_scopes, dead);
+                for (_, _, branch) in preproc.elsif_branches.iter() {
+                    collect_dead_stmts_in_order(body, branch, live_scopes, dead);
+                }
+                if let Some(branch) = &preproc.else_branch {
+                    collect_dead_stmts_in_order(body, branch, live_scopes, dead);
+                }
+            }
+            Stmt::While { body: nested, .. }
+            | Stmt::For { body: nested, .. }
+            | Stmt::ForEach { body: nested, .. } => {
+                collect_dead_stmts_in_order(body, nested, live_scopes, dead);
+            }
+            Stmt::Try { body: protected, except } => {
+                collect_dead_stmts_in_order(body, protected, live_scopes, dead);
+                collect_dead_stmts_in_order(body, except, live_scopes, dead);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_property_out_targets(body: &Body) -> FxHashSet<NormName> {
+    let mut out = FxHashSet::default();
+    for (expr_id, _) in body.exprs_iter() {
+        if let Some((_, output, _)) =
+            crate::structure_keys::property_out_arg(body, expr_id.to_idx())
+        {
+            out.insert(NormName::intern(output.as_str()));
+        }
+    }
+    out
+}
+
 /// The receiver a bare name implicitly hangs off in the module being inferred.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ImplicitSelfSurface {
@@ -1650,24 +1834,41 @@ pub fn infer_owner(
 /// The ordinary body inference a notification projection needs. Query facts are
 /// deferred because this projection does not consume them; reaching-definitions
 /// reads run only when their complete solve fits the projection's shared budget.
+/// When every constructor candidate in `owner` is static with unshadowed bare
+/// receivers, [`InferenceContext::try_infer_notify_candidates_fast`] resolves
+/// those candidates directly without inferring unrelated statements or triggering
+/// cross-module callee inference.
 pub(crate) fn infer_owner_for_notify(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
     body: &Body,
+    candidate_exprs: &[ExprId],
     work_limit: usize,
 ) -> InferOwnerResult {
-    let body = Arc::new(body.clone());
     let mut ctx = match owner {
         DefWithBodyId::Method(local_id) => {
             let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
-            InferenceContext::new_for_method(db, MethodIdInput::new(db, method), &body)
+            let input = MethodIdInput::new(db, method);
+            InferenceContext::new_for_method(db, input, db.method_body_ref(input))
         }
-        DefWithBodyId::ModuleCode => InferenceContext::new_for_module_code(db, file_id, &body),
+        DefWithBodyId::ModuleCode => {
+            let lower =
+                hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
+            if lower.body.expr_count() == body.expr_count()
+                && lower.body.stmt_count() == body.stmt_count()
+            {
+                InferenceContext::new_for_module_code(db, file_id, &lower.body)
+            } else {
+                InferenceContext::new_for_module_code(db, file_id, &Arc::new(body.clone()))
+            }
+        }
     };
     ctx.defer_query_facts();
     ctx.defer_reaching_definitions_with_limit(work_limit);
-    ctx.infer_all();
+    if !ctx.try_infer_notify_candidates_fast(candidate_exprs) {
+        ctx.infer_all_without_definite_init();
+    }
     finish_owner_inference(owner, ctx.finish())
 }
 
@@ -5195,6 +5396,14 @@ impl<'db> InferenceContext<'db> {
     }
 
     pub fn infer_all(&mut self) {
+        self.infer_all_inner(true);
+    }
+
+    fn infer_all_without_definite_init(&mut self) {
+        self.infer_all_inner(false);
+    }
+
+    fn infer_all_inner(&mut self, check_definite_init: bool) {
         let _p = tracing::debug_span!("infer_all").entered();
 
         self.structure_shapes = if !crate::structure_keys::body_constructs_structure(&self.body) {
@@ -5254,7 +5463,9 @@ impl<'db> InferenceContext<'db> {
             self.infer_expr(expr_id);
         }
         self.body_env = walk_env;
-        self.check_definite_init();
+        if check_definite_init {
+            self.check_definite_init();
+        }
 
         debug!(
             "inferred {} expression types, {} var types, {} diagnostics",
@@ -5262,6 +5473,181 @@ impl<'db> InferenceContext<'db> {
             self.var_types.len(),
             self.diagnostics.len()
         );
+    }
+
+    /// Sound fast path for [`infer_owner_for_notify`]: resolves static callback
+    /// constructors directly without running [`Self::infer_all`] whenever every
+    /// candidate has a single constructor overload (or syntax fallback) and every
+    /// receiver argument is a bare name that cannot be bound, assigned, or written
+    /// by any statement in this body.
+    ///
+    /// Returns `false` (leaving `self` untouched) whenever any candidate needs
+    /// full-body flow/type inference (dynamic array constructors, non-bare
+    /// receivers, local/parameter/assigned receivers, recovered expressions, or
+    /// multi-overload constructors).
+    fn try_infer_notify_candidates_fast(&mut self, candidate_exprs: &[ExprId]) -> bool {
+        if candidate_exprs.is_empty() {
+            return false;
+        }
+        let wanted: FxHashSet<ExprId> = candidate_exprs.iter().copied().collect();
+        let mut enclosing: FxHashMap<ExprId, StmtId> = FxHashMap::default();
+        find_enclosing_stmts_for_targets(
+            &self.body,
+            self.body.body_stmts_typed(),
+            &wanted,
+            &mut enclosing,
+        );
+
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let mut prepared = Vec::with_capacity(candidate_exprs.len());
+        let mut property_out_targets: Option<FxHashSet<NormName>> = None;
+        let mut needs_doc_params = false;
+
+        for &ctor_expr in candidate_exprs {
+            if self.body.is_recovered(ctor_expr) {
+                return false;
+            }
+            let Some(&enclosing_stmt) = enclosing.get(&ctor_expr) else {
+                return false;
+            };
+            let Expr::New { type_name: Some(name), args } = self.body.expr(ctor_expr) else {
+                return false;
+            };
+            let name = name.clone();
+            let args: Vec<ExprIdx> = args.to_vec();
+            let platform_type = platform.get_type(name.as_str());
+            let environment = platform_type.map_or(hir_def::execution_env::EnvFlags::ALL, |pt| {
+                hir_def::execution_env::EnvFlags::from_platform_context(pt.context.as_ref())
+            });
+
+            let ctors = platform.get_constructors(name.as_str());
+            let (binding, slots) = if !ctors.is_empty() {
+                let Ok(mut candidates) =
+                    builtin::candidates::constructor_candidates(self.db, &ctors, environment)
+                else {
+                    return false;
+                };
+                let min_platform = self.effective_min_platform();
+                if let Some(minimum) = min_platform {
+                    candidates.lower_to_platform(minimum);
+                }
+                // With a single constructor overload, `callback_arguments_for_binding_with_budget`
+                // accepts `Unique` and `Rejected(Type)` identically and only rejects `Arity` /
+                // `NoCandidates` — so unknown argument types yield the exact same binding verdict.
+                if candidates.as_slice().len() != 1 {
+                    return false;
+                }
+                let arg_ids: Vec<ExprId> = args.iter().copied().map(ExprId::from_idx).collect();
+                let unknown = self.db.unknown();
+                let argument_types = vec![unknown; arg_ids.len()];
+                let projection =
+                    crate::call_binding::resolve_binding(self.db, candidates, &argument_types);
+                let slots =
+                    bsl_platform::callback_description_slots_for_parameters(&ctors[0].parameters)
+                        .unwrap_or_else(bsl_platform::bundled_callback_description_slots);
+                let binding = CallArgBinding {
+                    owner: self.owner,
+                    call_expr: ctor_expr,
+                    args: arg_ids,
+                    candidate: projection.semantic,
+                    in_dead_branch: !self.body_stmt_scopes.contains_key(&enclosing_stmt),
+                    min_platform,
+                };
+                (Some(binding), slots)
+            } else {
+                (None, bsl_platform::bundled_callback_description_slots())
+            };
+
+            let mut receivers = Vec::with_capacity(2);
+            for slot_idx in [slots.receiver, slots.error_receiver] {
+                let Some(&arg_idx) = args.get(slot_idx) else { continue };
+                let recv_expr_id = ExprId::from_idx(arg_idx);
+                let Expr::Path(recv_name) = self.body.expr(recv_expr_id) else {
+                    return false;
+                };
+                let flow_key = NormName::intern(recv_name.as_str());
+                if self.body_binding_stmts.contains_key(&flow_key)
+                    || self.assignment_target_names.contains(&flow_key)
+                    || self.body_assignment_stmts.contains_key(&flow_key)
+                {
+                    return false;
+                }
+                if self.body_declares_binding(recv_name) {
+                    let is_param = self.body.params().any(|binding| {
+                        NormName::intern(self.body.binding(binding).name.as_str()) == flow_key
+                    });
+                    if !is_param {
+                        return false;
+                    }
+                    let outs = property_out_targets
+                        .get_or_insert_with(|| collect_property_out_targets(&self.body));
+                    if outs.contains(&flow_key) {
+                        return false;
+                    }
+                    needs_doc_params = true;
+                } else if !is_self_name(&recv_name.as_str().fold_lower()) {
+                    let outs = property_out_targets
+                        .get_or_insert_with(|| collect_property_out_targets(&self.body));
+                    if outs.contains(&flow_key) {
+                        return false;
+                    }
+                }
+                receivers.push((recv_expr_id, recv_name.clone()));
+            }
+
+            prepared.push((ctor_expr, enclosing_stmt, name, environment, binding, receivers));
+        }
+
+        // All candidates qualified — commit exact `dead_stmts`, constructor environments,
+        // call bindings, and bare receiver resolutions.
+        if needs_doc_params {
+            self.seed_documented_structure_parameters();
+        }
+        collect_dead_stmts_in_order(
+            &self.body,
+            self.body.body_stmts_typed(),
+            &self.body_stmt_scopes,
+            &mut self.dead_stmts,
+        );
+
+        let orig_body_env = self.body_env;
+        let orig_possible_env = self.possible_env;
+        let orig_in_dead_branch = self.in_dead_branch;
+
+        for (ctor_expr, enclosing_stmt, name, environment, binding, receivers) in prepared {
+            if let Some(scope) = self.body_stmt_scopes.get(&enclosing_stmt).copied() {
+                self.body_env = scope.definite;
+                self.possible_env =
+                    scope.possible.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY);
+                self.in_dead_branch = false;
+            } else {
+                self.body_env = hir_def::execution_env::EnvFlags::EMPTY;
+                self.possible_env = hir_def::execution_env::EnvFlags::EMPTY;
+                self.in_dead_branch = true;
+            }
+            self.record_notify_constructor_environment(ctor_expr, name.as_str(), environment);
+            if let Some(binding) = binding {
+                self.call_arg_bindings.push(binding);
+            }
+            for (recv_expr_id, recv_name) in receivers {
+                let resolution =
+                    self.resolve_bare_name(&recv_name, recv_expr_id, BareNameUse::ReadValue);
+                match &resolution {
+                    BareNameResolution::Resolved { ty, origin, .. } => {
+                        self.bare_name_resolutions.insert(recv_expr_id, (*origin, *ty));
+                    }
+                    BareNameResolution::Indeterminate { .. } => {
+                        self.indeterminate_bare_reads.insert(recv_expr_id);
+                    }
+                    BareNameResolution::Absent => {}
+                }
+            }
+        }
+
+        self.body_env = orig_body_env;
+        self.possible_env = orig_possible_env;
+        self.in_dead_branch = orig_in_dead_branch;
+        true
     }
 
     fn check_platform_property_assignment(
