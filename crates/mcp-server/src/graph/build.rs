@@ -11929,6 +11929,7 @@ extensions = [
                         change: None,
                     },
                     observed_at_ns: None,
+                    text_revision: None,
                 });
             }
         }

@@ -256,13 +256,13 @@ pub use hir_ty::notify_export_protection::{
     CommandModuleExportVerdict,
 };
 pub use hir_ty::notify_targets::{
-    semantic_module_call_summary_effective_query, semantic_module_call_summary_query,
-    semantic_module_call_summary_weaving_query, semantic_notify_candidates_effective_query,
-    semantic_notify_candidates_query, semantic_notify_candidates_weaving_query,
-    semantic_notify_facts_effective_query, semantic_notify_facts_weaving_query,
-    semantic_notify_facts_weaving_with_work_limit, semantic_notify_facts_with_work_limit,
-    NotifyCallbackSlot, NotifyCandidate, NotifyCandidateKind, NotifyCandidateReceiver,
-    NotifySignatureProtection,
+    screen_module_notify_projection, semantic_module_call_summary_effective_query,
+    semantic_module_call_summary_query, semantic_module_call_summary_weaving_query,
+    semantic_notify_candidates_effective_query, semantic_notify_candidates_query,
+    semantic_notify_candidates_weaving_query, semantic_notify_facts_effective_query,
+    semantic_notify_facts_weaving_query, semantic_notify_facts_weaving_with_work_limit,
+    semantic_notify_facts_with_work_limit, NotifyCallbackSlot, NotifyCandidate,
+    NotifyCandidateKind, NotifyCandidateReceiver, NotifySignatureProtection,
 };
 pub use hir_ty::proc_signature;
 pub use hir_ty::query_in_loop::{
@@ -1141,6 +1141,93 @@ mod tests {
         assert_eq!(semantic.name_literal_ref_sites.len(), 0);
         assert_eq!(semantic.call_edges, syntactic.call_edges);
         assert_eq!(semantic.idle_handler_regs, syntactic.idle_handler_regs);
+    }
+
+    #[test]
+    fn screen_module_notify_projection_matches_full_semantic_summary_across_shapes() {
+        let cases = [
+            // Unshadowed self receiver + silent sibling methods.
+            r#"
+Процедура Молчаливая1()
+    Х = 1 + 2;
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Регистрация()
+    О = Новый ОписаниеОповещения("Обработчик", ЭтотОбъект, , "ОбработчикОшибки", ЭтотОбъект);
+КонецПроцедуры
+
+Процедура Обработчик(Результат, ДопПараметры)
+КонецПроцедуры
+
+Процедура ОбработчикОшибки(Инфо, ДопПараметры)
+КонецПроцедуры
+"#,
+            // Shadowed self receiver (assignment + param).
+            r#"
+Процедура ЗатененПараметром(ЭтотОбъект)
+    О = Новый ОписаниеОповещения("Обработчик", ЭтотОбъект);
+КонецПроцедуры
+
+Процедура ЗатененПрисваиванием()
+    ЭтотОбъект = 123;
+    О = Новый ОписаниеОповещения("Обработчик", ЭтотОбъект);
+КонецПроцедуры
+"#,
+            // Unassigned parameter receiver vs assigned local vs compound receiver.
+            r#"
+Процедура Параметр(Приемник)
+    О = Новый ОписаниеОповещения("Обработчик", Приемник);
+КонецПроцедуры
+
+Процедура Локальная()
+    Приемник = Новый Структура("А", 1);
+    О = Новый ОписаниеОповещения("Обработчик", Приемник);
+КонецПроцедуры
+
+Процедура СоставнойПриемник()
+    О = Новый ОписаниеОповещения("Обработчик", ЭтотОбъект.Форма);
+КонецПроцедуры
+"#,
+            // Dead preprocessor branch + module-level code constructor.
+            r#"
+&НаСервере
+Процедура Серверная()
+#Если Клиент Тогда
+    О = Новый ОписаниеОповещения("НеКомпилируется", ЭтотОбъект);
+#КонецЕсли
+КонецПроцедуры
+
+ОМодуля = Новый ОписаниеОповещения("ИзКодаМодуля", ЭтотОбъект);
+"#,
+            // Dynamic array constructor falls back cleanly to the full summary.
+            r#"
+Процедура Динамический()
+    Параметры = Новый Массив;
+    Параметры.Добавить("Обработчик");
+    Параметры.Добавить(ЭтотОбъект);
+    О = Новый("CallbackDescription", Параметры);
+КонецПроцедуры
+"#,
+            // Comment-only mention produces empty projection.
+            "// ОписаниеОповещения только в комментарии\nПроцедура Пустая()\nКонецПроцедуры\n",
+        ];
+
+        for source in cases {
+            let (db, file_id) = create_db_with_file(source);
+            let input = base_db::FileIdInput::new(&db, file_id);
+            let full = semantic_module_call_summary_query(&db, input);
+            let screened = screen_module_notify_projection(&db, file_id)
+                .expect("every fixture mentions a callback constructor spelling");
+            assert_eq!(
+                screened.notify_regs, full.notify_regs,
+                "screened notify_regs must match full semantic summary:\n{source}"
+            );
+            assert_eq!(
+                screened.notify_projection_incomplete, full.notify_projection_incomplete,
+                "screened completeness must match full semantic summary:\n{source}"
+            );
+        }
     }
 
     #[test]

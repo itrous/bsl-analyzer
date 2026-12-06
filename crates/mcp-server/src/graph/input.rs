@@ -257,6 +257,7 @@ pub(crate) struct GraphBatchSnapshot {
 }
 
 impl GraphBatchSnapshot {
+    #[cfg(test)]
     pub(crate) fn capture(files: &[(FileId, PathBuf)]) -> Self {
         use rayon::prelude::*;
 
@@ -269,6 +270,76 @@ impl GraphBatchSnapshot {
                 )
             })
             .collect();
+        Self::from_captured(files, captured)
+    }
+
+    /// Capture revisions from a [`ScannedUniverse`], reusing the UTF-8 revisions
+    /// already computed when the scan hashed `.bsl` bytes and reading from disk
+    /// only for files whose hashes came from a persisted cache without one.
+    pub(crate) fn capture_from_universe(universe: &super::universe::ScannedUniverse) -> Self {
+        use super::content_hash::TextRevision;
+        use rayon::prelude::*;
+
+        let stats_by_canonical: FxHashMap<&Path, (bool, Option<TextRevision>)> = universe
+            .stats
+            .iter()
+            .map(|stat| {
+                (stat.canonical.as_path(), (stat.content_hash.is_some(), stat.text_revision))
+            })
+            .collect();
+
+        let mut revisions =
+            FxHashMap::with_capacity_and_hasher(universe.files.len(), Default::default());
+        let mut unreadable = Vec::new();
+        let mut missing: Vec<(FileId, &Path)> = Vec::new();
+
+        for (file_id, path) in &universe.files {
+            match stats_by_canonical.get(path.as_path()).copied() {
+                Some((true, Some(TextRevision::Valid(rev)))) => {
+                    revisions.insert(*file_id, rev);
+                }
+                Some((false, _)) | Some((true, Some(TextRevision::InvalidUtf8))) => {
+                    unreadable.push(*file_id);
+                }
+                _ => missing.push((*file_id, path.as_path())),
+            }
+        }
+
+        if !missing.is_empty() {
+            let fetched: Vec<_> = missing
+                .par_iter()
+                .map(|(file_id, path)| {
+                    (
+                        *file_id,
+                        base_db::read_disk_text(path).map(|text| base_db::content_revision(&text)),
+                    )
+                })
+                .collect();
+            for (file_id, revision) in fetched {
+                match revision {
+                    Ok(revision) => {
+                        revisions.insert(file_id, revision);
+                    }
+                    Err(_) => unreadable.push(file_id),
+                }
+            }
+        }
+
+        let file_content = Arc::new(
+            FrozenFileContentSnapshot::new(
+                Arc::new(revisions),
+                Arc::new(FxHashMap::<FileId, Arc<str>>::default()),
+            )
+            .with_unreadable_files(unreadable),
+        );
+        Self { source_root: build_source_root(&universe.files), file_content }
+    }
+
+    #[cfg(test)]
+    fn from_captured(
+        files: &[(FileId, PathBuf)],
+        captured: Vec<(FileId, std::io::Result<u64>)>,
+    ) -> Self {
         let mut revisions = FxHashMap::with_capacity_and_hasher(captured.len(), Default::default());
         let mut unreadable = Vec::new();
         for (file_id, revision) in captured {
@@ -764,6 +835,34 @@ mod tests {
         );
         assert!(snapshot.has_drifted(), "the batch text differs from the captured revision");
         assert!(loaded.unread.is_empty(), "content drift is not mislabeled as unreadable");
+    }
+
+    #[test]
+    fn capture_from_universe_reuses_scanned_revisions_and_marks_invalid_utf8_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("valid.bsl");
+        let bad_utf8_path = dir.path().join("bad.bsl");
+        fs::write(&valid_path, "Процедура Тест() КонецПроцедуры").unwrap();
+        fs::write(&bad_utf8_path, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+
+        let universe = crate::graph::universe::ScannedUniverse::scan(&[dir.path().to_path_buf()]);
+        let from_universe = GraphBatchSnapshot::capture_from_universe(&universe);
+        let direct = GraphBatchSnapshot::capture(&universe.files);
+
+        for (file_id, path) in &universe.files {
+            assert_eq!(
+                from_universe.file_content.revision(*file_id),
+                direct.file_content.revision(*file_id),
+                "revision mismatch for {}",
+                path.display()
+            );
+            assert_eq!(
+                from_universe.file_content.is_unreadable(*file_id),
+                direct.file_content.is_unreadable(*file_id),
+                "unreadability mismatch for {}",
+                path.display()
+            );
+        }
     }
 
     #[test]

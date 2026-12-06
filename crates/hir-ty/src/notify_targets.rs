@@ -394,7 +394,8 @@ impl<'a> ConditionalEnvIndex<'a> {
 /// receivers, and the file identity used for metadata and CFG lookups. Ordinary,
 /// effective (`&ИзменениеИКонтроль`) and weaving (`&Вместо`/`&Перед`/`&После`) modules
 /// differ only in how this view is assembled; the projection below is one algorithm.
-type NotifyInference<'a> = Box<dyn Fn(DefWithBodyId, &Body, usize) -> InferOwnerResult + 'a>;
+type NotifyInference<'a> =
+    Box<dyn Fn(DefWithBodyId, &Body, &[ExprId], usize) -> InferOwnerResult + 'a>;
 type NotifyFlow<'a> = Box<dyn Fn(&dyn HirDatabase, DefWithBodyId, &Body) -> BodyFlow + 'a>;
 
 struct NotifyModuleProjection<'a> {
@@ -414,8 +415,8 @@ impl<'db> NotifyModuleProjection<'db> {
             bodies: db.module_bodies_ref(module_id).clone(),
             conditional_tree: db.conditional_tree_ref(file_id).clone(),
             current_common_module: common_module_name(db, module_id),
-            infer: Box::new(move |owner, body, work_limit| {
-                infer_owner_for_notify(db, file_id, owner, body, work_limit)
+            infer: Box::new(move |owner, body, candidate_exprs, work_limit| {
+                infer_owner_for_notify(db, file_id, owner, body, candidate_exprs, work_limit)
             }),
             flow: Box::new(move |db, owner, body| ordinary_flow(db, file_id, owner, body)),
         }
@@ -432,7 +433,7 @@ impl<'db> NotifyModuleProjection<'db> {
                 &parse.syntax_node(),
             )),
             current_common_module: common_module_name(db, ModuleId::new(base_file)),
-            infer: Box::new(move |owner, body, work_limit| {
+            infer: Box::new(move |owner, body, _candidate_exprs, work_limit| {
                 infer_effective_owner_for_notify(db, eid, owner, body, work_limit)
             }),
             // The effective bodies are a splice, not the memoised bodies under either
@@ -455,7 +456,7 @@ impl<'db> NotifyModuleProjection<'db> {
             bodies: db.module_bodies_ref(module_id).clone(),
             conditional_tree: db.conditional_tree_ref(file_id).clone(),
             current_common_module: common_module_name(db, module_id),
-            infer: Box::new(move |owner, body, work_limit| {
+            infer: Box::new(move |owner, body, _candidate_exprs, work_limit| {
                 infer_weaving_owner_for_notify(db, wid, owner, body, work_limit)
             }),
             // Weaving has no splice: the extension keeps its own memoised bodies.
@@ -479,11 +480,15 @@ fn ordinary_flow(
             BodyFlow::for_method(db, input, db.method_body_ref(input))
         }
         DefWithBodyId::ModuleCode => {
-            let bodies = db.module_bodies_ref(ModuleId::new(file_id));
-            bodies.module_code_arc().map_or_else(
-                || BodyFlow::detached(Arc::new(body.clone()), false),
-                |body| BodyFlow::for_module_code(db, file_id, body),
-            )
+            let lower =
+                hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
+            if lower.body.expr_count() == body.expr_count()
+                && lower.body.stmt_count() == body.stmt_count()
+            {
+                BodyFlow::for_module_code(db, file_id, &lower.body)
+            } else {
+                BodyFlow::detached(Arc::new(body.clone()), false)
+            }
         }
     }
 }
@@ -509,6 +514,240 @@ pub fn semantic_notify_facts_query<'db>(
     let mut cancel = || db.unwind_if_revision_cancelled();
     let mut budget = NotifyWorkBudget::for_module(&mut cancel, &projection.bodies);
     semantic_notify_facts_with_budget(db, &projection, &raw, &mut budget)
+}
+
+/// Per-method prefiltered notify screen for the persistent graph build's index phase.
+///
+/// Only methods (and module-code gaps) whose source text slice names a callback-description
+/// constructor are lowered — avoiding whole-module body lowering during `index` for large
+/// modules where only a few methods construct callbacks. Dynamic constructors and any
+/// lower-bound budget exhaustion fall back to [`semantic_notify_facts_query`] so the
+/// resulting [`hir_def::graph_index::NotifyProjection`] is guaranteed identical to the
+/// full semantic summary.
+pub fn screen_module_notify_projection(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+) -> Option<hir_def::graph_index::NotifyProjection> {
+    let file_id_input = FileIdInput::new(db, file_id);
+    if !hir_def::queries::file_mentions_notify_constructor_query(db, file_id_input) {
+        return None;
+    }
+    Some(semantic_notify_facts_screen_query(db, file_id_input))
+}
+
+fn full_notify_projection<'db>(
+    db: &'db dyn HirDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> hir_def::graph_index::NotifyProjection {
+    let semantic = semantic_module_call_summary_query(db, file_id_input);
+    hir_def::graph_index::NotifyProjection {
+        notify_regs: semantic.notify_regs.clone(),
+        notify_projection_incomplete: semantic.notify_projection_incomplete,
+    }
+}
+
+#[salsa::tracked(lru = 256, returns(clone))]
+pub fn semantic_notify_facts_screen_query<'db>(
+    db: &'db dyn HirDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> hir_def::graph_index::NotifyProjection {
+    let file_id = file_id_input.file_id(db);
+    let module_id = ModuleId::new(file_id);
+    let text = base_db::file_text_unmemoized(db, file_id);
+    let item_tree = db.item_tree_ref(file_id);
+
+    let mut method_spans: Vec<(usize, usize)> = Vec::new();
+    let mut owner_bodies: Vec<(CallerId, Arc<Body>, Vec<NotifyConstructorCandidate>)> = Vec::new();
+
+    for item in item_tree.methods() {
+        db.unwind_if_revision_cancelled();
+        let range = item.source_range();
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
+        method_spans.push((start, end));
+        let mentions =
+            text.get(start..end).is_none_or(hir_def::queries::mentions_notify_constructor);
+        if !mentions {
+            continue;
+        }
+        let method_input = hir_def::MethodIdInput::new(
+            db,
+            hir_def::MethodId { module: module_id, local_id: item.key() },
+        );
+        let Some(lower) = db.method_lower(method_input) else { continue };
+        let source_map = hir_def::body::SourceMapAt::new(
+            &lower.source_map,
+            hir_def::MethodOffset::new(range.start()),
+        );
+        let (cands, has_dyn) = hir_def::call_graph::collect_body_notify_candidates(
+            CallerId::Method(item.key()),
+            &lower.body,
+            source_map,
+        );
+        if has_dyn {
+            return full_notify_projection(db, file_id_input);
+        }
+        if !cands.is_empty() {
+            owner_bodies.push((CallerId::Method(item.key()), Arc::clone(&lower.body), cands));
+        }
+    }
+
+    // Check module-level code outside every method's source range.
+    method_spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut module_code_mentions = false;
+    let mut cursor = 0usize;
+    for (start, end) in method_spans {
+        if start > cursor
+            && text.get(cursor..start).is_none_or(hir_def::queries::mentions_notify_constructor)
+        {
+            module_code_mentions = true;
+            break;
+        }
+        cursor = cursor.max(end);
+    }
+    if !module_code_mentions
+        && cursor < text.len()
+        && text.get(cursor..).is_none_or(hir_def::queries::mentions_notify_constructor)
+    {
+        module_code_mentions = true;
+    }
+    if module_code_mentions {
+        let lower = hir_def::queries::module_code_lower_query(db, file_id_input);
+        let source_map =
+            hir_def::body::SourceMapAt::new(&lower.source_map, hir_def::MethodOffset::ZERO);
+        let (cands, has_dyn) = hir_def::call_graph::collect_body_notify_candidates(
+            CallerId::ModuleCode,
+            &lower.body,
+            source_map,
+        );
+        if has_dyn {
+            return full_notify_projection(db, file_id_input);
+        }
+        if !cands.is_empty() {
+            owner_bodies.push((CallerId::ModuleCode, Arc::clone(&lower.body), cands));
+        }
+    }
+
+    if owner_bodies.is_empty() {
+        return hir_def::graph_index::NotifyProjection {
+            notify_regs: Vec::new(),
+            notify_projection_incomplete: false,
+        };
+    }
+
+    let mut body_items = 0usize;
+    for (_, body, _) in &owner_bodies {
+        body_items = body_items
+            .saturating_add(body_item_count(body))
+            .min(NOTIFY_TARGET_BUDGET_SATURATION_SIZE);
+    }
+    let mut cancel = || db.unwind_if_revision_cancelled();
+    let mut budget =
+        NotifyWorkBudget::with_limit(&mut cancel, notify_target_work_budget(body_items));
+
+    let platform = PlatformDataInner::instance();
+    let use_syntax_fallback = !bsl_platform::has_callback_description_constructor_facts(platform);
+    let partial_callback_facts = use_syntax_fallback && platform.help_origin().is_some();
+
+    let mut candidates = Vec::new();
+    let mut owner_candidate_indices: Vec<(CallerId, Arc<Body>, Vec<usize>)> =
+        Vec::with_capacity(owner_bodies.len());
+    for (caller, body, raw_cands) in owner_bodies {
+        let mut indices = Vec::new();
+        for raw_candidate in raw_cands {
+            let Expr::New { type_name, args } = body.expr(raw_candidate.constructor) else {
+                continue;
+            };
+            let platform_type_name = type_name
+                .as_ref()
+                .map(Name::as_str)
+                .or_else(|| args.first().and_then(|&arg| string_literal(&body, arg)));
+            if !candidate_supported_without_construction(
+                platform,
+                use_syntax_fallback,
+                platform_type_name,
+            ) {
+                continue;
+            }
+            if !budget.spend() {
+                return full_notify_projection(db, file_id_input);
+            }
+            let index = candidates.len();
+            candidates.push(raw_candidate);
+            indices.push(index);
+        }
+        if !indices.is_empty() {
+            owner_candidate_indices.push((caller, body, indices));
+        }
+    }
+    if candidates.is_empty() {
+        return hir_def::graph_index::NotifyProjection {
+            notify_regs: Vec::new(),
+            notify_projection_incomplete: false,
+        };
+    }
+
+    let current_common_module = common_module_name(db, module_id);
+    let conditional_tree = if text.contains('#') {
+        db.conditional_tree_ref(file_id).clone()
+    } else {
+        Arc::new(ConditionalTree::new())
+    };
+    let Some(mut conditional_envs) = ConditionalEnvIndex::new(&conditional_tree, &mut budget)
+    else {
+        return full_notify_projection(db, file_id_input);
+    };
+
+    let projection = NotifyModuleProjection {
+        file_id,
+        bodies: Arc::new(ModuleBodies::default()),
+        conditional_tree: Arc::clone(&conditional_tree),
+        current_common_module: current_common_module.clone(),
+        infer: Box::new(move |owner, body, candidate_exprs, work_limit| {
+            infer_owner_for_notify(db, file_id, owner, body, candidate_exprs, work_limit)
+        }),
+        flow: Box::new(move |db, owner, body| ordinary_flow(db, file_id, owner, body)),
+    };
+
+    let mut notify_regs = Vec::new();
+    let mut notify_candidates = Vec::new();
+    let mut reachable_dynamic_constructors: FxHashSet<(CallerId, ExprId)> = FxHashSet::default();
+
+    for (caller, body, indices) in &owner_candidate_indices {
+        let owner = match *caller {
+            CallerId::Method(local_id) => DefWithBodyId::Method(local_id),
+            CallerId::ModuleCode => DefWithBodyId::ModuleCode,
+        };
+        normalize_owner_candidates(
+            db,
+            &projection,
+            owner,
+            body,
+            indices,
+            &candidates,
+            platform,
+            partial_callback_facts,
+            current_common_module.as_ref(),
+            &mut conditional_envs,
+            &mut notify_regs,
+            &mut notify_candidates,
+            &mut reachable_dynamic_constructors,
+            &mut budget,
+        );
+        if budget.exhausted() {
+            return full_notify_projection(db, file_id_input);
+        }
+    }
+
+    // The full query also runs post-loop literal/candidate retention passes under the
+    // same shared budget (bounded well below `text.len()` units). If the lower-bound
+    // budget does not clearly cover that tail, fall back to the full query so even an
+    // extreme adversarial file matches the exact exhaustion boundary.
+    if budget.remaining() <= text.len() {
+        return full_notify_projection(db, file_id_input);
+    }
+
+    hir_def::graph_index::NotifyProjection { notify_regs, notify_projection_incomplete: false }
 }
 
 /// The effective `&ИзменениеИКонтроль` module's notification projection: the merged
@@ -1177,7 +1416,9 @@ fn normalize_owner_candidates(
     if !budget.spend() {
         return;
     }
-    let inference = (projection.infer)(owner, body, budget.remaining());
+    let candidate_exprs: Vec<ExprId> =
+        candidate_indices.iter().map(|&idx| candidates[idx].constructor).collect();
+    let inference = (projection.infer)(owner, body, &candidate_exprs, budget.remaining());
     if !budget.spend_by(inference.reaching_defs_work_spent()) {
         return;
     }

@@ -770,6 +770,7 @@ pub(crate) fn read_stored_observations_in(
                     stat: StatIdentity { len: len as u64, mtime_ns: mtime as u128, change },
                     hash,
                     observed_at_ns: observed as u128,
+                    text_revision: None,
                 },
             ))
         })
@@ -1192,7 +1193,7 @@ pub(crate) fn build_graph_database_inner(
     // One immutable source root and file-revision view serve every batch. Capturing
     // revisions here lets cross-batch resolution read lazily without registering the
     // whole workspace in every temporary database.
-    let source_snapshot = GraphBatchSnapshot::capture(files);
+    let source_snapshot = GraphBatchSnapshot::capture_from_universe(universe);
 
     let mut writer = GraphDbWriter::create(out_path)?;
     writer.set_workspace_roots(project.search_roots.as_ref());
@@ -1846,7 +1847,7 @@ pub(crate) fn compute_body_patch_with_metadata(
         });
     }
 
-    let source_snapshot = GraphBatchSnapshot::capture(files);
+    let source_snapshot = GraphBatchSnapshot::capture_from_universe(universe);
     let config_cache = std::sync::Arc::new(ide::GraphConfigCache::default());
     // The patch's own report covers the WHOLE universe, not just `changed`: the
     // index pass opens `all_modules` through this same closure.
@@ -3226,6 +3227,7 @@ mod tests {
             stat: StatIdentity { len: 3, mtime_ns: 5, change: None },
             hash: [1; 32],
             observed_at_ns: 7,
+            text_revision: None,
         };
         let row = |path: &str, observation| FileFingerprint {
             root_id: "".to_string(),

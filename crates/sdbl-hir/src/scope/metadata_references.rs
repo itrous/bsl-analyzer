@@ -45,7 +45,7 @@ impl Scope<'_> {
         let issue =
             |reason| (Vec::new(), vec![MetadataReferenceIssue { range: *column_range, reason }]);
         let table = if qualified {
-            if !self.qualified_head_collision(head).is_empty() {
+            if self.has_qualified_head_collision(head) {
                 return issue(MetadataReferenceIssueKind::Ambiguous);
             }
             let Some(table) = self.find_table(head) else {
@@ -70,7 +70,10 @@ impl Scope<'_> {
                 return issue(MetadataReferenceIssueKind::Unresolved)
             }
         };
-        let mut fields = metadata.fields().to_vec();
+        // Borrow the table's field list for the common 1-hop case instead of cloning every
+        // metadata field on every column reference; only allocate an owned list when a
+        // multi-hop chain follows a reference to another object.
+        let mut owned_fields: Option<Vec<FieldDef>> = None;
         let mut prefix = Vec::new();
         if table.parts.len() == 3 && !matches!(metadata, ResolvedTable::Register { .. }) {
             prefix.push(DeclarationSegment {
@@ -81,22 +84,23 @@ impl Scope<'_> {
         let mut references = Vec::new();
         let mut issues = Vec::new();
         for (index, (range, name)) in tokens[column_index..].iter().enumerate() {
-            let candidates =
-                fields.iter().filter(|field| field.matches_name(name)).collect::<Vec<_>>();
-            let field = match candidates.as_slice() {
-                [field] => *field,
-                _ => {
-                    issues.push(MetadataReferenceIssue {
-                        range: *range,
-                        reason: if candidates.is_empty() {
-                            MetadataReferenceIssueKind::Unresolved
-                        } else {
-                            MetadataReferenceIssueKind::Ambiguous
-                        },
-                    });
-                    break;
-                }
+            let current_fields: &[FieldDef] =
+                owned_fields.as_deref().unwrap_or_else(|| metadata.fields());
+            let mut matched = current_fields.iter().filter(|field| field.matches_name(name));
+            let Some(field) = matched.next() else {
+                issues.push(MetadataReferenceIssue {
+                    range: *range,
+                    reason: MetadataReferenceIssueKind::Unresolved,
+                });
+                break;
             };
+            if matched.next().is_some() {
+                issues.push(MetadataReferenceIssue {
+                    range: *range,
+                    reason: MetadataReferenceIssueKind::Ambiguous,
+                });
+                break;
+            }
             if field.provisional {
                 issues.push(MetadataReferenceIssue {
                     range: *range,
@@ -141,7 +145,7 @@ impl Scope<'_> {
             if index + column_index + 1 == tokens.len() {
                 break;
             }
-            match &field.ty {
+            let next_fields = match &field.ty {
                 SdblType::Ref(reference) => {
                     owner_kind = reference.mdo_type;
                     owner_name = reference.name.clone();
@@ -153,7 +157,7 @@ impl Scope<'_> {
                         });
                         break;
                     };
-                    fields = next;
+                    next
                 }
                 SdblType::TabularSectionRef { parent_mdo_type, parent_mdo_name, ts_name } => {
                     owner_kind = *parent_mdo_type;
@@ -173,7 +177,7 @@ impl Scope<'_> {
                         });
                         break;
                     };
-                    fields = next;
+                    next
                 }
                 _ => {
                     issues.push(MetadataReferenceIssue {
@@ -182,7 +186,8 @@ impl Scope<'_> {
                     });
                     break;
                 }
-            }
+            };
+            owned_fields = Some(next_fields);
         }
         (references, issues)
     }

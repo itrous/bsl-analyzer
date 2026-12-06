@@ -4616,4 +4616,46 @@ mod condition_index_coverage {
         let end = usize::from(range.end());
         assert_eq!(&query[start..end], "Номенклатура = &Номенклатура");
     }
+
+    #[test]
+    fn graph_only_lowering_matches_full_lowering_graph_projections() {
+        let query = r#"
+ВЫБРАТЬ
+    Остатки.Номенклатура КАК Номенклатура,
+    Остатки.Номенклатура.Наименование КАК ИмяНоменклатуры,
+    ВЫРАЗИТЬ(Остатки.Номенклатура КАК Справочник.Номенклатура) КАК Приведенная
+ПОМЕСТИТЬ ВТОстатки
+ИЗ
+    РегистрНакопления.ТоварыНаСкладах.Остатки() КАК Остатки
+ГДЕ
+    Остатки.Качество = &Качество
+;
+ВЫБРАТЬ
+    ВТ.Номенклатура
+ИЗ
+    ВТОстатки КАК ВТ
+"#;
+        let ast = parser::parse_sdbl(query);
+        let config = configuration();
+        let resolver: &dyn bsl_metadata::QueryMetadataResolver = config.as_ref();
+        let full = crate::lower_sdbl_to_hir_with_resolver(&ast, Some(resolver));
+        let graph = crate::lower_sdbl_to_hir_for_graph(&ast, Some(resolver));
+
+        let project = |pkg: &crate::SdblPackage| {
+            let mut tables = Vec::new();
+            let mut attrs = Vec::new();
+            let mut chains = Vec::new();
+            let mut objs = Vec::new();
+            for q in pkg.queries() {
+                q.hir.collect_resolved_tables(&mut tables);
+                q.hir.collect_resolved_attributes(&mut attrs);
+                q.hir.collect_dereference_chains(&mut chains);
+                q.hir.collect_referenced_objects(&mut objs);
+            }
+            let table_keys: Vec<_> = tables.into_iter().cloned().collect();
+            (table_keys, attrs, chains, objs)
+        };
+
+        assert_eq!(project(&graph), project(&full));
+    }
 }

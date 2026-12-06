@@ -495,7 +495,7 @@ pub fn file_mentions_notify_constructor_query<'db>(
 /// The text test behind [`file_mentions_notify_constructor_query`]: the spellings come
 /// from the same facts [`crate::call_graph::is_notify_constructor_candidate`] matches
 /// against, folded once, and the text is folded on the fly so no per-file copy is made.
-fn mentions_notify_constructor(text: &str) -> bool {
+pub fn mentions_notify_constructor(text: &str) -> bool {
     bsl_platform::callback_description_type_spelling_keys()
         .iter()
         .any(|key| stdx::case::contains_ignore_case(text, key))
@@ -959,52 +959,174 @@ struct QueryRefSite {
     attrs: Vec<(MdoType, String, String)>,
 }
 
+/// Whether a BSL source slice can possibly contain an SDBL query literal.
+///
+/// [`crate::body::lower::utils::looks_like_sdbl`] only accepts string literals whose
+/// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`. A slice without `"` holds
+/// no string literal at all; a slice with neither `+` (string concatenation that could
+/// split a keyword) nor `#` (preprocessor tearing a literal) cannot match unless one of
+/// those four keywords appears in its text.
+fn slice_may_contain_sdbl(slice: &str) -> bool {
+    if !slice.contains('"') {
+        return false;
+    }
+    if slice.contains('+') || slice.contains('#') {
+        return true;
+    }
+    stdx::case::contains_ignore_case(slice, "выбрать")
+        || stdx::case::contains_ignore_case(slice, "select")
+        || stdx::case::contains_ignore_case(slice, "уничтожить")
+        || stdx::case::contains_ignore_case(slice, "drop")
+}
+
+fn push_package_query_refs(
+    db: &dyn crate::configs::ConfigsDatabase,
+    module: ModuleId,
+    from: GraphNode,
+    package: &sdbl_hir::SdblPackage,
+    sites: &mut Vec<QueryRefSite>,
+) {
+    let mut resolved = Vec::new();
+    let mut attrs = Vec::new();
+    let mut chains = Vec::new();
+    let mut referenced = Vec::new();
+    for query in package.queries() {
+        query.hir.collect_resolved_tables(&mut resolved);
+        query.hir.collect_resolved_attributes(&mut attrs);
+        query.hir.collect_dereference_chains(&mut chains);
+        query.hir.collect_referenced_objects(&mut referenced);
+    }
+    let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
+    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is a read only when the configuration
+    // declares it; the declared spelling joins the FROM tables below.
+    let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
+        db.resolve_metadata_object(module.file_id, mdo_type, &name)
+            .map(|object| (mdo_type, object.name.clone()))
+    });
+    let tables = resolved
+        .into_iter()
+        .filter_map(|table| match table {
+            sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
+            | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. } => {
+                Some((*mdo_type, name.clone()))
+            }
+            sdbl_hir::ResolvedTable::TempTable { .. } => None,
+        })
+        .chain(dereferenced)
+        .chain(named)
+        .collect();
+    sites.push(QueryRefSite { from, tables, attrs });
+}
+
 /// Collect a module's query reads from its SDBL HIR. Database reads only — no
 /// shared graph-build state — so it is safe to run for many modules in parallel.
+///
+/// Only methods (and module-code gaps) whose source slice can hold an SDBL query
+/// are lowered, and SDBL lowering uses the graph-only mode (skipping IDE semantic
+/// tokens, metadata-column source maps, and diagnostic passes) while preserving the
+/// exact same `SdblHir` tables, attributes, dereference chains, and referenced objects.
 pub(crate) fn collect_module_query_refs(
     db: &dyn crate::configs::ConfigsDatabase,
     module: ModuleId,
 ) -> ModuleQueryRefs {
-    let file_id_input = base_db::FileIdInput::new(db, module.file_id);
-    let sdbl_entries = crate::sdbl_cache::sdbl_hir_for_file_query(db, file_id_input);
+    let file_id = module.file_id;
+    let text = base_db::file_text_unmemoized(db, file_id);
+    if !slice_may_contain_sdbl(&text) {
+        return ModuleQueryRefs { sites: Vec::new() };
+    }
+
+    let item_tree = db.item_tree_ref(file_id);
+    let mut method_spans: Vec<(usize, usize)> = Vec::new();
     let mut sites = Vec::new();
-    for (sdbl_expr_id, package) in sdbl_entries.iter() {
-        let from = match sdbl_expr_id.owner {
-            crate::DefWithBodyId::Method(local_id) => {
-                GraphNode::Method(crate::MethodId { module, local_id })
-            }
-            crate::DefWithBodyId::ModuleCode => GraphNode::ModuleCode(module),
-        };
-        let mut resolved = Vec::new();
-        let mut attrs = Vec::new();
-        let mut chains = Vec::new();
-        let mut referenced = Vec::new();
-        for query in package.queries() {
-            query.hir.collect_resolved_tables(&mut resolved);
-            query.hir.collect_resolved_attributes(&mut attrs);
-            query.hir.collect_dereference_chains(&mut chains);
-            query.hir.collect_referenced_objects(&mut referenced);
+
+    for item in item_tree.methods() {
+        let range = item.source_range();
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
+        method_spans.push((start, end));
+        let may_have_sdbl = text.get(start..end).is_none_or(slice_may_contain_sdbl);
+        if !may_have_sdbl {
+            continue;
         }
-        let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
-        // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is a read only when the configuration
-        // declares it; the declared spelling joins the FROM tables below.
-        let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
-            db.resolve_metadata_object(module.file_id, mdo_type, &name)
-                .map(|object| (mdo_type, object.name.clone()))
-        });
-        let tables = resolved
-            .into_iter()
-            .filter_map(|table| match table {
-                sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
-                | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. } => {
-                    Some((*mdo_type, name.clone()))
-                }
-                sdbl_hir::ResolvedTable::TempTable { .. } => None,
-            })
-            .chain(dereferenced)
-            .chain(named)
-            .collect();
-        sites.push(QueryRefSite { from, tables, attrs });
+        let method_input =
+            crate::MethodIdInput::new(db, crate::MethodId { module, local_id: item.key() });
+        let body = db.method_body_ref(method_input);
+        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
+        if packages.is_empty() {
+            continue;
+        }
+        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
+        for package in &packages {
+            push_package_query_refs(db, module, from.clone(), package, &mut sites);
+        }
+    }
+
+    // Check module-level code outside every method's source range.
+    method_spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut module_code_may_have_sdbl = false;
+    let mut cursor = 0usize;
+    for (start, end) in method_spans {
+        if start > cursor && text.get(cursor..start).is_none_or(slice_may_contain_sdbl) {
+            module_code_may_have_sdbl = true;
+            break;
+        }
+        cursor = cursor.max(end);
+    }
+    if !module_code_may_have_sdbl
+        && cursor < text.len()
+        && text.get(cursor..).is_none_or(slice_may_contain_sdbl)
+    {
+        module_code_may_have_sdbl = true;
+    }
+    if module_code_may_have_sdbl {
+        let file_id_input = base_db::FileIdInput::new(db, file_id);
+        let lower = module_code_lower_query(db, file_id_input);
+        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body);
+        for package in &packages {
+            push_package_query_refs(db, module, GraphNode::ModuleCode(module), package, &mut sites);
+        }
+    }
+
+    ModuleQueryRefs { sites }
+}
+
+/// Collect a module's query reads directly from its already-lowered `module_bodies_ref`
+/// memo (a cache hit immediately after `module_call_summary_query` in the same batch
+/// database). Uses graph-only SDBL lowering and skips every body without query literals.
+pub(crate) fn collect_module_query_refs_from_loaded_bodies(
+    db: &dyn crate::configs::ConfigsDatabase,
+    module: ModuleId,
+) -> ModuleQueryRefs {
+    let file_id = module.file_id;
+    let module_bodies = db.module_bodies_ref(module);
+    let mut sites = Vec::new();
+    for (local_id, body) in module_bodies.iter_bodies() {
+        if body.sdbl_exprs().next().is_none() {
+            continue;
+        }
+        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
+        if packages.is_empty() {
+            continue;
+        }
+        let from = GraphNode::Method(crate::MethodId { module, local_id });
+        for package in &packages {
+            push_package_query_refs(db, module, from.clone(), package, &mut sites);
+        }
+    }
+    if let Some(module_code) = module_bodies.module_code() {
+        if module_code.sdbl_exprs().next().is_some() {
+            let packages =
+                crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code);
+            for package in &packages {
+                push_package_query_refs(
+                    db,
+                    module,
+                    GraphNode::ModuleCode(module),
+                    package,
+                    &mut sites,
+                );
+            }
+        }
     }
     ModuleQueryRefs { sites }
 }

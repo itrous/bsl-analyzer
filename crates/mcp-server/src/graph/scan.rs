@@ -31,6 +31,8 @@ pub(crate) struct FileStat {
     pub(crate) stat: super::content_hash::StatIdentity,
     /// When the bytes behind `content_hash` were read; `None` when they were not.
     pub(crate) observed_at_ns: Option<u128>,
+    /// UTF-8 revision computed from the same bytes for `.bsl` files.
+    pub(crate) text_revision: Option<super::content_hash::TextRevision>,
 }
 
 impl FileStat {
@@ -47,6 +49,7 @@ impl FileStat {
             content_hash: None,
             stat: super::content_hash::StatIdentity { len, mtime_ns: mtime, change: None },
             observed_at_ns: None,
+            text_revision: None,
         }
     }
 
@@ -86,6 +89,7 @@ impl FileStat {
             stat: self.stat,
             hash: self.content_hash?,
             observed_at_ns: self.observed_at_ns?,
+            text_revision: self.text_revision,
         })
     }
 
@@ -131,6 +135,7 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
             content_hash: std::fs::read(path).ok().map(|bytes| *blake3::hash(&bytes).as_bytes()),
             stat: super::content_hash::StatIdentity::of(&meta),
             observed_at_ns: None,
+            text_revision: None,
         }
         .fingerprint(),
     )

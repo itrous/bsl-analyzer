@@ -274,6 +274,16 @@ pub trait ConfigsDatabase: DefDatabase {
         variable_name: &str,
     ) -> bool;
 
+    /// Fast per-method prefiltered notify screen for the graph build's index phase.
+    /// Returns `Some(result)` when the database provides a direct screen (avoiding
+    /// whole-module body lowering), or `None` to fall back to the default summary path.
+    fn screen_module_notify_projection(
+        &self,
+        _module: crate::ModuleId,
+    ) -> Option<Option<crate::graph_index::NotifyProjection>> {
+        None
+    }
+
     /// Resolve the underlying type of the defined type `name` visible to
     /// `file_id`, at per-defined-type Salsa granularity. Base + the file's own
     /// extension (which replaces the underlying type wholesale). Returns the

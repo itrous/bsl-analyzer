@@ -2695,6 +2695,32 @@ fn dynamic_array_uncertain_writes(
     Some(result)
 }
 
+/// Collect syntax-only notify constructor candidates from a single lowered body,
+/// without running full call/idle/name-literal extraction across the whole module.
+/// Also reports whether any candidate is a dynamic constructor (`Новый("...", Массив)`).
+pub fn collect_body_notify_candidates(
+    caller: CallerId,
+    body: &Body,
+    source_map: crate::body::SourceMapAt<'_>,
+) -> (Vec<NotifyConstructorCandidate>, bool) {
+    let mut candidates = Vec::new();
+    let mut has_dynamic = false;
+    for (expr_id, expr) in body.exprs_iter() {
+        let Expr::New { type_name, args } = expr else { continue };
+        if is_notify_constructor_candidate(body, type_name.as_ref(), args) {
+            if type_name.is_none() {
+                has_dynamic = true;
+            }
+            candidates.push(NotifyConstructorCandidate {
+                caller,
+                constructor: expr_id,
+                range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
+            });
+        }
+    }
+    (candidates, has_dynamic)
+}
+
 fn is_notify_constructor_candidate(
     body: &Body,
     type_name: Option<&Name>,
