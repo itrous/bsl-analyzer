@@ -7796,6 +7796,13 @@ struct ExtensionMetadataDbFixture {
 }
 
 fn extension_metadata_db_fixture(with_listings: bool) -> ExtensionMetadataDbFixture {
+    extension_metadata_db_fixture_in(with_listings, RootDatabaseImpl::new())
+}
+
+fn extension_metadata_db_fixture_in(
+    with_listings: bool,
+    mut db: RootDatabaseImpl,
+) -> ExtensionMetadataDbFixture {
     use crate::metadata::{CommonModuleEntry, MdoEntry};
     use bsl_metadata::MdoType;
 
@@ -7836,7 +7843,6 @@ fn extension_metadata_db_fixture(with_listings: bool) -> ExtensionMetadataDbFixt
         (unrelated_module, extension.join("Other/Module.bsl")),
     ];
 
-    let mut db = RootDatabaseImpl::new();
     let mut file_set = FileSet::new();
     for (file_id, path) in &paths {
         file_set.insert(*file_id, VfsPath::new(path.to_string_lossy().as_ref()));
@@ -7932,6 +7938,229 @@ fn extension_metadata_field_names(db: &RootDatabaseImpl, consumer: FileId) -> Ve
         .iter()
         .map(|attribute| attribute.name().to_string())
         .collect()
+}
+
+#[test]
+fn source_module_metadata_keeps_complete_raw_owner_without_loading_inventory() {
+    use crate::RootDatabase;
+    use bsl_metadata::MdoType;
+    use hir::ConfigsDatabase;
+    let fixture = extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
+    let db = &fixture.db;
+    let raw = db.source_metadata_object(fixture.consumer, MdoType::Document, "Заказ").unwrap();
+    let metadata = db.module_metadata(ModuleId::new(fixture.consumer));
+    assert_eq!(metadata.mdo.as_deref(), Some(raw.as_ref()));
+    let common = db.module_metadata(ModuleId::new(fixture.extension_common_module));
+    assert_eq!(common.common_module, db.resolve_common_module(fixture.consumer, "Сервер"));
+    assert!(!db.global_common_module_candidates(fixture.consumer).is_empty());
+    assert!(
+        db.salsa_event_report().unwrap().iter().all(|row| !row.name.contains("load_configuration")),
+        "ordinary owner/global lookups must not materialise whole roots"
+    );
+
+    let full = db.get_configuration(fixture.consumer).unwrap();
+    let expected = full.find_metadata_object(MdoType::Document, "Заказ").unwrap();
+    assert_eq!(raw.as_ref(), expected, "raw identity and every rich property are preserved");
+    assert!(
+        full.metadata_objects().len() > 1,
+        "the explicit getter still includes unrelated objects"
+    );
+    assert!(db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .any(|row| row.name.contains("load_configuration")));
+}
+
+#[test]
+fn privileged_module_flags_keep_raw_visible_union_and_follow_content_edits() {
+    let mut fixture =
+        extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
+    let extension = fixture
+        .db
+        .file_text_ref(fixture.extension_common_xml)
+        .replace("<Global>false</Global>", "<Global>false</Global><Privileged>false</Privileged>");
+    fixture.db.set_file_text(fixture.extension_common_xml, &extension);
+    // The diagnostic's established contract is a union of raw declarations,
+    // even when an adopted extension explicitly disables the effective flag.
+    assert_eq!(
+        fixture.db.privileged_common_module_names_from_inputs(fixture.consumer),
+        Some(vec!["Сервер".to_owned()])
+    );
+    assert!(!fixture
+        .db
+        .resolve_common_module_for_file(fixture.consumer, "Сервер")
+        .unwrap()
+        .is_privileged());
+    let base = fixture
+        .db
+        .file_text_ref(fixture.base_common_xml)
+        .replace("<Privileged>true</Privileged>", "<Privileged>false</Privileged>");
+    fixture.db.set_file_text(fixture.base_common_xml, &base);
+    assert_eq!(
+        fixture.db.privileged_common_module_names_from_inputs(fixture.consumer),
+        Some(vec![])
+    );
+    assert!(fixture
+        .db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .all(|row| !row.name.contains("load_configuration")));
+}
+
+#[test]
+fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
+    use bsl_metadata::{ExternalObjectKind, MdoType};
+    use hir::ConfigsDatabase;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("DataProcessors");
+    let module = root.join("АРМ/Ext/ObjectModule.bsl");
+    let main = root.join("АРМ.xml");
+    std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+    std::fs::write(&module, "Процедура Тест() КонецПроцедуры").unwrap();
+    let xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ExternalDataProcessor uuid="3696c164-ad14-4a0d-b659-10e3bf6d6ad2"><Properties><Name>АРМ</Name><Synonym/><Comment/></Properties><ChildObjects><Attribute uuid="d010948a-27f1-4b21-80a2-361efec05def"><Properties><Name>Внешний</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></ExternalDataProcessor></MetaDataObject>"#;
+    std::fs::write(&main, xml).unwrap();
+    let mut db = RootDatabaseImpl::new_with_salsa_events();
+    let mut files = FileSet::default();
+    files.insert(FileId(0), VfsPath::from(module.clone()));
+    db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+    db.set_file_source_root(FileId(0), base_db::BSL_SOURCE_ROOT);
+    db.set_file_text(FileId(0), &std::fs::read_to_string(&module).unwrap());
+    let mut files = FileSet::default();
+    files.insert(FileId(1), VfsPath::from(main));
+    db.set_source_root(base_db::METADATA_SOURCE_ROOT, SourceRoot::new_local(files));
+    db.set_file_source_root(FileId(1), base_db::METADATA_SOURCE_ROOT);
+    db.set_file_text(FileId(1), xml);
+    db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        paths: vec![(Some("АРМ".into()), root.clone())],
+        canonical_paths: vec![root.clone()],
+        kinds: vec![RootKind::External(ExternalObjectKind::DataProcessor)],
+        external_owners: vec![(0, project_model::ExternalConfigurationOwner::Unknown)],
+        compilation_overrides: Default::default(),
+        extension_scopes: vec![None],
+        closures: vec![vec![]],
+        topological_order: vec![0],
+        fingerprint: None,
+        source_exclusions: Default::default(),
+    });
+    db.set_metadata_listing(
+        &root.to_string_lossy(),
+        MetadataListingData {
+            entries: vec![crate::metadata::MdoEntry {
+                kind: MdoType::ExternalDataProcessor,
+                name: "АРМ".into(),
+                main: FileId(1),
+                predefined: None,
+            }],
+            ..empty_listing_data()
+        },
+    );
+    assert!(!db.file_has_visible_config(FileId(0)), "unknown runtime owner stays unknown");
+    let metadata = db.module_metadata(ModuleId::new(FileId(0)));
+    let object = metadata.mdo.as_deref().expect("the exported object's own identity is known");
+    assert_eq!(object.mdo_type, MdoType::ExternalDataProcessor);
+    assert!(object.find_attribute("Внешний").is_some());
+    assert!(db.source_metadata_object(FileId(0), MdoType::DataProcessor, "АРМ").is_none());
+    assert!(db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .all(|row| !row.name.contains("load_configuration")));
+    let full = db.get_configuration(FileId(0)).unwrap();
+    assert_eq!(Some(object), full.find_metadata_object(MdoType::ExternalDataProcessor, "АРМ"));
+}
+
+#[test]
+fn source_owners_preserve_declared_name_aliases_without_fallback_for_absent_managers() {
+    use bsl_metadata::{
+        traits::{MdObject, Module},
+        MdoType,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rows = [
+        (MdoType::Catalog, "Catalogs", "Catalog", "ManagerModule.bsl"),
+        (
+            MdoType::InformationRegister,
+            "InformationRegisters",
+            "InformationRegister",
+            "RecordSetModule.bsl",
+        ),
+        (MdoType::CommonModule, "CommonModules", "CommonModule", "Module.bsl"),
+    ];
+    let mut db = RootDatabaseImpl::new_with_salsa_events();
+    let mut metadata_files = FileSet::default();
+    let mut module_files = FileSet::default();
+    let mut listing = empty_listing_data();
+    for (index, (kind, collection, element, module)) in rows.into_iter().enumerate() {
+        let main = root.join(collection).join("A.xml");
+        let body = root.join(collection).join("B/Ext").join(module);
+        std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+        let text = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><{element} uuid="3696c164-ad14-4a0d-b659-10e3bf6d6ad2"><Properties><Name>B</Name><Synonym/></Properties></{element}></MetaDataObject>"#
+        );
+        std::fs::write(&main, &text).unwrap();
+        std::fs::write(&body, "").unwrap();
+        let xml_id = FileId(index as u32);
+        let body_id = FileId(index as u32 + 3);
+        metadata_files.insert(xml_id, VfsPath::from(main));
+        module_files.insert(body_id, VfsPath::from(body));
+        db.set_file_source_root(xml_id, base_db::METADATA_SOURCE_ROOT);
+        db.set_file_text(xml_id, &text);
+        db.set_file_source_root(body_id, base_db::BSL_SOURCE_ROOT);
+        db.set_file_text(body_id, "");
+        if kind == MdoType::CommonModule {
+            listing.common_modules.push(crate::metadata::CommonModuleEntry {
+                name: "A".into(),
+                main: xml_id,
+                module_file: None,
+                unread_module_file: None,
+            });
+        } else {
+            listing.entries.push(crate::metadata::MdoEntry {
+                kind,
+                name: "A".into(),
+                main: xml_id,
+                predefined: None,
+            });
+        }
+    }
+    let protected = root.join("CommonModules/A/Ext/Module.bin");
+    std::fs::create_dir_all(protected.parent().unwrap()).unwrap();
+    std::fs::write(protected, [0]).unwrap();
+    db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(module_files));
+    db.set_source_root(base_db::METADATA_SOURCE_ROOT, SourceRoot::new_local(metadata_files));
+    db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
+    db.set_metadata_listing(&root.to_string_lossy(), listing);
+    assert_eq!(
+        db.metadata_object_roots_from_inputs(FileId(3), MdoType::Catalog, "Absent"),
+        Some(vec![])
+    );
+    assert!(db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .all(|row| !row.name.contains("load_configuration")
+            && !row.name.contains("declared_name_aliases")));
+    let catalog = db.module_metadata(ModuleId::new(FileId(3)));
+    assert_eq!(catalog.mdo.as_ref().map(|object| object.name.as_str()), Some("B"));
+    assert_eq!(
+        db.metadata_object_roots_from_inputs(FileId(3), MdoType::Catalog, "B"),
+        Some(vec![root.to_path_buf()])
+    );
+    let register = db.module_metadata(ModuleId::new(FileId(4)));
+    assert_eq!(register.register.as_ref().map(|object| object.name()), Some("B"));
+    let common = db.module_metadata(ModuleId::new(FileId(5)));
+    let common = common.common_module.as_ref().unwrap();
+    assert_eq!(common.name(), "B");
+    assert!(common.is_protected(), "the proven alias preserves the legacy Module.bin fact");
+    let full = db.get_configuration(FileId(3)).unwrap();
+    assert_eq!(catalog.mdo.as_deref(), full.find_metadata_object(MdoType::Catalog, "B"));
+    assert_eq!(
+        register.register.as_deref(),
+        full.find_register_by_type_and_name(MdoType::InformationRegister, "B")
+    );
 }
 
 fn extension_metadata_field_types(
@@ -9359,63 +9588,102 @@ fn borrowed_form_inherits_base_attributes_across_the_fixture_matrix() {
         borrowed_form_module(&base, "Локальный", "ФормаДокумента"),
         borrowed_form_module(&base, "Заказ", "ОбычнаяФорма"),
     ];
-    let db = borrowed_form_db(
-        &[(None, &base, RootKind::Base), (Some("Расширение"), &extension, RootKind::Extension)],
-        &modules,
-    );
-    let form = |idx: u32| borrowed_form(&db, FileId(idx)).expect("form loads");
-
-    let direct = form(0);
-    assert_eq!(borrowed_form_names(&direct), ["Объект", "БазовыйРеквизитФормы"]);
-    let main = direct.main_attribute().expect("inherited main attribute");
-    assert_eq!(main.name, "Объект");
-    assert_eq!(
-        main.attr_type,
-        AttributeType::Ref { mdo_type: bsl_metadata::MdoType::Document, name: "Заказ".into() }
-    );
-    let local = borrowed_form_local(&modules[0]);
-    assert!(local.attributes().is_empty());
-    let mut expected_dialog = local.clone();
-    expected_dialog.attributes = direct.attributes.clone();
-    assert_eq!(*direct, expected_dialog, "the dialog is the extension's alone");
-    assert!(direct.find_element("БазовоеПоле").is_none());
-    assert!(direct.is_handler("Расш_ПриОткрытии"));
-    assert!(!direct.is_handler("БазовыйПриОткрытии"));
-    assert!(!direct.is_handler("БазоваяКомандаОбработка"));
-
-    assert!(borrowed_form_local(&modules[1]).attributes().is_empty(), "BaseForm is not parsed");
-    assert_eq!(borrowed_form_names(&form(1)), ["Объект", "БазовыйРеквизитФормы"]);
-
-    let unicode = form(2);
-    let counters: Vec<_> = unicode
-        .attributes()
-        .iter()
-        .filter(|attr| stdx::case::eq_ignore_case(&attr.name, "СЧЁТЧИК"))
-        .collect();
-    assert_eq!(counters.len(), 1, "a single attribute for the conflict: {unicode:?}");
-    assert_eq!(counters[0].name, "счётчик");
-    assert_eq!(counters[0].attr_type, AttributeType::String { length: None });
-    assert_eq!(
-        borrowed_form_names(&unicode),
-        ["Объект", "БазовыйРеквизитФормы", "счётчик", "РасшРеквизитФормы"]
-    );
-
-    assert_eq!(borrowed_form_names(&form(3)), ["ЛокальныйРеквизитФормы"], "Own owner");
-
-    let ordinary = form(4);
-    assert_eq!(*ordinary, borrowed_form_local(&modules[4]));
-    assert!(ordinary.attributes().is_empty());
-    assert!(ordinary.is_handler("ПередОткрытием"), "default handlers stay");
-
-    assert_eq!(borrowed_form_names(&form(5)), ["СвойРеквизитФормы"], "no base counterpart");
-
-    for idx in 6..11 {
-        assert_eq!(
-            *form(idx),
-            borrowed_form_local(&modules[idx as usize]),
-            "a base form stays local: {}",
-            modules[idx as usize].display()
+    for prepared in [false, true] {
+        let mut db = borrowed_form_db(
+            &[(None, &base, RootKind::Base), (Some("Расширение"), &extension, RootKind::Extension)],
+            &modules,
         );
+        if prepared {
+            let mut files = FileSet::default();
+            let mut next = 100;
+            for root in [&base, &extension] {
+                let mut entries = Vec::new();
+                for discovered in
+                    bsl_metadata::discover_metadata_structure(root, &bsl_conventions::RealFs)
+                {
+                    let main = FileId(next);
+                    next += 1;
+                    files.insert(main, VfsPath::from(discovered.main.clone()));
+                    db.set_file_source_root(main, base_db::METADATA_SOURCE_ROOT);
+                    db.set_file_text(main, &std::fs::read_to_string(&discovered.main).unwrap());
+                    let predefined = discovered.predefined.map(|path| {
+                        let id = FileId(next);
+                        next += 1;
+                        files.insert(id, VfsPath::from(path.clone()));
+                        db.set_file_source_root(id, base_db::METADATA_SOURCE_ROOT);
+                        db.set_file_text(id, &std::fs::read_to_string(path).unwrap());
+                        id
+                    });
+                    entries.push(crate::metadata::MdoEntry {
+                        kind: discovered.mdo_type,
+                        name: discovered.name,
+                        main,
+                        predefined,
+                    });
+                }
+                db.set_metadata_listing(
+                    &root.to_string_lossy(),
+                    MetadataListingData { entries, ..empty_listing_data() },
+                );
+            }
+            db.set_source_root(base_db::METADATA_SOURCE_ROOT, SourceRoot::new_local(files));
+        }
+        let form = |idx: u32| borrowed_form(&db, FileId(idx)).expect("form loads");
+
+        let direct = form(0);
+        assert_eq!(borrowed_form_names(&direct), ["Объект", "БазовыйРеквизитФормы"]);
+        let main = direct.main_attribute().expect("inherited main attribute");
+        assert_eq!(main.name, "Объект");
+        assert_eq!(
+            main.attr_type,
+            AttributeType::Ref {
+                mdo_type: bsl_metadata::MdoType::Document, name: "Заказ".into()
+            }
+        );
+        let local = borrowed_form_local(&modules[0]);
+        assert!(local.attributes().is_empty());
+        let mut expected_dialog = local.clone();
+        expected_dialog.attributes = direct.attributes.clone();
+        assert_eq!(*direct, expected_dialog, "the dialog is the extension's alone");
+        assert!(direct.find_element("БазовоеПоле").is_none());
+        assert!(direct.is_handler("Расш_ПриОткрытии"));
+        assert!(!direct.is_handler("БазовыйПриОткрытии"));
+        assert!(!direct.is_handler("БазоваяКомандаОбработка"));
+
+        assert!(borrowed_form_local(&modules[1]).attributes().is_empty(), "BaseForm is not parsed");
+        assert_eq!(borrowed_form_names(&form(1)), ["Объект", "БазовыйРеквизитФормы"]);
+
+        let unicode = form(2);
+        let counters: Vec<_> = unicode
+            .attributes()
+            .iter()
+            .filter(|attr| stdx::case::eq_ignore_case(&attr.name, "СЧЁТЧИК"))
+            .collect();
+        assert_eq!(counters.len(), 1, "a single attribute for the conflict: {unicode:?}");
+        assert_eq!(counters[0].name, "счётчик");
+        assert_eq!(counters[0].attr_type, AttributeType::String { length: None });
+        assert_eq!(
+            borrowed_form_names(&unicode),
+            ["Объект", "БазовыйРеквизитФормы", "счётчик", "РасшРеквизитФормы"]
+        );
+
+        assert_eq!(borrowed_form_names(&form(3)), ["ЛокальныйРеквизитФормы"], "Own owner");
+
+        let ordinary = form(4);
+        assert_eq!(*ordinary, borrowed_form_local(&modules[4]));
+        assert!(ordinary.attributes().is_empty());
+        assert!(ordinary.is_handler("ПередОткрытием"), "default handlers stay");
+
+        assert_eq!(borrowed_form_names(&form(5)), ["СвойРеквизитФормы"], "no base counterpart");
+
+        for idx in 6..11 {
+            assert_eq!(
+                *form(idx),
+                borrowed_form_local(&modules[idx as usize]),
+                "a base form stays local: {}",
+                modules[idx as usize].display()
+            );
+        }
     }
 }
 

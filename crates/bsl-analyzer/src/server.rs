@@ -977,13 +977,18 @@ pub(crate) fn handle_loader_msg(
                     state.process_changes(true);
                     let rss_after_load = crate::smoke::read_rss_bytes().unwrap_or(0);
 
+                    let root_start = std::time::Instant::now();
                     state.init_source_root();
+                    let root_elapsed = root_start.elapsed();
+                    let bootstrap_start = std::time::Instant::now();
                     // Reopen the whole-config loader gate closed at
                     // `set_workspace_root`: the bootstrap and warm-up below run
                     // against the now-complete workspace, and the input flip
                     // invalidates anything resolved against the boot-window stub.
                     state.analysis_host.raw_database_mut().set_workspace_load_complete(true);
                     state.bootstrap_metadata_substrate();
+                    let bootstrap_elapsed = bootstrap_start.elapsed();
+                    let rss_after_substrate = crate::smoke::read_rss_bytes().unwrap_or(0);
 
                     state.report_progress(
                         "Loading",
@@ -991,10 +996,15 @@ pub(crate) fn handle_loader_msg(
                         Some("Loading metadata...".into()),
                         Some(0.95),
                     );
+                    let warm_start = std::time::Instant::now();
                     state.warm_metadata_cache();
                     let rss_steady = crate::smoke::read_rss_bytes().unwrap_or(0);
 
                     tracing::info!(
+                        source_root_ms = root_elapsed.as_millis() as u64,
+                        substrate_ms = bootstrap_elapsed.as_millis() as u64,
+                        metadata_warm_ms = warm_start.elapsed().as_millis() as u64,
+                        rss_after_substrate_mb = mb(rss_after_substrate),
                         rss_peak_mb = mb(rss_peak),
                         rss_after_load_mb = mb(rss_after_load),
                         rss_steady_mb = mb(rss_steady),
@@ -2476,7 +2486,7 @@ fn handle_vfs_msg(
 
     const VFS_WRITE_MINI_BATCH: usize = 16;
 
-    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(files.len());
+    let mut accepted = Vec::with_capacity(files.len());
     let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
     for (path, contents) in files {
         let std_path: &std::path::Path = path.as_ref();
@@ -2493,10 +2503,14 @@ fn handle_vfs_msg(
             continue;
         }
 
-        let contents_str =
-            contents.and_then(|bytes| base_db::decode_disk_bytes(&bytes).map(Arc::from));
+        let is_bsl = project_model::is_bsl_source_path(std_path);
+        accepted.push(((path, vfs_path, is_bsl), contents));
+    }
 
-        if project_model::is_bsl_source_path(std_path) {
+    let decoded = crate::loader_decode::decode_files(accepted, !sync_to_salsa);
+    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
+    for ((path, vfs_path, is_bsl), contents_str) in decoded {
+        if is_bsl {
             let mutated = if contents_str.is_some() {
                 state.skipped_bsl.remove(&path)
             } else if state.skipped_bsl.insert(path.clone()) {
@@ -2852,6 +2866,86 @@ mod tests {
     static G1_READER_ENTERED: AtomicBool = AtomicBool::new(false);
     static G1_READER_SAW_WRITE: AtomicBool = AtomicBool::new(false);
     static G1_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn loader_owned_utf8_preserves_disk_revisions_and_open_buffers() {
+        use base_db::SourceDatabase;
+        use std::fs::{File, FileTimes};
+
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = crate::global_state::GlobalState::new(sender);
+        state.init_empty_source_root();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Module.bsl");
+        let abs = paths::AbsPathBuf::assert_utf8(path.clone());
+        let vfs_path = vfs::VfsPath::new(path.clone());
+        let excluded_dir = dir.path().join("Excluded");
+        std::fs::create_dir_all(&excluded_dir).unwrap();
+        let excluded = paths::AbsPathBuf::assert_utf8(excluded_dir.join("Hidden.bsl"));
+        state.source_exclusions = Arc::new(project_model::ExcludedPaths::new([excluded_dir]));
+        let fillers: Vec<_> = (0..64)
+            .map(|index| {
+                let path = dir.path().join(format!("Filler{index}.bsl"));
+                std::fs::write(&path, "// source").unwrap();
+                (paths::AbsPathBuf::assert_utf8(path), Some(b"// source".to_vec()))
+            })
+            .collect();
+        let original = format!("\u{feff}{}", "// Кириллица Old\r\n".repeat(9000));
+        let updated = original.replace("Old", "New");
+        std::fs::write(&path, &original).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        for text in [&original, &updated] {
+            std::fs::write(&path, text).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            let mut batch = fillers.clone();
+            batch.insert(0, (abs.clone(), Some(text.as_bytes().to_vec())));
+            batch.push((excluded.clone(), Some(vec![0xff])));
+            handle_vfs_msg(&mut state, batch, false).unwrap();
+            let id = state.vfs.read().file_id(&vfs_path).unwrap();
+            let db = state.analysis_host.raw_database();
+            assert!(db.try_file_text_input(id).is_none());
+            assert_eq!(db.file_revision_input(id).revision(db), base_db::content_revision(text));
+            assert_eq!(db.file_text(id).as_ref(), text.as_str());
+            assert!(!state
+                .vfs
+                .write()
+                .set_file_contents(vfs_path.clone(), Some(Arc::from(text.as_str()))));
+            assert!(state.vfs.write().take_changes().is_empty());
+        }
+        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(excluded.as_path())).is_none());
+        assert!(!state.skipped_bsl.contains(&excluded));
+
+        let id = state.vfs.read().file_id(&vfs_path).unwrap();
+        state.open_files.insert(id);
+        state.vfs.write().set_file_contents(vfs_path.clone(), Some(Arc::from("// Буфер")));
+        state.process_changes(true);
+        let mut batch = fillers;
+        batch.push((abs, None));
+        handle_vfs_msg(&mut state, batch, false).unwrap();
+        assert_eq!(state.analysis_host.raw_database().file_text(id).as_ref(), "// Буфер");
+
+        let invalid = paths::AbsPathBuf::assert_utf8(dir.path().join("Invalid.bsl"));
+        handle_vfs_msg(
+            &mut state,
+            vec![(invalid.clone(), Some(vec![0xef, 0xbb, 0xbf, 0xff]))],
+            false,
+        )
+        .unwrap();
+        assert!(state.skipped_bsl.contains(&invalid));
+        std::fs::write(invalid.as_path(), b"").unwrap();
+        handle_vfs_msg(&mut state, vec![(invalid.clone(), Some(Vec::new()))], false).unwrap();
+        assert!(!state.skipped_bsl.contains(&invalid));
+        let invalid_id = state.vfs.read().file_id(&vfs::VfsPath::new(invalid.as_path())).unwrap();
+        let db = state.analysis_host.raw_database();
+        assert_eq!(db.file_revision_input(invalid_id).revision(db), base_db::content_revision(""));
+    }
 
     mod lsp_live_vfs_propagated_tests {
         include!("lsp_live_vfs_propagated_tests.rs");

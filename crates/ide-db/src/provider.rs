@@ -24,8 +24,46 @@ pub struct VisibleConfigWithRoot {
     pub root: PathBuf,
 }
 
+pub(crate) fn privileged_common_module_names(configs: &[VisibleConfigWithRoot]) -> Vec<String> {
+    use bsl_metadata::traits::MdObject;
+    configs
+        .iter()
+        .flat_map(|visible| visible.config.configuration.common_modules())
+        .filter(|module| module.is_privileged())
+        .map(|module| module.name().to_owned())
+        .collect()
+}
+
+pub(crate) fn metadata_object_roots(
+    configs: Vec<VisibleConfigWithRoot>,
+    kind: bsl_metadata::MdoType,
+    name: &str,
+) -> Vec<PathBuf> {
+    configs
+        .into_iter()
+        .filter(|visible| visible.config.configuration.has_metadata_object(kind, name))
+        .map(|visible| visible.root)
+        .collect()
+}
+
 pub trait AnalysisProvider {
     fn configuration(&self) -> Option<Arc<Configuration>>;
+
+    /// Raw privileged-module flags across visible roots, without requiring the
+    /// unrelated metadata families in a complete configuration.
+    fn privileged_common_module_names(&self, file_id: FileId) -> Vec<String> {
+        privileged_common_module_names(&self.visible_configurations(file_id))
+    }
+
+    /// Visible defining roots of a particular object, in source priority order.
+    fn metadata_object_roots(
+        &self,
+        file_id: FileId,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Vec<PathBuf> {
+        metadata_object_roots(self.visible_configurations(file_id), kind, name)
+    }
 
     /// Propagate cancellation while a consumer is traversing already-computed facts.
     fn check_cancellation(&self) {}

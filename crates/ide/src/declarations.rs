@@ -125,7 +125,6 @@ pub fn resolve_declarations(db: &RootDatabaseImpl, name: &str) -> Vec<Declaratio
         _ => return Vec::new(),
     };
 
-    let members = db.module_members(ROOT);
     let source_root = db.source_root_input(ROOT).root(db);
     let file_set = source_root.file_set();
     let member_name = Name::new(member);
@@ -136,21 +135,22 @@ pub fn resolve_declarations(db: &RootDatabaseImpl, name: &str) -> Vec<Declaratio
     // only when the object module has nothing — the order `symbol_info` reads the
     // same string in.
     let mut found: Vec<(String, OwnerRank, Declaration)> = Vec::new();
-    for module in members.modules.values() {
+    for file_id in file_set.iter() {
         db.unwind_if_revision_cancelled();
-        let Some(path) = file_set.path_for_file(&module.file_id) else { continue };
+        let Some(path) = file_set.path_for_file(&file_id) else { continue };
         let path = path.as_path().to_string_lossy().replace('\\', "/");
         let Some(key) = module_key_for_path(&path) else { continue };
         let Some(module_rank) = owner.rank_of(&key) else { continue };
         let object = object_of_module_path(&path).to_string();
+        let module = db.symbol_tree(ModuleId::new(file_id));
 
-        for method in &module.methods {
+        for method in module.exported_methods() {
             if method.name.eq_ignore_case(&member_name) {
                 found.push((
                     object.clone(),
                     OwnerRank { member: MemberRank::Method, module: module_rank },
                     Declaration {
-                        file_id: module.file_id,
+                        file_id,
                         name_range: method.name_range,
                         enclosing_range: Some(method.source_range),
                         kind: DeclarationKind::Method,
@@ -158,13 +158,13 @@ pub fn resolve_declarations(db: &RootDatabaseImpl, name: &str) -> Vec<Declaratio
                 ));
             }
         }
-        for variable in &module.variables {
+        for variable in module.exported_variables() {
             if variable.name.eq_ignore_case(&member_name) {
                 found.push((
                     object.clone(),
                     OwnerRank { member: MemberRank::Variable, module: module_rank },
                     Declaration {
-                        file_id: module.file_id,
+                        file_id,
                         name_range: variable.name_range,
                         enclosing_range: Some(variable.source_range),
                         kind: DeclarationKind::Variable,

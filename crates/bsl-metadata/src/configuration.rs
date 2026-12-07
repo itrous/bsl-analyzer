@@ -889,6 +889,18 @@ impl Configuration {
         self.integration_services.push(integration_service);
     }
 
+    /// Reserve known directory-load totals before moving parsed families into storage.
+    pub(crate) fn reserve_loaded_storage(
+        &mut self,
+        modules: usize,
+        objects: usize,
+        registers: usize,
+    ) {
+        self.common_modules.reserve_exact(modules.saturating_sub(self.common_modules.len()));
+        self.metadata_objects.reserve_exact(objects.saturating_sub(self.metadata_objects.len()));
+        self.registers.reserve_exact(registers.saturating_sub(self.registers.len()));
+    }
+
     /// Heap bytes owned by this configuration, memoised by `ide-db`'s
     /// `load_configuration`/`merged_configuration` for Salsa's `heap_size` hook:
     /// its name, every owned metadata-family vec (recursing into each entry's own
@@ -1016,6 +1028,52 @@ mod tests {
         let config = Configuration::new("TestConfiguration");
         assert_eq!(config.name(), "TestConfiguration");
         assert_eq!(config.common_modules().len(), 0);
+    }
+
+    #[test]
+    fn reserving_source_storage_preserves_facts_indexes_and_later_edits() {
+        let mut config = Configuration::new("Test");
+        let mut object = MetadataObject::new(MdoType::Catalog, "Products");
+        object.attributes.push(crate::metadata_object::Attribute {
+            name: "Caption".into(),
+            name_en: None,
+            attr_type: AttributeType::String { length: Some(40) },
+        });
+        object.read_properties.members.push(crate::read_properties::MemberReadProperties {
+            path: vec!["Attribute".into(), "Caption".into()],
+            synonym: Some(std::collections::BTreeMap::from([("ru".into(), "Название".into())])),
+            synonym_complete: Some(true),
+            ..Default::default()
+        });
+        let mut section = crate::tabular_section::TabularSection::new(Uuid::new_v4(), "Rows");
+        section.set_attributes(vec![crate::tabular_section::TabularSectionAttribute::new(
+            Uuid::new_v4(),
+            "Value",
+            AttributeType::Boolean,
+        )]);
+        object.tabular_sections.push(section);
+        config.add_metadata_object(object);
+        config.add_common_module(
+            CommonModule::builder()
+                .name("Shared")
+                .uri(Some("CommonModules/Shared/Ext/Module.bsl"))
+                .build(),
+        );
+        let before = config.clone();
+        let wire = serde_json::to_value(&config).unwrap();
+        config.reserve_loaded_storage(2, 2, 2);
+        assert_eq!(config, before);
+        assert_eq!(serde_json::to_value(&config).unwrap(), wire);
+        assert_eq!(
+            config.find_metadata_object(MdoType::Catalog, "products").unwrap().name,
+            "Products"
+        );
+        assert_eq!(
+            config.find_module_by_uri("CommonModules/Shared/Ext/Module.bsl").unwrap().name(),
+            "Shared"
+        );
+        config.add_metadata_object(MetadataObject::new(MdoType::Catalog, "Later"));
+        assert!(config.find_metadata_object(MdoType::Catalog, "Later").is_some());
     }
 
     #[test]

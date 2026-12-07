@@ -178,9 +178,18 @@ pub fn content_revision(text: &str) -> u64 {
     use std::hash::Hasher;
     let mut hasher = FxHasher::default();
     hasher.write_usize(text.len());
-    hasher.write(text.as_bytes());
+    if text.len() <= REVISION_CHUNK_BYTES {
+        hasher.write(text.as_bytes());
+    } else {
+        for chunk in text.as_bytes().chunks(REVISION_CHUNK_BYTES) {
+            hasher.write(chunk);
+        }
+    }
     hasher.finish()
 }
+
+/// Fixed hash boundaries let bootstrap verify a large XML file with bounded scratch space.
+pub(crate) const REVISION_CHUNK_BYTES: usize = 128 * 1024;
 
 #[salsa::input(debug, heap_size = heap_estimate::source_root_input_heap)]
 pub struct SourceRootInput {

@@ -2857,7 +2857,8 @@ fn call_value_effects_attach_to_help_signatures() {
 
 fn assert_call_value_effects(corpus: &[u8]) {
     use crate::CallValueEffect::{
-        ArgumentToReceiver, ArgumentToResult, ClearReceiver, NoArgumentWriteback, ReceiverToResult,
+        ArgumentToReceiver, ArgumentToResult, ClearReceiver, CurrentExceptionToResult,
+        NoArgumentWriteback, ReceiverToResult,
     };
     use crate::CallValueEffectTarget::{Constructor, GlobalFunction, Method};
     use crate::PlatformSnapshot;
@@ -2867,10 +2868,31 @@ fn assert_call_value_effects(corpus: &[u8]) {
         ("СтрСоединить", vec![ArgumentToResult(0), ArgumentToResult(1)]),
         ("Строка", vec![ArgumentToResult(0)]),
         ("XMLСтрока", vec![ArgumentToResult(0)]),
+        ("КраткоеПредставлениеОшибки", vec![ArgumentToResult(0)]),
+        ("BriefErrorDescription", vec![ArgumentToResult(0)]),
+        ("ПодробноеПредставлениеОшибки", vec![ArgumentToResult(0)]),
+        ("DetailErrorDescription", vec![ArgumentToResult(0)]),
     ] {
-        let function = global_function(&snapshot, name);
+        let function = snapshot
+            .global_functions
+            .iter()
+            .find(|function| function.name == name || function.english_name == name)
+            .unwrap();
         assert_eq!(snapshot.call_value_effects[&GlobalFunction(function.id)], expected, "{name}");
         assert_eq!(function.parameters[0].result_follows_argument_text, name == "Строка");
+    }
+    for name in ["ErrorDescription", "ОписаниеОшибки", "ErrorInfo", "ИнформацияОбОшибке"]
+    {
+        let function = snapshot
+            .global_functions
+            .iter()
+            .find(|function| function.english_name == name || function.name == name)
+            .unwrap();
+        assert_eq!(
+            snapshot.call_value_effects[&GlobalFunction(function.id)],
+            [CurrentExceptionToResult],
+            "{name}"
+        );
     }
     for (name, expected) in [
         ("Add", vec![ArgumentToReceiver(0), NoArgumentWriteback { parameter_count: 1 }]),
@@ -2886,6 +2908,7 @@ fn assert_call_value_effects(corpus: &[u8]) {
         assert_eq!(snapshot.call_value_effects[&Method(method.id)], expected, "{name}");
     }
     for (owner, variant, position) in [
+        ("FixedArray", "На основании обычного массива", 0),
         ("Array", "На основании фиксированного массива", 0),
         ("Structure", "По ключам и значениям", 1),
         ("Structure", "На основании фиксированной структуры", 0),
@@ -2900,7 +2923,27 @@ fn assert_call_value_effects(corpus: &[u8]) {
             [ArgumentToResult(position)]
         );
     }
-    assert_eq!(snapshot.call_value_effects.len(), 10);
+    for name in [
+        "BriefErrorDescription",
+        "КраткоеПредставлениеОшибки",
+        "DetailErrorDescription",
+        "ПодробноеПредставлениеОшибки",
+    ] {
+        let method = snapshot
+            .methods
+            .iter()
+            .find(|method| {
+                method.type_name == "ErrorProcessingManager"
+                    && (method.english_name == name || method.name == name)
+            })
+            .unwrap();
+        assert_eq!(
+            snapshot.call_value_effects[&Method(method.id)],
+            [ArgumentToResult(0)],
+            "{name}"
+        );
+    }
+    assert_eq!(snapshot.call_value_effects.len(), 17);
 }
 
 #[test]

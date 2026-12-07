@@ -531,6 +531,7 @@ impl WorkspaceConfigsSnapshot {
     /// extension carries its ordered transitive dependency chain and the topology
     /// fingerprint.
     pub fn from_project(project: &project_model::Project) -> Self {
+        let started = std::time::Instant::now();
         let topology = project.extension_topology();
         let mut paths: Vec<(Option<String>, PathBuf)> = Vec::new();
         let mut kinds: Vec<RootKind> = Vec::new();
@@ -574,14 +575,16 @@ impl WorkspaceConfigsSnapshot {
             .into_iter()
             .chain(topology.topological_order().iter().map(|id| id.index() + offset))
             .collect();
-        Self {
+        let snapshot = Self {
             paths,
             external_owners,
             compilation_overrides: ProjectCompilationOverrides {
                 compatibility_mode: project.config.compatibility_mode.clone(),
-                ordinary_app_support: project.ordinary_app_support().and_then(|(value, source)| {
-                    (source == project_model::OrdinaryAppSupportSource::Setting).then_some(value)
-                }),
+                ordinary_app_support: project
+                    .config
+                    .diagnostics
+                    .setting(project_model::ORDINARY_APP_SUPPORT_KEY)
+                    .and_then(|value| value.as_bool()),
             },
             kinds,
             extension_scopes,
@@ -590,7 +593,15 @@ impl WorkspaceConfigsSnapshot {
             topological_order,
             fingerprint: Some(project.compilation_fingerprint()),
             source_exclusions: project.source_exclusions().clone(),
-        }
+        };
+        tracing::info!(
+            roots = snapshot.paths.len(),
+            external_owners = snapshot.external_owners.len(),
+            explicit_ordinary_app = snapshot.compilation_overrides.ordinary_app_support.is_some(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "prepared workspace compilation settings",
+        );
+        snapshot
     }
 
     /// Replace each configured root spelling with its canonical form. For hosts
@@ -1829,6 +1840,82 @@ pub fn parse_common_module_query(
     bsl_metadata::parse_common_module_from_text(main_text).map(Arc::new)
 }
 
+/// Global candidates from one root's complete module metadata, independent of
+/// object families and module bodies. Overlay/visibility policy stays in the resolver.
+#[salsa::tracked(returns(ref))]
+pub fn global_common_module_candidates(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+) -> Vec<hir::Name> {
+    use bsl_metadata::traits::MdObject;
+    listing
+        .common_modules(db)
+        .iter()
+        .filter_map(|entry| {
+            let file = CommonModuleFile::new(db, entry.main);
+            let module = parse_common_module_query(db, file)?;
+            module.is_global().then(|| hir::Name::new(module.name()))
+        })
+        .collect()
+}
+
+/// Privileged flags of raw visible-root candidates. A diagnostic intentionally
+/// checks the union before overlay, so this does not resolve an effective module.
+#[salsa::tracked(returns(ref))]
+pub fn privileged_common_module_names(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+) -> Vec<String> {
+    use bsl_metadata::traits::MdObject;
+    listing
+        .common_modules(db)
+        .iter()
+        .filter_map(|entry| {
+            let file = CommonModuleFile::new(db, entry.main);
+            let module = parse_common_module_query(db, file)?;
+            module.is_privileged().then(|| module.name().to_owned())
+        })
+        .collect()
+}
+
+/// Only names which diverge from their descriptor stems. Built on an exceptional
+/// source-owner miss, so ordinary metadata lookups do not parse unrelated headers.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn declared_name_aliases(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    kind: bsl_metadata::MdoType,
+) -> Vec<String> {
+    let entries: Vec<_> = if kind == bsl_metadata::MdoType::CommonModule {
+        listing.common_modules(db).iter().map(|entry| (entry.name.clone(), entry.main)).collect()
+    } else {
+        listing
+            .entries(db)
+            .iter()
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| (entry.name.clone(), entry.main))
+            .collect()
+    };
+    entries
+        .into_iter()
+        .filter_map(|(stem, file)| {
+            let name = bsl_metadata::xml_parser::declared_metadata_name(db.file_text_ref(file))?;
+            (!stdx::case::eq_ignore_case(&stem, &name)).then_some(name)
+        })
+        .collect()
+}
+
+pub(crate) fn has_declared_name_alias(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    kind: bsl_metadata::MdoType,
+    name: &str,
+) -> bool {
+    declared_name_aliases(db, listing, kind)
+        .iter()
+        .any(|alias| stdx::case::eq_ignore_case(alias, name))
+}
+
 /// A config root's common-module lookup, derived from its [`MetadataListingInput`]'s
 /// `common_modules` field: `lowercased-name -> main XML` for the by-name resolution,
 /// and `module-file id -> name` for the reverse "which common module owns this
@@ -2867,6 +2954,74 @@ pub(crate) fn load_form_from_path(file_path: &Path) -> Option<Arc<bsl_metadata::
     }
 }
 
+pub(crate) fn source_module_metadata(
+    db: &dyn crate::RootDatabase,
+    file_id: vfs::FileId,
+    file_path: &Path,
+    listing: MetadataListingInput,
+) -> hir::ModuleMetadata {
+    use bsl_metadata::ModuleType;
+    let mut metadata = build_module_metadata(file_path, None);
+    let path_info = parse_module_path(&file_path.to_string_lossy());
+    match metadata.module_type {
+        ModuleType::CommonModule => {
+            metadata.common_module = db.common_module_for_file_id(file_id);
+            metadata.execution_context =
+                metadata.common_module.as_deref().map(hir::compute_execution_context);
+        }
+        ModuleType::ManagerModule
+        | ModuleType::ObjectModule
+        | ModuleType::RecordSetModule
+        | ModuleType::ValueManagerModule => {
+            if let Some(info) = path_info {
+                if let (Some(kind), Some(name)) = (info.mdo_type, info.name) {
+                    if kind.is_register() {
+                        metadata.register = resolve_register(db, listing, kind, name.clone())
+                            .filter(|register| stdx::case::eq_ignore_case(register.name(), &name));
+                    } else {
+                        metadata.mdo = db.source_metadata_object(file_id, kind, &name);
+                    }
+                }
+            }
+        }
+        ModuleType::HTTPServiceModule
+        | ModuleType::WebServiceModule
+        | ModuleType::IntegrationServiceModule => {
+            let path = file_path.to_string_lossy().replace('\\', "/");
+            let collection = match metadata.module_type {
+                ModuleType::HTTPServiceModule => ModuleCollection::HttpServices,
+                ModuleType::WebServiceModule => ModuleCollection::WebServices,
+                _ => ModuleCollection::IntegrationServices,
+            };
+            if let Some(name) = service_object_name(&path, collection) {
+                match metadata.module_type {
+                    ModuleType::HTTPServiceModule => {
+                        metadata.http_service = resolve_http_service(db, listing, name.to_owned());
+                    }
+                    ModuleType::WebServiceModule => {
+                        metadata.web_service = resolve_web_service(db, listing, name.to_owned());
+                    }
+                    _ => {
+                        metadata.integration_service =
+                            resolve_integration_service(db, listing, name.to_owned());
+                    }
+                }
+            }
+        }
+        ModuleType::CommandModule => metadata.command = load_command_from_path(file_path),
+        _ => {}
+    }
+    if metadata.module_type == ModuleType::ObjectModule {
+        if let Some((root, canonical, kind)) = db.external_root_of_path(file_path) {
+            // An external export's configured kind, rather than a collection-like
+            // ancestor directory, owns its object module.
+            metadata.mdo = external_owner_name(file_path, &root, &canonical)
+                .and_then(|name| db.source_metadata_object(file_id, kind.mdo_type(), name));
+        }
+    }
+    metadata
+}
+
 pub fn build_module_metadata(
     file_path: &Path,
     configuration: Option<&bsl_metadata::Configuration>,
@@ -2977,15 +3132,24 @@ pub fn attach_external_owner(
     if metadata.module_type != bsl_metadata::ModuleType::ObjectModule {
         return;
     }
-    let relative =
-        match file_path.strip_prefix(root).or_else(|_| file_path.strip_prefix(canonical_root)) {
-            Ok(relative) => relative,
-            Err(_) => return,
-        };
-    let name = relative.components().next().and_then(|first| first.as_os_str().to_str());
-    metadata.mdo = name
+    metadata.mdo = external_owner_name(file_path, root, canonical_root)
         .and_then(|name| configuration.find_metadata_object(kind.mdo_type(), name))
         .map(|object| Arc::new(object.clone()));
+}
+
+fn external_owner_name<'a>(
+    file_path: &'a Path,
+    root: &Path,
+    canonical_root: &Path,
+) -> Option<&'a str> {
+    file_path
+        .strip_prefix(root)
+        .or_else(|_| file_path.strip_prefix(canonical_root))
+        .ok()?
+        .components()
+        .next()?
+        .as_os_str()
+        .to_str()
 }
 
 /// The object segment of a service module path, taken from the shared

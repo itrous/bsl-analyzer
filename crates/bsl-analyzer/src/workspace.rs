@@ -1157,53 +1157,8 @@ impl GlobalState {
         let start = Instant::now();
 
         let db = self.analysis_host.raw_database();
-        if let Some(config_path) = config_path.as_deref() {
-            let path_input = ide_db::metadata::intern_configuration_path(
-                db,
-                &config_path.to_string_lossy(),
-                db.config_root_revision_for_path(config_path),
-            );
-
-            let config = ide_db::metadata::load_configuration(db, path_input);
-
-            tracing::info!(
-                common_modules = config.common_modules().len(),
-                metadata_objects = config.metadata_objects().len(),
-                registers = config.registers().len(),
-                "metadata cache warmed"
-            );
-        }
-
-        let extension_paths: Vec<_> = project.extension_paths().to_vec();
-        for (name, ext_path) in &extension_paths {
-            let ext_path_input = ide_db::metadata::intern_configuration_path(
-                db,
-                &ext_path.to_string_lossy(),
-                db.config_root_revision_for_path(ext_path),
-            );
-            let ext_config = ide_db::metadata::load_configuration(db, ext_path_input);
-            tracing::info!(
-                extension = %name,
-                common_modules = ext_config.common_modules().len(),
-                metadata_objects = ext_config.metadata_objects().len(),
-                "extension metadata cache warmed"
-            );
-        }
-
-        let external_paths: Vec<_> = project.external_paths().to_vec();
-        for (name, path) in &external_paths {
-            let path_input = ide_db::metadata::intern_configuration_path(
-                db,
-                &path.to_string_lossy(),
-                db.config_root_revision_for_path(path),
-            );
-            let config = ide_db::metadata::load_configuration(db, path_input);
-            tracing::info!(
-                external = %name,
-                metadata_objects = config.metadata_objects().len(),
-                "external metadata cache warmed"
-            );
-        }
+        // Metadata owners are parsed in full by their per-object queries when
+        // requested. Only the global export surface is needed by every module.
 
         // Eager-warm the global context: a global common module extends the global context,
         // so its exported methods are callable unqualified. Building their symbol trees here —
@@ -1470,11 +1425,9 @@ mod metadata_warmup_tests {
         log
     }
 
-    /// The warm-up must reach every root the project has. A base is optional, so
-    /// gating the whole pass on it leaves an extension-only project — the shape the
-    /// shared-configuration work exists to serve — entirely cold.
+    /// Roots are discovered without eagerly materialising their full object graphs.
     #[test]
-    fn the_warm_up_reaches_extension_roots_with_and_without_a_base() {
+    fn editor_warm_does_not_materialise_base_or_extension_inventory() {
         let with_base = warmup_log(|root| {
             let cf = root.join("src/cf");
             std::fs::create_dir_all(&cf).unwrap();
@@ -1486,12 +1439,8 @@ mod metadata_warmup_tests {
             )
             .unwrap();
         });
-        // The control: with a base, both the base and the extension are warmed.
-        assert!(with_base.contains("metadata cache warmed"), "base warmed: {with_base}");
-        assert!(
-            with_base.contains("extension metadata cache warmed"),
-            "extension warmed alongside a base: {with_base}"
-        );
+        assert!(with_base.contains("warm_metadata_cache complete"), "{with_base}");
+        assert!(!with_base.contains("METADATA LOAD"), "{with_base}");
 
         let without_base = warmup_log(|root| {
             extension_at(root, "Расширения/Feature");
@@ -1501,16 +1450,13 @@ mod metadata_warmup_tests {
             )
             .unwrap();
         });
-        assert!(
-            without_base.contains("extension metadata cache warmed"),
-            "an extension-only project must still be warmed: {without_base}"
-        );
+        assert!(without_base.contains("warm_metadata_cache complete"), "{without_base}");
+        assert!(!without_base.contains("METADATA LOAD"), "{without_base}");
     }
 
-    /// An external object is a root like the others: the warm-up that reaches
-    /// every extension reaches it too, or its first request pays the parse.
+    /// External owners are full per-object values, not an eager inventory load.
     #[test]
-    fn the_warm_up_reaches_external_roots() {
+    fn editor_warm_does_not_materialise_external_inventory() {
         let log = warmup_log(|root| {
             let cf = root.join("src/cf");
             std::fs::create_dir_all(&cf).unwrap();
@@ -1532,11 +1478,8 @@ mod metadata_warmup_tests {
             )
             .unwrap();
         });
-        assert!(log.contains("metadata cache warmed"), "control: the base is warmed: {log}");
-        assert!(
-            log.contains("external metadata cache warmed"),
-            "the external root is warmed alongside the base: {log}"
-        );
+        assert!(log.contains("warm_metadata_cache complete"), "{log}");
+        assert!(!log.contains("METADATA LOAD"), "{log}");
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use stdx::case::CaseExt;
 
 use dashmap::DashMap;
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use base_db::{
     FileIdInput, Files, RootQueryDb, SourceDatabase, SourceRoot, SourceRootId, BSL_SOURCE_ROOT,
@@ -170,6 +170,67 @@ struct FileRootLookupEpoch {
 /// instance) never sees a stale entry — so no version key is needed.
 pub type GraphConfigCache = dashmap::DashMap<PathBuf, Arc<bsl_metadata::Configuration>>;
 
+/// Input-only view for disposable semantic databases. Source texts are read lazily;
+/// no parse tree or inferred body is shared with the caller or another batch.
+pub struct ReferenceSnapshot<'a> {
+    source: &'a RootDatabaseImpl,
+    roots: Vec<(base_db::SourceRootId, base_db::SourceRoot)>,
+    content: Arc<base_db::FrozenFileContentSnapshot>,
+    cache: Arc<GraphConfigCache>,
+}
+
+impl ReferenceSnapshot<'_> {
+    /// Open an independent Salsa storage with the entire snapshot's file identities.
+    pub fn open_batch(&self) -> RootDatabaseImpl {
+        use salsa::Database as _;
+        let source = self.source;
+        source.unwind_if_revision_cancelled();
+        let configs = source.workspace_configs_snapshot();
+        let listings = source
+            .metadata_listings
+            .iter()
+            .filter_map(|entry| {
+                source
+                    .metadata_listing_snapshot(entry.key())
+                    .map(|listing| (entry.key().clone(), listing))
+            })
+            .collect::<Vec<_>>();
+        let settings = (
+            source.type_narrowing_enabled(),
+            source.map_key_types_enabled(),
+            source.env_options(),
+            source.target_platform_version(),
+            source.min_platform_version(),
+            source.compatibility_mode(),
+            source.vendor_support(),
+            source.workspace_load_complete(),
+        );
+        let mut db =
+            RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
+        db.set_frozen_file_content(Arc::clone(&self.content));
+        db.set_graph_config_cache(Arc::clone(&self.cache));
+        for (root_id, root) in &self.roots {
+            db.set_source_root(*root_id, root.clone());
+        }
+        let files = db.files.clone();
+        files.set_frozen_root_mappings(&mut db, &self.roots);
+        db.set_workspace_configs_snapshot((*configs).clone());
+        for (root, listing) in listings {
+            db.set_metadata_listing_snapshot(&root, listing);
+        }
+        db.prepared_metadata_inputs = source.prepared_metadata_inputs;
+        db.set_type_narrowing_enabled(settings.0);
+        db.set_map_key_types_enabled(settings.1);
+        db.set_env_options(settings.2);
+        db.set_target_platform_version(settings.3);
+        db.set_min_platform_version(settings.4);
+        db.set_compatibility_mode(settings.5);
+        db.set_vendor_support(settings.6);
+        db.set_workspace_load_complete(settings.7);
+        db
+    }
+}
+
 /// Whether to install the salsa event-counter callback, gated by `BSL_SALSA_EVENTS=1`.
 /// Off leaves the runtime hot path at salsa's single `is_some` branch per event.
 fn salsa_events_enabled_by_env() -> bool {
@@ -221,6 +282,48 @@ impl Clone for RootDatabaseImpl {
 }
 
 impl RootDatabaseImpl {
+    /// Capture the current file inputs without building a project-wide syntax index.
+    pub fn reference_snapshot(&self) -> ReferenceSnapshot<'_> {
+        use salsa::Database as _;
+        let roots = [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT]
+            .into_iter()
+            .filter_map(|id| {
+                self.try_source_root_input(id).map(|input| (id, input.root(self).clone()))
+            })
+            .collect::<Vec<_>>();
+        let content = {
+            let frozen = self.frozen_file_content_snapshot();
+            let mut revisions = FxHashMap::default();
+            let mut texts = FxHashMap::default();
+            let mut unreadable = Vec::new();
+            for (_, root) in &roots {
+                for file_id in root.iter() {
+                    self.unwind_if_revision_cancelled();
+                    if let Some(input) = self.try_file_revision_input(file_id) {
+                        revisions.insert(file_id, input.revision(self));
+                    } else if let Some(revision) =
+                        frozen.and_then(|snapshot| snapshot.revision(file_id))
+                    {
+                        revisions.insert(file_id, revision);
+                    }
+                    if let Some(input) = self.try_file_text_input(file_id) {
+                        texts.insert(file_id, Arc::from(input.text(self).as_str()));
+                    } else if let Some(text) =
+                        frozen.and_then(|snapshot| snapshot.overlay_text(file_id))
+                    {
+                        texts.insert(file_id, text);
+                    }
+                    if self.file_is_unread(file_id) {
+                        unreadable.push(file_id);
+                    }
+                }
+            }
+            base_db::FrozenFileContentSnapshot::new(Arc::new(revisions), Arc::new(texts))
+                .with_unreadable_files(unreadable)
+        };
+        ReferenceSnapshot { source: self, roots, content: Arc::new(content), cache: Arc::default() }
+    }
+
     pub fn new() -> Self {
         Self::new_inner(salsa_events_enabled_by_env())
     }
@@ -254,18 +357,29 @@ impl RootDatabaseImpl {
     }
 
     fn new_inner(events_enabled: bool) -> Self {
+        Self::new_inner_with_parent(events_enabled, None)
+    }
+
+    fn new_inner_with_parent(
+        events_enabled: bool,
+        parent: Option<salsa::CancellationToken>,
+    ) -> Self {
         // Install the event callback (if any) before any input is created so it
         // observes the whole database lifetime, including the singleton inputs below.
         let salsa_events =
             events_enabled.then(|| Arc::new(crate::salsa_events::SalsaEventStats::default()));
-        let storage = match &salsa_events {
-            Some(stats) => {
-                let stats = Arc::clone(stats);
-                salsa::Storage::builder()
-                    .event_callback(Box::new(move |event| stats.record(&event)))
-                    .build()
-            }
-            None => salsa::Storage::default(),
+        let storage = match (salsa_events.clone(), parent) {
+            (stats, parent) if stats.is_some() || parent.is_some() => salsa::Storage::builder()
+                .event_callback(Box::new(move |event| {
+                    if parent.as_ref().is_some_and(|token| token.is_cancelled()) {
+                        std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+                    }
+                    if let Some(stats) = &stats {
+                        stats.record(&event);
+                    }
+                }))
+                .build(),
+            _ => salsa::Storage::default(),
         };
         let db = Self {
             storage,
@@ -3586,6 +3700,28 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
             .collect()
     }
 
+    fn global_common_module_candidates(&self, file_id: FileId) -> Vec<hir::Name> {
+        use bsl_metadata::traits::MdObject;
+        if !self.workspace_load_complete() {
+            return Vec::new();
+        }
+        let Some((main, chain, true)) = self.metadata_listings_for_file(file_id) else {
+            return self
+                .configurations(file_id)
+                .iter()
+                .flat_map(|cfg| cfg.configuration.common_modules())
+                .filter(|module| module.is_global())
+                .map(|module| hir::Name::new(module.name()))
+                .collect();
+        };
+        main.into_iter()
+            .chain(chain.into_iter().flatten())
+            .flat_map(|listing| {
+                metadata::global_common_module_candidates(self, listing).iter().cloned()
+            })
+            .collect()
+    }
+
     fn configurations_inventory(&self) -> Vec<hir::VisibleConfig> {
         RootDatabase::all_configurations_inventory(self)
             .into_iter()
@@ -4073,6 +4209,147 @@ impl RootDatabase for RootDatabaseImpl {
         Some(self.load_configuration(path_input))
     }
 
+    fn source_module_metadata(&self, file_id: FileId) -> Option<hir::ModuleMetadata> {
+        if !self.workspace_load_complete() {
+            return None;
+        }
+        let path = vfs_helpers::get_file_path(self, file_id)?;
+        let input = self.configuration_input_for_path(&path)?;
+        let listing = self.metadata_listing(input.path(self))?;
+        if let Some(info) = metadata::parse_module_path(&path.to_string_lossy()) {
+            if let Some(name) = info.name {
+                let alias_kind = if info.module_type == bsl_metadata::ModuleType::CommonModule
+                    && self.common_module_for_file_id(file_id).is_none()
+                {
+                    Some(bsl_metadata::MdoType::CommonModule)
+                } else {
+                    info.mdo_type.filter(|kind| {
+                        kind.is_register()
+                            && matches!(
+                                info.module_type,
+                                bsl_metadata::ModuleType::ManagerModule
+                                    | bsl_metadata::ModuleType::ObjectModule
+                                    | bsl_metadata::ModuleType::RecordSetModule
+                                    | bsl_metadata::ModuleType::ValueManagerModule
+                            )
+                            && !metadata::resolve_register(self, listing, *kind, name.clone())
+                                .is_some_and(|object| {
+                                    stdx::case::eq_ignore_case(object.name(), &name)
+                                })
+                    })
+                };
+                if alias_kind.is_some_and(|kind| {
+                    metadata::has_declared_name_alias(self, listing, kind, &name)
+                }) {
+                    // A legacy directory load is needed only for a proven descriptor
+                    // alias; it also preserves body URI and Module.bin protection.
+                    return None;
+                }
+            }
+        }
+        Some(metadata::source_module_metadata(self, file_id, &path, listing))
+    }
+
+    fn privileged_common_module_names_from_inputs(&self, file_id: FileId) -> Option<Vec<String>> {
+        if !self.workspace_load_complete() {
+            return Some(Vec::new());
+        }
+        let (main, chain, bootstrapped) = self.metadata_listings_for_file(file_id)?;
+        if !bootstrapped {
+            return None;
+        }
+        Some(
+            main.into_iter()
+                .chain(chain.into_iter().flatten())
+                .flat_map(|listing| {
+                    metadata::privileged_common_module_names(self, listing).iter().cloned()
+                })
+                .collect(),
+        )
+    }
+
+    fn metadata_object_roots_from_inputs(
+        &self,
+        file_id: FileId,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<Vec<PathBuf>> {
+        if !self.workspace_load_complete() {
+            return Some(Vec::new());
+        }
+        let (_, _, bootstrapped) = self.metadata_listings_for_file(file_id)?;
+        if !bootstrapped {
+            return None;
+        }
+        let roots = self.visible_roots_for_file(file_id)?;
+        Some(
+            roots
+                .main
+                .into_iter()
+                .chain(roots.chain.into_iter().map(|(_, root)| root))
+                .filter(|root| {
+                    let Some(listing) = self.metadata_listing(&root.to_string_lossy()) else {
+                        return false;
+                    };
+                    let declared = if kind.is_register() {
+                        metadata::resolve_register(self, listing, kind, name.to_owned())
+                            .is_some_and(|object| stdx::case::eq_ignore_case(object.name(), name))
+                    } else {
+                        metadata::resolve_metadata_object(self, listing, kind, name.to_owned())
+                            .is_some_and(|object| stdx::case::eq_ignore_case(&object.name, name))
+                    };
+                    if declared {
+                        return true;
+                    }
+                    // Only a real manager body can make the old path lookup succeed.
+                    // Ordinary absent names must not scan unrelated XML headers.
+                    let source_id = self.file_source_root_input(file_id).source_root_id(self);
+                    let source = self.source_root_input(source_id).root(self);
+                    let has_body = hir::ManagerType::from_mdo_type(kind).is_some_and(|manager| {
+                        self.module_index(source_id)
+                            .manager_candidates(manager, &hir::Name::new(name))
+                            .iter()
+                            .any(|candidate| {
+                                source
+                                    .file_set()
+                                    .path_for_file(candidate)
+                                    .and_then(|path| {
+                                        self.configuration_input_for_path(path.as_path())
+                                    })
+                                    .and_then(|input| self.metadata_listing(input.path(self)))
+                                    == Some(listing)
+                            })
+                    });
+                    has_body
+                        && metadata::has_declared_name_alias(self, listing, kind, name)
+                        && self.configuration_for_root(root).has_metadata_object(kind, name)
+                })
+                .collect(),
+        )
+    }
+
+    fn source_metadata_object(
+        &self,
+        file_id: FileId,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<Arc<bsl_metadata::MetadataObject>> {
+        let path = vfs_helpers::get_file_path(self, file_id)?;
+        let input = self.configuration_input_for_path(&path)?;
+        if self.workspace_load_complete() {
+            if let Some(listing) = self.metadata_listing(input.path(self)) {
+                let object =
+                    metadata::resolve_metadata_object(self, listing, kind, name.to_owned())
+                        .filter(|object| stdx::case::eq_ignore_case(&object.name, name));
+                if object.is_some() || !metadata::has_declared_name_alias(self, listing, kind, name)
+                {
+                    return object;
+                }
+            }
+        }
+        self.load_configuration(input).find_metadata_object(kind, name).cloned().map(Arc::new)
+    }
+
     fn get_all_configurations(
         &self,
         file_id: FileId,
@@ -4279,12 +4556,20 @@ impl metadata::MetadataDb for RootDatabaseImpl {
             return Arc::new(bsl_metadata::Configuration::new("Configuration"));
         }
 
-        if self.prepared_metadata_inputs && self.graph_config_cache.is_none() {
+        if self.prepared_metadata_inputs {
             let root = path_input.path(self);
+            let key = PathBuf::from(root);
+            if let Some(config) = self.graph_config_cache.as_ref().and_then(|cache| cache.get(&key))
+            {
+                return Arc::clone(&config);
+            }
             if let Some(listing) = self.metadata_listing(root) {
-                return metadata::load_configuration_from_prepared_inputs(
-                    self, path_input, listing,
-                );
+                let config =
+                    metadata::load_configuration_from_prepared_inputs(self, path_input, listing);
+                if let Some(cache) = &self.graph_config_cache {
+                    cache.insert(key, Arc::clone(&config));
+                }
+                return config;
             }
             tracing::warn!(%root, "prepared metadata listing missing; returning empty configuration");
             return Arc::new(bsl_metadata::Configuration::new("Configuration"));

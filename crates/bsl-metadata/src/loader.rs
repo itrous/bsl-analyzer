@@ -482,6 +482,28 @@ fn load_all_metadata_parallel(
 
 fn build_configuration(loaded: LoadedMetadata) -> Configuration {
     let mut config = Configuration::new("Configuration");
+    let objects = [
+        loaded.catalogs.len(),
+        loaded.documents.len(),
+        loaded.charts_char_types.len(),
+        loaded.constants.len(),
+        loaded.exchange_plans.len(),
+        loaded.business_processes.len(),
+        loaded.enums.len(),
+        loaded.tasks.len(),
+        loaded.charts_accounts.len(),
+        loaded.charts_calc_types.len(),
+        loaded.external_data_sources.len(),
+        loaded.data_processors.len(),
+        loaded.reports.len(),
+    ]
+    .into_iter()
+    .sum();
+    let registers = loaded.info_registers.len()
+        + loaded.accum_registers.len()
+        + loaded.account_registers.len()
+        + loaded.calc_registers.len();
+    config.reserve_loaded_storage(loaded.common_modules.len(), objects, registers);
 
     for module in loaded.common_modules {
         config.add_common_module(module);
