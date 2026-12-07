@@ -396,6 +396,10 @@ pub fn region_tree_query<'db>(
     std::sync::Arc::new(lower_regions(&parse.syntax_node()))
 }
 
+pub(crate) fn set_lru_capacity(db: &mut dyn base_db::RootQueryDb, cap: usize) {
+    region_tree_query::set_lru_capacity(db, cap);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -350,6 +350,17 @@ pub fn sdbl_hir_for_effective_file<'db>(
     Arc::new(result)
 }
 
+pub(crate) fn set_lru_capacities(
+    db: &mut dyn crate::ConfigsDatabase,
+    call_summary_cap: usize,
+    all_sdbl_cap: usize,
+    sdbl_hir_cap: usize,
+) {
+    module_call_summary_effective::set_lru_capacity(db, call_summary_cap);
+    all_sdbl_in_effective_file::set_lru_capacity(db, all_sdbl_cap);
+    sdbl_hir_for_effective_file::set_lru_capacity(db, sdbl_hir_cap);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

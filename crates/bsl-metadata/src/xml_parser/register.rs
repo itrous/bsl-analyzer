@@ -15,22 +15,26 @@ use super::standard_attributes::{
 use super::type_parser::parse_type_xml;
 
 pub fn parse_information_register_xml(xml: &str) -> Result<Register> {
-    parse_register_xml(xml, MdoType::InformationRegister)
+    parse_register_xml_with_options(xml, MdoType::InformationRegister, true)
 }
 
 pub fn parse_accumulation_register_xml(xml: &str) -> Result<Register> {
-    parse_register_xml(xml, MdoType::AccumulationRegister)
+    parse_register_xml_with_options(xml, MdoType::AccumulationRegister, true)
 }
 
 pub fn parse_accounting_register_xml(xml: &str) -> Result<Register> {
-    parse_register_xml(xml, MdoType::AccountingRegister)
+    parse_register_xml_with_options(xml, MdoType::AccountingRegister, true)
 }
 
 pub fn parse_calculation_register_xml(xml: &str) -> Result<Register> {
-    parse_register_xml(xml, MdoType::CalculationRegister)
+    parse_register_xml_with_options(xml, MdoType::CalculationRegister, true)
 }
 
-fn parse_register_xml(xml: &str, mdo_type: MdoType) -> Result<Register> {
+pub(crate) fn parse_register_xml_with_options(
+    xml: &str,
+    mdo_type: MdoType,
+    include_read_properties: bool,
+) -> Result<Register> {
     let _span = tracing::debug_span!("parse_register_xml", ?mdo_type).entered();
 
     let doc = parse_xml(xml)?;
@@ -121,7 +125,13 @@ fn parse_register_xml(xml: &str, mdo_type: MdoType) -> Result<Register> {
         .correspondence(correspondence)
         .chart_of_accounts(chart_of_accounts)
         .build();
-    register.set_read_properties(super::read_properties::parse_read_properties(mdo));
+    if include_read_properties {
+        register.set_read_properties(super::read_properties::parse_read_properties(mdo));
+    } else if mdo_type == MdoType::InformationRegister {
+        // `recorder_subordination()` inspects `write_mode`; keep that single scalar
+        // without parsing the inspection-only member/choice/synonym property trees.
+        register.set_write_mode(child_text(props, "WriteMode").map(str::to_owned));
+    }
 
     tracing::debug!(
         register_name = %register.name(),

@@ -231,8 +231,11 @@ pub fn module_code_security_state_query<'db>(
     security_state::analyze(cfg, body.clone()).map(Arc::new)
 }
 
-pub(crate) fn set_security_state_lru_capacity(db: &mut dyn RootDatabase, cap: usize) {
+pub(crate) fn set_security_state_lru_capacity(db: &mut dyn RootDatabase, cap: usize, sweep: bool) {
     method_security_state_query::set_lru_capacity(db, cap);
+    module_code_security_state_query::set_lru_capacity(db, if sweep { 16 } else { 128 });
+    method_effect_summary_query::set_lru_capacity(db, if sweep { 32 } else { 256 });
+    module_effect_summaries_query::set_lru_capacity(db, if sweep { 16 } else { 128 });
 }
 
 fn build_local_name_index(summary: &ModuleCallSummary) -> FxHashMap<String, hir::MethodKey> {

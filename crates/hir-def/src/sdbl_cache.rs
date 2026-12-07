@@ -238,7 +238,14 @@ pub fn sdbl_hir_for_file_query<'db>(
     Arc::new(result)
 }
 
-/// Retention cap of `method_sdbl_hir_query`; see `set_lowering_lru_sweep_mode`.
-pub(crate) fn set_method_sdbl_hir_lru_capacity(db: &mut dyn ConfigsDatabase, cap: usize) {
-    method_sdbl_hir_query::set_lru_capacity(db, cap);
+/// Retention caps of SDBL cache queries; see `set_lowering_lru_sweep_mode`.
+pub(crate) fn set_sdbl_lru_capacities(
+    db: &mut dyn ConfigsDatabase,
+    method_cap: usize,
+    all_file_cap: usize,
+    hir_file_cap: usize,
+) {
+    method_sdbl_hir_query::set_lru_capacity(db, method_cap);
+    all_sdbl_in_file_query::set_lru_capacity(db, all_file_cap);
+    sdbl_hir_for_file_query::set_lru_capacity(db, hir_file_cap);
 }

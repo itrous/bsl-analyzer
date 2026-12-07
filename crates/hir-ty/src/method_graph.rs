@@ -135,7 +135,26 @@ pub fn infer_method_query<'db>(
 pub fn set_infer_method_lru_sweep_mode(db: &mut dyn HirDatabase, sweep: bool) {
     const METHOD_INTERACTIVE: usize = 8192;
     const METHOD_SWEEP: usize = 2048;
+    const FILE_INTERACTIVE: usize = 256;
+    const FILE_SWEEP: usize = 16;
+    const MODULE_CODE_INTERACTIVE: usize = 1024;
+    const MODULE_CODE_SWEEP: usize = 32;
+    const AUX_INTERACTIVE: usize = 256;
+    const AUX_SWEEP: usize = 32;
+    let file_cap = if sweep { FILE_SWEEP } else { FILE_INTERACTIVE };
+    let aux_cap = if sweep { AUX_SWEEP } else { AUX_INTERACTIVE };
     infer_method_query::set_lru_capacity(db, if sweep { METHOD_SWEEP } else { METHOD_INTERACTIVE });
+    crate::infer::set_infer_lru_capacities(
+        db,
+        file_cap,
+        if sweep { MODULE_CODE_SWEEP } else { MODULE_CODE_INTERACTIVE },
+        aux_cap,
+    );
+    crate::notify_targets::set_notify_lru_capacities(db, file_cap);
+    crate::arg_diagnostics::set_module_code_arg_diagnostics_lru_capacity(
+        db,
+        if sweep { FILE_SWEEP } else { 128 },
+    );
 }
 
 #[allow(

@@ -228,7 +228,7 @@ fn collect_metadata_uses(
     let usage = db.name_usage_index(BSL_SOURCE_ROOT);
     let mut bsl_candidates = FxHashSet::default();
     for name in &names {
-        bsl_candidates.extend(usage.files_with(&hir::normalize_usage_name(name)).iter().copied());
+        bsl_candidates.extend(usage.files_with(name).iter().copied());
     }
     let mut files = source.root(db).iter().collect::<Vec<_>>();
     files.sort_by_key(|file| (!bsl_candidates.contains(file), file.0));

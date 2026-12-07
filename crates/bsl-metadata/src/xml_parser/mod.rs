@@ -25,6 +25,7 @@ pub(crate) use type_parser::parse_type_xml as parse_type_description;
 pub(crate) use type_parser::parse_xml_type_token;
 mod web_service;
 
+pub(crate) use catalog::parse_metadata_object_xml_with_options;
 pub use catalog::{
     parse_business_process_xml, parse_catalog_xml, parse_chart_of_accounts_xml,
     parse_chart_of_calculation_types_xml, parse_chart_of_characteristic_types_xml,
@@ -35,14 +36,17 @@ pub use command::{parse_command_from_bsl_path, parse_command_xml};
 pub use common_attribute::parse_common_attribute_xml;
 pub use common_module::parse_common_module_xml;
 pub use constant::parse_constant_xml;
+pub(crate) use constant::parse_constant_xml_with_options;
 pub use defined_type::parse_defined_type_xml;
 pub use enum_parser::parse_enum_xml;
+pub(crate) use enum_parser::parse_enum_xml_with_options;
 pub use event_subscription::parse_event_subscription_xml;
 pub use form::{parse_form_from_bsl_path, parse_form_xml};
 pub use form_sidecar::{parse_ordinary_form_sidecar, read_ordinary_form_sidecar, SidecarRejection};
 pub use http_service::parse_http_service_xml;
 pub use integration_service::parse_integration_service_xml;
 pub use predefined_parser::parse_predefined_xml;
+pub(crate) use register::parse_register_xml_with_options;
 pub use register::{
     parse_accounting_register_xml, parse_accumulation_register_xml, parse_calculation_register_xml,
     parse_information_register_xml,

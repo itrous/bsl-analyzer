@@ -50,12 +50,12 @@ pub use graph::{
     folded_common_scope_for_path, form_key_for_path, method_graph_id, method_id_for_path,
     module_id_of_method, rank_resolve_candidates, reproject_changed_modules,
     reproject_metadata_owners, resolve_name_segment, scope_for_path, warm_batch_config_roots,
-    BatchDbOpener, ChunkRow, Direction, EdgeRef, FusedChunkSink, GraphBuildSummary,
-    GraphBuildTicker, GraphContext, GraphDetail, GraphError, GraphIdKind, GraphOverview,
-    GraphRowSink, ModuleMethod, NeighborsParams, NeighborsResult, NodeRef, NodeResult,
-    ReprojectedRows, ResolveCandidate, ResolveResult, SourceItem, SourceResult, StripRoot,
-    CALL_SITE_NOT_RECORDED, MAX_DROPPED_SAMPLE, NO_CALL_SITE, NO_SOURCE_LOCATION,
-    ROOTS_UNAVAILABLE, SOURCE_DRIFTED,
+    write_module_id_of_method, BatchDbOpener, ChunkRow, Direction, EdgeRef, FusedChunkSink,
+    GraphBuildSummary, GraphBuildTicker, GraphContext, GraphDetail, GraphError, GraphIdKind,
+    GraphOverview, GraphRowSink, ModuleMethod, NeighborsParams, NeighborsResult, NodeRef,
+    NodeResult, ReprojectedRows, ResolveCandidate, ResolveRanker, ResolveResult, SourceItem,
+    SourceResult, StripRoot, CALL_SITE_NOT_RECORDED, MAX_DROPPED_SAMPLE, NO_CALL_SITE,
+    NO_SOURCE_LOCATION, ROOTS_UNAVAILABLE, SOURCE_DRIFTED,
 };
 pub use hir::graph_index;
 pub use hir::AnnotationKind;

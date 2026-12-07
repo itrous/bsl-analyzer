@@ -58,6 +58,13 @@ pub fn set_arg_diagnostics_lru_capacity(db: &mut dyn crate::db::HirDatabase, cap
     method_arg_diagnostics_query::set_lru_capacity(db, cap);
 }
 
+pub(crate) fn set_module_code_arg_diagnostics_lru_capacity(
+    db: &mut dyn crate::db::HirDatabase,
+    cap: usize,
+) {
+    module_code_arg_diagnostics_query::set_lru_capacity(db, cap);
+}
+
 /// The same judgement for the module-level code.
 #[salsa::tracked(lru = 128, heap_size = arg_diagnostics_heap, returns(clone))]
 pub fn module_code_arg_diagnostics_query<'db>(

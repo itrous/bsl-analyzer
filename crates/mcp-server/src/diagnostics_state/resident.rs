@@ -256,6 +256,14 @@ pub(crate) struct DiagnosticsResident {
     pub(super) diagnostics_baseline:
         ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot,
     pub(super) project: project_model::Project,
+    /// Resident generation at which `warm_module_members` completed without cancellation.
+    /// Avoids re-walking every workspace file (and evicting interactive caches via
+    /// `trim_deep`) on repeated `graph resolve` / `symbol_info` calls at the same revision.
+    pub(super) module_members_warm_gen: Option<u64>,
+    /// Resident generation at which `warm_name_indexes` completed without cancellation.
+    /// Avoids re-walking every workspace file and wiping warm interactive caches on
+    /// repeated `references` calls at the same revision.
+    pub(super) name_indexes_warm_gen: Option<u64>,
 }
 
 impl DiagnosticsResident {
@@ -394,6 +402,8 @@ impl DiagnosticsResident {
     ) -> R {
         use base_db::SourceDatabase;
 
+        self.module_members_warm_gen = None;
+        self.name_indexes_warm_gen = None;
         let db = self.db.database_mut();
         let original_overlay = db.try_file_text(file_id).map(|input| input.text(db).to_string());
         let original_revision =
@@ -631,6 +641,14 @@ impl DiagnosticsResident {
     fn trim_swept(&mut self) {
         #[cfg(test)]
         sweep_probe::record_deep_trim();
+        self.trim_deep();
+    }
+
+    /// Deep LRU trim + pool node-cache clear + allocator purge without touching the
+    /// diagnostics-sweep test probe. Used after whole-workspace warm-ups and multi-chunk
+    /// reference walks so transient batch memos and dirty jemalloc pages do not stay
+    /// resident under later requests.
+    pub(crate) fn trim_deep(&mut self) {
         ide::sweep_lru_deep(&mut self.db);
         self.clear_pool_node_caches();
         profile::purge_allocator();
@@ -642,7 +660,16 @@ impl DiagnosticsResident {
     /// the request and keep every syntax tree until it answers; warmed this way, the
     /// trees of a chunk go at its end and only the small per-file memos stay.
     pub(crate) fn warm_name_indexes(&mut self, cancel: &RequestCancel) {
-        self.warm_per_file(cancel, |analysis, file_id| analysis.warm_name_indexes(&[file_id]));
+        let generation = self.db.snapshot().generation;
+        if self.name_indexes_warm_gen == Some(generation) {
+            return;
+        }
+        if self.warm_per_file(cancel, |analysis, file_id| analysis.warm_name_indexes(&[file_id]))
+            && self.by_path.len() <= 65_536
+        {
+            self.name_indexes_warm_gen = Some(generation);
+            self.module_members_warm_gen = Some(generation);
+        }
     }
 
     /// Warm only the symbol trees `module_members` folds — what `graph resolve` and a
@@ -650,18 +677,26 @@ impl DiagnosticsResident {
     /// also needs are left cold: they are read by nothing on these paths and hold
     /// hundreds of megabytes on a large workspace.
     pub(crate) fn warm_module_members(&mut self, cancel: &RequestCancel) {
-        self.warm_per_file(cancel, |analysis, file_id| analysis.warm_module_members(&[file_id]));
+        let generation = self.db.snapshot().generation;
+        if self.module_members_warm_gen == Some(generation) {
+            return;
+        }
+        if self.warm_per_file(cancel, |analysis, file_id| analysis.warm_module_members(&[file_id]))
+            && self.by_path.len() <= 65_536
+        {
+            self.module_members_warm_gen = Some(generation);
+        }
     }
 
     /// Run `job` over every resident file, in chunks with a trim between them. The
     /// pool discipline is the sweep's: each job on its own db clone, registered with
     /// the request's cancellation, nested parallelism refused. A cancelled request
-    /// returns without the trim: the trees it leaves go with the read's own trim.
+    /// returns `false` without the trim: the trees it leaves go with the read's own trim.
     fn warm_per_file(
         &mut self,
         cancel: &RequestCancel,
         job: impl Fn(&Analysis, FileId) + Send + Sync,
-    ) {
+    ) -> bool {
         use rayon::prelude::*;
         use std::panic::AssertUnwindSafe;
 
@@ -677,7 +712,7 @@ impl DiagnosticsResident {
         );
         for &chunk in &chunks {
             if cancel.is_cancelled() {
-                return;
+                return false;
             }
             let seed = SweepWorker::new(self.db.database().clone());
             let job = &job;
@@ -699,11 +734,15 @@ impl DiagnosticsResident {
             });
             match outcome {
                 Ok(()) => {}
-                Err(salsa::Cancelled::Local) => return,
+                Err(salsa::Cancelled::Local) => return false,
                 Err(other) => std::panic::resume_unwind(Box::new(other)),
             }
             self.trim_between_chunks();
         }
+        if chunks.len() > 1 {
+            self.trim_deep();
+        }
+        true
     }
 
     /// Run `f` on a database handle this request owns: the handle is cloned here, its
@@ -754,6 +793,7 @@ impl DiagnosticsResident {
                 .collect()
         };
         let chunks = stdx::batch::chunks_by_budget(&weighed, |(_, bytes)| *bytes, SWEEP_CHUNK);
+        let multi_chunk = chunks.len() > 1;
         let mut out = Vec::with_capacity(files.len());
         for chunk in chunks {
             self.with_request_handle(cancel, |_, analysis| {
@@ -763,6 +803,9 @@ impl DiagnosticsResident {
                 }
             });
             self.trim_between_chunks();
+            if multi_chunk {
+                profile::purge_allocator();
+            }
         }
         out
     }

@@ -810,6 +810,13 @@ pub fn semantic_notify_candidates_weaving_query<'db>(
     semantic_notify_facts_weaving_query(db, wid).notify_candidates.clone()
 }
 
+pub(crate) fn set_notify_lru_capacities(db: &mut dyn HirDatabase, cap: usize) {
+    semantic_notify_facts_query::set_lru_capacity(db, cap);
+    semantic_notify_facts_screen_query::set_lru_capacity(db, cap);
+    semantic_notify_facts_effective_query::set_lru_capacity(db, cap);
+    semantic_notify_facts_weaving_query::set_lru_capacity(db, cap);
+}
+
 /// The semantic summary of the effective module: registrations and the projection's
 /// completeness verdict, exactly as the plain per-file query answers for its own module.
 pub fn semantic_module_call_summary_effective_query<'db>(

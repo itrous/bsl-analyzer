@@ -364,6 +364,7 @@ impl RootDatabaseImpl {
         self.set_sweep_lru(true);
         self.enforce_lru();
         self.set_sweep_lru(false);
+        intern::trim_raw_cache();
     }
 
     /// Switch the heaviest per-file LRU caps between the interactive profile and the
@@ -1298,9 +1299,12 @@ impl RootDatabaseImpl {
         // root's overlay in dependency order, the file's own extension last.
         let mut merged: Option<bsl_metadata::MetadataObject> = None;
         for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
-            let Some(parsed) =
-                metadata::resolve_metadata_object(self, listing, mdo_type, name.to_string())
-            else {
+            let Some(parsed) = metadata::resolve_metadata_object_semantic(
+                self,
+                listing,
+                mdo_type,
+                name.to_string(),
+            ) else {
                 continue;
             };
             let mut overlay = (*parsed).clone();
@@ -1350,7 +1354,7 @@ impl RootDatabaseImpl {
         let mut merged: Option<bsl_metadata::Register> = None;
         for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
             let Some(parsed) =
-                metadata::resolve_register(self, listing, mdo_type, name.to_string())
+                metadata::resolve_register_semantic(self, listing, mdo_type, name.to_string())
             else {
                 continue;
             };
@@ -1406,7 +1410,7 @@ impl RootDatabaseImpl {
             .into_iter()
             .chain(chain_listings.into_iter().flatten())
             .filter_map(|listing| {
-                metadata::resolve_register_by_name(self, listing, name.to_string())
+                metadata::resolve_register_by_name_semantic(self, listing, name.to_string())
                     .map(|register| (listing, register))
             })
             .collect();
@@ -2128,9 +2132,12 @@ impl RootDatabaseImpl {
 
         for (source_extension, root) in roots {
             let Some(listing) = self.metadata_listing(&root.to_string_lossy()) else { continue };
-            let Some(object) =
-                metadata::resolve_metadata_object(self, listing, mdo_type, name.to_string())
-            else {
+            let Some(object) = metadata::resolve_metadata_object_semantic(
+                self,
+                listing,
+                mdo_type,
+                name.to_string(),
+            ) else {
                 continue;
             };
             found_object = true;
@@ -2205,7 +2212,7 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Option<Arc<bsl_metadata::MetadataObject>> {
-        self.resolve_metadata_object_over(self.ordered_config_roots(), mdo_type, name)
+        self.resolve_metadata_object_over(self.ordered_config_roots(), mdo_type, name, true)
     }
 
     /// Resolve a metadata object in the selected root's designer visibility scope.
@@ -2220,7 +2227,7 @@ impl RootDatabaseImpl {
             .into_iter()
             .map(|(_, path)| path.to_string_lossy().into_owned())
             .collect();
-        Ok(self.resolve_metadata_object_over(roots, mdo_type, name))
+        Ok(self.resolve_metadata_object_over(roots, mdo_type, name, true))
     }
 
     /// [`Self::resolve_metadata_object_across_roots`] over the designer's view alone —
@@ -2230,7 +2237,7 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Option<Arc<bsl_metadata::MetadataObject>> {
-        self.resolve_metadata_object_over(self.designer_config_roots(), mdo_type, name)
+        self.resolve_metadata_object_over(self.designer_config_roots(), mdo_type, name, false)
     }
 
     fn resolve_metadata_object_over(
@@ -2238,6 +2245,7 @@ impl RootDatabaseImpl {
         roots: Vec<String>,
         mdo_type: bsl_metadata::MdoType,
         name: &str,
+        include_inspection: bool,
     ) -> Option<Arc<bsl_metadata::MetadataObject>> {
         let snapshot = self.workspace_configs_snapshot();
         let main_listing =
@@ -2249,9 +2257,17 @@ impl RootDatabaseImpl {
         let mut acc: Option<bsl_metadata::MetadataObject> = None;
         for root in roots {
             let Some(listing) = self.metadata_listing(&root) else { continue };
-            if let Some(found) =
+            let found = if include_inspection {
                 metadata::resolve_metadata_object(self, listing, mdo_type, name.to_string())
-            {
+            } else {
+                metadata::resolve_metadata_object_semantic(
+                    self,
+                    listing,
+                    mdo_type,
+                    name.to_string(),
+                )
+            };
+            if let Some(found) = found {
                 let mut overlay = (*found).clone();
                 if let Some(mut common) = self.extension_common_attributes_for_listing(
                     listing,
@@ -2286,7 +2302,7 @@ impl RootDatabaseImpl {
         name: &str,
     ) -> Option<Arc<bsl_metadata::Register>> {
         let mut register =
-            self.resolve_register_over(self.ordered_config_roots(), mdo_type, name)?;
+            self.resolve_register_over(self.ordered_config_roots(), mdo_type, name, true)?;
         Arc::make_mut(&mut register).resolve_recorder_type(|| {
             self.document_recorders_across_designer_roots(mdo_type, name)
         });
@@ -2314,7 +2330,7 @@ impl RootDatabaseImpl {
             for entry in
                 listing.entries(self).iter().filter(|entry| entry.kind == MdoType::Document)
             {
-                if metadata::resolve_metadata_object(
+                if metadata::resolve_metadata_object_semantic(
                     self,
                     listing,
                     MdoType::Document,
@@ -2329,9 +2345,14 @@ impl RootDatabaseImpl {
         candidates
             .into_iter()
             .filter_map(|candidate| {
-                self.resolve_metadata_object_over(roots.clone(), MdoType::Document, &candidate)
-                    .filter(|document| writes_register(document))
-                    .map(|document| document.name.clone())
+                self.resolve_metadata_object_over(
+                    roots.clone(),
+                    MdoType::Document,
+                    &candidate,
+                    false,
+                )
+                .filter(|document| writes_register(document))
+                .map(|document| document.name.clone())
             })
             .collect()
     }
@@ -2342,7 +2363,7 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Option<Arc<bsl_metadata::Register>> {
-        self.resolve_register_over(self.designer_config_roots(), mdo_type, name)
+        self.resolve_register_over(self.designer_config_roots(), mdo_type, name, false)
     }
 
     fn resolve_register_over(
@@ -2350,6 +2371,7 @@ impl RootDatabaseImpl {
         roots: Vec<String>,
         mdo_type: bsl_metadata::MdoType,
         name: &str,
+        include_inspection: bool,
     ) -> Option<Arc<bsl_metadata::Register>> {
         let snapshot = self.workspace_configs_snapshot();
         let main_listing =
@@ -2361,9 +2383,12 @@ impl RootDatabaseImpl {
         let mut acc: Option<bsl_metadata::Register> = None;
         for root in roots {
             let Some(listing) = self.metadata_listing(&root) else { continue };
-            if let Some(found) =
+            let found = if include_inspection {
                 metadata::resolve_register(self, listing, mdo_type, name.to_string())
-            {
+            } else {
+                metadata::resolve_register_semantic(self, listing, mdo_type, name.to_string())
+            };
+            if let Some(found) = found {
                 let mut overlay = (*found).clone();
                 if let Some(mut common) = self.extension_common_attributes_for_listing(
                     listing,
@@ -2566,7 +2591,21 @@ impl RootDatabaseImpl {
             &root.to_string_lossy(),
             self.config_root_revision_for_path(root),
         );
-        self.load_configuration(path_input)
+        if !self.workspace_load_complete() {
+            tracing::debug!("workspace load incomplete; whole-config load gated to empty");
+            return Arc::new(bsl_metadata::Configuration::new("Configuration"));
+        }
+        if self.prepared_metadata_inputs && self.graph_config_cache.is_none() {
+            let root = path_input.path(self);
+            if let Some(listing) = self.metadata_listing(root) {
+                return metadata::load_configuration_from_prepared_inputs(
+                    self, path_input, listing,
+                );
+            }
+            tracing::warn!(%root, "prepared metadata listing missing; returning empty configuration");
+            return Arc::new(bsl_metadata::Configuration::new("Configuration"));
+        }
+        metadata::load_configuration_for_inspection(self, path_input)
     }
 
     /// Resolve the common module that owns the `Ext/Module.bsl` whose id is

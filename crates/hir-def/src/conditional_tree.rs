@@ -539,6 +539,10 @@ pub fn conditional_tree_query<'db>(
     std::sync::Arc::new(lower_conditionals(&parse.syntax_node()))
 }
 
+pub(crate) fn set_lru_capacity(db: &mut dyn base_db::RootQueryDb, cap: usize) {
+    conditional_tree_query::set_lru_capacity(db, cap);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

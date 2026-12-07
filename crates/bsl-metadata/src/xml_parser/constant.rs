@@ -7,6 +7,13 @@ use super::helpers::{
 use super::type_parser::parse_type_xml;
 
 pub fn parse_constant_xml(xml: &str) -> Result<MetadataObject> {
+    parse_constant_xml_with_options(xml, true)
+}
+
+pub(crate) fn parse_constant_xml_with_options(
+    xml: &str,
+    include_read_properties: bool,
+) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_constant_xml").entered();
 
     let doc = parse_xml(xml)?;
@@ -18,7 +25,9 @@ pub fn parse_constant_xml(xml: &str) -> Result<MetadataObject> {
 
     let name = child_text(props, "Name").unwrap_or("").to_string();
     let mut mdo_obj = MetadataObject::new(MdoType::Constant, name);
-    mdo_obj.read_properties = super::read_properties::parse_read_properties(mdo);
+    if include_read_properties {
+        mdo_obj.read_properties = super::read_properties::parse_read_properties(mdo);
+    }
 
     if let Some(uuid_str) = mdo.attribute("uuid") {
         match parse_uuid(uuid_str, "Constant root") {

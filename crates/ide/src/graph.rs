@@ -2992,22 +2992,43 @@ pub fn graph_id_of_method(
 /// it strips the trailing method segment, keeping the same `::`/`/` member grammar.
 /// `None` for any id that is not a method id.
 pub fn module_id_of_method(method_id: &str) -> Option<String> {
-    let rest = method_id.strip_prefix("method/")?;
+    let mut out = String::new();
+    write_module_id_of_method(method_id, &mut out).then_some(out)
+}
+
+/// Write the owning `module/<scope>` id of `method_id` into `out`, reusing its
+/// allocation. Returns `false` if `method_id` is not a method id.
+pub fn write_module_id_of_method(method_id: &str, out: &mut String) -> bool {
+    let Some(rest) = method_id.strip_prefix("method/") else {
+        return false;
+    };
     if let Some(rel) = rest.strip_prefix("file/") {
         // `file/<rel>::<name>` — the file module is everything before the `::`. The `::` is
         // required: a `file/<rel>` with no member separator is not a method id.
-        let (rel, _name) = rel.split_once("::")?;
+        let Some((rel, _name)) = rel.split_once("::") else {
+            return false;
+        };
         if rel.is_empty() {
-            return None;
+            return false;
         }
-        return Some(format!("module/file/{rel}"));
+        out.clear();
+        out.reserve("module/file/".len() + rel.len());
+        out.push_str("module/file/");
+        out.push_str(rel);
+        return true;
     }
     // `<scope>/<name>` — the module scope is everything before the last `/`.
-    let scope = rest.rsplit_once('/')?.0;
+    let Some((scope, _)) = rest.rsplit_once('/') else {
+        return false;
+    };
     if scope.is_empty() {
-        return None;
+        return false;
     }
-    Some(format!("module/{scope}"))
+    out.clear();
+    out.reserve("module/".len() + scope.len());
+    out.push_str("module/");
+    out.push_str(scope);
+    true
 }
 
 /// The trailing name segment of a durable id: the part after the last `::` (a file
@@ -3058,6 +3079,140 @@ impl ResolveResult {
     }
 }
 
+#[derive(Eq, PartialEq)]
+struct RankedCandidate {
+    rank: u8,
+    candidate: ResolveCandidate,
+}
+
+impl Ord for RankedCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Max-heap on `(rank, id)`: the worst element among the top-`limit` sits at the root
+        // so it can be evicted in O(log limit) when a stronger candidate arrives.
+        self.rank.cmp(&other.rank).then_with(|| self.candidate.id.cmp(&other.candidate.id))
+    }
+}
+
+impl PartialOrd for RankedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Streaming bounded ranker for durable graph ids against an imprecise `query`.
+///
+/// Reuses case-folding scratch buffers so non-matching ids allocate nothing and keeps at
+/// most `limit` candidates in memory regardless of how many rows match.
+pub struct ResolveRanker {
+    query: String,
+    q_lower: String,
+    query_has_dot: bool,
+    limit: usize,
+    total: usize,
+    lower_buf: String,
+    seg_buf: String,
+    sym_lower_buf: String,
+    heap: std::collections::BinaryHeap<RankedCandidate>,
+}
+
+impl ResolveRanker {
+    pub fn new(query: &str, limit: usize) -> Self {
+        Self {
+            query: query.to_owned(),
+            q_lower: query.fold_lower(),
+            query_has_dot: query.contains('.'),
+            limit,
+            total: 0,
+            lower_buf: String::new(),
+            seg_buf: String::new(),
+            sym_lower_buf: String::new(),
+            heap: std::collections::BinaryHeap::with_capacity(limit.min(1024)),
+        }
+    }
+
+    /// Match `id` against `query`, returning `(rank, match_kind)` if it matches.
+    /// Allocates nothing for non-matching non-qualified ids.
+    pub fn match_id(&mut self, id: &str) -> Option<(u8, &'static str)> {
+        if self.query.is_empty() {
+            return None;
+        }
+        let symbol = if self.query_has_dot && id.starts_with("method/") {
+            match classify_graph_id(id) {
+                Ok(GraphIdKind::Method { scope, name }) => {
+                    Some(crate::name_lookup::method_symbol(&scope, &name))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if id == self.query || symbol.as_deref() == Some(self.query.as_str()) {
+            return Some((0, "exact"));
+        }
+        stdx::case::fold_lower_into(id, &mut self.lower_buf);
+        if self.lower_buf == self.q_lower
+            || symbol.as_deref().is_some_and(|sym| {
+                stdx::case::fold_lower_into(sym, &mut self.sym_lower_buf);
+                self.sym_lower_buf == self.q_lower
+            })
+        {
+            return Some((1, "case_insensitive"));
+        }
+        stdx::case::fold_lower_into(resolve_name_segment(id), &mut self.seg_buf);
+        if self.seg_buf == self.q_lower {
+            return Some((2, "name"));
+        }
+        if self.lower_buf.contains(self.q_lower.as_str()) {
+            return Some((3, "substring"));
+        }
+        None
+    }
+
+    /// Record a candidate already matched via [`Self::match_id`].
+    pub fn push_matched(
+        &mut self,
+        id: String,
+        kind: &'static str,
+        rank: u8,
+        match_kind: &'static str,
+    ) {
+        self.total += 1;
+        if self.limit == 0 {
+            return;
+        }
+        if self.heap.len() < self.limit {
+            self.heap.push(RankedCandidate {
+                rank,
+                candidate: ResolveCandidate { id, kind, match_kind },
+            });
+            return;
+        }
+        if let Some(worst) = self.heap.peek() {
+            if (rank, id.as_str()) < (worst.rank, worst.candidate.id.as_str()) {
+                self.heap.pop();
+                self.heap.push(RankedCandidate {
+                    rank,
+                    candidate: ResolveCandidate { id, kind, match_kind },
+                });
+            }
+        }
+    }
+
+    /// Check and record a single `(id, kind)` candidate.
+    pub fn push(&mut self, id: String, kind: &'static str) {
+        if let Some((rank, match_kind)) = self.match_id(&id) {
+            self.push_matched(id, kind, rank, match_kind);
+        }
+    }
+
+    /// Return the top-`limit` candidates in `(rank, id)` ascending order and the total count.
+    pub fn finish(self) -> (Vec<ResolveCandidate>, usize) {
+        let sorted: Vec<ResolveCandidate> =
+            self.heap.into_sorted_vec().into_iter().map(|entry| entry.candidate).collect();
+        (sorted, self.total)
+    }
+}
+
 /// Rank durable ids against an imprecise `query`, strongest match first then id-ascending,
 /// capped at `limit`. Both serve paths (in-memory [`Analysis::graph_resolve`] and SQLite)
 /// feed their full `(id, kind)` node set through this one ranker, so the candidate lists
@@ -3074,44 +3229,11 @@ pub fn rank_resolve_candidates(
     if query.is_empty() {
         return (Vec::new(), 0);
     }
-    let q_lower = query.fold_lower();
-    let mut ranked: Vec<(u8, ResolveCandidate)> = nodes
-        .filter_map(|(id, kind)| {
-            let symbol = if query.contains('.') {
-                match classify_graph_id(&id) {
-                    Ok(GraphIdKind::Method { scope, name }) => {
-                        Some(crate::name_lookup::method_symbol(&scope, &name))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let (rank, match_kind) = if id == query || symbol.as_deref() == Some(query) {
-                (0, "exact")
-            } else {
-                // Folded once: every node of the graph passes through here on a
-                // resolve, and the substring tier needs the same folding again.
-                let id_lower = id.fold_lower();
-                if id_lower == q_lower
-                    || symbol.is_some_and(|symbol| symbol.fold_lower() == q_lower)
-                {
-                    (1, "case_insensitive")
-                } else if resolve_name_segment(&id).fold_lower() == q_lower {
-                    (2, "name")
-                } else if id_lower.contains(&q_lower) {
-                    (3, "substring")
-                } else {
-                    return None;
-                }
-            };
-            Some((rank, ResolveCandidate { id, kind, match_kind }))
-        })
-        .collect();
-    let total = ranked.len();
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    ranked.truncate(limit);
-    (ranked.into_iter().map(|(_, c)| c).collect(), total)
+    let mut ranker = ResolveRanker::new(query, limit);
+    for (id, kind) in nodes {
+        ranker.push(id, kind);
+    }
+    ranker.finish()
 }
 
 /// The agent-facing kind label for a [`GraphNode`], matching the SQLite serve path's
