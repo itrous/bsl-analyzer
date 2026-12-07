@@ -248,18 +248,33 @@ pub fn module_bodies_query<'db>(
 pub fn set_lowering_lru_sweep_mode(db: &mut dyn crate::ConfigsDatabase, sweep: bool) {
     const FILE_INTERACTIVE: usize = 128;
     const FILE_SWEEP: usize = 16;
+    const FILE_WIDE_INTERACTIVE: usize = 256;
+    const FILE_WIDE_SWEEP: usize = 32;
+    const SDBL_FILE_INTERACTIVE: usize = 64;
+    const SDBL_FILE_SWEEP: usize = 16;
     const MODULE_CODE_INTERACTIVE: usize = 1024;
+    const NAME_OFFSETS_INTERACTIVE: usize = 1024;
+    const NAME_OFFSETS_SWEEP: usize = 64;
     const METHOD_INTERACTIVE: usize = 8192;
     const METHOD_SWEEP: usize = 2048;
     let file_cap = if sweep { FILE_SWEEP } else { FILE_INTERACTIVE };
+    let file_wide_cap = if sweep { FILE_WIDE_SWEEP } else { FILE_WIDE_INTERACTIVE };
+    let sdbl_file_cap = if sweep { SDBL_FILE_SWEEP } else { SDBL_FILE_INTERACTIVE };
     let module_code_cap = if sweep { FILE_SWEEP } else { MODULE_CODE_INTERACTIVE };
+    let name_offsets_cap = if sweep { NAME_OFFSETS_SWEEP } else { NAME_OFFSETS_INTERACTIVE };
     let method_cap = if sweep { METHOD_SWEEP } else { METHOD_INTERACTIVE };
     module_bodies_query::set_lru_capacity(db, file_cap);
     module_code_lower_query::set_lru_capacity(db, module_code_cap);
+    module_call_summary_query::set_lru_capacity(db, file_wide_cap);
+    resolved_module_summary_query::set_lru_capacity(db, file_wide_cap);
+    crate::effective_module::set_lru_capacities(db, file_wide_cap, file_cap, sdbl_file_cap);
+    crate::sdbl_cache::set_sdbl_lru_capacities(db, method_cap, file_cap, sdbl_file_cap);
+    crate::conditional_tree::set_lru_capacity(db, file_wide_cap);
+    crate::region_tree::set_lru_capacity(db, file_wide_cap);
+    crate::name_usage_index::set_file_name_offsets_lru_capacity(db, name_offsets_cap);
     crate::method_syntax::set_lru_capacity(db, method_cap);
     crate::method_slab::set_lru_capacity(db, method_cap);
     crate::method_body::set_lru_capacity(db, method_cap);
-    crate::sdbl_cache::set_method_sdbl_hir_lru_capacity(db, method_cap);
 }
 
 #[salsa::tracked(lru = 16, heap_size = crate::workspace::module_members_heap, returns(clone))]

@@ -6,6 +6,13 @@ use super::helpers::{
 };
 
 pub fn parse_enum_xml(xml: &str) -> Result<MetadataObject> {
+    parse_enum_xml_with_options(xml, true)
+}
+
+pub(crate) fn parse_enum_xml_with_options(
+    xml: &str,
+    include_read_properties: bool,
+) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_enum_xml").entered();
 
     let doc = parse_xml(xml)?;
@@ -36,7 +43,9 @@ pub fn parse_enum_xml(xml: &str) -> Result<MetadataObject> {
     }
 
     let mut mdo_obj = MetadataObject::new(MdoType::Enum, name);
-    mdo_obj.read_properties = super::read_properties::parse_read_properties(mdo);
+    if include_read_properties {
+        mdo_obj.read_properties = super::read_properties::parse_read_properties(mdo);
+    }
     if let Some(uuid_str) = mdo.attribute("uuid") {
         match parse_uuid(uuid_str, "Enum root") {
             Ok(uuid) => mdo_obj.set_uuid(uuid),

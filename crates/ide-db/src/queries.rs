@@ -722,14 +722,29 @@ pub fn module_recursive_methods_query<'db>(
 pub fn set_dataflow_lru_sweep_mode(db: &mut dyn RootDatabase, sweep: bool) {
     const METHOD_INTERACTIVE: usize = 8192;
     const METHOD_SWEEP: usize = 2048;
+    const MODULE_INTERACTIVE: usize = 128;
+    const MODULE_SWEEP: usize = 16;
+    const LINE_INDEX_INTERACTIVE: usize = 256;
+    const LINE_INDEX_SWEEP: usize = 32;
     let cap = if sweep { METHOD_SWEEP } else { METHOD_INTERACTIVE };
+    let module_cap = if sweep { MODULE_SWEEP } else { MODULE_INTERACTIVE };
     method_cfg_query::set_lru_capacity(db, cap);
     method_body_events_query::set_lru_capacity(db, cap);
     reaching_definitions_query::set_lru_capacity(db, cap);
     method_path_terminates_query::set_lru_capacity(db, cap);
     method_hir_metrics_query::set_lru_capacity(db, cap);
     method_cyclomatic_query::set_lru_capacity(db, cap);
-    crate::effects::set_security_state_lru_capacity(db, cap);
+    module_code_reaching_definitions_query::set_lru_capacity(db, module_cap);
+    module_code_body_events_query::set_lru_capacity(db, module_cap);
+    module_level_cfg_query::set_lru_capacity(db, module_cap);
+    module_hir_metrics_query::set_lru_capacity(db, module_cap);
+    module_cyclomatic_query::set_lru_capacity(db, module_cap);
+    module_recursive_methods_query::set_lru_capacity(db, module_cap);
+    line_index_query::set_lru_capacity(
+        db,
+        if sweep { LINE_INDEX_SWEEP } else { LINE_INDEX_INTERACTIVE },
+    );
+    crate::effects::set_security_state_lru_capacity(db, cap, sweep);
     hir::set_arg_diagnostics_lru_capacity(db, cap);
 }
 

@@ -1711,6 +1711,8 @@ impl DiagnosticsState {
                 author_filter,
                 diagnostics_baseline,
                 project,
+                module_members_warm_gen: None,
+                name_indexes_warm_gen: None,
             },
             stats,
             config_fp,
@@ -1894,6 +1896,8 @@ impl DiagnosticsState {
         self.drop_cursor();
         drop(inner);
         *lock_recover(&self.scan) = None;
+        intern::trim_raw_cache();
+        profile::purge_allocator();
         tracing::info!("diagnostics resident db evicted after idle period");
         true
     }

@@ -794,34 +794,63 @@ impl GraphDb {
     /// (the same union [`Self::count_modules`] uses), deduped against the stored set — matching
     /// the in-memory `Analysis::graph_resolve`, which sees module nodes directly.
     pub fn resolve(&self, query: &str, limit: usize) -> anyhow::Result<ide::ResolveResult> {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut candidates: Vec<(String, &'static str)> = Vec::new();
+        if query.is_empty() {
+            return Ok(ide::ResolveResult::new(query, Vec::new(), 0));
+        }
+        let mut ranker = ide::ResolveRanker::new(query, limit);
+        // Only matched ids are remembered: storing every row of a multi-million-node
+        // graph in `HashSet` + `Vec` just to rank top-`limit` matches allocates ~800 MiB
+        // per request. Because matching depends solely on `(id, query)` and never on
+        // `kind`, a stored node and a synthesized module id either both match or neither
+        // does; tracking only matched ids therefore preserves exact dedup semantics while
+        // keeping memory O(matches) instead of O(nodes).
+        let mut matched_stored: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        let mut matched_synth_modules: rustc_hash::FxHashSet<String> =
+            rustc_hash::FxHashSet::default();
+        let mut module_buf = String::new();
+        let mut last_module_buf = String::new();
         {
             let mut stmt = self.conn.prepare("SELECT id, kind FROM nodes")?;
-            // Row by row: the table holds every node of the workspace, and a list of
-            // all its rows beside the candidate list would only double the request's peak.
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (id, kind) = row.context("scanning nodes for resolve")?;
-                if seen.insert(id.clone()) {
-                    candidates.push((id, node_kind(&kind)));
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next().context("scanning nodes for resolve")? {
+                let id = row
+                    .get_ref(0)
+                    .and_then(|v| v.as_str().map_err(rusqlite::Error::from))
+                    .context("scanning nodes for resolve")?;
+                let kind_raw = row
+                    .get_ref(1)
+                    .and_then(|v| v.as_str().map_err(rusqlite::Error::from))
+                    .context("scanning nodes for resolve")?;
+                if let Some((rank, match_kind)) = ranker.match_id(id) {
+                    if !matched_stored.contains(id) {
+                        let owned = id.to_owned();
+                        matched_stored.insert(owned.clone());
+                        ranker.push_matched(owned, node_kind(kind_raw), rank, match_kind);
+                    }
                 }
-            }
-        }
-        {
-            let mut stmt = self.conn.prepare("SELECT id FROM nodes WHERE kind='method'")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for id in rows {
-                if let Some(module) = ide::module_id_of_method(&id?) {
-                    if seen.insert(module.clone()) {
-                        candidates.push((module, node_kind("module")));
+                if kind_raw == "method"
+                    && ide::write_module_id_of_method(id, &mut module_buf)
+                    && module_buf != last_module_buf
+                {
+                    last_module_buf.clear();
+                    last_module_buf.push_str(&module_buf);
+                    if !matched_stored.contains(module_buf.as_str())
+                        && !matched_synth_modules.contains(module_buf.as_str())
+                        && ranker.match_id(&module_buf).is_some()
+                    {
+                        matched_synth_modules.insert(module_buf.clone());
                     }
                 }
             }
         }
-        let (candidates, total) =
-            ide::rank_resolve_candidates(candidates.into_iter(), query, limit);
+        for module in matched_synth_modules {
+            if !matched_stored.contains(&module) {
+                if let Some((rank, match_kind)) = ranker.match_id(&module) {
+                    ranker.push_matched(module, node_kind("module"), rank, match_kind);
+                }
+            }
+        }
+        let (candidates, total) = ranker.finish();
         Ok(ide::ResolveResult::new(query, candidates, total))
     }
 

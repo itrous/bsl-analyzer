@@ -689,8 +689,13 @@ fn partial_register_overlays_merge_by_kind_and_name_with_owner_scoped_metadata()
     assert_eq!(c_typed.as_ref(), c_full.as_ref(), "bootstrap equals full chain fallback");
     assert_eq!(c_full_named.as_ref(), c_full.as_ref(), "fallback typed and by-name lookups agree");
     assert_eq!(c_named.as_ref(), c_typed.as_ref(), "typed and by-name file resolvers agree");
+    let mut c_all_semantic = (*c_all).clone();
+    c_all_semantic.set_read_properties(bsl_metadata::read_properties::ObjectReadProperties {
+        write_mode: c_all_semantic.read_properties().write_mode.clone(),
+        ..Default::default()
+    });
     assert_eq!(
-        c_all.as_ref(),
+        &c_all_semantic,
         c_typed.as_ref(),
         "all-root projection uses each declaration owner's scope"
     );
@@ -1033,7 +1038,9 @@ fn legacy_and_scoped_own_objects_use_their_owner_scope_for_base_area_separators(
             .expect("designer-roots projection");
         assert_eq!(actual.as_ref(), full.as_ref(), "{name}: full fallback parity");
         assert_eq!(actual.object_belonging(), bsl_metadata::ObjectBelonging::Own);
-        assert_eq!(all.as_ref(), actual.as_ref(), "{name}: same roots across all-roots view");
+        let mut all_semantic = (*all).clone();
+        all_semantic.read_properties = Default::default();
+        assert_eq!(&all_semantic, actual.as_ref(), "{name}: same roots across all-roots view");
         assert_eq!(
             designer.as_ref(),
             actual.as_ref(),

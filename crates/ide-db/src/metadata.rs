@@ -778,7 +778,32 @@ pub fn load_configuration<'db>(
     db: &'db dyn salsa::Database,
     path_input: ConfigurationPathInput<'db>,
 ) -> Arc<Configuration> {
-    let _span = tracing::info_span!("load_configuration").entered();
+    load_configuration_from_disk(db, path_input, false)
+}
+
+/// Whole-configuration load including inspection-only payloads (`ObjectReadProperties`
+/// and `read_objects`) for `metadata tree` and inspection parity checks. Kept separate
+/// from [`load_configuration`] so semantic paths (graph build, diagnostics, inference,
+/// references) do not hold hundreds of MiB of member synonyms, choice trees, and origin
+/// strings in every base and extension configuration.
+#[salsa::tracked(
+    lru = 16,
+    heap_size = heap_estimate::configuration_heap,
+    returns(clone)
+)]
+pub fn load_configuration_for_inspection<'db>(
+    db: &'db dyn salsa::Database,
+    path_input: ConfigurationPathInput<'db>,
+) -> Arc<Configuration> {
+    load_configuration_from_disk(db, path_input, true)
+}
+
+fn load_configuration_from_disk<'db>(
+    db: &'db dyn salsa::Database,
+    path_input: ConfigurationPathInput<'db>,
+    include_inspection: bool,
+) -> Arc<Configuration> {
+    let _span = tracing::info_span!("load_configuration", include_inspection).entered();
 
     let path_str = path_input.path(db);
     let snapshot = WorkspaceConfigsInput::try_get(db).map(|input| input.snapshot(db));
@@ -799,10 +824,14 @@ pub fn load_configuration<'db>(
     tracing::warn!(?path, "METADATA LOAD: loading configuration from directory");
 
     let excluded = source_exclusions_for(db, path_input);
-    let config = bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
-        inspection_origin_for_path(snapshot.as_deref(), main)
-    })
-    .unwrap_or_else(|e| {
+    let result = if include_inspection {
+        bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
+            inspection_origin_for_path(snapshot.as_deref(), main)
+        })
+    } else {
+        bsl_metadata::load_from_directory_semantic(&path, &excluded)
+    };
+    let config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")
     });
@@ -1137,7 +1166,7 @@ fn warn_on_stem_name_divergence(kind: &str, stem_key: &str, xml_name: &str) {
 /// VFS (`file_text`). Memoised per MDO and backdated on an unchanged object, so a
 /// reload re-parses only the files that actually changed and only that object's
 /// consumers are invalidated.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::mdo_heap, returns(clone))]
+#[salsa::tracked(lru = 512, heap_size = heap_estimate::mdo_heap, returns(clone))]
 pub fn parse_mdo_query<'db>(
     db: &'db dyn base_db::SourceDatabase,
     files: MdoFiles<'db>,
@@ -1179,6 +1208,33 @@ pub fn parse_mdo_query<'db>(
             }
         }
     }
+    let applied =
+        common_attribute_set(db, files.listing(db)).for_object(object.mdo_type, &object.name);
+    if !applied.is_empty() {
+        object.set_common_attributes(applied);
+    }
+    Some(Arc::new(object))
+}
+
+/// Semantic counterpart of [`parse_mdo_query`]: omits inspection-only
+/// `ObjectReadProperties` (member synonyms, choice trees, fill values, property origins,
+/// exchange-plan content, predefined accounts) so hot type-inference, SDBL, and
+/// diagnostics sweeps do not pin hundreds of MiB of inspection payloads.
+#[salsa::tracked(lru = 8192, heap_size = heap_estimate::mdo_heap, returns(clone))]
+pub fn parse_mdo_semantic_query<'db>(
+    db: &'db dyn base_db::SourceDatabase,
+    files: MdoFiles<'db>,
+) -> Option<Arc<bsl_metadata::MetadataObject>> {
+    let _span = tracing::info_span!("parse_mdo_semantic").entered();
+
+    let main_text = db.file_text_ref(files.main(db));
+    let predefined_text = files.predefined(db).map(|fid| db.file_text_ref(fid));
+
+    let mut object = bsl_metadata::parse_metadata_object_from_texts_semantic(
+        files.mdo_type(db),
+        main_text,
+        predefined_text.map(|t| &**t),
+    )?;
     let applied =
         common_attribute_set(db, files.listing(db)).for_object(object.mdo_type, &object.name);
     if !applied.is_empty() {
@@ -1531,12 +1587,31 @@ pub fn resolve_metadata_object(
     Some(object)
 }
 
+/// Semantic counterpart of [`resolve_metadata_object`]: uses [`parse_mdo_semantic_query`]
+/// so hot analysis paths never parse or retain inspection-only `ObjectReadProperties`.
+#[salsa::tracked(heap_size = heap_estimate::shared_mdo_heap, returns(clone))]
+pub fn resolve_metadata_object_semantic(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    mdo_type: bsl_metadata::MdoType,
+    name: String,
+) -> Option<Arc<bsl_metadata::MetadataObject>> {
+    let _span = tracing::info_span!("resolve_metadata_object_semantic").entered();
+
+    let index = config_index(db, listing);
+    let ids = index.lookup(mdo_type, &name)?;
+    let files = MdoFiles::new(db, mdo_type, ids.main, ids.predefined, listing);
+    let object = parse_mdo_semantic_query(db, files)?;
+    warn_on_stem_name_divergence(mdo_type.english_name(), &name, &object.name);
+    Some(object)
+}
+
 /// Parse one register from its main XML, read through the versioned VFS. The
 /// register counterpart of [`parse_mdo_query`]; keyed on the same interned
 /// [`MdoFiles`] (registers have no predefined sidecar) but a separate tracked fn,
 /// so a register and an object never share a memo. Backdates on an unchanged
 /// register.
-#[salsa::tracked(lru = 8192, heap_size = heap_estimate::register_heap, returns(clone))]
+#[salsa::tracked(lru = 512, heap_size = heap_estimate::register_heap, returns(clone))]
 pub fn parse_register_query(
     db: &dyn base_db::SourceDatabase,
     files: MdoFiles<'_>,
@@ -1595,6 +1670,60 @@ pub fn resolve_register_by_name(
     let (kind, ids) = index.lookup_register_by_name(&name)?;
     let files = MdoFiles::new(db, kind, ids.main, ids.predefined, listing);
     let register = parse_register_query(db, files)?;
+    warn_on_stem_name_divergence(kind.english_name(), &name, register.name());
+    Some(register)
+}
+
+/// Semantic counterpart of [`parse_register_query`]: keeps `write_mode` for
+/// [`bsl_metadata::Register::recorder_subordination`] while omitting inspection-only
+/// `ObjectReadProperties`.
+#[salsa::tracked(lru = 8192, heap_size = heap_estimate::register_heap, returns(clone))]
+pub fn parse_register_semantic_query(
+    db: &dyn base_db::SourceDatabase,
+    files: MdoFiles<'_>,
+) -> Option<Arc<bsl_metadata::Register>> {
+    let _span = tracing::info_span!("parse_register_semantic").entered();
+
+    let main_text = db.file_text_ref(files.main(db));
+    let mut register =
+        bsl_metadata::parse_register_from_text_semantic(files.mdo_type(db), main_text)?;
+    let common = common_attribute_set(db, files.listing(db));
+    let applied = common.for_object(register.mdo_type(), register.name());
+    if !applied.is_empty() {
+        register.set_common_attributes(applied);
+    }
+    Some(Arc::new(register))
+}
+
+#[salsa::tracked(heap_size = heap_estimate::shared_register_heap, returns(clone))]
+pub fn resolve_register_semantic(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    mdo_type: bsl_metadata::MdoType,
+    name: String,
+) -> Option<Arc<bsl_metadata::Register>> {
+    let _span = tracing::info_span!("resolve_register_semantic").entered();
+
+    let index = config_index(db, listing);
+    let ids = index.lookup(mdo_type, &name)?;
+    let files = MdoFiles::new(db, mdo_type, ids.main, ids.predefined, listing);
+    let register = parse_register_semantic_query(db, files)?;
+    warn_on_stem_name_divergence(mdo_type.english_name(), &name, register.name());
+    Some(register)
+}
+
+#[salsa::tracked(heap_size = heap_estimate::shared_register_heap, returns(clone))]
+pub fn resolve_register_by_name_semantic(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    name: String,
+) -> Option<Arc<bsl_metadata::Register>> {
+    let _span = tracing::info_span!("resolve_register_by_name_semantic").entered();
+
+    let index = config_index(db, listing);
+    let (kind, ids) = index.lookup_register_by_name(&name)?;
+    let files = MdoFiles::new(db, kind, ids.main, ids.predefined, listing);
+    let register = parse_register_semantic_query(db, files)?;
     warn_on_stem_name_divergence(kind.english_name(), &name, register.name());
     Some(register)
 }

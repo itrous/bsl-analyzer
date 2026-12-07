@@ -1,5 +1,6 @@
 use crate::{DefDatabase, Name};
 use base_db::{FileIdInput, SourceRootInput};
+use intern::NormName;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use stdx::case::CaseExt;
@@ -7,12 +8,15 @@ use vfs::FileId;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileNameUsage {
-    names: FxHashSet<Name>,
+    /// Sorted by [`NormName::as_str`] and deduplicated: 4 bytes per unique identifier,
+    /// zero hash-table slack and zero per-file heap strings (important for Cyrillic
+    /// identifiers, which exceed `SmolStr`'s 23-byte inline limit at 12 letters).
+    names: Box<[NormName]>,
 }
 
 impl FileNameUsage {
-    pub fn iter(&self) -> impl Iterator<Item = &Name> {
-        self.names.iter()
+    pub fn iter(&self) -> impl Iterator<Item = NormName> + '_ {
+        self.names.iter().copied()
     }
 
     pub fn len(&self) -> usize {
@@ -23,8 +27,9 @@ impl FileNameUsage {
         self.names.is_empty()
     }
 
-    pub fn contains(&self, lowercase_name: &Name) -> bool {
-        self.names.contains(lowercase_name)
+    pub fn contains(&self, name: &Name) -> bool {
+        let norm = NormName::intern(name.as_str());
+        self.names.binary_search_by_key(&norm.as_str(), |n| n.as_str()).is_ok()
     }
 }
 
@@ -37,14 +42,14 @@ impl FileNameUsage {
 /// revision and lets consumers jump straight to the matching tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileNameOffsets {
-    by_name: FxHashMap<Name, Box<[u32]>>,
+    by_name: FxHashMap<NormName, Box<[u32]>>,
 }
 
 impl FileNameOffsets {
-    /// Token start offsets for `match_name` (a [`normalize_match_name`] key),
-    /// in document order.
+    /// Token start offsets for `match_name` (matched case-insensitively via [`NormName`],
+    /// matching [`normalize_match_name`]), in document order.
     pub fn offsets(&self, match_name: &Name) -> &[u32] {
-        self.by_name.get(match_name).map(|v| v.as_ref()).unwrap_or(&[])
+        self.by_name.get(&NormName::intern(match_name.as_str())).map(|v| v.as_ref()).unwrap_or(&[])
     }
 
     pub fn len(&self) -> usize {
@@ -58,12 +63,12 @@ impl FileNameOffsets {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceRootNameUsage {
-    by_name: FxHashMap<Name, Vec<FileId>>,
+    by_name: FxHashMap<NormName, Box<[FileId]>>,
 }
 
 impl SourceRootNameUsage {
-    pub fn files_with(&self, lowercase_name: &Name) -> &[FileId] {
-        self.by_name.get(lowercase_name).map(|v| v.as_slice()).unwrap_or(&[])
+    pub fn files_with(&self, name: &Name) -> &[FileId] {
+        self.by_name.get(&NormName::intern(name.as_str())).map(|v| v.as_ref()).unwrap_or(&[])
     }
 
     pub fn len(&self) -> usize {
@@ -88,16 +93,11 @@ pub fn normalize_match_name(name: &Name) -> Name {
     Name::new(&stdx::case::fold_lower_per_char(name.as_str()))
 }
 
-/// Approximate live heap bytes for Salsa's `memory_usage` report: the `names`
-/// hashbrown set plus each name's non-inlined `SmolStr` payload.
+/// Approximate live heap bytes for Salsa's `memory_usage` report: the compact
+/// boxed slice of interned `NormName` ids (the strings live in the process-wide
+/// intern pool, reported separately).
 fn file_name_usage_heap(v: &Arc<FileNameUsage>) -> usize {
-    use crate::heap_estimate::{map_table_bytes, name_bytes};
-
-    let mut bytes = map_table_bytes::<Name, ()>(v.names.len());
-    for name in &v.names {
-        bytes += name_bytes(name);
-    }
-    bytes
+    std::mem::size_of_val(v.names.as_ref())
 }
 
 // The cap holds a whole workspace: the aggregated index folds every file's set, and a
@@ -113,25 +113,27 @@ pub fn file_name_usage_query<'db>(
     let parse = db.parse_ref(file_id);
     let root = parse.syntax_node();
 
-    let mut names: FxHashSet<Name> = FxHashSet::default();
+    let mut seen: FxHashSet<NormName> = FxHashSet::default();
     for token in root.descendants_with_tokens().filter_map(|e| e.into_token()) {
         if !token.kind().is_name_token() {
             continue;
         }
-        names.insert(Name::new(&token.text().fold_lower()));
+        seen.insert(NormName::intern(token.text()));
     }
+    let mut names: Vec<NormName> = seen.into_iter().collect();
+    names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
 
-    Arc::new(FileNameUsage { names })
+    Arc::new(FileNameUsage { names: names.into_boxed_slice() })
 }
 
 /// Approximate live heap bytes for Salsa's `memory_usage` report: the map
-/// table, each name's non-inlined `SmolStr` payload, and the offset slices.
+/// table and the offset slices.
 fn file_name_offsets_heap(v: &Arc<FileNameOffsets>) -> usize {
-    use crate::heap_estimate::{map_table_bytes, name_bytes};
+    use crate::heap_estimate::map_table_bytes;
 
-    let mut bytes = map_table_bytes::<Name, Box<[u32]>>(v.by_name.len());
-    for (name, offsets) in &v.by_name {
-        bytes += name_bytes(name) + std::mem::size_of_val(offsets.as_ref());
+    let mut bytes = map_table_bytes::<NormName, Box<[u32]>>(v.by_name.len());
+    for offsets in v.by_name.values() {
+        bytes += std::mem::size_of_val(offsets.as_ref());
     }
     bytes
 }
@@ -157,13 +159,13 @@ pub fn file_name_offsets_query<'db>(
     let parse = db.parse_ref(file_id);
     let root = parse.syntax_node();
 
-    let mut by_name: FxHashMap<Name, Vec<u32>> = FxHashMap::default();
+    let mut by_name: FxHashMap<NormName, Vec<u32>> = FxHashMap::default();
     for token in root.descendants_with_tokens().filter_map(|e| e.into_token()) {
         if !token.kind().is_name_token() {
             continue;
         }
         by_name
-            .entry(Name::new(&stdx::case::fold_lower_per_char(token.text())))
+            .entry(NormName::intern(token.text()))
             .or_default()
             .push(u32::from(token.text_range().start()));
     }
@@ -172,18 +174,21 @@ pub fn file_name_offsets_query<'db>(
     Arc::new(FileNameOffsets { by_name })
 }
 
+pub(crate) fn set_file_name_offsets_lru_capacity(db: &mut dyn DefDatabase, cap: usize) {
+    file_name_offsets_query::set_lru_capacity(db, cap);
+}
+
 /// Approximate live heap bytes for Salsa's `memory_usage` report: the
-/// `by_name` table, each name's non-inlined `SmolStr` payload, and each
-/// name's file-id posting list. This is the aggregated inverted index over
-/// the whole source root, so it is typically the largest single memoised
-/// entry in the report. New heap-owning fields must be added here too.
+/// `by_name` table and each name's boxed file-id posting list. This is the
+/// aggregated inverted index over the whole source root. New heap-owning fields
+/// must be added here too.
 fn source_root_name_usage_heap(v: &Arc<SourceRootNameUsage>) -> usize {
-    use crate::heap_estimate::{map_table_bytes, name_bytes, vec_bytes};
+    use crate::heap_estimate::map_table_bytes;
 
     let u = &**v;
-    let mut bytes = map_table_bytes::<Name, Vec<FileId>>(u.by_name.len());
-    for (name, files) in &u.by_name {
-        bytes += name_bytes(name) + vec_bytes::<FileId>(files.len());
+    let mut bytes = map_table_bytes::<NormName, Box<[FileId]>>(u.by_name.len());
+    for files in u.by_name.values() {
+        bytes += std::mem::size_of_val(files.as_ref());
     }
     bytes
 }
@@ -204,20 +209,24 @@ pub fn source_root_name_usage_query(
     let _span =
         tracing::info_span!("source_root_name_usage_query", file_count = files.len()).entered();
 
-    let mut by_name: FxHashMap<Name, Vec<FileId>> = FxHashMap::default();
+    let mut by_name: FxHashMap<NormName, Vec<FileId>> = FxHashMap::default();
     for file_id in files {
         db.unwind_if_revision_cancelled();
         let input = FileIdInput::new(db, file_id);
         let usage = file_name_usage_query(db, input);
-        for name in usage.names.iter() {
-            by_name.entry(name.clone()).or_default().push(file_id);
+        for &name in usage.names.iter() {
+            by_name.entry(name).or_default().push(file_id);
         }
     }
 
-    for entry in by_name.values_mut() {
-        entry.sort_unstable();
-        entry.dedup();
-    }
+    let by_name: FxHashMap<NormName, Box<[FileId]>> = by_name
+        .into_iter()
+        .map(|(name, mut entry)| {
+            entry.sort_unstable();
+            entry.dedup();
+            (name, entry.into_boxed_slice())
+        })
+        .collect();
 
     tracing::info!(names = by_name.len(), "SourceRootNameUsage built");
 
@@ -243,9 +252,7 @@ mod tests {
 
     #[test]
     fn file_name_usage_membership_uses_normalized_keys() {
-        let mut names = FxHashSet::default();
-        names.insert(normalize_name(&Name::new("Тест")));
-        let usage = FileNameUsage { names };
+        let usage = FileNameUsage { names: Box::from([NormName::intern("Тест")]) };
 
         assert!(usage.contains(&normalize_name(&Name::new("ТЕСТ"))));
         assert!(usage.contains(&normalize_name(&Name::new("тест"))));
@@ -260,17 +267,16 @@ mod tests {
 
     #[test]
     fn source_root_name_usage_heap_counts_table_names_and_postings() {
-        let long_name = "ОченьДлинноеИмяПроцедурыБольше23Символов".to_string();
-        let name_capacity = long_name.len();
+        let long_name = "ОченьДлинноеИмяПроцедурыБольше23Символов";
         let files = vec![FileId(1), FileId(2), FileId(3)];
         let mut by_name = FxHashMap::default();
-        by_name.insert(Name::new(&long_name), files.clone());
+        by_name.insert(NormName::intern(long_name), files.clone().into_boxed_slice());
         let usage = Arc::new(SourceRootNameUsage { by_name });
 
         let bytes = source_root_name_usage_heap(&usage);
-        // At least the spilled name payload plus the file-id posting list;
+        // At least the map table entry plus the file-id posting list;
         // well under a kilobyte for a single entry.
-        assert!(bytes > name_capacity + files.len() * std::mem::size_of::<FileId>());
+        assert!(bytes > files.len() * std::mem::size_of::<FileId>());
         assert!(bytes < 1024);
     }
 }

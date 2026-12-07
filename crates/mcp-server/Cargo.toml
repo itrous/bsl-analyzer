@@ -23,6 +23,7 @@ project-model.workspace = true
 sdbl-hir.workspace = true
 syntax.workspace = true
 profile.workspace = true
+intern.workspace = true
 line-index.workspace = true
 ide.workspace = true
 base-db.workspace = true

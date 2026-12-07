@@ -171,7 +171,9 @@ fn reparse_verify_enabled() -> bool {
 pub fn set_parse_lru_sweep_mode(db: &mut dyn SourceDatabase, sweep: bool) {
     const INTERACTIVE: usize = 512;
     const SWEEP: usize = 64;
-    parse_query::set_lru_capacity(db, if sweep { SWEEP } else { INTERACTIVE });
+    let cap = if sweep { SWEEP } else { INTERACTIVE };
+    parse_query::set_lru_capacity(db, cap);
+    file_text_query::set_lru_capacity(db, cap);
 }
 
 /// A file's source text, keyed on its stable [`FileIdInput`] and triggered by its

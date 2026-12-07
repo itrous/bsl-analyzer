@@ -12,65 +12,69 @@ use bsl_platform::ObjectView;
 
 pub fn parse_catalog_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_catalog_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::Catalog)
+    parse_metadata_object_xml_with_options(xml, MdoType::Catalog, true)
 }
 
 pub fn parse_document_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_document_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::Document)
+    parse_metadata_object_xml_with_options(xml, MdoType::Document, true)
 }
 
 pub fn parse_business_process_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_business_process_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::BusinessProcess)
+    parse_metadata_object_xml_with_options(xml, MdoType::BusinessProcess, true)
 }
 
 pub fn parse_chart_of_characteristic_types_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_chart_of_characteristic_types_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ChartOfCharacteristicTypes)
+    parse_metadata_object_xml_with_options(xml, MdoType::ChartOfCharacteristicTypes, true)
 }
 
 pub fn parse_task_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_task_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::Task)
+    parse_metadata_object_xml_with_options(xml, MdoType::Task, true)
 }
 
 pub fn parse_exchange_plan_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_exchange_plan_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ExchangePlan)
+    parse_metadata_object_xml_with_options(xml, MdoType::ExchangePlan, true)
 }
 
 pub fn parse_chart_of_accounts_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_chart_of_accounts_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ChartOfAccounts)
+    parse_metadata_object_xml_with_options(xml, MdoType::ChartOfAccounts, true)
 }
 
 pub fn parse_chart_of_calculation_types_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_chart_of_calculation_types_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ChartOfCalculationTypes)
+    parse_metadata_object_xml_with_options(xml, MdoType::ChartOfCalculationTypes, true)
 }
 
 pub fn parse_data_processor_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_data_processor_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::DataProcessor)
+    parse_metadata_object_xml_with_options(xml, MdoType::DataProcessor, true)
 }
 
 pub fn parse_report_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_report_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::Report)
+    parse_metadata_object_xml_with_options(xml, MdoType::Report, true)
 }
 
 pub fn parse_external_data_processor_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_external_data_processor_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ExternalDataProcessor)
+    parse_metadata_object_xml_with_options(xml, MdoType::ExternalDataProcessor, true)
 }
 
 pub fn parse_external_report_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_external_report_xml").entered();
-    parse_metadata_object_xml(xml, MdoType::ExternalReport)
+    parse_metadata_object_xml_with_options(xml, MdoType::ExternalReport, true)
 }
 
-fn parse_metadata_object_xml(xml: &str, mdo_type: MdoType) -> Result<MetadataObject> {
+pub(crate) fn parse_metadata_object_xml_with_options(
+    xml: &str,
+    mdo_type: MdoType,
+    include_read_properties: bool,
+) -> Result<MetadataObject> {
     let doc = parse_xml(xml)?;
 
     let mdo_node = find_mdo_element(&doc)
@@ -171,7 +175,9 @@ fn parse_metadata_object_xml(xml: &str, mdo_type: MdoType) -> Result<MetadataObj
         mdo.unknown_conditional_standard_attributes =
             properties.unknown_conditional_attributes(template);
     }
-    mdo.read_properties = super::read_properties::parse_read_properties(mdo_node);
+    if include_read_properties {
+        mdo.read_properties = super::read_properties::parse_read_properties(mdo_node);
+    }
     if let Some(uuid_str) = mdo_node.attribute("uuid") {
         match parse_uuid(uuid_str, "MDO root") {
             Ok(uuid) => mdo.set_uuid(uuid),

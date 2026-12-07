@@ -9345,7 +9345,7 @@ pub fn infer_effective<'db>(
 /// The `&ИзменениеИКонтроль` methods the effective module actually changes. Extracted so
 /// effective inference and the effective notification projection agree on which bodies
 /// run in the extension's context.
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(lru = 256, returns(clone))]
 pub fn effective_changed_methods<'db>(
     db: &'db dyn HirDatabase,
     eid: EffectiveModuleId<'db>,
@@ -9355,7 +9355,7 @@ pub fn effective_changed_methods<'db>(
 
 /// The changed methods' effective return types. Shared by [`infer_effective`] and the
 /// effective notification projection so the first pass is reasoned about once.
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(lru = 256, returns(clone))]
 pub fn effective_method_returns<'db>(
     db: &'db dyn HirDatabase,
     eid: EffectiveModuleId<'db>,
@@ -9598,7 +9598,7 @@ pub(crate) struct WeavingProceedFacts {
     pub(crate) base_methods: FxHashMap<hir_def::MethodKey, hir_def::MethodId>,
 }
 
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(lru = 256, returns(clone))]
 pub(crate) fn weaving_proceed_facts<'db>(
     db: &'db dyn HirDatabase,
     wid: WeavingModuleId<'db>,
@@ -9606,7 +9606,7 @@ pub(crate) fn weaving_proceed_facts<'db>(
     weaving_proceed_facts_impl(db, wid, false)
 }
 
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(lru = 256, returns(clone))]
 pub(crate) fn weaving_proceed_facts_for_notify<'db>(
     db: &'db dyn HirDatabase,
     wid: WeavingModuleId<'db>,
@@ -9914,6 +9914,22 @@ pub fn type_of_expr_query(
     expr: ExprId,
 ) -> TypeId {
     infer_owner(db, file_id, owner).type_id_of_expr(expr).unwrap_or_else(|| db.unknown())
+}
+
+pub(crate) fn set_infer_lru_capacities(
+    db: &mut dyn HirDatabase,
+    file_cap: usize,
+    module_code_cap: usize,
+    aux_cap: usize,
+) {
+    infer_query::set_lru_capacity(db, file_cap);
+    infer_effective::set_lru_capacity(db, file_cap);
+    infer_weaving::set_lru_capacity(db, file_cap);
+    infer_module_code_query::set_lru_capacity(db, module_code_cap);
+    effective_changed_methods::set_lru_capacity(db, aux_cap);
+    effective_method_returns::set_lru_capacity(db, aux_cap);
+    weaving_proceed_facts::set_lru_capacity(db, aux_cap);
+    weaving_proceed_facts_for_notify::set_lru_capacity(db, aux_cap);
 }
 
 #[cfg(test)]

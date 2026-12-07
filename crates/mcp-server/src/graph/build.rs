@@ -2179,8 +2179,18 @@ fn build_candidate(
         Some(ticker),
     ) {
         Ok(summary) => summary,
-        Err(error) => return Err(LoadFailure::operation(error)),
+        Err(error) => {
+            intern::trim_raw_cache();
+            profile::purge_allocator();
+            return Err(LoadFailure::operation(error));
+        }
     };
+    // The cold graph build transiently allocates several GiB across worker-pool arenas
+    // (`GraphConfigCache`, batch salsa databases, `GraphIndex`, collected query refs).
+    // All of those structures have been dropped by now; return their freed dirty/muzzy
+    // pages to the OS immediately so subsequent MCP requests do not sit on top of them.
+    intern::trim_raw_cache();
+    profile::purge_allocator();
     if !graph.validate_workspace_scope() {
         let _ = std::fs::remove_file(candidate);
         let _ = std::fs::remove_file(candidate_marker_path(candidate));

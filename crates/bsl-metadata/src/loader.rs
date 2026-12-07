@@ -33,9 +33,30 @@ pub fn load_from_directory_scoped_with_origins(
     excluded: &ExcludedPaths,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
 ) -> Result<Configuration> {
-    let path = path.as_ref();
+    load_from_directory_impl(path.as_ref(), excluded, source_origin, true)
+}
+
+/// Read one root for semantic analysis (type inference, diagnostics, graph building,
+/// completion), omitting inspection-only `ObjectReadProperties` (member synonyms, choice
+/// trees, fill values, property origins, exchange-plan content, predefined accounts) and
+/// `read_objects` (functional options, common commands, common pictures). Those payloads
+/// are read only by the metadata inspection cards and would otherwise add hundreds of MiB
+/// per loaded configuration.
+pub fn load_from_directory_semantic(
+    path: impl AsRef<Path>,
+    excluded: &ExcludedPaths,
+) -> Result<Configuration> {
+    load_from_directory_impl(path.as_ref(), excluded, &|_| String::new(), false)
+}
+
+fn load_from_directory_impl(
+    path: &Path,
+    excluded: &ExcludedPaths,
+    source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
+) -> Result<Configuration> {
     let scope = ScopedFs::new(excluded);
-    let _span = tracing::info_span!("load_from_directory", ?path).entered();
+    let _span = tracing::info_span!("load_from_directory", ?path, include_inspection).entered();
 
     // Reaching this under an exclusive-pool job means a pre-pool warm-up missed
     // this config root: the load is about to park a build worker for a whole
@@ -49,7 +70,9 @@ pub fn load_from_directory_scoped_with_origins(
         );
     }
 
-    let loaded = off_exclusive_pool(|| load_all_metadata_parallel(path, &scope, source_origin));
+    let loaded = off_exclusive_pool(|| {
+        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+    });
     let mut config = build_configuration(loaded);
     if let Some(header) = bsl_conventions::find_stored_child_ci_in(
         &scope,
@@ -61,22 +84,28 @@ pub fn load_from_directory_scoped_with_origins(
     {
         config.apply_source_header(&header);
     }
-    for object in discover_read_object_structure(path, &scope) {
-        if let Some(value) = fs::read_to_string(object.main)
-            .ok()
-            .and_then(|xml| crate::read_object::ReadObject::from_xml(&xml, object.kind).ok())
-        {
-            config.add_read_object(value);
+    if include_inspection {
+        for object in discover_read_object_structure(path, &scope) {
+            if let Some(value) = fs::read_to_string(object.main)
+                .ok()
+                .and_then(|xml| crate::read_object::ReadObject::from_xml(&xml, object.kind).ok())
+            {
+                config.add_read_object(value);
+            }
         }
     }
     // An export root holds no collection at all; its one object is the whole
     // configuration this root contributes to a visibility chain.
     if let Some(mut external) = crate::external_object::load_external_object_in(path, &scope) {
-        if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
-            let origin = source_origin(&main);
-            if !origin.is_empty() {
-                external.read_properties.set_source_origin(&origin);
+        if include_inspection {
+            if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
+                let origin = source_origin(&main);
+                if !origin.is_empty() {
+                    external.read_properties.set_source_origin(&origin);
+                }
             }
+        } else {
+            external.read_properties = Default::default();
         }
         config.add_metadata_object(external);
     }
@@ -180,6 +209,7 @@ fn load_all_metadata_parallel(
     path: &Path,
     scope: &ScopedFs<'_>,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
 ) -> LoadedMetadata {
     let start = std::time::Instant::now();
     let common_modules = Mutex::new(Vec::new());
@@ -216,45 +246,57 @@ fn load_all_metadata_parallel(
                 load_common_modules_parallel(scope, &collection_dir(scope, path, "CommonModules"))
         });
         s.spawn(|_| {
-            *catalogs.lock().unwrap() = load_catalogs_parallel(
+            *catalogs.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "Catalogs"),
+                MdoType::Catalog,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *documents.lock().unwrap() = load_documents_parallel(
+            *documents.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "Documents"),
+                MdoType::Document,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *info_registers.lock().unwrap() = load_information_registers_parallel(
+            *info_registers.lock().unwrap() = load_registers_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "InformationRegisters"),
+                MdoType::InformationRegister,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *accum_registers.lock().unwrap() = load_accumulation_registers_parallel(
+            *accum_registers.lock().unwrap() = load_registers_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "AccumulationRegisters"),
+                MdoType::AccumulationRegister,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *account_registers.lock().unwrap() = load_accounting_registers_parallel(
+            *account_registers.lock().unwrap() = load_registers_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "AccountingRegisters"),
+                MdoType::AccountingRegister,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *calc_registers.lock().unwrap() = load_calculation_registers_parallel(
+            *calc_registers.lock().unwrap() = load_registers_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "CalculationRegisters"),
+                MdoType::CalculationRegister,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
@@ -276,10 +318,12 @@ fn load_all_metadata_parallel(
                 load_defined_types_parallel(scope, &collection_dir(scope, path, "DefinedTypes"))
         });
         s.spawn(|_| {
-            *charts_char_types.lock().unwrap() = load_charts_of_characteristic_types_parallel(
+            *charts_char_types.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "ChartsOfCharacteristicTypes"),
+                MdoType::ChartOfCharacteristicTypes,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
@@ -287,42 +331,60 @@ fn load_all_metadata_parallel(
                 scope,
                 &collection_dir(scope, path, "Constants"),
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *exchange_plans.lock().unwrap() = load_exchange_plans_parallel(
+            *exchange_plans.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "ExchangePlans"),
+                MdoType::ExchangePlan,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *business_processes.lock().unwrap() = load_business_processes_parallel(
+            *business_processes.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "BusinessProcesses"),
+                MdoType::BusinessProcess,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *enums.lock().unwrap() =
-                load_enums_parallel(scope, &collection_dir(scope, path, "Enums"), source_origin)
+            *enums.lock().unwrap() = load_enums_parallel(
+                scope,
+                &collection_dir(scope, path, "Enums"),
+                source_origin,
+                include_inspection,
+            )
         });
         s.spawn(|_| {
-            *tasks.lock().unwrap() =
-                load_tasks_parallel(scope, &collection_dir(scope, path, "Tasks"), source_origin)
+            *tasks.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "Tasks"),
+                MdoType::Task,
+                source_origin,
+                include_inspection,
+            )
         });
         s.spawn(|_| {
-            *charts_accounts.lock().unwrap() = load_charts_of_accounts_parallel(
+            *charts_accounts.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "ChartsOfAccounts"),
+                MdoType::ChartOfAccounts,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *charts_calc_types.lock().unwrap() = load_charts_of_calculation_types_parallel(
+            *charts_calc_types.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "ChartsOfCalculationTypes"),
+                MdoType::ChartOfCalculationTypes,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
@@ -347,15 +409,22 @@ fn load_all_metadata_parallel(
             )
         });
         s.spawn(|_| {
-            *data_processors.lock().unwrap() = load_data_processors_parallel(
+            *data_processors.lock().unwrap() = load_metadata_objects_by_type_parallel(
                 scope,
                 &collection_dir(scope, path, "DataProcessors"),
+                MdoType::DataProcessor,
                 source_origin,
+                include_inspection,
             )
         });
         s.spawn(|_| {
-            *reports.lock().unwrap() =
-                load_reports_parallel(scope, &collection_dir(scope, path, "Reports"), source_origin)
+            *reports.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "Reports"),
+                MdoType::Report,
+                source_origin,
+                include_inspection,
+            )
         });
         s.spawn(|_| {
             *subsystems.lock().unwrap() =
@@ -609,104 +678,20 @@ fn load_common_modules_parallel(
         .collect()
 }
 
-fn load_catalogs_parallel(
+fn load_metadata_objects_by_type_parallel(
     scope: &ScopedFs<'_>,
     dir: &Path,
+    mdo_type: MdoType,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_catalog_xml, source_origin)
-}
-
-fn load_documents_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_document_xml, source_origin)
-}
-
-fn load_business_processes_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
 ) -> Vec<MetadataObject> {
     load_metadata_objects_parallel(
         scope,
         dir,
-        xml_parser::parse_business_process_xml,
+        |xml| xml_parser::parse_metadata_object_xml_with_options(xml, mdo_type, include_inspection),
         source_origin,
+        include_inspection,
     )
-}
-
-fn load_tasks_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_task_xml, source_origin)
-}
-
-fn load_exchange_plans_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_exchange_plan_xml, source_origin)
-}
-
-fn load_charts_of_characteristic_types_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(
-        scope,
-        dir,
-        xml_parser::parse_chart_of_characteristic_types_xml,
-        source_origin,
-    )
-}
-
-fn load_charts_of_accounts_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(
-        scope,
-        dir,
-        xml_parser::parse_chart_of_accounts_xml,
-        source_origin,
-    )
-}
-
-fn load_charts_of_calculation_types_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(
-        scope,
-        dir,
-        xml_parser::parse_chart_of_calculation_types_xml,
-        source_origin,
-    )
-}
-
-fn load_data_processors_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_data_processor_xml, source_origin)
-}
-
-fn load_reports_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<MetadataObject> {
-    load_metadata_objects_parallel(scope, dir, xml_parser::parse_report_xml, source_origin)
 }
 
 fn load_metadata_objects_parallel<F>(
@@ -714,6 +699,7 @@ fn load_metadata_objects_parallel<F>(
     dir: &Path,
     parser: F,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
 ) -> Vec<MetadataObject>
 where
     F: Fn(&str) -> Result<MetadataObject> + Sync,
@@ -759,25 +745,31 @@ where
                     })
                         });
 
-                let mut object =
-                    build_metadata_object(&main_xml, predefined_xml.as_deref(), &parser)?;
-                let origin = source_origin(&xml_path);
-                if !origin.is_empty() {
-                    object.read_properties.set_source_origin(&origin);
-                }
-                if object.mdo_type == MdoType::ExchangePlan {
-                    let content = bsl_conventions::resolve_stored_chain_ci_in(
-                        scope,
-                        &path,
-                        &[
-                            bsl_conventions::ConventionalName::Ext.canonical(),
-                            bsl_conventions::ConventionalName::ContentXml.canonical(),
-                        ],
-                    )
-                    .and_then(|file| fs::read_to_string(file).ok())
-                    .and_then(|xml| crate::source_content::parse_exchange_plan_content(&xml));
-                    object.read_properties.exchange_plan_content_complete = content.is_some();
-                    object.read_properties.exchange_plan_content = content;
+                let mut object = build_metadata_object(
+                    &main_xml,
+                    predefined_xml.as_deref(),
+                    &parser,
+                    include_inspection,
+                )?;
+                if include_inspection {
+                    let origin = source_origin(&xml_path);
+                    if !origin.is_empty() {
+                        object.read_properties.set_source_origin(&origin);
+                    }
+                    if object.mdo_type == MdoType::ExchangePlan {
+                        let content = bsl_conventions::resolve_stored_chain_ci_in(
+                            scope,
+                            &path,
+                            &[
+                                bsl_conventions::ConventionalName::Ext.canonical(),
+                                bsl_conventions::ConventionalName::ContentXml.canonical(),
+                            ],
+                        )
+                        .and_then(|file| fs::read_to_string(file).ok())
+                        .and_then(|xml| crate::source_content::parse_exchange_plan_content(&xml));
+                        object.read_properties.exchange_plan_content_complete = content.is_some();
+                        object.read_properties.exchange_plan_content = content;
+                    }
                 }
                 Some(object)
             } else if bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION) {
@@ -788,10 +780,12 @@ where
                 }
 
                 let xml = fs::read_to_string(&path).ok()?;
-                let mut object = build_metadata_object(&xml, None, &parser)?;
-                let origin = source_origin(&path);
-                if !origin.is_empty() {
-                    object.read_properties.set_source_origin(&origin);
+                let mut object = build_metadata_object(&xml, None, &parser, include_inspection)?;
+                if include_inspection {
+                    let origin = source_origin(&path);
+                    if !origin.is_empty() {
+                        object.read_properties.set_source_origin(&origin);
+                    }
                 }
                 Some(object)
             } else {
@@ -809,6 +803,7 @@ fn build_metadata_object<F>(
     main_xml: &str,
     predefined_xml: Option<&str>,
     parser: &F,
+    include_inspection: bool,
 ) -> Option<MetadataObject>
 where
     F: Fn(&str) -> Result<MetadataObject> + ?Sized,
@@ -816,7 +811,7 @@ where
     let mut mdo = parser(main_xml).ok()?;
 
     if let Some(predefined_xml) = predefined_xml {
-        if mdo.mdo_type == MdoType::ChartOfAccounts {
+        if include_inspection && mdo.mdo_type == MdoType::ChartOfAccounts {
             mdo.read_properties.predefined_accounts =
                 crate::source_content::parse_predefined_accounts(predefined_xml);
         }
@@ -873,7 +868,50 @@ pub fn parse_metadata_object_from_texts(
     predefined_xml: Option<&str>,
 ) -> Option<MetadataObject> {
     let parser = metadata_object_parser(mdo_type)?;
-    build_metadata_object(main_xml, predefined_xml, &parser)
+    build_metadata_object(main_xml, predefined_xml, &parser, true)
+}
+
+/// Semantic counterpart of [`parse_metadata_object_from_texts`]: omits inspection-only
+/// `ObjectReadProperties` (member synonyms, choice trees, fill values, property origins,
+/// predefined accounts) so per-MDO queries used by type inference, SDBL lowering, and
+/// diagnostics do not retain hundreds of MiB of inspection payloads.
+pub fn parse_metadata_object_from_texts_semantic(
+    mdo_type: MdoType,
+    main_xml: &str,
+    predefined_xml: Option<&str>,
+) -> Option<MetadataObject> {
+    match mdo_type {
+        MdoType::Catalog
+        | MdoType::Document
+        | MdoType::BusinessProcess
+        | MdoType::Task
+        | MdoType::ExchangePlan
+        | MdoType::ChartOfCharacteristicTypes
+        | MdoType::ChartOfCalculationTypes
+        | MdoType::ChartOfAccounts
+        | MdoType::DataProcessor
+        | MdoType::Report
+        | MdoType::ExternalDataProcessor
+        | MdoType::ExternalReport => build_metadata_object(
+            main_xml,
+            predefined_xml,
+            &|xml| xml_parser::parse_metadata_object_xml_with_options(xml, mdo_type, false),
+            false,
+        ),
+        MdoType::Enum => build_metadata_object(
+            main_xml,
+            predefined_xml,
+            &|xml| xml_parser::parse_enum_xml_with_options(xml, false),
+            false,
+        ),
+        MdoType::Constant => build_metadata_object(
+            main_xml,
+            predefined_xml,
+            &|xml| xml_parser::parse_constant_xml_with_options(xml, false),
+            false,
+        ),
+        _ => None,
+    }
 }
 
 /// One discovered metadata object's *structure*: its kind and the disk paths of
@@ -1056,6 +1094,19 @@ pub fn parse_register_from_text(
     main_xml: &str,
 ) -> Option<crate::register::Register> {
     register_parser(mdo_type)?(main_xml).ok()
+}
+
+/// Semantic counterpart of [`parse_register_from_text`]: keeps the scalar `write_mode`
+/// needed by [`Register::recorder_subordination`] while omitting inspection-only
+/// `ObjectReadProperties` (member synonyms, choice trees, fill values, property origins).
+pub fn parse_register_from_text_semantic(
+    mdo_type: MdoType,
+    main_xml: &str,
+) -> Option<crate::register::Register> {
+    if !mdo_type.is_register() {
+        return None;
+    }
+    xml_parser::parse_register_xml_with_options(main_xml, mdo_type, false).ok()
 }
 
 /// One discovered defined type in a config root's *structure* listing: its name
@@ -1537,6 +1588,7 @@ fn load_enums_parallel(
     scope: &ScopedFs<'_>,
     dir: &Path,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
 ) -> Vec<MetadataObject> {
     if !dir.exists() {
         return Vec::new();
@@ -1558,10 +1610,13 @@ fn load_enums_parallel(
             }
 
             let xml = fs::read_to_string(&path).ok()?;
-            let mut object = xml_parser::parse_enum_xml(&xml).ok()?;
-            let origin = source_origin(&path);
-            if !origin.is_empty() {
-                object.read_properties.set_source_origin(&origin);
+            let mut object =
+                xml_parser::parse_enum_xml_with_options(&xml, include_inspection).ok()?;
+            if include_inspection {
+                let origin = source_origin(&path);
+                if !origin.is_empty() {
+                    object.read_properties.set_source_origin(&origin);
+                }
             }
             Some(object)
         })
@@ -1572,6 +1627,7 @@ fn load_constants_parallel(
     scope: &ScopedFs<'_>,
     dir: &Path,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
 ) -> Vec<MetadataObject> {
     if !dir.exists() {
         return Vec::new();
@@ -1593,25 +1649,26 @@ fn load_constants_parallel(
             }
 
             let xml = fs::read_to_string(&path).ok()?;
-            let mut object = xml_parser::parse_constant_xml(&xml).ok()?;
-            let origin = source_origin(&path);
-            if !origin.is_empty() {
-                object.read_properties.set_source_origin(&origin);
+            let mut object =
+                xml_parser::parse_constant_xml_with_options(&xml, include_inspection).ok()?;
+            if include_inspection {
+                let origin = source_origin(&path);
+                if !origin.is_empty() {
+                    object.read_properties.set_source_origin(&origin);
+                }
             }
             Some(object)
         })
         .collect()
 }
 
-fn load_registers_parallel<F>(
+fn load_registers_by_type_parallel(
     scope: &ScopedFs<'_>,
     dir: &Path,
-    parser: F,
+    mdo_type: MdoType,
     source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<crate::register::Register>
-where
-    F: Fn(&str) -> Result<crate::register::Register> + Sync,
-{
+    include_inspection: bool,
+) -> Vec<crate::register::Register> {
     if !dir.exists() {
         return Vec::new();
     }
@@ -1632,48 +1689,20 @@ where
             }
 
             let xml = fs::read_to_string(&path).ok()?;
-            let mut register = parser(&xml).ok()?;
-            let origin = source_origin(&path);
-            if !origin.is_empty() {
-                let mut properties = register.read_properties().clone();
-                properties.set_source_origin(&origin);
-                register.set_read_properties(properties);
+            let mut register =
+                xml_parser::parse_register_xml_with_options(&xml, mdo_type, include_inspection)
+                    .ok()?;
+            if include_inspection {
+                let origin = source_origin(&path);
+                if !origin.is_empty() {
+                    let mut properties = register.read_properties().clone();
+                    properties.set_source_origin(&origin);
+                    register.set_read_properties(properties);
+                }
             }
             Some(register)
         })
         .collect()
-}
-
-fn load_information_registers_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<crate::register::Register> {
-    load_registers_parallel(scope, dir, xml_parser::parse_information_register_xml, source_origin)
-}
-
-fn load_accumulation_registers_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<crate::register::Register> {
-    load_registers_parallel(scope, dir, xml_parser::parse_accumulation_register_xml, source_origin)
-}
-
-fn load_accounting_registers_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<crate::register::Register> {
-    load_registers_parallel(scope, dir, xml_parser::parse_accounting_register_xml, source_origin)
-}
-
-fn load_calculation_registers_parallel(
-    scope: &ScopedFs<'_>,
-    dir: &Path,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-) -> Vec<crate::register::Register> {
-    load_registers_parallel(scope, dir, xml_parser::parse_calculation_register_xml, source_origin)
 }
 
 fn load_event_subscriptions_parallel(
@@ -4336,5 +4365,87 @@ mod tree_source_tests {
 
         let set = scanned_universe(&root);
         assert_eq!(discover_common_module_structure(&root, &set), found);
+    }
+
+    #[test]
+    fn semantic_loaders_omit_inspection_properties_and_keep_semantic_facts() {
+        let catalog_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Catalog uuid="11111111-1111-1111-1111-111111111111">
+    <Properties>
+      <Name>Товары</Name>
+      <Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Товары</v8:content></v8:item></Synonym>
+      <CodeLength>9</CodeLength>
+    </Properties>
+    <ChildObjects>
+      <Attribute uuid="22222222-2222-2222-2222-222222222222">
+        <Properties>
+          <Name>Артикул</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Catalog>
+</MetaDataObject>"#;
+        let register_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <InformationRegister uuid="33333333-3333-3333-3333-333333333333">
+    <Properties>
+      <Name>Цены</Name>
+      <WriteMode>RecorderSubordinate</WriteMode>
+      <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>
+    </Properties>
+    <ChildObjects>
+      <Dimension uuid="44444444-4444-4444-4444-444444444444">
+        <Properties>
+          <Name>Товар</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Dimension>
+    </ChildObjects>
+  </InformationRegister>
+</MetaDataObject>"#;
+
+        let full_cat =
+            parse_metadata_object_from_texts(MdoType::Catalog, catalog_xml, None).unwrap();
+        let sem_cat =
+            parse_metadata_object_from_texts_semantic(MdoType::Catalog, catalog_xml, None).unwrap();
+        assert!(!full_cat.read_properties.members.is_empty());
+        assert!(sem_cat.read_properties.members.is_empty());
+        assert!(sem_cat.read_properties.synonym.is_none());
+        let mut stripped_cat = full_cat;
+        stripped_cat.read_properties = Default::default();
+        assert_eq!(sem_cat, stripped_cat);
+
+        let full_reg =
+            parse_register_from_text(MdoType::InformationRegister, register_xml).unwrap();
+        let sem_reg =
+            parse_register_from_text_semantic(MdoType::InformationRegister, register_xml).unwrap();
+        assert!(!full_reg.read_properties().members.is_empty());
+        assert!(sem_reg.read_properties().members.is_empty());
+        assert_eq!(sem_reg.recorder_subordination(), full_reg.recorder_subordination());
+        assert_eq!(sem_reg.dimensions(), full_reg.dimensions());
+
+        let root = temp_root("semantic_dir");
+        write(&root.join("Configuration.xml"), "<MetaDataObject><Configuration><Properties><Name>Test</Name></Properties></Configuration></MetaDataObject>");
+        write(&root.join("Catalogs/Товары.xml"), catalog_xml);
+        write(&root.join("InformationRegisters/Цены.xml"), register_xml);
+        write(
+            &root.join("FunctionalOptions/Опция.xml"),
+            "<MetaDataObject><FunctionalOption><Properties><Name>Опция</Name></Properties></FunctionalOption></MetaDataObject>",
+        );
+        let full_cfg = load_from_directory(&root).unwrap();
+        let sem_cfg = load_from_directory_semantic(&root, &ExcludedPaths::default()).unwrap();
+        assert_eq!(full_cfg.read_objects().len(), 1);
+        assert!(sem_cfg.read_objects().is_empty());
+        assert_eq!(
+            sem_cfg.find_register("Цены").unwrap().recorder_subordination(),
+            full_cfg.find_register("Цены").unwrap().recorder_subordination(),
+        );
+        assert!(sem_cfg
+            .find_metadata_object(MdoType::Catalog, "Товары")
+            .unwrap()
+            .read_properties
+            .members
+            .is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

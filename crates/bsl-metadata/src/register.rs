@@ -245,6 +245,10 @@ impl Register {
     pub fn set_read_properties(&mut self, value: crate::read_properties::ObjectReadProperties) {
         self.read_properties = value;
     }
+
+    pub(crate) fn set_write_mode(&mut self, write_mode: Option<String>) {
+        self.read_properties.write_mode = write_mode;
+    }
     pub fn builder() -> RegisterBuilder {
         RegisterBuilder::default()
     }

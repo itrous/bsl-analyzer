@@ -126,13 +126,25 @@ impl CaseExt for str {
         // ASCII and Russian-block chars keep their UTF-8 length when folded,
         // so the fast path never reallocates.
         let mut out = String::with_capacity(self.len());
-        for c in self.chars() {
-            match fold_char_fast(c) {
-                Some(folded) => out.push(folded),
-                None => return self.to_lowercase(),
+        fold_lower_into(self, &mut out);
+        out
+    }
+}
+
+/// Fold `s` into `out`, reusing `out`'s allocation. Output is byte-identical to
+/// [`CaseExt::fold_lower`] (and `str::to_lowercase`).
+pub fn fold_lower_into(s: &str, out: &mut String) {
+    out.clear();
+    out.reserve(s.len());
+    for c in s.chars() {
+        match fold_char_fast(c) {
+            Some(folded) => out.push(folded),
+            None => {
+                out.clear();
+                out.push_str(&s.to_lowercase());
+                return;
             }
         }
-        out
     }
 }
 

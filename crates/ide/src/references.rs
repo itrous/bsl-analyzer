@@ -1,9 +1,6 @@
 mod metadata;
 
-use hir::{
-    normalize_match_name, normalize_usage_name, Definition, Name, ReferenceScope, SemanticSymbol,
-    SemanticSymbolKey, Semantics,
-};
+use hir::{Definition, Name, ReferenceScope, SemanticSymbol, SemanticSymbolKey, Semantics};
 use ide_db::base_db::{RootQueryDb, SourceDatabase};
 use ide_db::{RootDatabase, RootDatabaseImpl};
 use rustc_hash::FxHashSet;
@@ -79,8 +76,7 @@ fn workspace_candidate_files<DB: RootDatabase>(
     let source_root_input = db.file_source_root_input(current_file);
     let source_root_id = source_root_input.source_root_id(db);
     let aggregator = db.name_usage_index(source_root_id);
-    let normalized = normalize_usage_name(target_name);
-    aggregator.files_with(&normalized).to_vec()
+    aggregator.files_with(target_name).to_vec()
 }
 
 pub(crate) fn find_references_in_file<DB: RootDatabase>(
@@ -93,9 +89,8 @@ pub(crate) fn find_references_in_file<DB: RootDatabase>(
     // Popular names (standard event handlers) yield hundreds of candidate
     // files; the memoised per-file offsets replace a full token walk per
     // request with a lookup, so only the actual occurrences pay resolution.
-    let normalized = normalize_match_name(&target_symbol.name);
     let occurrences = db.file_name_offsets_ref(file_id);
-    let offsets = occurrences.offsets(&normalized);
+    let offsets = occurrences.offsets(&target_symbol.name);
     if offsets.is_empty() {
         return Vec::new();
     }
