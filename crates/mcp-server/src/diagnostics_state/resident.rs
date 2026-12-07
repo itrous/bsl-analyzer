@@ -620,6 +620,12 @@ pub(crate) fn build_scope(root: &Path, base: &str) -> ScopeBuild {
 const SWEEP_CHUNK: stdx::batch::BatchBudget =
     stdx::batch::BatchBudget::files(500).with_bytes(32 << 20);
 
+/// Diagnostics sweeps hold full lowering, inference, dataflow and SDBL HIR memos for
+/// every file in the chunk until the deep trim runs, so a tighter source-byte cap
+/// bounds the per-chunk RAM peak while keeping the same file-count boundary.
+const DIAGNOSTICS_SWEEP_CHUNK: stdx::batch::BatchBudget =
+    stdx::batch::BatchBudget::files(SWEEP_CHUNK.max_files).with_bytes(16 << 20);
+
 impl DiagnosticsResident {
     /// Evict memos beyond their interactive caps and drop the parser's thread-local
     /// green-node caches on the sweep pool. The freed pages are left to the allocator:
@@ -810,6 +816,83 @@ impl DiagnosticsResident {
         out
     }
 
+    /// Parallel counterpart of [`Self::walk_files_in_chunks`] for independent per-file
+    /// jobs (such as `references`). Small file sets stay serial to avoid thread-pool
+    /// overhead; larger sets fan out each chunk over [`Self::sweep_pool`] with the same
+    /// cancellation discipline, nested-parallelism guard, configuration warm-up, and
+    /// inter-chunk interactive trim. Results come back in the exact order of `files`.
+    pub(crate) fn walk_files_in_chunks_parallel<T: Send>(
+        &mut self,
+        cancel: &RequestCancel,
+        files: &[FileId],
+        job: impl Fn(&Analysis, FileId) -> T + Send + Sync,
+    ) -> Vec<T> {
+        use rayon::prelude::*;
+        use std::panic::AssertUnwindSafe;
+
+        const PARALLEL_THRESHOLD: usize = 8;
+        if files.len() <= PARALLEL_THRESHOLD {
+            return self.walk_files_in_chunks(cancel, files, job);
+        }
+
+        let weighed: Vec<(FileId, u64)> = {
+            let path_of: HashMap<FileId, &str> =
+                self.by_path.iter().map(|(path, id)| (*id, path.as_str())).collect();
+            files
+                .iter()
+                .map(|id| {
+                    let bytes = path_of
+                        .get(id)
+                        .map_or(0, |path| std::fs::metadata(path).map_or(0, |meta| meta.len()));
+                    (*id, bytes)
+                })
+                .collect()
+        };
+        let chunks = stdx::batch::chunks_by_budget(&weighed, |(_, bytes)| *bytes, SWEEP_CHUNK);
+        let multi_chunk = chunks.len() > 1;
+        let mut out = Vec::with_capacity(files.len());
+        for chunk in chunks {
+            if cancel.is_cancelled() {
+                std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+            }
+            let mut seed = SweepWorker::new(self.db.database().clone());
+            cancel.register(salsa::Database::cancellation_token(seed.analysis.database()));
+            seed.registered = true;
+            seed.analysis.warm_configuration_inventory();
+            let job = &job;
+            let outcome: Result<Vec<T>, salsa::Cancelled> =
+                self.sweep_pool.get_or_init(build_sweep_pool).install(move || {
+                    chunk
+                        .par_iter()
+                        .map_with(seed, |worker, (file_id, _)| {
+                            let _no_nesting = stdx::par_guard::enter_no_nested_parallelism();
+                            if !worker.registered {
+                                cancel.register(salsa::Database::cancellation_token(
+                                    worker.analysis.database(),
+                                ));
+                                worker.registered = true;
+                            }
+                            if cancel.is_cancelled() {
+                                return Err(salsa::Cancelled::Local);
+                            }
+                            salsa::Cancelled::catch(AssertUnwindSafe(|| {
+                                job(&worker.analysis, *file_id)
+                            }))
+                        })
+                        .collect()
+                });
+            match outcome {
+                Ok(chunk_out) => out.extend(chunk_out),
+                Err(other) => std::panic::resume_unwind(Box::new(other)),
+            }
+            self.trim_between_chunks();
+            if multi_chunk {
+                profile::purge_allocator();
+            }
+        }
+        out
+    }
+
     fn clear_pool_node_caches(&self) {
         syntax::clear_shared_node_cache();
         if let Some(pool) = self.sweep_pool.get() {
@@ -975,7 +1058,7 @@ impl DiagnosticsResident {
                     .and_then(|path| std::fs::metadata(path).ok())
                     .map_or(0, |meta| meta.len())
             },
-            SWEEP_CHUNK,
+            DIAGNOSTICS_SWEEP_CHUNK,
         );
         // Form modules check method use against the handler names other modules bind by
         // string — a fold over every file of the source root. Asked first from inside a
@@ -4345,6 +4428,52 @@ mod trim_tests {
                 panic!("the empty sweep did not return: its final trim waits on a live db handle")
             }
         }
+    }
+
+    #[test]
+    fn parallel_walk_matches_serial_walk_and_honors_cancel() {
+        use std::panic::AssertUnwindSafe;
+
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_n_callers(dir.path(), 20);
+        let state = joined_state(dir.path());
+        let request = callers_request();
+
+        let serial = serial_walk(&state, &request);
+        let parallel = ready(state.read_mut(|resident, _| {
+            let cancel = RequestCancel::default();
+            resident.warm_name_indexes(&cancel);
+            let ide::Anchored::Walk(walk) = resident.with_request_handle(&cancel, |_, analysis| {
+                ide::anchor_references(analysis.database(), &request, &[])
+            }) else {
+                panic!("the declared name anchors a walk");
+            };
+            let per_file =
+                resident.walk_files_in_chunks_parallel(&cancel, walk.scanned(), |analysis, id| {
+                    ide::walk_reference_file(analysis.database(), id, walk.symbol(), &request)
+                });
+            resident.with_request_handle(&cancel, |_, analysis| {
+                ide::finish_references(
+                    analysis.database(),
+                    walk,
+                    per_file.into_iter().flatten().collect(),
+                )
+            })
+        }));
+        assert_eq!(parallel.outcome, serial.outcome);
+        assert_eq!(parallel.hits, serial.hits);
+        assert_eq!(parallel.per_file, serial.per_file);
+
+        let cancelled = RequestCancel::default();
+        cancelled.cancel_all();
+        let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
+            state.read_mut(|resident, _| {
+                let mut files: Vec<_> = resident.by_path.values().copied().collect();
+                files.sort_by_key(|id| id.0);
+                resident.walk_files_in_chunks_parallel(&cancelled, &files, |_, _| 1usize)
+            })
+        }));
+        assert!(matches!(unwound, Err(salsa::Cancelled::Local)));
     }
 }
 

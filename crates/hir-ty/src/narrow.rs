@@ -576,6 +576,12 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     expr_idx: ExprIdx,
     name: &Name,
 ) -> Option<TypeId> {
+    let cfg = result.cfg();
+    let node = containing_vertex(body, cfg, expr_idx)?;
+    let arms = result.block_in(node)?.get(name)?;
+    if arms.is_empty() {
+        return None;
+    }
     // A CFG vertex spans the whole condition: its input still holds the value from
     // before an output write on the left of a short-circuit expression.
     if body.exprs_iter().any(|(_, expr)| {
@@ -585,13 +591,6 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
         expr_covers_expr(body, *rhs, expr_idx)
             && expression_writes_property_output(body, *lhs, name)
     }) {
-        return None;
-    }
-    let cfg = result.cfg();
-
-    let node = containing_vertex(body, cfg, expr_idx)?;
-    let arms = result.block_in(node)?.get(name)?;
-    if arms.is_empty() {
         return None;
     }
     Some(db.union(arms.to_vec()))
@@ -1031,6 +1030,8 @@ fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
 /// highlighting).
 pub struct NarrowExprIndex {
     expr_to_vertex: FxHashMap<ExprIdx, cfg::NodeIndex>,
+    short_circuit_ops: Vec<(ExprIdx, ExprIdx)>,
+    ternaries: Vec<(ExprIdx, ExprIdx, ExprIdx)>,
 }
 
 impl NarrowExprIndex {
@@ -1064,11 +1065,89 @@ impl NarrowExprIndex {
                 | CfgVertex::Exit => {}
             }
         }
-        Self { expr_to_vertex }
+        let mut short_circuit_ops = Vec::new();
+        let mut ternaries = Vec::new();
+        for (_, expr) in body.exprs_iter() {
+            match expr {
+                Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
+                    short_circuit_ops.push((*lhs, *rhs));
+                }
+                Expr::Ternary { condition, then_expr, else_expr } => {
+                    ternaries.push((*condition, *then_expr, *else_expr));
+                }
+                _ => {}
+            }
+        }
+        Self { expr_to_vertex, short_circuit_ops, ternaries }
     }
 
     pub fn vertex_of(&self, expr: ExprIdx) -> Option<cfg::NodeIndex> {
         self.expr_to_vertex.get(&expr).copied()
+    }
+
+    /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the
+    /// whole CFG or expression arena.
+    pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
+        &self,
+        db: &DB,
+        result: &dataflow::DataflowResult<NarrowState>,
+        body: &Body,
+        expr_idx: ExprIdx,
+        name: &Name,
+    ) -> Option<TypeId> {
+        let node = self.vertex_of(expr_idx)?;
+        let arms = result.block_in(node)?.get(name)?;
+        if arms.is_empty() {
+            return None;
+        }
+        if self.short_circuit_ops.iter().any(|(lhs, rhs)| {
+            expr_covers_expr(body, *rhs, expr_idx)
+                && expression_writes_property_output(body, *lhs, name)
+        }) {
+            return None;
+        }
+        Some(db.union(arms.to_vec()))
+    }
+
+    /// Indexed equivalent of [`refine_by_ternary_guard`].
+    pub fn refine_by_ternary_guard(
+        &self,
+        db: &dyn TypeKernelDb,
+        body: &Body,
+        expr_idx: ExprIdx,
+        name: &Name,
+        base: TypeId,
+    ) -> TypeId {
+        if self.ternaries.is_empty() || !matches!(db.lookup_type(base), TypeKind::Union(_)) {
+            return base;
+        }
+        let mut refined = base;
+        for &(condition, then_expr, else_expr) in &self.ternaries {
+            let on_true = if expr_covers_expr(body, then_expr, expr_idx) {
+                true
+            } else if expr_covers_expr(body, else_expr, expr_idx) {
+                false
+            } else {
+                continue;
+            };
+            let Some(guard) = recognize_guard(condition, body) else {
+                continue;
+            };
+            if !guard_var(&guard).eq_ignore_case(name) {
+                continue;
+            }
+            let mut base_types = FxHashMap::default();
+            base_types.insert(fold_name(name), refined);
+            let transfer = NarrowingTransfer::new(db, base_types);
+            let mut state = NarrowState::new();
+            transfer.apply_guard(&mut state, &guard, on_true);
+            if let Some(arms) = state.get(name) {
+                if !arms.is_empty() {
+                    refined = db.union(arms.to_vec());
+                }
+            }
+        }
+        refined
     }
 }
 

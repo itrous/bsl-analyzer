@@ -136,9 +136,10 @@ pub(crate) fn answer(
     let result = match anchored {
         ide::Anchored::Answered(result) => result,
         ide::Anchored::Walk(walk) => {
-            let per_file = resident.walk_files_in_chunks(cancel, walk.scanned(), |analysis, id| {
-                ide::walk_reference_file(analysis.database(), id, walk.symbol(), &request)
-            });
+            let per_file =
+                resident.walk_files_in_chunks_parallel(cancel, walk.scanned(), |analysis, id| {
+                    ide::walk_reference_file(analysis.database(), id, walk.symbol(), &request)
+                });
             // Consumed, not copied: the hits are owned values, and a copy would hold every
             // one of them twice until the per-file lists are dropped.
             let hits = per_file.into_iter().flatten().collect();

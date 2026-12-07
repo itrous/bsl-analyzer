@@ -24,7 +24,7 @@ use crate::call_resolution::{
 };
 use crate::db::HirDatabase;
 use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
-use crate::narrow::{narrowed_type_at, refine_by_ternary_guard, NarrowState};
+use crate::narrow::{refine_by_ternary_guard, NarrowState};
 
 #[cfg(test)]
 mod tests;
@@ -135,7 +135,9 @@ fn body_arg_diagnostics(
 
     // Narrowing is asked for once per body, and only once a call passes a
     // bare name as an argument — the only shape narrowing can refine.
-    let mut narrow: Option<Option<Arc<dataflow::DataflowResult<NarrowState>>>> = None;
+    let mut narrow: Option<
+        Option<(Arc<dataflow::DataflowResult<NarrowState>>, crate::narrow::NarrowExprIndex)>,
+    > = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
     let mut out = Vec::new();
     for binding in bindings {
@@ -149,17 +151,20 @@ fn body_arg_diagnostics(
             let any_path_arg =
                 binding.args.iter().any(|arg_id| matches!(body.expr(*arg_id), Expr::Path(_)));
             if any_path_arg {
-                narrow = Some(db.narrow(file_id, owner));
+                narrow = Some(db.narrow(file_id, owner).map(|result| {
+                    let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());
+                    (result, index)
+                }));
             }
         }
-        let narrow_result = narrow.as_ref().and_then(|n| n.as_deref());
+        let narrow_pair = narrow.as_ref().and_then(|n| n.as_ref());
 
         let post_types: Vec<TypeId> = binding
             .args
             .iter()
             .map(|arg_id| {
                 let base = expr_types.get(arg_id).copied().unwrap_or_else(|| db.unknown());
-                narrow_arg(db, narrowing_enabled, narrow_result, body, *arg_id, base)
+                narrow_arg(db, narrowing_enabled, narrow_pair, body, *arg_id, base)
             })
             .collect();
 
@@ -188,7 +193,7 @@ fn body_arg_diagnostics(
 fn narrow_arg(
     db: &dyn HirDatabase,
     narrowing_enabled: bool,
-    narrow: Option<&dataflow::DataflowResult<NarrowState>>,
+    narrow: Option<&(Arc<dataflow::DataflowResult<NarrowState>>, crate::narrow::NarrowExprIndex)>,
     body: &Body,
     expr_id: ExprId,
     base: TypeId,
@@ -199,10 +204,14 @@ fn narrow_arg(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    let flow = narrow
-        .and_then(|result| narrowed_type_at(db, result, body, expr_id.to_idx(), name))
-        .unwrap_or(base);
-    refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow)
+    match narrow {
+        Some((result, index)) => {
+            let flow =
+                index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
+            index.refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow)
+        }
+        None => refine_by_ternary_guard(db, body, expr_id.to_idx(), name, base),
+    }
 }
 
 /// Whether the value of an argument expression is one the documentation typed:
@@ -214,6 +223,8 @@ struct DocumentedValues<'a> {
     flow: &'a BodyFlow,
     body: &'a Body,
     bindings: &'a [CallArgBinding],
+    bindings_by_call: std::cell::OnceCell<FxHashMap<ExprId, usize>>,
+    enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
     binding_types: &'a FxHashMap<BindingId, TypeId>,
     reaching: Option<Option<Arc<ReachingDefsResult>>>,
     memo: FxHashMap<(ExprId, ExprId), bool>,
@@ -231,6 +242,8 @@ impl<'a> DocumentedValues<'a> {
             flow,
             body: flow.body(),
             bindings,
+            bindings_by_call: std::cell::OnceCell::new(),
+            enclosing_stmt: std::cell::OnceCell::new(),
             binding_types,
             reaching: None,
             memo: FxHashMap::default(),
@@ -258,10 +271,18 @@ impl<'a> DocumentedValues<'a> {
     /// the return a type: without one the signature takes the body's inferred
     /// return, which is computed.
     fn is_documented_call(&self, call_expr: ExprId) -> bool {
-        let Some(binding) = self.bindings.iter().find(|binding| binding.call_expr == call_expr)
-        else {
+        let index = self.bindings_by_call.get_or_init(|| {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.bindings.len(), Default::default());
+            for (idx, binding) in self.bindings.iter().enumerate() {
+                map.entry(binding.call_expr).or_insert(idx);
+            }
+            map
+        });
+        let Some(&binding_idx) = index.get(&call_expr) else {
             return false;
         };
+        let binding = &self.bindings[binding_idx];
         let candidates = binding.candidate.candidates.as_slice();
         !candidates.is_empty()
             && candidates.iter().all(|candidate| match candidate.provenance {
@@ -283,7 +304,8 @@ impl<'a> DocumentedValues<'a> {
     }
 
     fn is_documented_name(&mut self, expr: ExprId, name: &str, call_expr: ExprId) -> bool {
-        let Some(stmt) = self.body.enclosing_stmt(expr) else {
+        let index = self.enclosing_stmt.get_or_init(|| self.body.build_enclosing_stmt_index());
+        let Some(stmt) = index.get(expr.into_raw().into_u32() as usize).copied().flatten() else {
             return false;
         };
         // A call or `Выполнить` that may have rebound the local leaves a value nothing

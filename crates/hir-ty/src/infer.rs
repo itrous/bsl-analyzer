@@ -325,7 +325,7 @@ enum BareNameVerdict {
     Indeterminate,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileEnvScope {
     // This compact projection records which environments compile a statement, not
     // the identity of the preprocessor branch that selected them. Consequently,
@@ -1360,8 +1360,15 @@ pub struct InferenceContext<'db> {
     /// Every bare assignment and body binding, with the compile environments of its statement.
     body_assignment_stmts: FxHashMap<NormName, Vec<StmtId>>,
     body_binding_stmts: FxHashMap<NormName, Vec<StmtId>>,
+    /// Deduplicated compile scopes per assigned/bound name (typically 1 entry) so hot
+    /// bare-name ownership checks stay O(1) even when a local is reassigned thousands of times.
+    body_assignment_scopes: FxHashMap<NormName, Vec<Option<CompileEnvScope>>>,
+    body_binding_scopes: FxHashMap<NormName, Vec<Option<CompileEnvScope>>>,
+    param_names: FxHashSet<NormName>,
     body_binding_scope_stmts: FxHashMap<BindingId, StmtId>,
     body_stmt_scopes: FxHashMap<StmtId, CompileEnvScope>,
+    /// Lazily built dense `ExprId -> Option<StmtId>` table (matches `Body::enclosing_stmt`).
+    expr_enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -2175,6 +2182,25 @@ impl<'db> InferenceContext<'db> {
             statements: body_stmt_scopes,
             has_try: body_has_try,
         } = scopes;
+        let dedup_scopes = |map: &FxHashMap<NormName, Vec<StmtId>>| {
+            let mut out: FxHashMap<NormName, Vec<Option<CompileEnvScope>>> =
+                FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
+            for (&name, stmts) in map {
+                let mut unique = Vec::with_capacity(1);
+                for stmt in stmts {
+                    let scope = body_stmt_scopes.get(stmt).copied();
+                    if !unique.contains(&scope) {
+                        unique.push(scope);
+                    }
+                }
+                out.insert(name, unique);
+            }
+            out
+        };
+        let body_assignment_scopes = dedup_scopes(&body_assignment_stmts);
+        let body_binding_scopes = dedup_scopes(&body_binding_stmts);
+        let param_names: FxHashSet<NormName> =
+            body.params().map(|b| NormName::intern(body.binding(b).name.as_str())).collect();
         let body_binding_scope_stmts = body
             .stmts_iter()
             .flat_map(|(stmt_idx, stmt)| {
@@ -2229,8 +2255,12 @@ impl<'db> InferenceContext<'db> {
             bare_name_verdicts: FxHashMap::default(),
             body_assignment_stmts,
             body_binding_stmts,
+            body_assignment_scopes,
+            body_binding_scopes,
+            param_names,
             body_binding_scope_stmts,
             body_stmt_scopes,
+            expr_enclosing_stmt: std::cell::OnceCell::new(),
             body_has_try,
             live_cfg_vertices: None,
             reaching_cfg_vertices: FxHashMap::default(),
@@ -3978,43 +4008,54 @@ impl<'db> InferenceContext<'db> {
             .any(|(_, binding)| NormName::intern(binding.name.as_str()) == target)
     }
 
+    fn enclosing_stmt_of(&self, expr: ExprId) -> Option<StmtId> {
+        let index = self.expr_enclosing_stmt.get_or_init(|| self.body.build_enclosing_stmt_index());
+        index.get(expr.into_raw().into_u32() as usize).copied().flatten()
+    }
+
     fn compile_scope_at_expr(&self, expr: ExprId) -> CompileEnvScope {
-        self.body
-            .enclosing_stmt(expr)
+        self.enclosing_stmt_of(expr)
             .and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied())
             .unwrap_or_else(CompileEnvScope::unknown)
     }
 
-    fn body_binding_applies_at(&self, name: &Name, expr: ExprId) -> bool {
-        if self.body.params().any(|binding| {
-            NormName::intern(self.body.binding(binding).name.as_str())
-                == NormName::intern(name.as_str())
-        }) {
+    fn body_binding_applies_at_scope(&self, target: NormName, read_scope: CompileEnvScope) -> bool {
+        if self.param_names.contains(&target) {
             return true;
         }
-        let target = NormName::intern(name.as_str());
-        let read_scope = self.compile_scope_at_expr(expr);
-        self.body_binding_stmts.get(&target).is_some_and(|stmts| {
-            stmts.iter().any(|stmt| {
-                self.body_stmt_scopes.get(stmt).is_some_and(|scope| scope.may_overlap(read_scope))
-            })
+        self.body_binding_scopes.get(&target).is_some_and(|scopes| {
+            scopes.iter().any(|opt| opt.is_some_and(|scope| scope.may_overlap(read_scope)))
         })
     }
 
-    fn body_assignment_overlaps_at(&self, name: &Name, expr: ExprId) -> bool {
+    fn body_binding_applies_at(&self, name: &Name, expr: ExprId) -> bool {
         let target = NormName::intern(name.as_str());
+        if self.param_names.contains(&target) {
+            return true;
+        }
         let read_scope = self.compile_scope_at_expr(expr);
-        self.body_assignment_stmts.get(&target).is_some_and(|stmts| {
-            stmts.iter().any(|stmt| {
-                self.body_stmt_scopes.get(stmt).is_some_and(|scope| scope.may_overlap(read_scope))
-            })
+        self.body_binding_applies_at_scope(target, read_scope)
+    }
+
+    fn body_assignment_overlaps_at_scope(
+        &self,
+        target: NormName,
+        read_scope: CompileEnvScope,
+    ) -> bool {
+        self.body_assignment_scopes.get(&target).is_some_and(|scopes| {
+            scopes.iter().any(|opt| opt.is_some_and(|scope| scope.may_overlap(read_scope)))
         })
     }
 
     fn body_local_assignment_applies_at(&mut self, name: &Name, expr: ExprId) -> bool {
-        self.body_assignment_overlaps_at(name, expr)
+        let target = NormName::intern(name.as_str());
+        let read_scope = self.compile_scope_at_expr(expr);
+        self.body_assignment_overlaps_at_scope(target, read_scope)
             && (is_self_name(&name.as_str().fold_lower())
-                || self.assignment_can_declare_implicit_local_at(name, expr))
+                || self.assignment_can_declare_implicit_local_with_binding(
+                    name,
+                    self.body_binding_applies_at_scope(target, read_scope),
+                ))
     }
 
     /// Whether a body binding or assignment owns this bare name at this read.
@@ -4030,14 +4071,17 @@ impl<'db> InferenceContext<'db> {
         let resolver = self.get_resolver();
         let name_lower = name.as_str().fold_lower();
         let flow_key = NormName::intern(name.as_str());
-        let body_binding_shadows = self.body_binding_applies_at(name, expr);
         let read_scope = self.compile_scope_at_expr(expr);
-        let scope_sensitive = self.body_assignment_stmts.get(&flow_key).is_some_and(|stmts| {
-            stmts.iter().any(|stmt| {
-                !self.body_stmt_scopes.get(stmt).is_some_and(|scope| scope.may_overlap(read_scope))
-            })
+        let body_binding_shadows = self.body_binding_applies_at_scope(flow_key, read_scope);
+        let scope_sensitive = self.body_assignment_scopes.get(&flow_key).is_some_and(|scopes| {
+            scopes.iter().any(|opt| !opt.is_some_and(|scope| scope.may_overlap(read_scope)))
         });
-        let local_assignment_applies = self.body_local_assignment_applies_at(name, expr);
+        let local_assignment_applies = self.body_assignment_overlaps_at_scope(flow_key, read_scope)
+            && (is_self_name(&name_lower)
+                || self.assignment_can_declare_implicit_local_with_binding(
+                    name,
+                    body_binding_shadows,
+                ));
         let bodywide_local = local_assignment_applies
             && (is_self_name(&name_lower) || resolver.user_common_module_exists(self.db, name));
         let mut body_local_assignment_shadows = bodywide_local
@@ -4124,13 +4168,11 @@ impl<'db> InferenceContext<'db> {
                 return ty;
             }
             let assignments_are_compatible =
-                self.body_assignment_stmts.get(&target).is_some_and(|stmts| {
-                    !stmts.is_empty()
-                        && stmts.iter().all(|stmt| {
-                            self.body_stmt_scopes
-                                .get(stmt)
-                                .is_some_and(|scope| scope.may_overlap(read_scope))
-                        })
+                self.body_assignment_scopes.get(&target).is_some_and(|scopes| {
+                    !scopes.is_empty()
+                        && scopes
+                            .iter()
+                            .all(|opt| opt.is_some_and(|scope| scope.may_overlap(read_scope)))
                 });
             return if assignments_are_compatible {
                 self.var_types.get(&target).copied().unwrap_or_else(|| self.db.unknown())
@@ -4393,7 +4435,7 @@ impl<'db> InferenceContext<'db> {
         let key = name.as_str().fold_lower();
         let flow_key = NormName::intern(name.as_str());
         let read_scope = self.compile_scope_at_expr(use_expr);
-        if let Some(stmt_id) = self.body.enclosing_stmt(use_expr) {
+        if let Some(stmt_id) = self.enclosing_stmt_of(use_expr) {
             if let Some(reaching) = self.reaching_defs() {
                 if let Some(defs) = reaching.defs_for_var_at_stmt(&key, stmt_id) {
                     return defs.iter().any(|def| self.assignment_overlaps_scope(def, read_scope))
@@ -4412,8 +4454,7 @@ impl<'db> InferenceContext<'db> {
         info.assignments.iter().any(|assignment| {
             assignment.target.into_raw().into_u32() < use_index
                 && self
-                    .body
-                    .enclosing_stmt(assignment.target)
+                    .enclosing_stmt_of(assignment.target)
                     .and_then(|stmt| self.body_stmt_scopes.get(&stmt))
                     .is_some_and(|scope| scope.may_overlap(read_scope))
         })
@@ -4509,7 +4550,7 @@ impl<'db> InferenceContext<'db> {
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
             return false;
         };
-        let Some(use_stmt) = self.body.enclosing_stmt(receiver_expr) else {
+        let Some(use_stmt) = self.enclosing_stmt_of(receiver_expr) else {
             return false;
         };
         let guards: Vec<_> = branch_guards_for_stmt(&self.body, use_stmt)
@@ -4975,7 +5016,7 @@ impl<'db> InferenceContext<'db> {
                         || self.is_attested_system_enum(ty))
                     .then(|| vec![ty]);
                 }
-                let use_stmt = self.body.enclosing_stmt(expr)?;
+                let use_stmt = self.enclosing_stmt_of(expr)?;
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
                         use hir_def::body::events::EvalPoint;
@@ -5206,7 +5247,7 @@ impl<'db> InferenceContext<'db> {
         use_expr: ExprId,
         var_key: &str,
     ) -> Option<Vec<ReachingDef>> {
-        self.reaching_assignment_types_at(self.body.enclosing_stmt(use_expr)?, var_key)
+        self.reaching_assignment_types_at(self.enclosing_stmt_of(use_expr)?, var_key)
     }
 
     /// The definitions of `var_key` reaching the start of `stmt_id`.
