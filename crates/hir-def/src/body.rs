@@ -143,6 +143,19 @@ impl Body {
         None
     }
 
+    /// Build a dense `ExprId -> Option<StmtId>` table matching [`Self::enclosing_stmt`]
+    /// for every expression in the body in a single linear pass over `stmts`.
+    ///
+    /// Kept out of [`Body`] so Salsa-memoised bodies pay zero extra memory; hot passes
+    /// build this index on demand and drop it when finished.
+    pub fn build_enclosing_stmt_index(&self) -> Box<[Option<StmtId>]> {
+        let mut index = vec![None; self.exprs.len()].into_boxed_slice();
+        for (stmt_id, stmt) in self.stmts_iter() {
+            mark_stmt_owned_exprs(self, stmt, stmt_id, &mut index);
+        }
+        index
+    }
+
     pub fn is_recovered(&self, id: ExprId) -> bool {
         let typed_id: ExprIdx = id.to_idx();
         self.recovered_exprs.contains(&typed_id)
@@ -185,6 +198,100 @@ impl Body {
     #[doc(hidden)]
     pub fn set_params(&mut self, params: Box<[BindingIdx]>) {
         self.params = params;
+    }
+}
+
+fn mark_stmt_owned_exprs(body: &Body, stmt: &Stmt, stmt_id: StmtId, index: &mut [Option<StmtId>]) {
+    match stmt {
+        Stmt::Expr(e) => mark_expr_tree(body, *e, stmt_id, index),
+        Stmt::Assign { target: lhs, value } => {
+            mark_expr_tree(body, *lhs, stmt_id, index);
+            mark_expr_tree(body, *value, stmt_id, index);
+        }
+        Stmt::Return { value } | Stmt::Raise { value } => {
+            if let Some(v) = value {
+                mark_expr_tree(body, *v, stmt_id, index);
+            }
+        }
+        Stmt::Execute { expr } => mark_expr_tree(body, *expr, stmt_id, index),
+        Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+            mark_expr_tree(body, *event, stmt_id, index);
+            mark_expr_tree(body, *handler, stmt_id, index);
+        }
+        Stmt::If(if_stmt) => {
+            mark_expr_tree(body, if_stmt.condition, stmt_id, index);
+            for (cond, _) in &if_stmt.elsif_branches {
+                mark_expr_tree(body, *cond, stmt_id, index);
+            }
+        }
+        Stmt::While { condition, body: _ } => mark_expr_tree(body, *condition, stmt_id, index),
+        Stmt::For { from, to, body: _, var: _ } => {
+            mark_expr_tree(body, *from, stmt_id, index);
+            mark_expr_tree(body, *to, stmt_id, index);
+        }
+        Stmt::ForEach { collection, body: _, var: _ } => {
+            mark_expr_tree(body, *collection, stmt_id, index);
+        }
+        Stmt::PreprocIf(_)
+        | Stmt::Try { .. }
+        | Stmt::VarDecl { .. }
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::Goto(_)
+        | Stmt::Label(_) => {}
+    }
+}
+
+fn mark_expr_tree(body: &Body, root: ExprIdx, stmt_id: StmtId, index: &mut [Option<StmtId>]) {
+    let slot = ExprId::from_idx(root).into_raw().into_u32() as usize;
+    let Some(entry) = index.get_mut(slot) else {
+        return;
+    };
+    if entry.is_some() {
+        return;
+    }
+    *entry = Some(stmt_id);
+    match body.expr_idx(root) {
+        Expr::Missing | Expr::Path(_) | Expr::Literal(_) => {}
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            mark_expr_tree(body, *lhs, stmt_id, index);
+            mark_expr_tree(body, *rhs, stmt_id, index);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => {
+            mark_expr_tree(body, *expr, stmt_id, index);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            mark_expr_tree(body, *condition, stmt_id, index);
+            mark_expr_tree(body, *then_expr, stmt_id, index);
+            mark_expr_tree(body, *else_expr, stmt_id, index);
+        }
+        Expr::Call { callee, args } => {
+            mark_expr_tree(body, *callee, stmt_id, index);
+            for a in args {
+                mark_expr_tree(body, *a, stmt_id, index);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            mark_expr_tree(body, *receiver, stmt_id, index);
+            for a in args {
+                mark_expr_tree(body, *a, stmt_id, index);
+            }
+        }
+        Expr::Index { base, index: idx } => {
+            mark_expr_tree(body, *base, stmt_id, index);
+            mark_expr_tree(body, *idx, stmt_id, index);
+        }
+        Expr::Field { base, .. } => mark_expr_tree(body, *base, stmt_id, index),
+        Expr::New { args, .. } => {
+            for a in args {
+                mark_expr_tree(body, *a, stmt_id, index);
+            }
+        }
+        Expr::Array(elems) => {
+            for e in elems {
+                mark_expr_tree(body, *e, stmt_id, index);
+            }
+        }
     }
 }
 
@@ -1584,5 +1691,38 @@ mod tests {
         for diag in diagnostics {
             assert_eq!(diag.range(), range);
         }
+    }
+
+    #[test]
+    fn build_enclosing_stmt_index_matches_enclosing_stmt() {
+        let mut body = Body::new();
+        let p_a = body.exprs.alloc(Expr::Path(Name::new("А")));
+        let p_b = body.exprs.alloc(Expr::Path(Name::new("Б")));
+        let call = body.exprs.alloc(Expr::MethodCall {
+            receiver: p_a,
+            method: Name::new("Метод"),
+            args: Box::new([p_b]),
+        });
+        let assign_stmt = body.stmts.alloc(Stmt::Assign { target: p_a, value: call });
+
+        let cond = body.exprs.alloc(Expr::Path(Name::new("Условие")));
+        let elsif_cond = body.exprs.alloc(Expr::Path(Name::new("Другое")));
+        let inner_expr = body.exprs.alloc(Expr::Literal(Literal::Bool(true)));
+        let inner_stmt = body.stmts.alloc(Stmt::Return { value: Some(inner_expr) });
+        let if_stmt = body.stmts.alloc(Stmt::If(Box::new(crate::IfStmt {
+            condition: cond,
+            then_branch: Box::new([inner_stmt]),
+            elsif_branches: Box::new([(elsif_cond, Box::new([]))]),
+            else_branch: None,
+        })));
+        let orphan = body.exprs.alloc(Expr::Literal(Literal::Undefined));
+        body.set_body_stmts(Box::new([assign_stmt, if_stmt]));
+
+        let index = body.build_enclosing_stmt_index();
+        for (expr_id, _) in body.exprs_iter() {
+            let slot = expr_id.into_raw().into_u32() as usize;
+            assert_eq!(index[slot], body.enclosing_stmt(expr_id), "index mismatch for {expr_id:?}");
+        }
+        assert_eq!(index[ExprId::from_idx(orphan).into_raw().into_u32() as usize], None);
     }
 }
