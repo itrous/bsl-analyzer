@@ -436,17 +436,18 @@ impl Analysis {
         let _ = self.db.configurations_inventory();
     }
 
-    /// Memoise the symbol trees `module_members` folds, for `files`. The aggregate is
+    /// Memoise the item trees `module_members` folds, for `files`. The aggregate is
     /// one query over every workspace file, so a cold one builds with every file's
     /// syntax tree and text live until it answers; warmed in chunks with a trim between
-    /// them, it assembles from memos and no tree outlives its chunk. The accessor is the
-    /// one the fold reads, so the memos are its. The symbol-tree cap is 65 536: a
+    /// them, it assembles from memos and no tree outlives its chunk. Reading `item_tree`
+    /// alone avoids materialising `ModuleInterface` (doc comments, preprocessor envs)
+    /// and `SymbolTree` for every workspace file. The item-tree cap is 65 536: a
     /// workspace above that would lose part of the warm-up to eviction and the fold
     /// would parse those files again.
     pub fn warm_module_members(&self, files: &[FileId]) {
-        use hir::{DefDatabase, ModuleId};
+        use hir::DefDatabase;
         for &file_id in files {
-            let _ = self.db.symbol_tree_ref(ModuleId::new(file_id));
+            let _ = self.db.item_tree_ref(file_id);
         }
     }
 

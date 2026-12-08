@@ -1,16 +1,29 @@
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use stdx::case::CaseExt;
+use text_size::TextRange;
 use tracing::debug;
 use vfs::{FileId, FileSet};
 
-use crate::{DefDatabase, MethodSymbol, ModuleId, Name, VariableSymbol};
+use crate::{item_tree::ModItem, DefDatabase, ModuleId, Name};
 
 pub fn is_bsl_source(file_set: &FileSet, file_id: FileId) -> bool {
     let Some(vfs_path) = file_set.path_for_file(&file_id) else {
         return false;
     };
     project_model::is_bsl_source_path(vfs_path.as_path())
+}
+
+/// One exported method or module variable in [`ModuleMembers`].
+///
+/// Carries only the name and declaration ranges read by workspace name search
+/// and declaration lookup, avoiding `ModuleInterface` doc-comment parsing and
+/// `SymbolTree` materialisation across every workspace module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedMember {
+    pub name: Name,
+    pub name_range: TextRange,
+    pub source_range: TextRange,
 }
 
 /// One module's externally addressable surface.
@@ -29,9 +42,9 @@ pub struct ModuleMembers {
     /// carried as a field and never used as a table key.
     pub module_name: Name,
 
-    pub methods: Vec<MethodSymbol>,
+    pub methods: Vec<ExportedMember>,
 
-    pub variables: Vec<VariableSymbol>,
+    pub variables: Vec<ExportedMember>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,33 +53,22 @@ pub struct WorkspaceMembers {
 }
 
 /// Approximate live heap bytes for Salsa's `memory_usage` report: the `modules`
-/// table, each module's name, and its member vectors — summing each method's
-/// name, params, and annotations, and each variable's name and annotations.
-/// `docs`/`return_type_ref`/param `type_ref` payloads are not followed (mirrors
-/// `symbol_tree_heap`'s convention), a mild undercount.
+/// table, each module's name, and its exported-member vectors.
 /// New heap-owning fields must be added here too.
 pub(crate) fn module_members_heap(v: &Arc<WorkspaceMembers>) -> usize {
     use crate::heap_estimate::{map_table_bytes, name_bytes, vec_bytes};
-    use crate::item_tree::Annotation;
-    use crate::ParamSymbol;
 
     let s = &**v;
     let mut bytes = map_table_bytes::<FileId, ModuleMembers>(s.modules.len());
     for info in s.modules.values() {
         bytes += name_bytes(&info.module_name);
-        bytes += vec_bytes::<MethodSymbol>(info.methods.len());
+        bytes += vec_bytes::<ExportedMember>(info.methods.len());
         for method in &info.methods {
             bytes += name_bytes(&method.name);
-            bytes += vec_bytes::<ParamSymbol>(method.params.len());
-            for param in &method.params {
-                bytes += name_bytes(&param.name);
-            }
-            bytes += vec_bytes::<Annotation>(method.annotations.len());
         }
-        bytes += vec_bytes::<VariableSymbol>(info.variables.len());
+        bytes += vec_bytes::<ExportedMember>(info.variables.len());
         for variable in &info.variables {
             bytes += name_bytes(&variable.name);
-            bytes += vec_bytes::<Annotation>(variable.annotations.len());
         }
     }
     bytes
@@ -79,10 +81,34 @@ pub fn module_members(db: &dyn DefDatabase, files: &[FileId]) -> WorkspaceMember
 
     for &file_id in files {
         let module_id = ModuleId::new(file_id);
-        let symbol_tree = db.symbol_tree(module_id);
+        let item_tree = db.item_tree_ref(file_id);
 
-        let methods: Vec<_> = symbol_tree.exported_methods().cloned().collect();
-        let variables: Vec<_> = symbol_tree.exported_variables().cloned().collect();
+        let mut methods = Vec::new();
+        let mut variables = Vec::new();
+        for item in item_tree.top_level_items() {
+            match item {
+                ModItem::Procedure(_) | ModItem::Function(_) => {
+                    let method = item_tree.method_item(item).expect("a method item");
+                    if method.is_export() {
+                        methods.push(ExportedMember {
+                            name: method.name().clone(),
+                            name_range: method.name_range(),
+                            source_range: method.source_range(),
+                        });
+                    }
+                }
+                ModItem::Variable(var_idx) => {
+                    let var = item_tree.variable(*var_idx);
+                    if var.is_export {
+                        variables.push(ExportedMember {
+                            name: var.name.clone(),
+                            name_range: var.name_range,
+                            source_range: var.source_range,
+                        });
+                    }
+                }
+            }
+        }
         if methods.is_empty() && variables.is_empty() {
             continue;
         }

@@ -119,3 +119,46 @@ fn each_module_carries_its_own_name() {
 
     assert_eq!(named, vec![("ObjectModule", "Товарная"), ("ОбщегоНазначения", "Общая")]);
 }
+
+/// `module_members` reads `item_tree` directly instead of `symbol_tree`/`module_interface`,
+/// so exported method/variable names, order, and declaration ranges must stay identical to
+/// `SymbolTree::exported_methods` and `SymbolTree::exported_variables`.
+#[test]
+fn module_members_matches_symbol_tree_exported_members() {
+    let db = db_with_files(&[(
+        "/ws/CommonModules/Паритет/Ext/Module.bsl",
+        "// Документация\n\
+         Перем Внешняя1 Экспорт;\n\
+         Перем Внутренняя;\n\
+         Перем Внешняя2 Экспорт;\n\n\
+         // Описание функции\n\
+         Функция Первая(Знач А) Экспорт\n\
+             Возврат А;\n\
+         КонецФункции\n\n\
+         Процедура Скрытая()\n\
+         КонецПроцедуры\n\n\
+         &НаСервере\n\
+         Процедура Вторая() Экспорт\n\
+         КонецПроцедуры\n",
+    )]);
+
+    let found = db.module_members(SourceRootId(0));
+    let module = found.modules.get(&FileId(0)).expect("module indexed");
+
+    let symbol_tree = db.symbol_tree(hir_def::ModuleId::new(FileId(0)));
+    let expected_methods: Vec<_> = symbol_tree
+        .exported_methods()
+        .map(|m| (m.name.as_str(), m.name_range, m.source_range))
+        .collect();
+    let actual_methods: Vec<_> =
+        module.methods.iter().map(|m| (m.name.as_str(), m.name_range, m.source_range)).collect();
+    assert_eq!(actual_methods, expected_methods);
+
+    let expected_vars: Vec<_> = symbol_tree
+        .exported_variables()
+        .map(|v| (v.name.as_str(), v.name_range, v.source_range))
+        .collect();
+    let actual_vars: Vec<_> =
+        module.variables.iter().map(|v| (v.name.as_str(), v.name_range, v.source_range)).collect();
+    assert_eq!(actual_vars, expected_vars);
+}
