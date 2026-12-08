@@ -3707,44 +3707,66 @@ mod trim_tests {
     }
 
     /// The warm-up memoises both halves of the name indexes for every resident file,
-    /// from a resident that held none of them.
+    /// from a resident that held none of them, without materialising `ModuleInterface`
+    /// or `SymbolTree` across the whole workspace.
     #[test]
     fn warm_name_indexes_memoises_both_halves_for_every_file() {
         let dir = tempfile::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
-        let before = ready(state.read(|resident, _| {
-            (memos(resident, "SymbolTree>"), memos(resident, "FileNameUsage>"))
-        }));
+        let before =
+            ready(state.read(|resident, _| {
+                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+            }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
             resident.warm_name_indexes(&RequestCancel::default());
-            (memos(resident, "SymbolTree>"), memos(resident, "FileNameUsage>"))
+            (
+                memos(resident, "ItemTree>"),
+                memos(resident, "FileNameUsage>"),
+                memos(resident, "SymbolTree>"),
+                memos(resident, "ModuleInterface>"),
+            )
         }));
-        assert_eq!(after, (MODULES, MODULES), "every file's symbol tree and name set");
+        assert_eq!(
+            after,
+            (MODULES, MODULES, 0, 0),
+            "every file's item tree and name set, without symbol trees or module interfaces"
+        );
     }
 
-    /// The `module_members` warm-up memoises the symbol tree of every resident file and
-    /// nothing of the name sets: the second half is `references`' alone, and the zero
-    /// is what tells this warm-up from `warm_name_indexes`, which memoises both.
+    /// The `module_members` warm-up memoises the item tree of every resident file and
+    /// nothing of the name sets, symbol trees, or module interfaces: the name sets are
+    /// `references`' alone, and skipping `SymbolTree`/`ModuleInterface` avoids parsing
+    /// doc comments and pinning per-method metadata across the whole workspace.
     #[test]
     fn warm_module_members_memoises_symbol_trees_and_no_name_sets() {
         let dir = tempfile::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
-        let before = ready(state.read(|resident, _| {
-            (memos(resident, "SymbolTree>"), memos(resident, "FileNameUsage>"))
-        }));
+        let before =
+            ready(state.read(|resident, _| {
+                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+            }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
             resident.warm_module_members(&RequestCancel::default());
-            (memos(resident, "SymbolTree>"), memos(resident, "FileNameUsage>"))
+            (
+                memos(resident, "ItemTree>"),
+                memos(resident, "FileNameUsage>"),
+                memos(resident, "SymbolTree>"),
+                memos(resident, "ModuleInterface>"),
+            )
         }));
-        assert_eq!(after, (MODULES, 0), "every file's symbol tree, no name set");
+        assert_eq!(
+            after,
+            (MODULES, 0, 0, 0),
+            "every file's item tree, no name set, no symbol tree or module interface"
+        );
     }
 
     /// The chunked warm-up never holds more than the interactive window of syntax
@@ -3770,14 +3792,14 @@ mod trim_tests {
         assert_eq!(all, WIDE, "the control: every module was parsed");
         assert!(bytes_all > 0, "the control: the trees hold heap");
 
-        // A fresh resident, or the symbol trees would already be memoised and the
+        // A fresh resident, or the item trees would already be memoised and the
         // chunked warm-up would parse nothing.
         let state = joined_state(dir.path());
-        let (symbol_trees, bytes_chunked) = ready(state.read_mut(|resident, _| {
+        let (item_trees, bytes_chunked) = ready(state.read_mut(|resident, _| {
             resident.warm_module_members(&RequestCancel::default());
-            (memos(resident, "SymbolTree>"), syntax_tree_bytes(resident))
+            (memos(resident, "ItemTree>"), syntax_tree_bytes(resident))
         }));
-        assert_eq!(symbol_trees, WIDE, "every file's symbol tree is memoised");
+        assert_eq!(item_trees, WIDE, "every file's item tree is memoised");
         // The modules are identical, so the trees weigh the same: at most the window
         // of them is still held, within one tree of slack.
         assert!(
@@ -3788,7 +3810,7 @@ mod trim_tests {
     }
 
     /// `resolve` answers the same candidates, in the same order with the same fields,
-    /// whether the symbol trees were warmed first or the fold parsed them itself.
+    /// whether the item trees were warmed first or the fold parsed them itself.
     #[test]
     fn resolve_candidates_do_not_depend_on_the_warm_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -3825,13 +3847,13 @@ mod trim_tests {
         cancelled.cancel_all();
         let warmed = ready(state.read_mut(|resident, _| {
             resident.warm_module_members(&cancelled);
-            memos(resident, "SymbolTree>")
+            memos(resident, "ItemTree>")
         }));
-        assert_eq!(warmed, 0, "a pre-cancelled warm-up memoises no symbol tree");
+        assert_eq!(warmed, 0, "a pre-cancelled warm-up memoises no item tree");
 
         let warmed = ready(state.read_mut(|resident, _| {
             resident.warm_module_members(&RequestCancel::default());
-            memos(resident, "SymbolTree>")
+            memos(resident, "ItemTree>")
         }));
         assert_eq!(warmed, MODULES, "a fresh warm-up over the same resident completes");
     }

@@ -1376,6 +1376,9 @@ pub fn build_workspace_graph_rows(
         dropper.send(db)?;
         clear_node_caches(&pool);
     }
+    // Every batch's call edges have consumed their screened notify projections;
+    // release the workspace-wide reuse map before query/form/catalog passes.
+    drop(notify_reuse);
     for (i, (&batch, query_refs)) in batches.iter().zip(collected_query_refs).enumerate() {
         note("query_edges", i, batch);
         let edges = project_collected_batch_query_edges(&query_refs, &mut state);

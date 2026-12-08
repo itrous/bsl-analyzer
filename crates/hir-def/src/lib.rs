@@ -84,7 +84,7 @@ pub use sdbl_cache::{
 pub use symbol_tree::{MethodSymbol, ParamSymbol, SymbolTree, VariableSymbol};
 pub use ty::FunctionSignature;
 pub use type_ref::{BuiltinTypeRef, TypeRef};
-pub use workspace::{is_bsl_source, ModuleMembers, WorkspaceMembers};
+pub use workspace::{is_bsl_source, ExportedMember, ModuleMembers, WorkspaceMembers};
 pub use workspace_index::{SymbolInfo, SymbolKind, WorkspaceIndex};
 
 pub use method_body::{lower_detached_method, method_body_query, method_lower_query};

@@ -281,15 +281,26 @@ pub fn file_diagnostics_query<'db>(
     file_diagnostics_result_query(db, file_id_input, config_id).diagnostics.clone().into()
 }
 
-/// Switch the per-method diagnostics cap between the interactive profile and
-/// the sweep profile, in step with the lowering and dataflow chains.
+/// Switch the per-method and module-level diagnostics caps between the interactive
+/// profile and the sweep profile, in step with the lowering and dataflow chains.
 pub fn set_diagnostics_lru_sweep_mode(db: &mut dyn RootDatabase, sweep: bool) {
     const METHOD_INTERACTIVE: usize = 8192;
     const METHOD_SWEEP: usize = 2048;
+    const MODULE_DIAG_INTERACTIVE: usize = 256;
+    const MODULE_DESC_INTERACTIVE: usize = 128;
+    const MODULE_SWEEP: usize = 16;
     let cap = if sweep { METHOD_SWEEP } else { METHOD_INTERACTIVE };
     method_diagnostics_query::set_lru_capacity(db, cap);
     method_line_diagnostics_query::set_lru_capacity(db, cap);
     method_description_lines_query::set_lru_capacity(db, cap);
+    module_code_diagnostics_query::set_lru_capacity(
+        db,
+        if sweep { MODULE_SWEEP } else { MODULE_DIAG_INTERACTIVE },
+    );
+    module_description_lines_query::set_lru_capacity(
+        db,
+        if sweep { MODULE_SWEEP } else { MODULE_DESC_INTERACTIVE },
+    );
 }
 
 #[cfg(test)]
