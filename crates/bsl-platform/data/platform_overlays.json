@@ -1053,6 +1053,358 @@
       ],
       "evidence_source": "platform_facts.json holds РеквизитФормы / FormAttribute with 0 methods and 5 properties (ids 2307-2311). The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343, with types matched by their Russian name. The 0 methods and 5 properties agree across the three builds. The cross-build oracle (scripts/attestation-oracle.py) answered \"composition is complete, the type can be attested\" for it.",
       "rationale": "Only the property surface is attested: the type has no methods, and an empty surface is left open because closing it buys no misspelling check. It is a plain descriptor object, not a form type: a configuration cannot add a member to it, so its five properties are the whole surface. It is the type whose attestation the previous, lexical form guard refused by name (it is spelled like FormField); the guard now keeps the form types open by an explicit list instead. Types are matched by their Russian name, because the platform renames English names between builds (NotifyDescription in 8.3.17 became CallbackDescription in 8.3.27)."
+    },
+    {
+      "type": "Form",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["SetAction", "CheckFilling", "GetAction", "DoModal", "AttachIdleHandler", "Open", "IsOpen", "DetachIdleHandler", "DetachDataChangeHandler", "NotifyWriteNewObject", "NotifyChoice", "OpenFormHelp", "NotifyActivateObject", "Refresh", "Close", "ChooseFromMenu", "IsInputAvailable", "Activate", "AttachDataChangeHandler", "ChooseFromList"],
+        "properties": ["AllowAutohideState", "AllowClose", "AllowDockedState", "AllowFloatState", "AllowJoinWindow", "AllowNormalState", "AutoTitle", "Caption", "CaptionPicture", "ChangeWindowAppearanceMode", "ChoiceInitialValue", "ChoiceMode", "CloseOnChoice", "CloseOnOwnerClose", "ConnectableWindow", "Controls", "CurrentControl", "DesktopMode", "EnterKeyBehavior", "FormOwner", "Height", "ModalMode", "Modified", "MultipleChoice", "Panel", "ReadOnly", "SizeChange", "Style", "ThisForm", "UniqueKey", "Width", "WindowAppearanceMode", "WindowDockLocation", "WindowLocation", "WindowOptionsKey", "WindowOptionsName", "WindowState"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Форма / Form with 20 methods (ids 1890-1909: УстановитьДействие, ПроверитьЗаполнение, ПолучитьДействие, ОткрытьМодально, ПодключитьОбработчикОжидания, Открыть, Открыта, ОтключитьОбработчикОжидания, ОтключитьОбработчикИзмененияДанных, ОповеститьОЗаписиНовогоОбъекта, ОповеститьОВыборе, ОткрытьСправкуФормы, ОповеститьОбАктивизацииОбъекта, Обновить, Закрыть, ВыбратьИзМеню, ВводДоступен, Активизировать, ПодключитьОбработчикИзмененияДанных, ВыбратьИзСписка) and 37 properties (ids 6058-6094: РазрешитьСостояниеПрячущееся, РазрешитьЗакрытие, РазрешитьСостояниеПрикрепленное, РазрешитьСостояниеСвободное, РазрешитьСоединятьОкно, РазрешитьСостояниеОбычное, АвтоЗаголовок, Заголовок, КартинкаЗаголовка, ИзменятьСпособОтображенияОкна, НачальноеЗначениеВыбора, РежимВыбора, ЗакрыватьПриВыборе, ЗакрыватьПриЗакрытииВладельца, СоединяемоеОкно, ЭлементыФормы, ТекущийЭлемент, РежимРабочегоСтола, ПоведениеКлавишиEnter, ВладелецФормы, Высота, МодальныйРежим, Модифицированность, МножественныйВыбор, Панель, ТолькоПросмотр, ИзменениеРазмера, Стиль, ЭтаФорма, КлючУникальности, Ширина, СпособОтображенияОкна, ПоложениеПрикрепленногоОкна, ПоложениеОкна, КлючСохраненияПоложенияОкна, ИмяСохраненияПоложенияОкна, СостояниеОкна); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists exactly the same 20 method names for the type. Its property list differs in three places, none of which touches the method surface: the assistant carries the placeholder <Имя реквизита>, which is dynamic access to the form's own attributes and which the extractor drops for every type (the corpus holds no placeholder record among its 13410 properties); it carries a ТекущаяСтрока entry whose page is an event page of the form (objects/catalog56/catalog246/Form/events/ObjectActivationProcessing1.html) with neither a type nor an availability line, so it is an index artifact of a code sample rather than a declared property; and the corpus carries ИмяСохраненияПоложенияОкна / WindowOptionsName (id 6093, min_version 8.2), which the local 8.3.17 index lacks. The type is not one of the 57 corpus types the extract records with neither a method nor a property, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it. Its Russian name is unique, while the English Form is also the XDTO name of ФормаXML / XMLForm: the loader therefore holds Form as an ambiguous key and refuses every lookup by that spelling, which is the cautious direction and costs nothing here, because the implicit receiver of an ordinary form module is named Форма.",
+      "rationale": "Form is the thick-client ordinary form object, and the 20 methods of the extract are its own: the 31 <owner> form extension types widen what a form answers, not what it can be called with. Its properties stay open by the curating rule of the project - Form is a target of a form extension family (FORM_EXTENSION_TARGETS in crates/bsl-platform/tests/bundled_facts.rs) and a form attribute is answered by its own name - so only the methods are attested. That is the half a bare call in an ordinary form module rests on: with the method surface of the whole form family attested, a call that misses every one of them is a call the platform does not answer, where before the receiver was unjudgeable."
+    },
+    {
+      "type": "Catalog item form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter", "UseForFoldersAndItems"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента справочника / Catalog item form extension with 1 method (id 0: ЗаписатьВФорме) and 4 properties (ids 100-103: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ИспользованиеДляГруппИЭлементов); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы элемента справочника is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Catalog list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["ChoiceByOwnerParameter", "ChoiceFoldersAndItemsParameter", "CurrentLineParameter", "FilterByOwnerParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка справочника / Catalog list form extension with no method at all and 4 properties (ids 104-107: ПараметрВыборПоВладельцу, ПараметрВыборГруппИЭлементов, ПараметрТекущаяСтрока, ПараметрОтборПоВладельцу); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка справочника adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Enumeration list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка перечисления / Enumeration list form extension with no method at all and 1 property (id 169: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка перечисления adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Constant form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы констант / Constant form extension with 1 method (id 73: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы констант is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Data processor form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["RestoreValuesOnOpen"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы обработки / Data processor form extension with no method at all and 1 property (id 176: ВосстанавливатьЗначенияПриОткрытии); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы обработки adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Document form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["AutoTime", "Autonumeration", "BasisParameter", "CopyingObjectParameter", "RepostOnWrite", "UsePostingMode"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы документа / Document form extension with 1 method (id 98: ЗаписатьВФорме) and 6 properties (ids 178-183: АвтоВремя, Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ПриЗаписиПерепроводить, ИспользоватьРежимПроведения); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 6 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы документа is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Document list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка документов / Document list form extension with no method at all and 1 property (id 184: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка документов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Document journal form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы журнала документов / Document journal form extension with no method at all and 1 property (id 222: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы журнала документов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Information register record form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы записи регистра сведений / Information register record form extension with 1 method (id 155: ЗаписатьВФорме) and 1 property (id 238: ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы записи регистра сведений is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Information register record list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter", "FilterByDimensionParameter", "FilterByRecorderParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра сведений / Information register record list form extension with no method at all and 3 properties (ids 239-241: ПараметрТекущаяСтрока, ПараметрОтборПоИзмерению, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка записей регистра сведений adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Information register record set form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра сведений / Information register record set form extension with 1 method (id 156: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы набора записей регистра сведений is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Filter criterion form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["FilterByValueParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы критерия отбора / Filter criterion form extension with no method at all and 1 property (id 285: ПараметрОтборПоЗначению); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы критерия отбора adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Accumulation register record list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра накопления / Accumulation register record list form extension with no method at all and 2 properties (ids 423-424: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка записей регистра накопления adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Accumulation register record set form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра накопления / Accumulation register record set form extension with 1 method (id 467: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы набора записей регистра накопления is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Report form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["DetailsData", "ReportResult", "RestoreValuesOnOpen"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы отчета / Report form extension with no method at all and 3 properties (ids 481-483: ДанныеРасшифровки, РезультатОтчета, ВосстанавливатьЗначенияПриОткрытии); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы отчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Characteristic type item form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter", "UseForFoldersAndItems"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента вида характеристик / Characteristic type item form extension with 1 method (id 577: ЗаписатьВФорме) and 4 properties (ids 494-497: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ИспользованиеДляГруппИЭлементов); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы элемента вида характеристик is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Characteristic type list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["ChoiceFoldersAndItemsParameter", "CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка видов характеристик / Characteristic type list form extension with no method at all and 2 properties (ids 498-499: ПараметрВыборГруппИЭлементов, ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка видов характеристик adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Chart of accounts item form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["BasisParameter", "CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента плана счетов / Chart of accounts item form extension with 1 method (id 635: ЗаписатьВФорме) and 2 properties (ids 556-557: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы элемента плана счетов is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Chart of accounts list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка плана счетов / Chart of accounts list form extension with no method at all and 1 property (id 558: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка плана счетов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Accounting register record list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра бухгалтерии / Accounting register record list form extension with no method at all and 2 properties (ids 622-623: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка записей регистра бухгалтерии adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Accounting register record set form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["Refresh", "WriteInForm"],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра бухгалтерии / Accounting register record set form extension with 2 methods (ids 707-708: Обновить, ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 2 method names and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы набора записей регистра бухгалтерии is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (Обновить, ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Calculation type form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["BasisParameter", "CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы вида расчета / Calculation type form extension with 1 method (id 765: ЗаписатьВФорме) and 2 properties (ids 675-676: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы вида расчета is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Calculation type list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка видов расчета / Calculation type list form extension with no method at all and 1 property (id 677: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка видов расчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Calculation register record list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра расчета / Calculation register record list form extension with no method at all and 2 properties (ids 740-741: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка записей регистра расчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Calculation register record set form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": []
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра расчета / Calculation register record set form extension with 1 method (id 862: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы набора записей регистра расчета is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Node form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["BasisParameter", "CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы узла / Node form extension with 1 method (id 943: ЗаписатьВФорме) and 2 properties (ids 811-812: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы узла is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Node list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка узлов / Node list form extension with no method at all and 1 property (id 813: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка узлов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Business process list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка бизнес-процессов / Business process list form extension with no method at all and 1 property (id 858: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка бизнес-процессов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
+    },
+    {
+      "type": "Business process object form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы объекта бизнес-процесс / Business process object form extension with 1 method (id 987: ЗаписатьВФорме) and 3 properties (ids 870-872: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы объекта бизнес-процесс is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Task form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": ["WriteInForm"],
+        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы задачи / Task form extension with 1 method (id 1045: ЗаписатьВФорме) and 3 properties (ids 912-914: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы задачи is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods is what lets a bare call in such a form module be judged at all."
+    },
+    {
+      "type": "Task list form extension",
+      "verified_against_version": "8.3.27",
+      "verified_surface": ["methods"],
+      "members": {
+        "methods": [],
+        "properties": ["CurrentLineParameter"]
+      },
+      "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка задач / Task list form extension with no method at all and 1 property (id 915: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
+      "rationale": "Расширение формы списка задач adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
     }
   ],
   "parameter_passing_attestations": [
