@@ -970,6 +970,32 @@ fn the_curated_attestations_resolve_against_the_types_they_name() {
     );
 }
 
+/// On 8.3.17–8.3.26 corpora the type carries the legacy English name `NotifyDescription`
+/// while its Russian name stays `ОписаниеОповещения`, so the curated attestation must
+/// resolve against a pre-8.3.27 corpus too.
+#[test]
+fn curated_callback_description_attestation_resolves_under_legacy_english_name() {
+    let data = json!({
+        "types": [
+            { "name": "ОписаниеОповещения", "english_name": "NotifyDescription" }
+        ],
+        "methods": [],
+        "properties": [],
+    });
+
+    let attestations = parse_resolved_member_surface_attestations(
+        &data,
+        include_str!("../data/platform_overlays.json"),
+    )
+    .unwrap();
+
+    assert_eq!(attestations.len(), 1);
+    assert_eq!(attestations[0].type_name, "NotifyDescription");
+    assert_eq!(attestations[0].verified_against_version, "8.3.17");
+    assert!(!attestations[0].surfaces.contains(MemberSurface::Methods));
+    assert!(attestations[0].surfaces.contains(MemberSurface::Fields));
+}
+
 /// Two entries for one property under different spellings are one correction
 /// twice: which of them won would be an accident of their order, so the document
 /// is refused once their targets are resolved.
