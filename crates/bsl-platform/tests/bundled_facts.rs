@@ -28,6 +28,7 @@ fn surfaces_of(data: &PlatformData, name: &str) -> (bool, bool) {
 const BOTH: (bool, bool) = (true, true);
 const NEITHER: (bool, bool) = (false, false);
 const METHODS_ONLY: (bool, bool) = (true, false);
+const FIELDS_ONLY: (bool, bool) = (false, true);
 
 const RECORD_KEYS: &[(&str, &[&str])] = &[
     (
@@ -278,6 +279,168 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     for name in ["ЗаписьJSON", "JSONWriter", "ТаблицаЗначений", "ValueTable"] {
         assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
     }
+    for name in [
+        "Массив",
+        "Array",
+        "Соответствие",
+        "Map",
+        "СписокЗначений",
+        "ValueList",
+        "ТекстовыйДокумент",
+        "TextDocument",
+        "ДеревоЗначений",
+        "ValueTree",
+        "Запрос",
+        "Query",
+        "СообщениеПользователю",
+        "UserMessage",
+    ] {
+        assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
+    }
+    // A structure's keys ARE its properties, so only its methods are attested.
+    for name in ["Структура", "Structure"] {
+        assert!(
+            surfaces_of(&data, name) == METHODS_ONLY,
+            "{name} is attested for its methods and not for its properties"
+        );
+    }
+    for name in ["Цвет", "Color"] {
+        assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
+    }
+    // A qualifier's method surface is deliberately unattested: only its properties are.
+    for name in [
+        "КвалификаторыЧисла",
+        "NumberQualifiers",
+        "КвалификаторыСтроки",
+        "StringQualifiers",
+        "КвалификаторыДаты",
+        "DateQualifiers",
+    ] {
+        assert!(
+            surfaces_of(&data, name) == FIELDS_ONLY,
+            "{name} is attested for its properties and not for its methods"
+        );
+    }
+    for name in ["ОписаниеТипов", "TypeDescription", "ТабличныйДокумент", "SpreadsheetDocument"]
+    {
+        assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
+    }
+    // A callback description has no methods, so only its properties are attested.
+    for name in ["ОписаниеОповещения", "CallbackDescription"] {
+        assert!(
+            surfaces_of(&data, name) == FIELDS_ONLY,
+            "{name} is attested for its properties and not for its methods"
+        );
+    }
+    // A value storage has no properties, so only its method is attested.
+    for name in ["ХранилищеЗначения", "ValueStorage"] {
+        assert!(
+            surfaces_of(&data, name) == METHODS_ONLY,
+            "{name} is attested for its methods and not for its properties"
+        );
+    }
+    assert_eq!(data.get_type_methods("TypeDescription").len(), 3);
+    assert_eq!(data.get_type_properties("TypeDescription").len(), 4);
+    assert!(data.get_type_methods("CallbackDescription").is_empty());
+    assert_eq!(data.get_type_properties("CallbackDescription").len(), 5);
+    assert_eq!(data.get_type_methods("ValueStorage").len(), 1);
+    assert!(data.get_type_properties("ValueStorage").is_empty());
+    assert_eq!(data.get_type_methods("SpreadsheetDocument").len(), 45);
+    assert_eq!(data.get_type_properties("SpreadsheetDocument").len(), 63);
+    // Ten more types attested from the cross-build oracle: both surfaces, or the one that has members.
+    for name in [
+        "МенеджерВременныхТаблиц",
+        "TempTablesManager",
+        "Файл",
+        "File",
+        "Шрифт",
+        "Font",
+        "ДиалогВыбораФайла",
+        "FileDialog",
+        "ЧтениеXML",
+        "XMLReader",
+        "ЗаписьXML",
+        "XMLWriter",
+        "Картинка",
+        "Picture",
+        "НастройкаПериода",
+        "PeriodSettings",
+    ] {
+        assert!(surfaces_of(&data, name) == BOTH, "{name} is attested");
+    }
+    // Keys of a fixed structure are properties, and the other two have no properties at all.
+    for name in [
+        "БлокировкаДанных",
+        "DataLock",
+        "ФиксированныйМассив",
+        "FixedArray",
+        "ФиксированнаяСтруктура",
+        "FixedStructure",
+        "ДвоичныеДанные",
+        "BinaryData",
+        "ФиксированноеСоответствие",
+        "FixedMap",
+        "КомпоновщикМакетаКомпоновкиДанных",
+        "DataCompositionTemplateComposer",
+        "ПроцессорКомпоновкиДанных",
+        "DataCompositionProcessor",
+        "КомпоновщикНастроекКомпоновкиДанных",
+        "DataCompositionSettingsComposer",
+    ] {
+        assert!(
+            surfaces_of(&data, name) == METHODS_ONLY,
+            "{name} is attested for its methods and not for its properties"
+        );
+    }
+    for name in [
+        "Линия",
+        "Line",
+        "Граница",
+        "Boundary",
+        "СистемнаяИнформация",
+        "SystemInfo",
+        "СтандартныйПериод",
+        "StandardPeriod",
+        "РеквизитФормы",
+        "FormAttribute",
+    ] {
+        assert!(
+            surfaces_of(&data, name) == FIELDS_ONLY,
+            "{name} is attested for its properties and not for its methods"
+        );
+    }
+    // `ChoiceParameter` is spelled the same as the XDTO alias of `DataCompositionChoiceParameter`, so the English
+    // name is ambiguous and the verdict refuses it; the Russian name, which code uses, is attested.
+    assert!(surfaces_of(&data, "ПараметрВыбора") == FIELDS_ONLY, "ПараметрВыбора is attested");
+    assert!(data.is_ambiguous_type_name("ChoiceParameter"));
+    assert!(surfaces_of(&data, "ChoiceParameter") == NEITHER);
+    for (name, methods, properties) in [
+        ("TempTablesManager", 1, 1),
+        ("File", 42, 5),
+        ("DataLock", 4, 0),
+        ("Line", 0, 3),
+        ("FixedArray", 4, 0),
+        ("FixedStructure", 2, 0),
+        ("Boundary", 0, 2),
+        ("Font", 1, 8),
+        ("ChoiceParameter", 0, 2),
+        ("BinaryData", 5, 0),
+        ("FileDialog", 3, 13),
+        ("XMLReader", 20, 24),
+        ("FixedMap", 2, 0),
+        ("DataCompositionTemplateComposer", 1, 0),
+        ("XMLWriter", 20, 3),
+        ("DataCompositionProcessor", 3, 0),
+        ("Picture", 13, 2),
+        ("PeriodSettings", 4, 11),
+        ("SystemInfo", 0, 8),
+        ("DataCompositionSettingsComposer", 8, 3),
+        ("StandardPeriod", 0, 3),
+        ("FormAttribute", 0, 5),
+    ] {
+        assert_eq!(data.get_type_methods(name).len(), methods, "{name} methods");
+        assert_eq!(data.get_type_properties(name).len(), properties, "{name} properties");
+    }
     // The collections that address their elements by name are attested for the
     // methods alone: an element name is answered as a property, so the property
     // surface stays open.
@@ -297,8 +460,8 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     assert_eq!(data.get_type_methods("StandardAttributeDescriptions").len(), 1);
     assert!(data.get_type_properties("StandardAttributeDescriptions").is_empty());
     // ...and the types nobody attested stay open, however complete they look.
-    assert!(surfaces_of(&data, "ТабличныйДокумент") == NEITHER);
-    assert!(surfaces_of(&data, "Запрос") == NEITHER);
+    assert!(surfaces_of(&data, "ЧтениеJSON") == NEITHER);
+    assert!(surfaces_of(&data, "JSONReader") == NEITHER);
     assert!(surfaces_of(&data, "ЗаписьJSONНеТакой") == NEITHER);
 
     // The members the attestation covers are the ones the positive tests call
@@ -311,6 +474,9 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     assert_eq!(data.get_type_properties("SpreadsheetDocumentRange").len(), 63);
     assert!(data.get_property("SpreadsheetDocumentRange", "ТекущаяОбласть").is_none());
     assert!(data.get_method("JSONWriter", "ЗаписатьНачалоТаблицы").is_none());
+    assert_eq!(data.get_type_methods("Array").len(), 9);
+    assert_eq!(data.get_type_methods("Structure").len(), 5);
+    assert!(data.get_type_properties("Structure").is_empty());
     assert_eq!(data.get_type_methods("ValueTable").len(), 19);
     assert_eq!(data.get_type_properties("ValueTable").len(), 2);
     assert!(data.get_method("ТаблицаЗначений", "Прочитать").is_none());
@@ -520,9 +686,9 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
 /// The curating rule of an attestation, held by a test rather than by prose in
 /// `OVERLAYS.md`, and it is a rule about surfaces. A type whose extract had to
 /// be patched has no surface the extract may call complete, so it is not
-/// attested at all. A type a configuration extends and a type that addresses its
-/// elements by name keep their properties open, while their methods are still the
-/// platform's own, so such a type may be attested for `["methods"]` only.
+/// attested at all. A type that is extended at run time and a type that addresses
+/// its elements by name keep their properties open, while their methods are still
+/// the platform's own, so such a type may be attested for `["methods"]` only.
 ///
 /// "A configuration extends" is three things, none of them a substring guess at a
 /// name. A type that IS an extension type (the corpus names it so, see
@@ -540,8 +706,16 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
 /// proof, and why the corpus numbers behind it are pinned by
 /// [`the_form_extension_families_of_the_corpus_are_pinned`].
 ///
-/// The second list is the same kind of ceiling for the name-addressed collections:
-/// the corpus does not say that `КоллекцияРисунковТабличногоДокумента` answers
+/// Measured over the 2350 types of the bundled facts: the old six markers (with
+/// `form` / `форма`) caught 567 types; dropping those two releases 140, of which
+/// the 19 listed form types are kept open by name and the other 121 are incidental
+/// (`form` inside `Information` / `Transform`, the `Format*` family, system
+/// enumerations about forms such as `FormFieldType`); and the four remaining
+/// markers still catch every `Расширение ...` type (167 of them also spelled
+/// `... extension` in English; 176 types carry either marker).
+///
+/// The name-addressed collections are a second ceiling of the same kind: the corpus
+/// does not say that `КоллекцияРисунковТабличногоДокумента` answers
 /// `Рисунки.<имя рисунка>` as a property, a live run does, so the names are kept here by
 /// hand. Each entry carries the type's English canonical name.
 #[test]
