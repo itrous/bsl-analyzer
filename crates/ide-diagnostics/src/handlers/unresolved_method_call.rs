@@ -26,21 +26,6 @@ pub fn from_hir(
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    // `Name::missing()` is a placeholder for a name the author has not typed (a trailing
-    // dot, a truncated expression) or the callee is not a plain name; there is no member
-    // to report, and `Name::is_missing` says to ask before naming it.
-    // The guard covers only the kinds whose message names the method (`MethodNotFound`,
-    // `MethodNotExport`, `SelfMethodNotExport`). The two receiver kinds never print it:
-    // their verdict is about the receiver, which the author did write, so it stays
-    // true whether or not the method name has been typed yet.
-    if method_name.is_missing()
-        && !matches!(
-            kind,
-            UnresolvedMethodKind::ReceiverNotResolved | UnresolvedMethodKind::ReceiverNameAbsent
-        )
-    {
-        return None;
-    }
     let message = match kind {
         UnresolvedMethodKind::MethodNotFound => {
             format!("Метод '{}' не найден у '{}'", method_name.as_str(), receiver_name.as_str())
@@ -344,17 +329,12 @@ mod tests {
         );
     }
 
-    /// `Name::missing()` is the placeholder for a member name the HIR did not record: the
-    /// author has not typed one, or the callee is not a plain name (a call chained onto a
-    /// constructor expression). There is no member to report, and the placeholder must not
-    /// be printed as if the author had written it. The widening of `Expr::New` (a
-    /// constructor with a type now types its receiver) made this reachable: the fixture of
-    /// `value_table_member_checks.rs`
-    /// (`a_table_not_built_by_the_constructor_on_every_path_stays_silent`) caught it as
-    /// "Метод '<missing>' не найден у 'Запрос'".
-    ///
-    /// The second half is the control: a genuinely wrong, written method name on the same
-    /// type is still reported, so the guard does not swallow real findings.
+    /// `Name::missing()` is the lowering placeholder when no method name was parsed: an
+    /// incomplete call after a dot, or a call chained directly onto a constructor where
+    /// the parser wraps the illegal `.` in an `ERROR` node so field lowering sees no
+    /// `DOT` token. Inference must not emit a method-level `UnresolvedMethodCall` with
+    /// that placeholder, while a genuinely wrong written method name on the same receiver
+    /// type is still reported.
     #[test]
     fn a_call_whose_method_name_the_author_has_not_typed_is_not_reported() {
         let chained = platform_umc(

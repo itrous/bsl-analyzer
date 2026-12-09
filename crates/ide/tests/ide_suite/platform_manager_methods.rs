@@ -1163,3 +1163,79 @@ fn a_versionless_corpus_keeps_the_platform_misses_silent() {
         unresolved_method_names(&db, file_id)
     );
 }
+
+/// Inference itself must drop method-level `UnresolvedMethodCall` diagnostics when the
+/// lowered method name is `Name::missing()` (such as a `.` directly after a constructor
+/// wrapped in a parser `ERROR` node), while still reporting a genuinely missing written
+/// method on the same receiver type and receiver-level misses on an unresolved receiver.
+#[test]
+fn missing_method_name_does_not_emit_method_miss_in_inference() {
+    let fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    Новый Запрос("ВЫБРАТЬ 1 КАК Поле").Выполнить().Выгрузить();
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    let infer = db.infer(file_id);
+    let method_misses: Vec<_> = infer
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall {
+                receiver_name, method_name, kind, ..
+            } => Some((receiver_name.as_str(), method_name.as_str(), *kind)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        method_misses.is_empty(),
+        "Name::missing() must not surface as UnresolvedMethodCall in InferenceResult: {method_misses:?}"
+    );
+
+    let control_fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Поле");
+    З.НетТакогоМетода();
+    НеизвестныйМодуль.Метод();
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(control_fixture);
+    let infer = db.infer(file_id);
+    let receiver_misses: Vec<_> =
+        infer
+            .diagnostics
+            .iter()
+            .filter_map(|(_, diag)| match diag {
+                InferenceDiagnostic::UnresolvedMethodCall {
+                    receiver_name,
+                    kind:
+                        UnresolvedMethodKind::ReceiverNotResolved
+                        | UnresolvedMethodKind::ReceiverNameAbsent,
+                    ..
+                } => Some(receiver_name.as_str()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(receiver_misses, vec!["НеизвестныйМодуль"]);
+
+    let written_method_misses: Vec<_> = infer
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall {
+                receiver_name,
+                method_name,
+                kind: UnresolvedMethodKind::MethodNotFound,
+                ..
+            } => Some((receiver_name.as_str(), method_name.as_str())),
+            _ => None,
+        })
+        .collect();
+    if built_in_facts_are_served() {
+        assert_eq!(written_method_misses, vec![("Запрос", "НетТакогоМетода")]);
+    } else {
+        assert!(written_method_misses.is_empty());
+    }
+}

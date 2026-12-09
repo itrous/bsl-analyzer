@@ -2649,6 +2649,13 @@ impl<'db> InferenceContext<'db> {
         if self.body.is_recovered(key) {
             return;
         }
+        // `Name::missing()` is a lowering placeholder when no method name was parsed (e.g.
+        // a trailing dot or a `.` after a constructor wrapped in a parser `ERROR` node).
+        // Method-level verdicts have no written method name to judge, whereas receiver-level
+        // verdicts (`ReceiverNotResolved`, `ReceiverNameAbsent`) judge only the receiver.
+        if is_missing_method_name_diagnostic(&diag) {
+            return;
+        }
         // The platform drops a `#Если` branch nothing compiles before it reads a single
         // argument there, so a parameter left out of such a call misses nothing. An
         // undecidable condition or an unknown body environment may still compile it.
@@ -9139,6 +9146,19 @@ fn is_record_set_kind(kind: hir_def::ty::MetadataKind) -> bool {
     )
 }
 
+fn is_missing_method_name_diagnostic(diag: &InferenceDiagnostic) -> bool {
+    matches!(
+        diag,
+        InferenceDiagnostic::UnresolvedMethodCall {
+            method_name,
+            kind: UnresolvedMethodKind::MethodNotFound
+                | UnresolvedMethodKind::MethodNotExport
+                | UnresolvedMethodKind::SelfMethodNotExport,
+            ..
+        } if method_name.is_missing()
+    )
+}
+
 fn receiver_display_name(db: &dyn TypeKernelDb, receiver_ty: TypeId) -> Option<hir_def::Name> {
     match db.lookup_type(receiver_ty) {
         TypeKind::MetadataRef(facet) => {
@@ -10148,6 +10168,45 @@ mod tests {
                 assert_eq!(found, 1);
             }
             _ => panic!("Expected MismatchedArgCount"),
+        }
+    }
+
+    #[test]
+    fn test_missing_method_name_diagnostic_filter() {
+        let expr_id = ExprId::from_raw(la_arena::RawIdx::from_u32(0));
+        let make = |method_name: Name, kind: UnresolvedMethodKind| {
+            InferenceDiagnostic::UnresolvedMethodCall {
+                expr: expr_id,
+                receiver_name: Name::new("Запрос"),
+                method_name,
+                kind,
+            }
+        };
+
+        for kind in [
+            UnresolvedMethodKind::MethodNotFound,
+            UnresolvedMethodKind::MethodNotExport,
+            UnresolvedMethodKind::SelfMethodNotExport,
+        ] {
+            assert!(
+                is_missing_method_name_diagnostic(&make(Name::missing(), kind)),
+                "method-level {kind:?} with Name::missing() must be dropped"
+            );
+            assert!(
+                !is_missing_method_name_diagnostic(&make(Name::new("НетТакогоМетода"), kind)),
+                "method-level {kind:?} with a written name must be kept"
+            );
+        }
+
+        for kind in [
+            UnresolvedMethodKind::ReceiverNotResolved,
+            UnresolvedMethodKind::ReceiverNameAbsent,
+            UnresolvedMethodKind::BodyUnread,
+        ] {
+            assert!(
+                !is_missing_method_name_diagnostic(&make(Name::missing(), kind)),
+                "non-method-level {kind:?} must not be dropped when method_name is missing"
+            );
         }
     }
 

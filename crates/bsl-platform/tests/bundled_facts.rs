@@ -706,14 +706,6 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
 /// proof, and why the corpus numbers behind it are pinned by
 /// [`the_form_extension_families_of_the_corpus_are_pinned`].
 ///
-/// Measured over the 2350 types of the bundled facts: the old six markers (with
-/// `form` / `форма`) caught 567 types; dropping those two releases 140, of which
-/// the 19 listed form types are kept open by name and the other 121 are incidental
-/// (`form` inside `Information` / `Transform`, the `Format*` family, system
-/// enumerations about forms such as `FormFieldType`); and the four remaining
-/// markers still catch every `Расширение ...` type (167 of them also spelled
-/// `... extension` in English; 176 types carry either marker).
-///
 /// The name-addressed collections are a second ceiling of the same kind: the corpus
 /// does not say that `КоллекцияРисунковТабличногоДокумента` answers
 /// `Рисунки.<имя рисунка>` as a property, a live run does, so the names are kept here by
