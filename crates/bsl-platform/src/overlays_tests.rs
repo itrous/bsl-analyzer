@@ -963,7 +963,7 @@ fn the_curated_attestations_resolve_against_the_types_they_name() {
             ("SpreadsheetDocumentRange", "8.3.27"),
             ("JSONWriter", "8.3.27"),
             ("ValueTable", "8.3.27"),
-            ("SpreadsheetDocument", "8.3.17"),
+            ("SpreadsheetDocument", "8.3.27"),
         ],
         "the fixture defines ОбластьЯчеекТабличногоДокумента, ТабличныйДокумент, ЗаписьJSON \
          and ТаблицаЗначений, so exactly their attestations resolve"

@@ -4972,8 +4972,8 @@ impl<'db> InferenceContext<'db> {
     /// A member read or an index takes its type from its receiver alone, so it is vouched for
     /// when the receiver's every type is the one the walk saw. A local is vouched for through
     /// the right-hand sides of the writes reaching it and the collection of the loop that
-    /// binds it. A constructor that writes its type name and takes no argument is that type
-    /// on every path. A local being resolved that is reached again — a write that reads its own
+    /// binds it. A constructor that writes its type name is that type on every path. A local
+    /// being resolved that is reached again — a write that reads its own
     /// target (`Описание = Описание.Родитель` in a loop) — vouches for nothing. With
     /// [`PathWalk::inferred_leaves`] a method call is vouched for like a member read, and any
     /// other call, a literal, a constructor and a global by their own inferred type, and a

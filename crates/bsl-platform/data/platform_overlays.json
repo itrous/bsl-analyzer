@@ -799,15 +799,15 @@
     },
     {
       "type": "ValueList",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds СписокЗначений / ValueList with 22 methods (ids 1790-1811, one contiguous block bounded by records of other types) and 2 properties. The installed 8.3.17 platform help (HBK) lists 20 methods and the same 2 properties (ДоступныеЗначения, ТипЗначения); the facts add only the newer ОтметитьЭлементыАсинх and ВыбратьЭлементАсинх. The type name is unique in the facts in both languages (СписокЗначений / ValueList resolve to one type).",
-      "rationale": "СписокЗначений is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.17 and 8.3.27 (the newer release only adds members), so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds СписокЗначений / ValueList with 22 methods (ids 1790-1811, one contiguous block bounded by records of other types) and 2 properties. The installed 8.3.17 platform help (HBK) lists 20 methods and the same 2 properties (ДоступныеЗначения, ТипЗначения); the facts add only the newer ОтметитьЭлементыАсинх and ВыбратьЭлементАсинх. The type name is unique in the facts in both languages (СписокЗначений / ValueList resolve to one type). verified_against_version is 8.3.27 because the surface grew after 8.3.17, so a corpus older than the build that completed the surface must not be treated as closed.",
+      "rationale": "СписокЗначений is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.27, so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
     },
     {
       "type": "TextDocument",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds ТекстовыйДокумент / TextDocument with 19 methods (ids 6272-6290, one contiguous block bounded by records of other types) and 6 properties. The installed 8.3.17 platform help (HBK) lists 17 distinct method names and the same 6 properties; the facts add only the newer ПрочитатьАсинх and ЗаписатьАсинх. The type name is unique in the facts in both languages (ТекстовыйДокумент / TextDocument resolve to one type).",
-      "rationale": "ТекстовыйДокумент is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.17 and 8.3.27 (the newer release only adds members), so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds ТекстовыйДокумент / TextDocument with 19 methods (ids 6272-6290, one contiguous block bounded by records of other types) and 6 properties. The installed 8.3.17 platform help (HBK) lists 17 distinct method names and the same 6 properties; the facts add only the newer ПрочитатьАсинх and ЗаписатьАсинх. The type name is unique in the facts in both languages (ТекстовыйДокумент / TextDocument resolve to one type). verified_against_version is 8.3.27 because the surface grew after 8.3.17, so a corpus older than the build that completed the surface must not be treated as closed.",
+      "rationale": "ТекстовыйДокумент is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.27, so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
     },
     {
       "type": "ValueTree",
@@ -817,9 +817,9 @@
     },
     {
       "type": "Query",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds Запрос / Query with 5 methods (ids 1711-1715, one contiguous block bounded by records of other types) and 7 properties. The installed 8.3.17 platform help (HBK) lists the same 5 methods and 5 properties; the facts add only the newer properties ИспользованиеКопийБазыДанных and ИспользуемыеКопииБазыДанных. The type name is unique in the facts in both languages (Запрос / Query resolve to one type).",
-      "rationale": "Запрос is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.17 and 8.3.27 (the newer release only adds members), so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds Запрос / Query with 5 methods (ids 1711-1715, one contiguous block bounded by records of other types) and 7 properties. The installed 8.3.17 platform help (HBK) lists the same 5 methods and 5 properties; the facts add only the newer properties ИспользованиеКопийБазыДанных and ИспользуемыеКопииБазыДанных. The type name is unique in the facts in both languages (Запрос / Query resolve to one type). verified_against_version is 8.3.27 because the surface grew after 8.3.17, so a corpus older than the build that completed the surface must not be treated as closed.",
+      "rationale": "Запрос is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.27, so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
     },
     {
       "type": "UserMessage",
@@ -829,8 +829,8 @@
     },
     {
       "type": "Color",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds Цвет / Color with 1 method (id 3996, a block of its own bounded by records of other types) and 4 properties (ids 9085-9088, one contiguous block). The installed 8.3.17 platform help (HBK) lists exactly those 4 properties (Синий, Красный, Зеленый, Вид) and no method; the facts add only ПолучитьАбсолютный, which the extract dates to 8.3.23 - newer than the help, never a member the help has and the facts lack. The type name is unique in the facts in both languages (Цвет / Color resolve to one type), and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it.",
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds Цвет / Color with 1 method (id 3996, a block of its own bounded by records of other types) and 4 properties (ids 9085-9088, one contiguous block). The installed 8.3.17 platform help (HBK) lists exactly those 4 properties (Синий, Красный, Зеленый, Вид) and no method; the facts add only ПолучитьАбсолютный, which the extract dates to 8.3.23 - newer than the help, never a member the help has and the facts lack. The type name is unique in the facts in both languages (Цвет / Color resolve to one type), and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it. verified_against_version is 8.3.27 because the surface grew after 8.3.17 (ПолучитьАбсолютный appeared in 8.3.23), so a corpus older than the build that completed the surface must not be treated as closed.",
       "rationale": "Цвет is a value object: its three components and its kind are the whole surface, and a colour is never addressed by element name. A frequency measurement over five configurations (28 912 modules) counts 7 234 constructions of it, so a mistyped component is a defect worth naming."
     },
     {
@@ -876,8 +876,8 @@
     },
     {
       "type": "SpreadsheetDocument",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds ТабличныйДокумент / SpreadsheetDocument with 45 methods (ids 6302-6346) and 63 properties (ids 12571-12633), each a contiguous id block with no foreign id inside. The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343. The 8.3.17 build lists 44 methods and 55 properties and the 8.5.1 build lists 45 and 63, so the facts are a superset of 8.3.17 and the extra members are confirmed by the newer 8.5.1 build; the attested surface is therefore the pinned one, not the 8.3.17 subset.",
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds ТабличныйДокумент / SpreadsheetDocument with 45 methods (ids 6302-6346) and 63 properties (ids 12571-12633), each a contiguous id block with no foreign id inside. The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343. The 8.3.17 build lists 44 methods and 55 properties and the 8.5.1 build lists 45 and 63, so the facts are a superset of 8.3.17 and the extra members are confirmed by the newer 8.5.1 build; the attested surface is therefore the pinned one, not the 8.3.17 subset, and verified_against_version is 8.3.27 because a corpus older than the build that completed the surface must not be treated as closed.",
       "rationale": "A spreadsheet document is the most used output type of print forms, and its surface is large enough that a mistyped member is easy to make and silently wrong. Both surfaces are attested because both have members. Types are matched by their Russian name, because the platform renames English names between builds (NotifyDescription in 8.3.17 became CallbackDescription in 8.3.27)."
     },
     {
@@ -888,8 +888,8 @@
     },
     {
       "type": "File",
-      "verified_against_version": "8.3.17",
-      "evidence_source": "platform_facts.json holds Файл / File with 42 methods (ids 6024-6065) and 5 properties (ids 12345-12349). The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343, with types matched by their Russian name. The builds differ: 28 methods and 5 properties in 8.3.17 and 42 methods and 5 properties in 8.3.27 and 8.5.1, so the facts are a superset of 8.3.17 and the extra members are confirmed by the newer 8.5.1 build; the attested surface is therefore the pinned one, not the 8.3.17 subset.",
+      "verified_against_version": "8.3.27",
+      "evidence_source": "platform_facts.json holds Файл / File with 42 methods (ids 6024-6065) and 5 properties (ids 12345-12349). The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343, with types matched by their Russian name. The builds differ: 28 methods and 5 properties in 8.3.17 and 42 methods and 5 properties in 8.3.27 and 8.5.1, so the facts are a superset of 8.3.17 and the extra members are confirmed by the newer 8.5.1 build; the attested surface is therefore the pinned one, not the 8.3.17 subset, and verified_against_version is 8.3.27 because a corpus older than the build that completed the surface must not be treated as closed.",
       "rationale": "Both surfaces are attested because both have members. Types are matched by their Russian name, because the platform renames English names between builds (NotifyDescription in 8.3.17 became CallbackDescription in 8.3.27)."
     },
     {
