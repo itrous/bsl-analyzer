@@ -1031,10 +1031,10 @@ fn built_in_facts_are_served() -> bool {
 
 /// The absent-member checks judge a platform type only where the curated overlays
 /// attest that the extract lists its whole member surface. With the platform data of
-/// this build the spreadsheet range is attested and the spreadsheet document is not,
-/// so the same two misses answer differently — and the members that do exist stay
-/// silent on both. Both diagnostic kinds are checked together, because a receiver
-/// closed for a field must be closed for a method too.
+/// this build the spreadsheet range, the spreadsheet document and the JSON writer are
+/// attested and the JSON reader is not, so the same two misses answer differently — and
+/// the members that do exist stay silent on both. Both diagnostic kinds are checked
+/// together, because a receiver closed for a field must be closed for a method too.
 ///
 /// The assertion describes a source of a known release. The documented corpus profile
 /// serves a corpus file, which carries no platform version, so there the contract keeps
@@ -1058,6 +1058,9 @@ fn platform_member_misses_follow_the_completeness_attestation() {
     Запись.ЗаписатьНачалоОбъекта();
     Запись.ЗаписатьНачалоТаблицы();
     ТабДок.ОбластьСоОпечаткой();
+    Чтение = Новый ЧтениеJSON;
+    МолчитПоле = Чтение.НетТакогоСвойства;
+    МолчитМетод = Чтение.НетТакогоМетода();
 КонецПроцедуры
 "#;
     let (db, file_id) = setup(fixture);
@@ -1066,12 +1069,12 @@ fn platform_member_misses_follow_the_completeness_attestation() {
         assert_eq!(
             unresolved_field_names(&db, file_id),
             vec!["ТекущаяОбласть"],
-            "only the attested range's field miss is a verdict"
+            "the attested range's field miss is a verdict, the unattested reader's is not"
         );
         assert_eq!(
             unresolved_method_names(&db, file_id),
-            vec!["НетТакогоМетода", "ЗаписатьНачалоТаблицы"],
-            "both attested types answer for their method misses, the unattested document does not"
+            vec!["НетТакогоМетода", "ЗаписатьНачалоТаблицы", "ОбластьСоОпечаткой"],
+            "the three attested types answer for their method misses, the unattested reader does not"
         );
     } else {
         // A corpus run: the served file carries no platform version, so the
@@ -1159,4 +1162,80 @@ fn a_versionless_corpus_keeps_the_platform_misses_silent() {
         "an unknown platform version keeps the method miss silent: {:?}",
         unresolved_method_names(&db, file_id)
     );
+}
+
+/// Inference itself must drop method-level `UnresolvedMethodCall` diagnostics when the
+/// lowered method name is `Name::missing()` (such as a `.` directly after a constructor
+/// wrapped in a parser `ERROR` node), while still reporting a genuinely missing written
+/// method on the same receiver type and receiver-level misses on an unresolved receiver.
+#[test]
+fn missing_method_name_does_not_emit_method_miss_in_inference() {
+    let fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    Новый Запрос("ВЫБРАТЬ 1 КАК Поле").Выполнить().Выгрузить();
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    let infer = db.infer(file_id);
+    let method_misses: Vec<_> = infer
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall {
+                receiver_name, method_name, kind, ..
+            } => Some((receiver_name.as_str(), method_name.as_str(), *kind)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        method_misses.is_empty(),
+        "Name::missing() must not surface as UnresolvedMethodCall in InferenceResult: {method_misses:?}"
+    );
+
+    let control_fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Поле");
+    З.НетТакогоМетода();
+    НеизвестныйМодуль.Метод();
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(control_fixture);
+    let infer = db.infer(file_id);
+    let receiver_misses: Vec<_> =
+        infer
+            .diagnostics
+            .iter()
+            .filter_map(|(_, diag)| match diag {
+                InferenceDiagnostic::UnresolvedMethodCall {
+                    receiver_name,
+                    kind:
+                        UnresolvedMethodKind::ReceiverNotResolved
+                        | UnresolvedMethodKind::ReceiverNameAbsent,
+                    ..
+                } => Some(receiver_name.as_str()),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(receiver_misses, vec!["НеизвестныйМодуль"]);
+
+    let written_method_misses: Vec<_> = infer
+        .diagnostics
+        .iter()
+        .filter_map(|(_, diag)| match diag {
+            InferenceDiagnostic::UnresolvedMethodCall {
+                receiver_name,
+                method_name,
+                kind: UnresolvedMethodKind::MethodNotFound,
+                ..
+            } => Some((receiver_name.as_str(), method_name.as_str())),
+            _ => None,
+        })
+        .collect();
+    if built_in_facts_are_served() {
+        assert_eq!(written_method_misses, vec![("Запрос", "НетТакогоМетода")]);
+    } else {
+        assert!(written_method_misses.is_empty());
+    }
 }
