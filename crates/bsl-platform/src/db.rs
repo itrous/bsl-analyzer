@@ -664,12 +664,24 @@ impl PlatformDataInner {
     }
 
     pub fn get_type_methods(&self, type_name: &str) -> Vec<&PlatformMethod> {
-        let type_key: SmolStr = type_name.fold_lower().into();
-        let en_type_key: SmolStr = match self.types_by_name.get(&type_key) {
-            Some(&idx) => self.type_en_folded[idx].clone(),
-            None => type_key,
+        let lookup = |key: &SmolStr| -> Option<&[usize]> {
+            let en_type_key = match self.types_by_name.get(key) {
+                Some(&idx) => &self.type_en_folded[idx],
+                None => key,
+            };
+            self.methods_by_type.get(en_type_key).map(Vec::as_slice)
         };
-        match self.methods_by_type.get(&en_type_key) {
+        let type_key: SmolStr = type_name.fold_lower().into();
+        let idxs = lookup(&type_key).or_else(|| {
+            // Callers spell placeholder types bare (`<Catalog name>`) while the
+            // corpus keeps them HTML-escaped; mirror `get_method` on miss.
+            if !type_key.contains('<') && !type_key.contains('>') {
+                return None;
+            }
+            let escaped: SmolStr = type_key.replace('<', "&lt;").replace('>', "&gt;").into();
+            lookup(&escaped)
+        });
+        match idxs {
             Some(idxs) => idxs.iter().map(|&i| &self.methods[i]).collect(),
             None => Vec::new(),
         }
@@ -1785,15 +1797,33 @@ mod display_name_tests {
     #[test]
     fn placeholder_typed_member_lists_carry_no_template_names() {
         let data = bundled();
-        for type_name in
-            ["CatalogObject.&lt;Catalog name&gt;", "DocumentObject.&lt;Document name&gt;"]
-        {
-            let members = data.get_type_methods(type_name);
-            assert!(!members.is_empty(), "{type_name}: нет членов - проверять нечего");
+        for (escaped, bare, bare_ru) in [
+            (
+                "CatalogObject.&lt;Catalog name&gt;",
+                "CatalogObject.<Catalog name>",
+                "СправочникОбъект.<Имя справочника>",
+            ),
+            (
+                "DocumentObject.&lt;Document name&gt;",
+                "DocumentObject.<Document name>",
+                "ДокументОбъект.<Имя документа>",
+            ),
+        ] {
+            let members = data.get_type_methods(escaped);
+            assert!(!members.is_empty(), "{escaped}: нет членов - проверять нечего");
+            let expected_ids: Vec<u32> = members.iter().map(|m| m.id).collect();
+            for alias in [bare, bare_ru] {
+                let alias_ids: Vec<u32> =
+                    data.get_type_methods(alias).into_iter().map(|m| m.id).collect();
+                assert_eq!(
+                    alias_ids, expected_ids,
+                    "{alias} must return the same members as {escaped}"
+                );
+            }
             for method in members {
                 assert!(
                     !method.name.starts_with('<') && !method.name.starts_with("&lt;"),
-                    "{type_name}: {:?} остаётся шаблонным именем",
+                    "{escaped}: {:?} остаётся шаблонным именем",
                     method.name
                 );
             }
