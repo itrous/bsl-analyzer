@@ -870,12 +870,14 @@ fn platform_member_surfaces_are_complete(data: &bsl_platform::PlatformData, name
 /// Whether a standalone `TypeKind::PlatformObject` named `name` has an attested
 /// closed `surface` in `platform`.
 ///
-/// Bare metadata-kind prefixes (`СправочникОбъект`, `CatalogObject`) and
-/// placeholder-suffixed corpus families (`СправочникОбъект.<Имя справочника>`)
-/// attest only the platform's own standard members for implicit-receiver checks
-/// where configuration metadata is resolved alongside it; a standalone
-/// `PlatformObject` of such a kind carries no concrete configuration object and
-/// is never a closed receiver.
+/// Bare metadata-kind prefixes (`СправочникОбъект`, `CatalogObject`),
+/// placeholder-suffixed corpus families (`СправочникОбъект.<Имя справочника>`),
+/// extension targets (`Форма`, `ФормаКлиентскогоПриложения`, form controls with
+/// extension families), and extension types themselves attest only their own
+/// extracted platform records for composite / implicit-receiver checks; a
+/// standalone `PlatformObject` of such a type does not carry configuration
+/// metadata, mixed-in extensions, or form module exports, and is never a closed
+/// receiver.
 fn platform_object_surface_is_closed(
     platform: &bsl_platform::PlatformData,
     name: &str,
@@ -884,7 +886,10 @@ fn platform_object_surface_is_closed(
     let Some(platform_ty) = platform.get_type(name) else {
         return false;
     };
-    if platform_ty.is_templated() {
+    if platform_ty.is_templated()
+        || platform_ty.is_extension_target()
+        || platform_ty.is_extension_type()
+    {
         return false;
     }
     platform.platform_type_member_surface_verified(name, surface)
@@ -10478,6 +10483,43 @@ mod tests {
             assert!(
                 !platform_object_surface_is_closed(&platform, name, MemberSurface::Fields),
                 "standalone PlatformObject({name}) must not be treated as a closed field receiver"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_form_and_extensions_are_not_closed_standalone_platform_objects() {
+        let help =
+            bsl_platform::PlatformHelp::without_io(&bsl_platform::PlatformHelpRequest::Bundled)
+                .unwrap();
+        let platform = bsl_platform::PlatformData::from_help(help);
+
+        // Control: concrete attested types (including an unextended form control)
+        // stay closed for methods.
+        for control in ["ЗаписьJSON", "Массив", "КнопкаФормы"] {
+            assert!(
+                platform_object_surface_is_closed(&platform, control, MemberSurface::Methods),
+                "control {control} must remain a closed method receiver"
+            );
+        }
+
+        // `Форма` and its extension types carry `["methods"]` attestations for
+        // composite checks, but a standalone `PlatformObject` of any of them
+        // lacks mixed-in extensions and form module exports and must stay open.
+        for name in [
+            "Форма",
+            "Расширение формы элемента справочника",
+            "Catalog item form extension",
+            "Расширение формы списка справочника",
+            "Catalog list form extension",
+        ] {
+            assert!(
+                platform.platform_type_member_surface_verified(name, MemberSurface::Methods),
+                "precondition: {name} must carry the methods attestation"
+            );
+            assert!(
+                !platform_object_surface_is_closed(&platform, name, MemberSurface::Methods),
+                "standalone PlatformObject({name}) must not be treated as a closed method receiver"
             );
         }
     }

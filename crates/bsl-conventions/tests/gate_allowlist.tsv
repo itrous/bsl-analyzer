@@ -112,3 +112,4 @@ crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтвержд
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Commands	2	вне-класса: XML QName секции команд управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Form	1	вне-класса: XML QName корня управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	3	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
+crates/bsl-platform/src/types.rs	Form	1	вне-класса: английское каноническое имя платформенного типа «Форма»
