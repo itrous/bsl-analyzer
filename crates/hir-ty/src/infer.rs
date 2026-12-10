@@ -862,9 +862,27 @@ fn implicit_receiver_platform_type_name(db: &dyn TypeKernelDb, ty: TypeId) -> Op
     Some(name.to_owned())
 }
 
-fn platform_member_surfaces_are_complete(data: &bsl_platform::PlatformData, name: &str) -> bool {
-    data.platform_type_member_surface_verified(name, MemberSurface::Methods)
-        && data.platform_type_member_surface_verified(name, MemberSurface::Fields)
+/// Whether the overlays attest ONE member surface of `name` as complete. A verdict asks
+/// about the surface it rests on and no other: a type attested for its methods alone
+/// (a form, whose properties are open) must still let a bare call be judged.
+fn platform_member_surface_is_complete(
+    data: &bsl_platform::PlatformData,
+    name: &str,
+    surface: MemberSurface,
+) -> bool {
+    data.platform_type_member_surface_verified(name, surface)
+}
+
+/// Whether every named type is known to the platform AND attested for `surface`. One
+/// unattested candidate keeps the whole set a gap: it may be the one that owns the name.
+fn platform_types_surface_attested(
+    data: &bsl_platform::PlatformData,
+    names: &[&str],
+    surface: MemberSurface,
+) -> bool {
+    names.iter().all(|name| {
+        data.get_type(name).is_some() && platform_member_surface_is_complete(data, name, surface)
+    })
 }
 
 /// Whether a standalone `TypeKind::PlatformObject` named `name` has an attested
@@ -6734,7 +6752,7 @@ impl<'db> InferenceContext<'db> {
         let assignment_receiver_surface_missing = usage == BareNameUse::AssignmentTarget
             && flow_local_candidate
             && self.implicit_self_surface_has_bare_fields()
-            && self.implicit_self_surface_is_missing();
+            && self.implicit_self_surface_is_missing(MemberSurface::Fields);
         if !assignment_receiver_surface_missing {
             if bodywide_local
                 && !body_binding_shadows
@@ -6799,7 +6817,8 @@ impl<'db> InferenceContext<'db> {
         // as a gap. A known form property still owns the target when sibling facts
         // are missing from the platform snapshot.
         if usage == BareNameUse::AssignmentTarget && self.implicit_self_surface_has_bare_fields() {
-            let miss = self.bare_name_miss();
+            // A write to a bare name rests on the receiver's properties.
+            let miss = self.bare_name_miss(MemberSurface::Fields);
             if matches!(
                 &miss,
                 BareNameResolution::Indeterminate { gaps }
@@ -7018,12 +7037,23 @@ impl<'db> InferenceContext<'db> {
             return BareNameResolution::Absent;
         }
 
-        self.bare_name_miss()
+        // The callee of a bare call is read as a value before the call channel runs, but
+        // the verdict about it rests on the receiver's methods; `reading_bare_call_callee`
+        // is set exactly while that callee path is inferred, and an assignment target is
+        // never one.
+        let surface = if usage == BareNameUse::ReadValue && self.reading_bare_call_callee {
+            MemberSurface::Methods
+        } else {
+            MemberSurface::Fields
+        };
+        self.bare_name_miss(surface)
     }
 
     /// What a miss of every owner amounts to: `Absent` only when the user global
-    /// surface, configuration root, platform catalog and implicit-receiver surface are complete.
-    fn bare_name_miss(&mut self) -> BareNameResolution {
+    /// surface, configuration root, platform catalog and the implicit receiver's
+    /// `surface` (the one the miss rests on: methods for a call, properties for a
+    /// read or write) are complete.
+    fn bare_name_miss(&mut self, surface: MemberSurface) -> BareNameResolution {
         // Building the cached maps also records whether every user-global body
         // (global common + application modules) was readable and enumerable.
         self.global_export_map();
@@ -7036,7 +7066,7 @@ impl<'db> InferenceContext<'db> {
         {
             gaps.push(BareNameGap::MissingConfigurationRoot);
         }
-        if self.implicit_self_surface_is_missing() {
+        if self.implicit_self_surface_is_missing(surface) {
             gaps.push(BareNameGap::MissingImplicitReceiverSurface);
         }
 
@@ -7046,7 +7076,16 @@ impl<'db> InferenceContext<'db> {
         classify_bare_name_miss(gaps, platform_status)
     }
 
-    fn implicit_self_surface_is_missing(&self) -> bool {
+    /// Whether the implicit receiver's `surface` is a gap, so a bare name no owner
+    /// claimed cannot be called absent.
+    ///
+    /// ONE surface is asked, the one the verdict rests on: a bare CALL rests on the
+    /// receiver's methods, a bare READ (and a write to a bare name) on its fields. Asking
+    /// for both would close the gate for every type that can only ever be attested for
+    /// one of them - a form is extended by the configuration, so its properties are open
+    /// and its attestation covers the methods alone (`OVERLAYS.md`) - however complete
+    /// the attested surface is.
+    fn implicit_self_surface_is_missing(&self, surface: MemberSurface) -> bool {
         let receiver_surface = self.implicit_self_surface();
         let data = bsl_platform::PlatformData::instance();
         match receiver_surface {
@@ -7054,28 +7093,25 @@ impl<'db> InferenceContext<'db> {
                 // A missing candidate may still own the name even if another type is known.
                 // Present type records are not enough: the corpus must also attest that
                 // their member lists are complete before a missing bare member is absent.
-                type_names.iter().any(|name| {
-                    data.get_type(name).is_none()
-                        || !data.platform_type_member_surface_verified(name, MemberSurface::Methods)
-                        || !data.platform_type_member_surface_verified(name, MemberSurface::Fields)
-                })
+                !platform_types_surface_attested(data, &type_names, surface)
             }
             ImplicitSelfSurface::Receiver(receiver_ty) => {
                 match implicit_receiver_platform_type_name(self.db, receiver_ty) {
-                    Some(type_name) => !platform_member_surfaces_are_complete(data, &type_name),
+                    Some(type_name) => {
+                        !platform_member_surface_is_complete(data, &type_name, surface)
+                    }
                     None => true,
                 }
             }
             ImplicitSelfSurface::PlatformPrefix(prefix) => {
-                !platform_member_surfaces_are_complete(data, prefix)
+                !platform_member_surface_is_complete(data, prefix, surface)
             }
             ImplicitSelfSurface::OrdinaryForm { types, owner } => {
-                let form_surface_missing = types.iter().any(|name| {
-                    data.get_type(name).is_none()
-                        || !platform_member_surfaces_are_complete(data, name)
-                });
+                let form_surface_missing = !platform_types_surface_attested(data, &types, surface);
                 let owner_surface_missing = match object_platform_type_name(owner.0) {
-                    Some(type_name) => !platform_member_surfaces_are_complete(data, type_name),
+                    Some(type_name) => {
+                        !platform_member_surface_is_complete(data, type_name, surface)
+                    }
                     None => true,
                 };
                 let owner_module_unread =
@@ -7083,20 +7119,24 @@ impl<'db> InferenceContext<'db> {
                 form_surface_missing || owner_surface_missing || owner_module_unread
             }
             ImplicitSelfSurface::OrdinaryFormRead { types, main } => {
-                let form_surface_missing = types.iter().any(|name| {
-                    data.get_type(name).is_none()
-                        || !data.platform_type_member_surface_verified(name, MemberSurface::Fields)
-                });
+                // The variant is built for value reads: its list and register mains are
+                // fields-only surfaces. A bare call of this receiver is still judged
+                // (its callee verdict is computed, then silenced by
+                // `implicit_receiver_call_is_silent`), so the asked surface is passed
+                // through rather than pinned to `Fields`: an unattested method surface
+                // then reads as a gap, the safe direction, instead of being waved
+                // through on a fields attestation that says nothing about methods.
+                let form_surface_missing = !platform_types_surface_attested(data, &types, surface);
                 let main_surface_missing = match main {
-                    crate::form_self::OrdinaryFormReadMain::List { english_head } => !data
-                        .platform_type_member_surface_verified(english_head, MemberSurface::Fields),
+                    crate::form_self::OrdinaryFormReadMain::List { english_head } => {
+                        !platform_member_surface_is_complete(data, english_head, surface)
+                    }
                     crate::form_self::OrdinaryFormReadMain::Register { kind, name } => {
                         let platform_missing =
                             match kind.platform_prefix().or_else(|| kind.bare_platform_type()) {
-                                Some(type_name) => !data.platform_type_member_surface_verified(
-                                    type_name,
-                                    MemberSurface::Fields,
-                                ),
+                                Some(type_name) => {
+                                    !platform_member_surface_is_complete(data, type_name, surface)
+                                }
                                 None => true,
                             };
                         let record_set_module_gap = kind
@@ -7921,7 +7961,8 @@ impl<'db> InferenceContext<'db> {
             // the cascade gives with no variable: a name no method owns does not compile
             // even with a parameter of that name in scope.
             let verdict = if self.variable_holds_name(name) {
-                match self.bare_name_miss() {
+                // The callee flag is already restored here, so the call is named explicitly.
+                match self.bare_name_miss(MemberSurface::Methods) {
                     BareNameResolution::Absent => BareNameVerdict::Absent,
                     _ => BareNameVerdict::Indeterminate,
                 }
@@ -10146,6 +10187,32 @@ mod tests {
             ),
             BareNameResolution::Indeterminate { gaps: vec![BareNameGap::UnreadUserGlobalSurface] }
         );
+    }
+
+    /// The gate asks about one surface. `SpreadsheetDocumentDrawingCollection` is
+    /// attested for its methods alone (a name read from it is an element name), so a
+    /// helper that demanded both would call it a gap for a call as well. No implicit
+    /// receiver can be that type, hence the rule is pinned on the helpers the gate is
+    /// built from; an end-to-end case needs a form type attested for methods only, which
+    /// `platform_overlays.json` does not carry yet.
+    #[test]
+    fn a_surface_is_judged_on_its_own_attestation() {
+        let help =
+            bsl_platform::PlatformHelp::without_io(&bsl_platform::PlatformHelpRequest::Bundled)
+                .unwrap();
+        let data = bsl_platform::PlatformData::from_help(help);
+        let methods_only = "SpreadsheetDocumentDrawingCollection";
+        assert!(platform_member_surface_is_complete(&data, methods_only, MemberSurface::Methods));
+        assert!(!platform_member_surface_is_complete(&data, methods_only, MemberSurface::Fields));
+        assert!(platform_types_surface_attested(&data, &[methods_only], MemberSurface::Methods));
+        assert!(!platform_types_surface_attested(&data, &[methods_only], MemberSurface::Fields));
+
+        // One unattested or unknown candidate keeps the whole set a gap.
+        assert!(!platform_types_surface_attested(
+            &data,
+            &[methods_only, "NoSuchPlatformType"],
+            MemberSurface::Methods
+        ));
     }
 
     #[test]
