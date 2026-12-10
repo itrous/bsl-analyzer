@@ -28,8 +28,7 @@ pub fn from_hir(
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    // Decided from the types, not from the display labels: those are
-    // locale-dependent.
+    // Decided from the types, not from the rendered display labels.
     if !ctx.kernel_type_includes_undefined(actual) || ctx.kernel_type_includes_undefined(expected) {
         return None;
     }
@@ -37,7 +36,7 @@ pub fn from_hir(
     if !ctx.kernel_types_overlap(expected, actual) {
         return None;
     }
-    let locale = ctx.locale();
+    let locale = ctx.russian_sentence_locale();
     let expected_label = ctx.kernel_type_display(expected, locale);
     let actual_label = ctx.kernel_type_display(actual, locale);
     let message = format!(

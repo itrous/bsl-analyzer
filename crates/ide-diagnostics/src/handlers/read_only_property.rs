@@ -34,7 +34,7 @@ pub fn from_hir(
     let message = format!(
         "Свойство '{}' типа '{}' доступно только для чтения",
         field_name.as_str(),
-        ctx.kernel_type_display(receiver_ty, ctx.locale())
+        ctx.kernel_type_display(receiver_ty, ctx.russian_sentence_locale())
     );
     crate::simple_hir_diagnostic(DiagnosticCode::ReadOnlyPropertyAssignment, message, range, ctx)
 }

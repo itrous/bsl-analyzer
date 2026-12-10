@@ -206,6 +206,16 @@ impl<'a> AnalysisContext<'a> {
         self.config.locale
     }
 
+    /// Locale for a type label inside a message whose sentence exists in Russian only.
+    /// `locale()` is the display language the client or project asked for, and it reaches
+    /// only the handlers that carry a sentence per language; a Russian sentence around an
+    /// English type name (`ожидалось 'Number'`) reads as a defect and differs from the
+    /// same finding on a surface running the default locale. A handler that gains an
+    /// English sentence must switch back to `locale()`.
+    pub(crate) fn russian_sentence_locale(&self) -> base_db::Locale {
+        base_db::Locale::Ru
+    }
+
     pub fn kernel_type_display(&self, id: hir::TypeId, locale: base_db::Locale) -> String {
         self.provider.kernel_type_display(id, locale)
     }
