@@ -37,7 +37,7 @@ pub(crate) fn shorten_union_members(members: &[String]) -> String {
 /// The label to print. A long union keeps the first [`MESSAGE_UNION_MEMBERS`] members; every
 /// other type, including one whose own label contains ` | `, is printed in full.
 fn message_type_label(ctx: &AnalysisContext, id: TypeId, full_label: String) -> String {
-    match ctx.kernel_union_member_labels(id, ctx.locale()) {
+    match ctx.kernel_union_member_labels(id, ctx.russian_sentence_locale()) {
         Some(members) if members.len() > MESSAGE_UNION_MEMBERS => shorten_union_members(&members),
         _ => full_label,
     }
@@ -83,7 +83,7 @@ pub fn from_property_assignment_hir(
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    let locale = ctx.locale();
+    let locale = ctx.russian_sentence_locale();
     let expected_label = ctx.kernel_type_display(expected, locale);
     let actual_label = ctx.kernel_type_display(actual, locale);
     // Identical labels would make the message contradict itself.
@@ -678,5 +678,123 @@ mod tests {
                   message: Несоответствие типов: ожидалось 'Число', получено 'Число | Неопределено' (тип параметра из описания)
                   severity: Error"#]],
         );
+    }
+
+    /// A message sentence that exists only in Russian must name its types in Russian: the
+    /// editor's locale (the client's UI language) reaches the type label, so an English
+    /// client got `ожидалось 'Number'` while the SARIF run of the same project, on the
+    /// default locale, printed `'Число'` for the very same finding.
+    fn messages_under_english_locale(source: &str, code: DiagnosticCode) -> Vec<String> {
+        let mut config = crate::DiagnosticsConfig::all_enabled();
+        config.locale = base_db::Locale::En;
+        crate::test_utils::check_diagnostics_for_with_config(source, config, code)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    #[test]
+    fn type_mismatch_names_types_in_russian_under_english_locale() {
+        let code = "Процедура Тест()
+    Результат = Лев(\"abc\", \"x\");
+КонецПроцедуры
+";
+        assert_eq!(
+            messages_under_english_locale(code, DiagnosticCode::TypeMismatch),
+            ["Несоответствие типов: ожидалось 'Число', получено 'Строка'"]
+        );
+    }
+
+    #[test]
+    fn a_long_union_is_shortened_in_russian_under_english_locale() {
+        let code = r#"
+Процедура Тест(У1, У2, У3)
+    Значение = "а";
+    Если У1 Тогда
+        Значение = Истина;
+    КонецЕсли;
+    Если У2 Тогда
+        Значение = Неопределено;
+    КонецЕсли;
+    Если У3 Тогда
+        Значение = '20240101';
+    КонецЕсли;
+    Результат = Лев("abc", Значение);
+КонецПроцедуры
+"#;
+        assert_eq!(
+            messages_under_english_locale(code, DiagnosticCode::TypeMismatch),
+            [
+                "Несоответствие типов: ожидалось 'Число', получено 'Булево | ДатаВремя | Строка | … и ещё 1'"
+            ]
+        );
+    }
+
+    #[test]
+    fn possibly_undefined_value_names_types_in_russian_under_english_locale() {
+        let code = r#"
+Процедура Тест(Условие)
+    Позиция = Неопределено;
+    Если Условие Тогда
+        Позиция = 5;
+    КонецЕсли;
+    Результат = Лев("abc", Позиция);
+КонецПроцедуры
+"#;
+        assert_eq!(
+            messages_under_english_locale(code, DiagnosticCode::PossiblyUndefinedValue),
+            ["Значение может быть 'Неопределено': ожидалось 'Число', получено 'Число | Неопределено'"]
+        );
+    }
+
+    #[test]
+    fn type_mismatch_by_doc_comment_names_types_in_russian_under_english_locale() {
+        let code = r#"
+// Параметры:
+//   Флаг - Булево - флаг.
+Процедура Принять(Флаг) Экспорт
+КонецПроцедуры
+
+Процедура Тест()
+    Принять(ТекущаяДата());
+КонецПроцедуры
+"#;
+        assert_eq!(
+            messages_under_english_locale(code, DiagnosticCode::TypeMismatchByDocComment),
+            ["Несоответствие типов: ожидалось 'Булево', получено 'ДатаВремя' (тип параметра из описания)"]
+        );
+    }
+
+    #[test]
+    fn unresolved_field_names_the_receiver_type_in_russian_under_english_locale() {
+        let code = "Процедура Тест()
+    К = Новый Структура(\"Есть\", 5);
+    Х = К.Белый;
+КонецПроцедуры
+";
+        assert_eq!(
+            messages_under_english_locale(code, DiagnosticCode::UnresolvedField),
+            ["Поле 'Белый' не найдено у типа 'Структура(Есть)'"]
+        );
+    }
+
+    /// Control: the Russian default is untouched, and a type without a Russian counterpart
+    /// in the corpus keeps printing as written in both locales (`bsl-types` display tests
+    /// pin the latter: `uncorpused_platform_object_is_shown_as_written`).
+    #[test]
+    fn russian_locale_output_is_unchanged() {
+        let code = "Процедура Тест()
+    Результат = Лев(\"abc\", \"x\");
+КонецПроцедуры
+";
+        let messages: Vec<String> = crate::test_utils::check_diagnostics_for_with_config(
+            code,
+            crate::DiagnosticsConfig::all_enabled(),
+            DiagnosticCode::TypeMismatch,
+        )
+        .into_iter()
+        .map(|diagnostic| diagnostic.message)
+        .collect();
+        assert_eq!(messages, ["Несоответствие типов: ожидалось 'Число', получено 'Строка'"]);
     }
 }
