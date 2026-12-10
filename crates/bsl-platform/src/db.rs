@@ -329,6 +329,8 @@ impl PlatformDataInner {
         apply_docs_gap_member_context_overlay(&mut methods, &mut global_functions, &types);
         apply_docs_gap_property_context_overlay(&mut properties);
 
+        let recovered_names = recover_template_method_names(&mut methods, &method_docs);
+
         let mut methods_by_name = FxHashMap::default();
         let mut methods_by_type: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
         let mut manager_methods_by_prefix: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
@@ -348,6 +350,29 @@ impl PlatformDataInner {
             methods_by_type.entry(en_type_key.clone()).or_default().push(idx);
             if let Some((manager_prefix, _)) = en_type_key.split_once('.') {
                 manager_methods_by_prefix.entry(manager_prefix.into()).or_default().push(idx);
+            }
+            if recovered_names.contains(&idx) {
+                // `or_insert`: a name recovered from the docs must not displace a
+                // record that already owns the key under its own real name.
+                // The English key is the tail: the record carries `<Owner>.Name`.
+                let en_tail: SmolStr = en_method_key.rsplit('.').next().unwrap_or("").into();
+                let ru_type_key = type_en_to_ru.get(&en_type_key);
+                let bare_type_key: SmolStr =
+                    en_type_key.replace("&lt;", "<").replace("&gt;", ">").into();
+                // Callers spell the placeholder bare (`<Catalog name>`) while the
+                // corpus keeps it HTML-escaped; both reach the same record.
+                let mut type_keys = vec![en_type_key.clone(), bare_type_key];
+                type_keys.extend(ru_type_key.cloned());
+                if let Some(ru_type_key) = ru_type_key {
+                    let bare_ru: SmolStr =
+                        ru_type_key.replace("&lt;", "<").replace("&gt;", ">").into();
+                    type_keys.push(bare_ru);
+                }
+                for type_key in type_keys {
+                    methods_by_name.entry((type_key.clone(), ru_method_key.clone())).or_insert(idx);
+                    methods_by_name.entry((type_key, en_tail.clone())).or_insert(idx);
+                }
+                continue;
             }
             methods_by_name.insert((en_type_key.clone(), ru_method_key.clone()), idx);
             methods_by_name.insert((en_type_key.clone(), en_method_key.clone()), idx);
@@ -1578,6 +1603,36 @@ pub fn find_prefixed_method(prefix: &str, method_name: &str) -> Option<PlatformM
     find_prefixed_methods(prefix, method_name).into_iter().next()
 }
 
+/// Fills the truncated `name` of placeholder-typed records (`&lt;Имя`) with the
+/// real Russian name from the docs syntax, so the by-name index and every member
+/// listing see it. Runs inside `PlatformDataInner::new`, hence the local docs
+/// vector instead of the singleton. A record without a docs page keeps its name:
+/// docs-gap overlays synthesize those with a real one, and a guess would replace it.
+/// Returns the indices of the records it rewrote.
+fn recover_template_method_names(
+    methods: &mut [PlatformMethod],
+    docs: &[MethodDocs],
+) -> rustc_hash::FxHashSet<usize> {
+    let docs_by_id: FxHashMap<u32, &MethodDocs> = docs.iter().map(|d| (d.method_id, d)).collect();
+    let mut recovered = rustc_hash::FxHashSet::default();
+    for (idx, method) in methods.iter_mut().enumerate() {
+        if !method.name.starts_with("&lt;") && !method.name.starts_with('<') {
+            continue;
+        }
+        let Some(real) = docs_by_id
+            .get(&method.id)
+            .and_then(|d| d.syntax.split('(').next())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.starts_with("&lt;") && !name.starts_with('<'))
+        else {
+            continue;
+        };
+        method.name = real.into();
+        recovered.insert(idx);
+    }
+    recovered
+}
+
 /// Отображаемые имена метода: русское и английское.
 ///
 /// У шаблонных записей менеджера (`СправочникМенеджер.<Имя>`) поле `name` в каталоге
@@ -1649,7 +1704,7 @@ mod display_name_tests {
     fn template_manager_methods_display_their_real_name() {
         let data = PlatformDataInner::instance();
         let templated: Vec<_> =
-            data.all_methods().iter().filter(|method| method.name.starts_with("&lt;")).collect();
+            data.all_methods().iter().filter(|method| method.type_name.contains("&lt;")).collect();
 
         assert!(!templated.is_empty(), "в каталоге нет усечённых имён — проверять нечего");
         for method in &templated {
@@ -1665,6 +1720,105 @@ mod display_name_tests {
             templated.iter().any(|method| method_display_names(method).0 == "СоздатьЭлемент"),
             "СоздатьЭлемент обязан находиться среди шаблонных методов менеджера справочника"
         );
+    }
+
+    fn bundled() -> PlatformDataInner {
+        PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None))
+    }
+
+    /// Placeholder-named members were indexed under the truncated `&lt;имя`, so a
+    /// bare `Записать` on the parameterised type resolved to nothing.
+    #[test]
+    fn placeholder_typed_members_resolve_under_their_real_names() {
+        let data = bundled();
+        for (type_name, name, english) in [
+            ("CatalogObject.<Catalog name>", "Записать", "Write"),
+            ("CatalogObject.<Catalog name>", "Прочитать", "Read"),
+            ("CatalogObject.&lt;Catalog name&gt;", "УстановитьПометкуУдаления", "SetDeletionMark"),
+            ("СправочникОбъект.<Имя справочника>", "Записать", "Write"),
+            ("CatalogManager.<Catalog name>", "СоздатьЭлемент", "CreateItem"),
+            ("СправочникМенеджер.&lt;Имя справочника&gt;", "СоздатьЭлемент", "CreateItem"),
+        ] {
+            let by_ru = data
+                .get_method(type_name, name)
+                .unwrap_or_else(|| panic!("{type_name}.{name} не найден"));
+            let by_en = data
+                .get_method(type_name, english)
+                .unwrap_or_else(|| panic!("{type_name}.{english} не найден"));
+            assert_eq!(by_ru.id, by_en.id, "{type_name}: {name} и {english} - разные записи");
+            assert_eq!(by_ru.name, name);
+        }
+        assert!(
+            data.get_method("CatalogObject.<Catalog name>", "НетТакогоМетодаВообще").is_none(),
+            "несуществующее имя не должно находиться"
+        );
+        // Control: a placeholder-free type answers as before.
+        let table = data.get_method("ValueTable", "Добавить").expect("ValueTable.Добавить");
+        assert_eq!(table.name, "Добавить");
+        assert!(data.get_method("ValueTable", "НетТакогоМетодаВообще").is_none());
+    }
+
+    #[test]
+    fn placeholder_typed_member_lists_carry_no_template_names() {
+        let data = bundled();
+        for type_name in
+            ["CatalogObject.&lt;Catalog name&gt;", "DocumentObject.&lt;Document name&gt;"]
+        {
+            let members = data.get_type_methods(type_name);
+            assert!(!members.is_empty(), "{type_name}: нет членов - проверять нечего");
+            for method in members {
+                assert!(
+                    !method.name.starts_with('<') && !method.name.starts_with("&lt;"),
+                    "{type_name}: {:?} остаётся шаблонным именем",
+                    method.name
+                );
+            }
+        }
+        // What stays templated is a genuine placeholder (`<Method name>`), not a
+        // truncation: its English tail is a placeholder too.
+        let leftover: Vec<_> = data
+            .all_methods()
+            .iter()
+            .filter(|m| m.name.starts_with("&lt;"))
+            .filter(|m| {
+                let tail = m.english_name.rsplit('.').next().unwrap_or("");
+                !tail.starts_with("&lt;") && !tail.starts_with('<')
+            })
+            .map(|m| (&m.type_name, &m.english_name))
+            .collect();
+        assert!(leftover.is_empty(), "усечённые имена остались: {leftover:?}");
+    }
+
+    #[test]
+    fn recovery_keeps_names_of_records_without_docs() {
+        let data = bundled();
+        let mut base =
+            data.get_method("ValueTable", "Добавить").expect("ValueTable.Добавить").clone();
+        base.name = "&lt;Имя".into();
+        let mut real = base.clone();
+        real.id = base.id + 1_000_000;
+        real.name = "НастоящееИмя".into();
+        let mut methods = vec![base.clone(), real.clone()];
+        let docs = vec![MethodDocs {
+            method_id: base.id,
+            syntax: "Добавить(<Значение>)".into(),
+            description: String::new(),
+            params: Vec::new(),
+            examples: Vec::new(),
+            notes: None,
+            see_also: Vec::new(),
+        }];
+
+        let recovered = recover_template_method_names(&mut methods, &docs);
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(methods[0].name, "Добавить");
+        // No docs page: the record keeps its own name, nothing is guessed.
+        assert_eq!(methods[1].name, "НастоящееИмя");
+
+        let mut orphan = vec![base];
+        assert!(recover_template_method_names(&mut orphan, &[]).is_empty());
+        assert_eq!(orphan[0].name, "&lt;Имя");
     }
 
     #[test]
