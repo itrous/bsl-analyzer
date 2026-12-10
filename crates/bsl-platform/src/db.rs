@@ -351,35 +351,49 @@ impl PlatformDataInner {
             if let Some((manager_prefix, _)) = en_type_key.split_once('.') {
                 manager_methods_by_prefix.entry(manager_prefix.into()).or_default().push(idx);
             }
-            if recovered_names.contains(&idx) {
-                // `or_insert`: a name recovered from the docs must not displace a
-                // record that already owns the key under its own real name.
-                // The English key is the tail: the record carries `<Owner>.Name`.
-                let en_tail: SmolStr = en_method_key.rsplit('.').next().unwrap_or("").into();
-                let ru_type_key = type_en_to_ru.get(&en_type_key);
-                let bare_type_key: SmolStr =
-                    en_type_key.replace("&lt;", "<").replace("&gt;", ">").into();
-                // Callers spell the placeholder bare (`<Catalog name>`) while the
-                // corpus keeps it HTML-escaped; both reach the same record.
-                let mut type_keys = vec![en_type_key.clone(), bare_type_key];
-                type_keys.extend(ru_type_key.cloned());
-                if let Some(ru_type_key) = ru_type_key {
-                    let bare_ru: SmolStr =
-                        ru_type_key.replace("&lt;", "<").replace("&gt;", ">").into();
-                    type_keys.push(bare_ru);
+            let is_recovered = recovered_names.contains(&idx);
+            let mut insert_key = |type_key: SmolStr, method_key: SmolStr| {
+                if is_recovered {
+                    // `or_insert`: a name recovered from the docs must not displace a
+                    // record that already owns the key under its own real name.
+                    methods_by_name.entry((type_key, method_key)).or_insert(idx);
+                } else {
+                    methods_by_name.insert((type_key, method_key), idx);
                 }
-                for type_key in type_keys {
-                    methods_by_name.entry((type_key.clone(), ru_method_key.clone())).or_insert(idx);
-                    methods_by_name.entry((type_key, en_tail.clone())).or_insert(idx);
-                }
-                continue;
-            }
-            methods_by_name.insert((en_type_key.clone(), ru_method_key.clone()), idx);
-            methods_by_name.insert((en_type_key.clone(), en_method_key.clone()), idx);
+            };
 
+            // Callers spell placeholders bare (`<Catalog name>`) while the corpus
+            // keeps them HTML-escaped; index both forms for every method on a
+            // placeholder type (recovered corpus entries and docs-gap overlays alike).
+            let mut type_keys: Vec<SmolStr> = Vec::with_capacity(4);
+            let push_type_key = |keys: &mut Vec<SmolStr>, key: SmolStr| {
+                if key.contains("&lt;") || key.contains("&gt;") {
+                    let bare: SmolStr = key.replace("&lt;", "<").replace("&gt;", ">").into();
+                    keys.push(bare);
+                }
+                keys.push(key);
+            };
+            push_type_key(&mut type_keys, en_type_key.clone());
             if let Some(ru_type_key) = type_en_to_ru.get(&en_type_key) {
-                methods_by_name.insert((ru_type_key.clone(), ru_method_key), idx);
-                methods_by_name.insert((ru_type_key.clone(), en_method_key), idx);
+                push_type_key(&mut type_keys, ru_type_key.clone());
+            }
+
+            // Placeholder-typed records carry `<Owner>.Name` in `english_name`; also
+            // index the bare member tail unless it is itself a placeholder.
+            let en_tail: Option<SmolStr> = en_method_key
+                .rsplit_once('.')
+                .map(|(_, tail)| tail)
+                .filter(|tail| {
+                    !tail.is_empty() && !tail.starts_with("&lt;") && !tail.starts_with('<')
+                })
+                .map(SmolStr::new);
+
+            for type_key in type_keys {
+                insert_key(type_key.clone(), ru_method_key.clone());
+                insert_key(type_key.clone(), en_method_key.clone());
+                if let Some(tail) = &en_tail {
+                    insert_key(type_key, tail.clone());
+                }
             }
         }
 
@@ -1738,6 +1752,16 @@ mod display_name_tests {
             ("СправочникОбъект.<Имя справочника>", "Записать", "Write"),
             ("CatalogManager.<Catalog name>", "СоздатьЭлемент", "CreateItem"),
             ("СправочникМенеджер.&lt;Имя справочника&gt;", "СоздатьЭлемент", "CreateItem"),
+            (
+                "CatalogManager.<Catalog name>",
+                "ПолучитьИмяПредопределенного",
+                "GetPredefinedItemName",
+            ),
+            (
+                "СправочникМенеджер.<Имя справочника>",
+                "ПолучитьИмяПредопределенного",
+                "GetPredefinedItemName",
+            ),
         ] {
             let by_ru = data
                 .get_method(type_name, name)
@@ -1819,6 +1843,71 @@ mod display_name_tests {
         let mut orphan = vec![base];
         assert!(recover_template_method_names(&mut orphan, &[]).is_empty());
         assert_eq!(orphan[0].name, "&lt;Имя");
+    }
+
+    #[test]
+    fn recovered_method_never_displaces_real_named_method_regardless_of_order() {
+        let mut snapshot = PlatformSnapshot::default();
+        snapshot.types.push(PlatformType {
+            name: "СправочникМенеджер.&lt;Имя справочника&gt;".into(),
+            english_name: "CatalogManager.&lt;Catalog name&gt;".into(),
+            xdto_name: None,
+            iter_element_types: Vec::new(),
+            min_version: None,
+            context: None,
+        });
+        snapshot.methods.push(PlatformMethod {
+            id: 1,
+            type_name: "CatalogManager.&lt;Catalog name&gt;".into(),
+            name: "&lt;Имя".into(),
+            english_name: "&lt;Catalog name&gt;.CreateItem".into(),
+            return_type: None,
+            parameters: Vec::new(),
+            variants: Vec::new(),
+            min_version: None,
+            context: None,
+        });
+        snapshot.methods.push(PlatformMethod {
+            id: 2,
+            type_name: "CatalogManager.&lt;Catalog name&gt;".into(),
+            name: "СоздатьЭлемент".into(),
+            english_name: "&lt;Catalog name&gt;.CreateItem".into(),
+            return_type: None,
+            parameters: Vec::new(),
+            variants: Vec::new(),
+            min_version: None,
+            context: None,
+        });
+        snapshot.method_docs.push(MethodDocs {
+            method_id: 1,
+            syntax: "СоздатьЭлемент()".into(),
+            description: String::new(),
+            params: Vec::new(),
+            examples: Vec::new(),
+            notes: None,
+            see_also: Vec::new(),
+        });
+
+        let data = PlatformDataInner::from_help(PlatformHelp {
+            request: PlatformHelpRequest::None,
+            origin: None,
+            missing_reason: None,
+            snapshot,
+        });
+        for (type_name, member) in [
+            ("CatalogManager.&lt;Catalog name&gt;", "СоздатьЭлемент"),
+            ("CatalogManager.<Catalog name>", "СоздатьЭлемент"),
+            ("СправочникМенеджер.&lt;Имя справочника&gt;", "СоздатьЭлемент"),
+            ("СправочникМенеджер.<Имя справочника>", "СоздатьЭлемент"),
+            ("CatalogManager.&lt;Catalog name&gt;", "CreateItem"),
+            ("CatalogManager.<Catalog name>", "CreateItem"),
+            ("СправочникМенеджер.<Имя справочника>", "CreateItem"),
+        ] {
+            let found = data
+                .get_method(type_name, member)
+                .unwrap_or_else(|| panic!("{type_name}.{member} must resolve"));
+            assert_eq!(found.id, 2, "{type_name}.{member} must resolve to the real-named record");
+        }
     }
 
     #[test]
