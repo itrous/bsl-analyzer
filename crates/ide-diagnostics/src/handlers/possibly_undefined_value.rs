@@ -28,8 +28,7 @@ pub fn from_hir(
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    // Decided from the types, not from the display labels: those are
-    // locale-dependent.
+    // Decided from the types, not from the rendered display labels.
     if !ctx.kernel_type_includes_undefined(actual) || ctx.kernel_type_includes_undefined(expected) {
         return None;
     }
