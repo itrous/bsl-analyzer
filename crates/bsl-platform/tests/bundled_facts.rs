@@ -518,17 +518,6 @@ fn normalized(name: &str) -> String {
     name.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// An extension type: a type of the corpus that widens another type by a configuration
-/// (`Client application form extension for documents`, `Form field extension for a text box`,
-/// `Filter table box extension`). It is read off the corpus, not guessed: the word
-/// `extension` (`расширение`) stands on its own in the name of such a type, while the
-/// configuration-extension types (`ConfigurationExtension`, `ConfigurationExtensionsManager`)
-/// carry it inside a longer word and are not extensions of anything.
-fn is_extension_type(ty: &bsl_platform::PlatformType) -> bool {
-    name_words(&ty.english_name).iter().any(|word| word == "extension")
-        || name_words(&ty.name).iter().any(|word| word == "расширение")
-}
-
 /// The data-composition family is extended by a configuration in the same way, but it has
 /// 257 types and no extension type points at them one by one, so it is carried by name. The
 /// corpus spells it both with and without a space (`DataComposition…`, `…КомпоновкиДанных`),
@@ -540,39 +529,12 @@ fn is_data_composition_type(ty: &bsl_platform::PlatformType) -> bool {
     })
 }
 
-/// The base types the extension families of the corpus widen, each with the family that
-/// widens it, counted on the bundled 8.3.27 corpus by the extension types' English names
-/// (see [`is_extension_type`]). English canonical names. The list lives here, in the
-/// curating test, and not in the overlay document: it is a curating aid, not a fact the
-/// analyzer reads.
-const FORM_EXTENSION_TARGETS: &[(&str, &str)] = &[
-    // 13 `Client application form extension for ...` / `Managed form extension for ...` types.
-    ("ClientApplicationForm", "client application / managed form extensions"),
-    // 31 thick-client `<owner> form extension` types (`Catalog item form extension`, ...).
-    ("Form", "<owner> form extensions of the ordinary form"),
-    // 18 `Form field extension for a ...`, 11 `Tested form field extension for a ...`.
-    ("FormField", "form field extensions"),
-    // 7 `Form group extension for a ...`.
-    ("FormGroup", "form group extensions"),
-    // 8 `Form table extension for ...`.
-    ("FormTable", "form table extensions"),
-    // 2 `Form decoration extension for ...`.
-    ("FormDecoration", "form decoration extensions"),
-    // 3 `Form item addition extension for ...`.
-    ("FormItemAddition", "form item addition extensions"),
-    // `Form extension for a HTML document field` (12 properties) widens this field type.
-    // The PDF counterpart has no field type of its own in the corpus to list.
-    ("HTMLDocumentField", "form extension for a HTML document field"),
-];
-
 /// Whether the extract can call the property surface of `ty` complete: an extension type
 /// is a surface a configuration widens, the data-composition family is extended by a
-/// configuration, and a listed target is the type an extension family widens. None of those
-/// may be attested for properties.
+/// configuration, and a listed target ([`bsl_platform::FORM_EXTENSION_TARGETS`]) is the
+/// type an extension family widens. None of those may be attested for properties.
 fn properties_stay_open(ty: &bsl_platform::PlatformType) -> bool {
-    is_extension_type(ty)
-        || is_data_composition_type(ty)
-        || FORM_EXTENSION_TARGETS.iter().any(|(target, _)| *target == ty.english_name.as_str())
+    ty.is_extension_type() || is_data_composition_type(ty) || ty.is_extension_target()
 }
 
 /// The corpus type an attested name denotes: the single type in `facts` of exactly
@@ -687,13 +649,16 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
 /// `OVERLAYS.md`, and it is a rule about surfaces. A type whose extract had to
 /// be patched has no surface the extract may call complete, so it is not
 /// attested at all. A type that is extended at run time and a type that addresses
-/// its elements by name keep their properties open, while their methods are still
-/// the platform's own, so such a type may be attested for `["methods"]` only.
+/// its elements by name keep their properties open; their own extracted methods
+/// may still be attested (`["methods"]` only) for composite checks (such as an
+/// implicit form receiver that unions the form with its extensions), while
+/// standalone `PlatformObject` checks keep extension targets and extension types
+/// open because extensions and form module exports add methods at run time.
 ///
 /// "A configuration extends" is three things, none of them a substring guess at a
 /// name. A type that IS an extension type (the corpus names it so, see
-/// [`is_extension_type`]) widens another type and has no complete surface of its own.
-/// A type an extension type WIDENS is listed in [`FORM_EXTENSION_TARGETS`]
+/// [`bsl_platform::PlatformType::is_extension_type`]) widens another type and has no complete surface of its own.
+/// A type an extension type WIDENS is listed in [`bsl_platform::FORM_EXTENSION_TARGETS`]
 /// with the family that widens it: a managed form gains properties from its
 /// per-MDO extensions (`form_extension_property_names` in `crates/bsl-platform/src/db.rs`),
 /// and the extract knows nothing of them. The data-composition family is the third and is
@@ -702,7 +667,7 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
 /// extension widens, so it may be attested for both surfaces.
 ///
 /// The ceiling of this rule is the corpus: an extension no page describes would still slip
-/// through, which is why `FORM_EXTENSION_TARGETS` is a hand-kept list and not a
+/// through, which is why [`bsl_platform::FORM_EXTENSION_TARGETS`] is a hand-kept list and not a
 /// proof, and why the corpus numbers behind it are pinned by
 /// [`the_form_extension_families_of_the_corpus_are_pinned`].
 ///
@@ -947,7 +912,7 @@ fn the_extension_rules_catch_the_corpus_spellings() {
 
     // Every listed target is a type of the corpus and is named by its English canonical
     // spelling, so a Russian spelling or a typo cannot silently stop matching.
-    for (target, family) in FORM_EXTENSION_TARGETS {
+    for (target, family) in bsl_platform::FORM_EXTENSION_TARGETS {
         let ty = data
             .get_type(target)
             .unwrap_or_else(|| panic!("target {target} must exist in the built-in facts"));
@@ -957,7 +922,9 @@ fn the_extension_rules_catch_the_corpus_spellings() {
     }
     let mut seen = std::collections::HashSet::new();
     assert!(
-        FORM_EXTENSION_TARGETS.iter().all(|(target, _)| seen.insert(target.to_lowercase())),
+        bsl_platform::FORM_EXTENSION_TARGETS
+            .iter()
+            .all(|(target, _)| seen.insert(target.to_lowercase())),
         "a target is listed once"
     );
 
@@ -1015,7 +982,7 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
     let mut button_extensions: Vec<_> = data
         .all_types()
         .iter()
-        .filter(|ty| is_extension_type(ty))
+        .filter(|ty| ty.is_extension_type())
         .filter(|ty| name_words(&ty.english_name).iter().any(|word| word == "button"))
         .map(|ty| ty.english_name.as_str())
         .collect();

@@ -416,7 +416,12 @@ corpus still loads.
 The rule is per surface. A type a `DOCS_GAP_*` overlay patches is attested for
 neither surface. A type a configuration extends (a form, say) and a type that
 addresses its elements by name are attested for `["methods"]` only: their
-properties are open, their methods are the platform's own.
+properties stay open, while the attestation records that the extract lists all
+of that corpus type's own methods. For extension targets (`FORM_EXTENSION_TARGETS`)
+and extension types themselves, that attestation serves composite checks (such
+as an implicit form receiver that unions the form with its extensions) and does
+not make a standalone `PlatformObject` of that type a closed method receiver,
+since extensions and form module exports add methods at run time.
 
 All of this is checked, not merely written down: `crates/bsl-platform/tests/bundled_facts.rs`
 asserts over the curated attestations that each named type exists in the built-in

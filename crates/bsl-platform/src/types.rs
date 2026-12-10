@@ -13,12 +13,66 @@ pub struct PlatformType {
     pub xdto_name: Option<SmolStr>,
 }
 
+/// The base platform types that corpus extension families widen, each paired
+/// with the family that widens it (English canonical names).
+///
+/// The list lives here as the single source of truth shared by the attestation
+/// curating tests and `hir-ty`'s standalone receiver gate: a corpus type in
+/// this list may have its own platform methods attested for composite checks
+/// (such as a form module's implicit receiver), but a standalone
+/// `PlatformObject` of that type is not a closed receiver because extensions
+/// (and, for forms, module exports) add members at run time.
+pub const FORM_EXTENSION_TARGETS: &[(&str, &str)] = &[
+    // 13 `Client application form extension for ...` / `Managed form extension for ...` types.
+    ("ClientApplicationForm", "client application / managed form extensions"),
+    // 31 thick-client `<owner> form extension` types (`Catalog item form extension`, ...).
+    ("Form", "<owner> form extensions of the ordinary form"),
+    // 18 `Form field extension for a ...`, 11 `Tested form field extension for a ...`.
+    ("FormField", "form field extensions"),
+    // 7 `Form group extension for a ...`.
+    ("FormGroup", "form group extensions"),
+    // 8 `Form table extension for ...`.
+    ("FormTable", "form table extensions"),
+    // 2 `Form decoration extension for ...`.
+    ("FormDecoration", "form decoration extensions"),
+    // 3 `Form item addition extension for ...`.
+    ("FormItemAddition", "form item addition extensions"),
+    // `Form extension for a HTML document field` (12 properties) widens this field type.
+    // The PDF counterpart has no field type of its own in the corpus to list.
+    ("HTMLDocumentField", "form extension for a HTML document field"),
+];
+
 impl PlatformType {
     /// Whether this corpus type is a placeholder-suffixed metadata family
     /// (`СправочникОбъект.<Имя справочника>` / `CatalogObject.<Catalog name>`)
     /// rather than a concrete standalone platform type.
     pub fn is_templated(&self) -> bool {
         self.name.contains('.') || self.english_name.contains('.')
+    }
+
+    /// Whether this corpus type is a base type widened at run time by a
+    /// platform extension family (see [`FORM_EXTENSION_TARGETS`]).
+    pub fn is_extension_target(&self) -> bool {
+        FORM_EXTENSION_TARGETS
+            .iter()
+            .any(|(target, _)| self.english_name.as_str().eq_ignore_ascii_case(target))
+    }
+
+    /// Whether this corpus type is itself an extension type that widens another
+    /// type (`Client application form extension for documents`,
+    /// `Catalog item form extension`, `Filter table box extension`).
+    ///
+    /// Matched by whole alphanumeric words (`extension` / `расширение`), so
+    /// standalone types whose name embeds the word (`ConfigurationExtension`)
+    /// are excluded.
+    pub fn is_extension_type(&self) -> bool {
+        self.english_name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("extension"))
+            || self
+                .name
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| stdx::case::eq_ignore_case(word, "расширение"))
     }
 
     /// Heap bytes owned by this type, memoised by `bsl-platform`'s
