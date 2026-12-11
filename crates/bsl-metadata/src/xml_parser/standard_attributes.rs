@@ -123,7 +123,11 @@ impl MdoProperties {
         self.dependence_on_calculation_types.as_deref().is_some_and(|dep| dep != "DontUse")
     }
 
-    pub(crate) fn unknown_conditional_attributes(&self, template: MdoTemplateKind) -> Vec<String> {
+    pub(crate) fn unknown_conditional_attributes(
+        &self,
+        mdo_type: MdoType,
+        template: MdoTemplateKind,
+    ) -> Vec<String> {
         standard_attributes_for(template, ObjectView::Object)
             .iter()
             .filter_map(|spec| {
@@ -140,8 +144,14 @@ impl MdoProperties {
                         self.number_length_explicitly_supplied && self.number_length.is_none()
                     }
                     PresenceCondition::Hierarchical => {
-                        self.hierarchical_explicitly_supplied
-                            && self.explicit_hierarchical.is_none()
+                        (self.hierarchical_explicitly_supplied
+                            && self.explicit_hierarchical.is_none())
+                            || (mdo_type == MdoType::Catalog
+                                && spec.kind == StandardKind::IsFolder
+                                && self.explicit_hierarchical == Some(true)
+                                && self.hierarchy_type.as_deref().is_some_and(|v| {
+                                    v != "HierarchyFoldersAndItems" && v != "HierarchyOfItems"
+                                }))
                     }
                     PresenceCondition::HasOwners => {
                         self.owners_explicitly_supplied
@@ -158,6 +168,7 @@ impl MdoProperties {
 
     pub(crate) fn known_absent_conditional_attributes(
         &self,
+        mdo_type: MdoType,
         template: MdoTemplateKind,
     ) -> Vec<String> {
         standard_attributes_for(template, ObjectView::Object)
@@ -168,7 +179,12 @@ impl MdoProperties {
                     PresenceCondition::HasCode => self.code_length == Some(0),
                     PresenceCondition::HasDescription => self.description_length == Some(0),
                     PresenceCondition::HasNumber => self.number_length == Some(0),
-                    PresenceCondition::Hierarchical => self.explicit_hierarchical == Some(false),
+                    PresenceCondition::Hierarchical => {
+                        self.explicit_hierarchical == Some(false)
+                            || (mdo_type == MdoType::Catalog
+                                && spec.kind == StandardKind::IsFolder
+                                && self.hierarchy_type.as_deref() == Some("HierarchyOfItems"))
+                    }
                     PresenceCondition::HasOwners => self.owners_explicitly_empty,
                     PresenceCondition::IsPeriodic => {
                         self.periodicity.as_deref() == Some("Nonperiodical")

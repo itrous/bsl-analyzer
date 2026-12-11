@@ -1753,6 +1753,7 @@ fn test_join_paren_field_resolution() {
         object_belonging: bsl_metadata::ObjectBelonging::Own,
         extended_configuration_object: None,
         common_attributes: Vec::new(),
+        independent_separators: Vec::new(),
         common_attributes_open: false,
         known_absent_standard_attributes: Vec::new(),
         unknown_conditional_standard_attributes: Vec::new(),

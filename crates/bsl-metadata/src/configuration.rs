@@ -1880,6 +1880,7 @@ mod tests {
                 attr_type: AttributeType::Number { precision: 9, scale: 2 },
                 separator: false,
             }],
+            independent_separators: Vec::new(),
             open: false,
         });
         let mut base = Configuration::new("Base");

@@ -6752,7 +6752,10 @@ impl<'db> InferenceContext<'db> {
         let assignment_receiver_surface_missing = usage == BareNameUse::AssignmentTarget
             && flow_local_candidate
             && self.implicit_self_surface_has_bare_fields()
-            && self.implicit_self_surface_is_missing(MemberSurface::Fields);
+            && (self.implicit_self_surface_is_missing(MemberSurface::Fields)
+                || crate::this_object_attr::standard_member_presence_unknown(
+                    self.db, &resolver, name,
+                ));
         if !assignment_receiver_surface_missing {
             if bodywide_local
                 && !body_binding_shadows
@@ -6817,6 +6820,11 @@ impl<'db> InferenceContext<'db> {
         // as a gap. A known form property still owns the target when sibling facts
         // are missing from the platform snapshot.
         if usage == BareNameUse::AssignmentTarget && self.implicit_self_surface_has_bare_fields() {
+            if crate::this_object_attr::standard_member_presence_unknown(self.db, &resolver, name) {
+                return BareNameResolution::Indeterminate {
+                    gaps: vec![BareNameGap::MissingImplicitReceiverSurface],
+                };
+            }
             // A write to a bare name rests on the receiver's properties.
             let miss = self.bare_name_miss(MemberSurface::Fields);
             if matches!(
@@ -7046,6 +7054,13 @@ impl<'db> InferenceContext<'db> {
         } else {
             MemberSurface::Fields
         };
+        if surface == MemberSurface::Fields
+            && crate::this_object_attr::standard_member_presence_unknown(self.db, &resolver, name)
+        {
+            return BareNameResolution::Indeterminate {
+                gaps: vec![BareNameGap::MissingImplicitReceiverSurface],
+            };
+        }
         self.bare_name_miss(surface)
     }
 
@@ -7096,12 +7111,27 @@ impl<'db> InferenceContext<'db> {
                 !platform_types_surface_attested(data, &type_names, surface)
             }
             ImplicitSelfSurface::Receiver(receiver_ty) => {
-                match implicit_receiver_platform_type_name(self.db, receiver_ty) {
-                    Some(type_name) => {
-                        !platform_member_surface_is_complete(data, &type_name, surface)
-                    }
-                    None => true,
+                let platform_missing =
+                    match implicit_receiver_platform_type_name(self.db, receiver_ty) {
+                        Some(type_name) => {
+                            !platform_member_surface_is_complete(data, &type_name, surface)
+                        }
+                        None => true,
+                    };
+                if platform_missing {
+                    return true;
                 }
+                if surface == MemberSurface::Fields {
+                    let obj_resolver = crate::object_resolver::DbObjectResolver::new(
+                        self.db,
+                        self.context_file_id,
+                    );
+                    if crate::field_enum::metadata_fields_open(self.db, &obj_resolver, receiver_ty)
+                    {
+                        return true;
+                    }
+                }
+                false
             }
             ImplicitSelfSurface::PlatformPrefix(prefix) => {
                 !platform_member_surface_is_complete(data, prefix, surface)
@@ -7114,9 +7144,23 @@ impl<'db> InferenceContext<'db> {
                     }
                     None => true,
                 };
+                let owner_fields_open = surface == MemberSurface::Fields && {
+                    let obj_resolver = crate::object_resolver::DbObjectResolver::new(
+                        self.db,
+                        self.context_file_id,
+                    );
+                    let owner_ty = self.db.mk_this_object(
+                        ConfigId::Root,
+                        MdoRefFacet::new(owner.0, owner.1.as_str().to_string()),
+                    );
+                    crate::field_enum::metadata_fields_open(self.db, &obj_resolver, owner_ty)
+                };
                 let owner_module_unread =
                     self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1);
-                form_surface_missing || owner_surface_missing || owner_module_unread
+                form_surface_missing
+                    || owner_surface_missing
+                    || owner_fields_open
+                    || owner_module_unread
             }
             ImplicitSelfSurface::OrdinaryFormRead { types, main } => {
                 // The variant is built for value reads: its list and register mains are
@@ -7139,6 +7183,22 @@ impl<'db> InferenceContext<'db> {
                                 }
                                 None => true,
                             };
+                        let register_fields_open = surface == MemberSurface::Fields && {
+                            let obj_resolver = crate::object_resolver::DbObjectResolver::new(
+                                self.db,
+                                self.context_file_id,
+                            );
+                            let receiver = self.db.metadata_ref(
+                                kind,
+                                name.as_str().to_string(),
+                                &RootConfigCtx,
+                            );
+                            crate::field_enum::metadata_fields_open(
+                                self.db,
+                                &obj_resolver,
+                                receiver,
+                            )
+                        };
                         let record_set_module_gap = kind
                             != hir_def::ty::MetadataKind::InformationRegisterRecordManager
                             && crate::field_enum::register_parent_for_kind(kind).is_some_and(
@@ -7149,7 +7209,7 @@ impl<'db> InferenceContext<'db> {
                                         )
                                 },
                             );
-                        platform_missing || record_set_module_gap
+                        platform_missing || register_fields_open || record_set_module_gap
                     }
                     crate::form_self::OrdinaryFormReadMain::OwnOnly { main_surface_complete } => {
                         !main_surface_complete

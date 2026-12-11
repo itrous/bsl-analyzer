@@ -1001,9 +1001,11 @@ mod tests {
                     kind.collection
                 );
             }
-            assert!(
-                !value_read_is_unresolved(&source, &diagnostics, "ЭтоНовый"),
-                "{}: incomplete field facts cannot prove the method spelling absent as a value: {unresolved:?}",
+            let fields_attested = !matches!(kind.collection, "DataProcessors" | "Reports");
+            assert_eq!(
+                value_read_is_unresolved(&source, &diagnostics, "ЭтоНовый"),
+                fields_attested,
+                "{}: bare value read of a method spelling follows the Fields surface attestation (fields_attested={fields_attested}): {unresolved:?}",
                 kind.collection
             );
             if kind.methods.contains(&"ЭтоНовый") {
@@ -1334,8 +1336,8 @@ mod tests {
             "a present conditional attribute stays resolved: {unresolved:?}"
         );
         assert!(
-            !unresolved.iter().any(|token| token == "СовершенноНеизвестноеИмя"),
-            "an unknown name stays with the surface-attestation gap: {unresolved:?}"
+            unresolved.iter().any(|token| token == "СовершенноНеизвестноеИмя"),
+            "an unknown bare read is reported once the catalog Fields surface is attested: {unresolved:?}"
         );
         assert!(
             !is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedName, "ЭтоГруппа"),
@@ -1357,9 +1359,174 @@ mod tests {
             crate::diagnostics,
         );
         let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
+        for name in ["ЭтоГруппа", "Родитель", "Код"] {
+            assert!(
+                !unresolved.iter().any(|token| token == name),
+                "missing XML property must leave conditional attribute {name} indeterminate: {unresolved:?}"
+            );
+        }
+        assert!(
+            unresolved.iter().any(|token| token == "СовершенноНеизвестноеИмя"),
+            "a non-standard unknown name is still judged by the attested Fields surface: {unresolved:?}"
+        );
+    }
+
+    #[test]
+    fn hierarchy_of_items_catalog_refutes_is_folder_and_keeps_parent_resolved() {
+        let source = "\
+Процедура ПередЗаписью(Отказ)
+\tЗначение = ЭтоГруппа;
+\tЗначение2 = Родитель;
+КонецПроцедуры
+";
+        let fixture = test_fixture::CfeFixtureBuilder::new("").build();
+        write_catalog_xml(
+            fixture.root(),
+            "Партнеры",
+            "<Hierarchical>true</Hierarchical><HierarchyType>HierarchyOfItems</HierarchyType>\
+             <CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength>",
+        );
+        let diagnostics = crate::test_utils::check_cfe_at_with_unreadable(
+            "Catalogs/Партнеры/Ext/ObjectModule.bsl",
+            source,
+            fixture,
+            &[],
+            crate::diagnostics,
+        );
+        let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
+        assert_eq!(unresolved, vec!["ЭтоГруппа".to_string()]);
+    }
+
+    #[test]
+    fn partial_metadata_assignment_to_unknown_conditional_attr_is_not_unused_local() {
+        let source = "\
+Процедура ПередЗаписью(Отказ)
+\tЭтоГруппа = Ложь;
+\tМертваяЛокаль = 1;
+КонецПроцедуры
+";
+        let fixture = test_fixture::CfeFixtureBuilder::new("").build();
+        write_catalog_xml(fixture.root(), "Неполный", "");
+        let diagnostics = crate::test_utils::check_cfe_at_with_unreadable(
+            "Catalogs/Неполный/Ext/ObjectModule.bsl",
+            source,
+            fixture,
+            &[],
+            crate::diagnostics,
+        );
+        let unused = tokens(source, &diagnostics, DiagnosticCode::UnusedLocalVariable);
+        assert!(
+            !unused.iter().any(|token| token == "ЭтоГруппа"),
+            "writing an unproven conditional standard attribute must not report UnusedLocalVariable: {unused:?}"
+        );
+        assert!(
+            unused.iter().any(|token| token == "МертваяЛокаль"),
+            "writing an unknown name on an attested Fields surface reports UnusedLocalVariable: {unused:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_common_attribute_keeps_object_module_fields_open() {
+        let source = "\
+Процедура ПередЗаписью(Отказ)
+\tЗначение = СовершенноНеизвестноеИмя;
+\tМертваяЛокаль = 1;
+КонецПроцедуры
+";
+        let config_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<Configuration uuid="00000000-0000-0000-0000-000000000001">
+<Properties><Name>TestConfiguration</Name></Properties>
+<ChildObjects>
+<CommonAttribute>СломанныйОбщийРеквизит</CommonAttribute>
+<Catalog>Спр</Catalog>
+</ChildObjects>
+</Configuration></MetaDataObject>"#;
+        let fixture = test_fixture::CfeFixtureBuilder::new(config_xml).build();
+        write_catalog_xml(
+            fixture.root(),
+            "Спр",
+            "<Hierarchical>false</Hierarchical><CodeLength>9</CodeLength>\
+             <DescriptionLength>25</DescriptionLength><Owners/>",
+        );
+        let common_dir = fixture.root().join("CommonAttributes");
+        std::fs::create_dir_all(&common_dir).expect("create CommonAttributes");
+        std::fs::write(common_dir.join("СломанныйОбщийРеквизит.xml"), "<broken")
+            .expect("write malformed common attribute xml");
+        let diagnostics = crate::test_utils::check_cfe_at_with_unreadable(
+            "Catalogs/Спр/Ext/ObjectModule.bsl",
+            source,
+            fixture,
+            &[],
+            crate::diagnostics,
+        );
+        let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
+        let unused = tokens(source, &diagnostics, DiagnosticCode::UnusedLocalVariable);
         assert!(
             unresolved.is_empty(),
-            "missing properties are unknown and general surface gate stays conservative: {unresolved:?}"
+            "unreadable common attribute must keep ObjectModule bare reads indeterminate: {unresolved:?}"
+        );
+        assert!(
+            unused.is_empty(),
+            "unreadable common attribute must keep ObjectModule bare assignments indeterminate: {unused:?}"
+        );
+    }
+
+    #[test]
+    fn independent_data_separator_resolves_as_bare_object_member() {
+        let source = "\
+Процедура ПередУдалением(Отказ)
+\tРазделитель = ОбластьДанныхОсновныеДанные;
+\tЗначение = НесуществующееПоле;
+\tОбластьДанныхОсновныеДанные = Разделитель;
+КонецПроцедуры
+";
+        let config_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<Configuration uuid="00000000-0000-0000-0000-000000000001">
+<Properties><Name>TestConfiguration</Name></Properties>
+<ChildObjects>
+<CommonAttribute>ОбластьДанныхОсновныеДанные</CommonAttribute>
+<ExchangePlan>МиграцияПриложений</ExchangePlan>
+</ChildObjects>
+</Configuration></MetaDataObject>"#;
+        let fixture = test_fixture::CfeFixtureBuilder::new(config_xml).build();
+        let ep_dir = fixture.root().join("ExchangePlans");
+        std::fs::create_dir_all(&ep_dir).expect("create ExchangePlans");
+        std::fs::write(
+            ep_dir.join("МиграцияПриложений.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<ExchangePlan uuid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"><Properties>
+<Name>МиграцияПриложений</Name><CodeLength>36</CodeLength><DescriptionLength>250</DescriptionLength>
+</Properties><ChildObjects/></ExchangePlan></MetaDataObject>"#,
+        )
+        .expect("write exchange plan xml");
+        let common_dir = fixture.root().join("CommonAttributes");
+        std::fs::create_dir_all(&common_dir).expect("create CommonAttributes");
+        std::fs::write(
+            common_dir.join("ОбластьДанныхОсновныеДанные.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">
+<CommonAttribute uuid="6df2bb92-558c-4453-9de4-e4176e8f93dc"><Properties>
+<Name>ОбластьДанныхОсновныеДанные</Name>
+<Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>7</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign></v8:NumberQualifiers></Type>
+<Content/>
+<AutoUse>Use</AutoUse>
+<DataSeparation>Separate</DataSeparation>
+<SeparatedDataUse>Independently</SeparatedDataUse>
+</Properties></CommonAttribute></MetaDataObject>"#,
+        )
+        .expect("write separator xml");
+        let diagnostics = crate::test_utils::check_cfe_at_with_unreadable(
+            "ExchangePlans/МиграцияПриложений/Ext/ObjectModule.bsl",
+            source,
+            fixture,
+            &[],
+            crate::diagnostics,
+        );
+        let unresolved = tokens(source, &diagnostics, DiagnosticCode::UnresolvedName);
+        let unused = tokens(source, &diagnostics, DiagnosticCode::UnusedLocalVariable);
+        assert_eq!(unresolved, vec!["НесуществующееПоле".to_string()]);
+        assert!(
+            !unused.iter().any(|token| token == "ОбластьДанныхОсновныеДанные"),
+            "writing an independent separator in ObjectModule must resolve as ObjectMember: {unused:?}"
         );
     }
 

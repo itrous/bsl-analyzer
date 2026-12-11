@@ -567,6 +567,11 @@ pub struct MetadataObject {
     /// object's own structure must not report them as its members.
     #[serde(default)]
     pub common_attributes: Vec<crate::common_attribute::CommonAttributeField>,
+    /// Data separators with `SeparatedDataUse::Independently` whose composition includes
+    /// this object. Excluded from separated application views (`common_attributes`), yet
+    /// valid bare members of the object's own module in unseparated/privileged sessions.
+    #[serde(default)]
+    pub independent_separators: Vec<crate::common_attribute::CommonAttributeField>,
     /// Whether a common attribute may apply to this object without being listed in
     /// `common_attributes` (an unreadable `CommonAttributes/*.xml` or `Content` entry). The
     /// object's field set is then not known to be exhaustive.
@@ -958,6 +963,7 @@ impl MetadataObject {
             object_belonging: crate::ObjectBelonging::Own,
             extended_configuration_object: None,
             common_attributes: Vec::new(),
+            independent_separators: Vec::new(),
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
@@ -991,6 +997,7 @@ impl MetadataObject {
             object_belonging: crate::ObjectBelonging::Own,
             extended_configuration_object: None,
             common_attributes: Vec::new(),
+            independent_separators: Vec::new(),
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
@@ -1116,6 +1123,10 @@ impl MetadataObject {
             &mut self.common_attributes,
             &overlay.common_attributes,
         );
+        crate::common_attribute::merge_common_attribute_fields(
+            &mut self.independent_separators,
+            &overlay.independent_separators,
+        );
         self.common_attributes_open |= overlay.common_attributes_open;
     }
 
@@ -1125,6 +1136,7 @@ impl MetadataObject {
         applied: crate::common_attribute::ObjectCommonAttributes,
     ) {
         self.common_attributes = applied.fields;
+        self.independent_separators = applied.independent_separators;
         self.common_attributes_open = applied.open;
     }
 
@@ -1240,6 +1252,34 @@ impl MetadataObject {
         })
     }
 
+    /// Whether `name` is a conditional standard attribute of this object's kind whose
+    /// presence was neither established (`self.attributes`) nor refuted
+    /// (`absent_conditional_standard_attribute`) by the object's XML properties — for
+    /// example partial XML omitting `<Hierarchical>` or `<CodeLength>`, a hierarchical
+    /// catalog omitting `<HierarchyType>`, or a malformed property value.
+    pub fn unknown_conditional_standard_attribute(&self, name: &str) -> bool {
+        let Some(template) = object_standard_template(self.mdo_type) else { return false };
+        let is_conditional =
+            standard_attributes_for(template, ObjectView::Object).iter().any(|spec| {
+                spec.condition != bsl_platform::PresenceCondition::Always
+                    && (stdx::case::eq_ignore_case(spec.kind.russian_name(), name)
+                        || stdx::case::eq_ignore_case(spec.kind.english_name(), name))
+            });
+        if !is_conditional {
+            return false;
+        }
+        if self.attributes.iter().any(|attribute| {
+            stdx::case::eq_ignore_case(&attribute.name, name)
+                || attribute
+                    .name_en
+                    .as_deref()
+                    .is_some_and(|english| stdx::case::eq_ignore_case(english, name))
+        }) {
+            return false;
+        }
+        !self.absent_conditional_standard_attribute(name)
+    }
+
     pub fn find_tabular_section(
         &self,
         name: &str,
@@ -1321,6 +1361,13 @@ impl MetadataObject {
             self.common_attributes.len(),
         ) + self
             .common_attributes
+            .iter()
+            .map(crate::common_attribute::CommonAttributeField::estimated_heap_size)
+            .sum::<usize>();
+        bytes += stdx::heap::vec_bytes::<crate::common_attribute::CommonAttributeField>(
+            self.independent_separators.len(),
+        ) + self
+            .independent_separators
             .iter()
             .map(crate::common_attribute::CommonAttributeField::estimated_heap_size)
             .sum::<usize>();
@@ -1452,6 +1499,26 @@ mod tests {
 
         assert!(!hierarchical.absent_conditional_standard_attribute("ЭтоГруппа"));
         assert!(!hierarchical.absent_conditional_standard_attribute("Код"));
+        assert!(hierarchical.unknown_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!hierarchical.unknown_conditional_standard_attribute("Код"));
+        assert!(!hierarchical.unknown_conditional_standard_attribute("Родитель"));
+        assert!(!hierarchical.unknown_conditional_standard_attribute("СовершеноНеизвестноеИмя"));
+
+        let items_only = crate::xml_parser::parse_catalog_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+            <Catalog uuid="00000000-0000-0000-0000-000000000006">
+                <Properties>
+                    <Name>Элементы</Name>
+                    <Hierarchical>true</Hierarchical>
+                    <HierarchyType>HierarchyOfItems</HierarchyType>
+                </Properties>
+            </Catalog>
+        </MetaDataObject>"#,
+        )
+        .unwrap();
+        assert!(items_only.absent_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!items_only.unknown_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!items_only.unknown_conditional_standard_attribute("Родитель"));
 
         // Serde data produced before explicit-absence evidence was introduced must
         // deserialize with no proof rather than treating missing facts as false.

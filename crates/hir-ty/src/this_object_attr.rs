@@ -1,4 +1,4 @@
-use bsl_metadata::{MetadataObject, ObjectBelonging};
+use bsl_metadata::{MdoType, MetadataObject, ObjectBelonging};
 use bsl_types::builders::Builders;
 use bsl_types::kind::TypeId;
 use bsl_types::testing::RootConfigCtx;
@@ -36,24 +36,45 @@ pub(crate) fn resolve_this_object_member(
     resolver: &Resolver,
     name: &Name,
 ) -> Option<TypeId> {
-    let (kind, mdo_name) = match crate::this_object::resolve_this_object_owner(db, resolver) {
-        Some((mdo_type, mdo_name)) => {
-            (hir_def::ty::MetadataKind::object_kind_for(mdo_type)?, mdo_name)
-        }
-        None => (
-            hir_def::ty::MetadataKind::ConstantValueManager,
-            crate::this_object::resolve_this_value_manager_owner(db, resolver)?,
-        ),
-    };
+    let (mdo_type, kind, mdo_name) =
+        match crate::this_object::resolve_this_object_owner(db, resolver) {
+            Some((mdo_type, mdo_name)) => {
+                (mdo_type, hir_def::ty::MetadataKind::object_kind_for(mdo_type)?, mdo_name)
+            }
+            None => (
+                MdoType::Constant,
+                hir_def::ty::MetadataKind::ConstantValueManager,
+                crate::this_object::resolve_this_value_manager_owner(db, resolver)?,
+            ),
+        };
     let module_id = resolver.module_id()?;
     let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
     let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx);
-    let field = crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name)?;
     let metadata = db.module_metadata(module_id);
-    if metadata.mdo.as_ref().is_some_and(|owner| !lexical_object_field(owner, &field)) {
+    if let Some(field) = crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name) {
+        if metadata.mdo.as_ref().is_some_and(|owner| !lexical_object_field(owner, &field)) {
+            return None;
+        }
+        return Some(field.ty);
+    }
+    // A data separator with `SeparatedDataUse::Independently` is hidden from separated
+    // application sessions (so `lookup_field` omits it), yet compiles and evaluates as a
+    // bare member of the object's own module in unseparated/privileged sessions.
+    let effective = obj_resolver.resolve_metadata_object(mdo_type, mdo_name.as_str())?;
+    let sep = effective
+        .independent_separators
+        .iter()
+        .find(|sep| stdx::case::eq_ignore_case(&sep.name, name.as_str()))?;
+    if metadata.mdo.as_ref().is_some_and(|owner| {
+        owner.object_belonging() == ObjectBelonging::Adopted
+            && !owner
+                .independent_separators
+                .iter()
+                .any(|local| stdx::case::eq_ignore_case(&local.name, name.as_str()))
+    }) {
         return None;
     }
-    Some(field.ty)
+    Some(crate::field_enum::attribute_type_to_typeid(db, &sep.attr_type, &obj_resolver))
 }
 
 pub(crate) fn resolve_this_record_set_member(
@@ -119,4 +140,28 @@ pub(crate) fn standard_member_known_absent(
         return false;
     };
     mdo.absent_conditional_standard_attribute(name.as_str())
+}
+
+/// Whether `name` is a conditional standard attribute of this object module's owner whose
+/// presence was neither established nor refuted by the object's XML metadata (e.g. partial
+/// XML omitting `<Hierarchical>` / `<CodeLength>` or a hierarchical catalog omitting
+/// `<HierarchyType>`). Such a name must stay indeterminate rather than being judged absent
+/// or reclassified as a local variable by the platform fields attestation.
+pub(crate) fn standard_member_presence_unknown(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    let Some((mdo_type, mdo_name)) = crate::this_object::resolve_this_object_owner(db, resolver)
+    else {
+        return false;
+    };
+    let Some(module_id) = resolver.module_id() else {
+        return false;
+    };
+    let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+    let Some(mdo) = obj_resolver.resolve_metadata_object(mdo_type, mdo_name.as_str()) else {
+        return false;
+    };
+    mdo.unknown_conditional_standard_attribute(name.as_str())
 }
