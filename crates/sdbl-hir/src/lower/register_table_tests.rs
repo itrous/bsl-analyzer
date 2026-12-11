@@ -559,6 +559,7 @@ fn with_common_attributes(open: bool) -> Arc<Configuration> {
                 separator: false,
             },
         ],
+        independent_separators: Vec::new(),
         open,
     };
     let mut config = Configuration::new("Тест");

@@ -114,6 +114,11 @@ impl CommonAttributeField {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObjectCommonAttributes {
     pub fields: Vec<CommonAttributeField>,
+    /// Data separators with `SeparatedDataUse::Independently` (or omitted default) whose
+    /// composition includes this object. Separated application sessions hide them from
+    /// qualified access and completion, while unseparated or privileged sessions expose
+    /// them as bare members of the object's own module.
+    pub independent_separators: Vec<CommonAttributeField>,
     /// Membership could not be decided for at least one common attribute, so the object may
     /// carry a field this list does not name.
     pub open: bool,
@@ -121,7 +126,7 @@ pub struct ObjectCommonAttributes {
 
 impl ObjectCommonAttributes {
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && !self.open
+        self.fields.is_empty() && self.independent_separators.is_empty() && !self.open
     }
 }
 
@@ -227,7 +232,11 @@ impl CommonAttributeSet {
         if !kind_takes_common_attributes(mdo_type) {
             return ObjectCommonAttributes::default();
         }
-        let mut out = ObjectCommonAttributes { fields: Vec::new(), open: self.unreadable };
+        let mut out = ObjectCommonAttributes {
+            fields: Vec::new(),
+            independent_separators: Vec::new(),
+            open: self.unreadable,
+        };
         for attribute in &self.attributes {
             match attribute.includes(mdo_type, object_name) {
                 Some(true) => add_visible_attribute(&mut out, attribute),
@@ -248,7 +257,11 @@ impl CommonAttributeSet {
         if !kind_takes_common_attributes(mdo_type) {
             return ObjectCommonAttributes::default();
         }
-        let mut out = ObjectCommonAttributes { fields: Vec::new(), open: self.unreadable };
+        let mut out = ObjectCommonAttributes {
+            fields: Vec::new(),
+            independent_separators: Vec::new(),
+            open: self.unreadable,
+        };
         for attribute in &self.attributes {
             match attribute.includes(mdo_type, object_name) {
                 Some(true) => out.fields.push(CommonAttributeField {
@@ -284,7 +297,10 @@ impl CommonAttributeSet {
             // on it is not reported as a defect.
             return ObjectCommonAttributes {
                 fields: Vec::new(),
-                open: projected.open || !projected.fields.is_empty(),
+                independent_separators: Vec::new(),
+                open: projected.open
+                    || !projected.fields.is_empty()
+                    || !projected.independent_separators.is_empty(),
             };
         }
         projected
@@ -297,7 +313,11 @@ impl CommonAttributeSet {
         mdo_type: MdoType,
         object_name: &str,
     ) -> ObjectCommonAttributes {
-        let mut out = ObjectCommonAttributes { fields: Vec::new(), open: self.unreadable };
+        let mut out = ObjectCommonAttributes {
+            fields: Vec::new(),
+            independent_separators: Vec::new(),
+            open: self.unreadable,
+        };
 
         for local in &self.attributes {
             if local.object_belonging == ObjectBelonging::Own {
@@ -408,9 +428,29 @@ fn add_visible_attribute(out: &mut ObjectCommonAttributes, attribute: &CommonAtt
     };
     if separator {
         match attribute.separated_data_use {
-            Some(SeparatedDataUse::Independently) => return,
+            Some(SeparatedDataUse::Independently) => {
+                merge_common_attribute_fields(
+                    &mut out.independent_separators,
+                    &[CommonAttributeField {
+                        name: attribute.name.clone(),
+                        attr_type: attribute.attr_type.clone(),
+                        separator: true,
+                    }],
+                );
+                return;
+            }
             Some(SeparatedDataUse::IndependentlyAndSimultaneously) => {}
-            None if !attribute.separated_data_use_present => return,
+            None if !attribute.separated_data_use_present => {
+                merge_common_attribute_fields(
+                    &mut out.independent_separators,
+                    &[CommonAttributeField {
+                        name: attribute.name.clone(),
+                        attr_type: attribute.attr_type.clone(),
+                        separator: true,
+                    }],
+                );
+                return;
+            }
             None => {
                 out.open = true;
                 return;
@@ -711,6 +751,7 @@ mod tests {
         );
         let projected = set.for_object(MdoType::Catalog, "BaseCatalog");
         assert!(!projected.fields.iter().any(|field| field.name == "AreaUse"));
+        assert!(projected.independent_separators.iter().any(|field| field.name == "AreaUse"));
         assert!(!projected.open);
     }
 

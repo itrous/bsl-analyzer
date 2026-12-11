@@ -171,9 +171,9 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
     if let Some(template) = object_standard_template(mdo_type) {
         mdo.known_absent_standard_attributes =
-            properties.known_absent_conditional_attributes(template);
+            properties.known_absent_conditional_attributes(mdo_type, template);
         mdo.unknown_conditional_standard_attributes =
-            properties.unknown_conditional_attributes(template);
+            properties.unknown_conditional_attributes(mdo_type, template);
     }
     if include_read_properties {
         mdo.read_properties = super::read_properties::parse_read_properties(mdo_node);
