@@ -786,11 +786,13 @@ impl GlobalState {
             self.show_error_message(format!("bsl-analyzer: project config reload failed: {e}"));
             return false;
         }
+        crate::handlers::notification::forget_lifted_client_named(self);
         // Let excluded sources flow through the VFS removal batch while their
         // FileIds are still in SourceRoot, so the batch can tombstone their text.
         self.evict_excluded_sources();
         self.prune_stale_workspace_files();
         self.readmit_open_documents();
+        self.sync_detached_sources();
         true
     }
 
@@ -850,13 +852,17 @@ impl GlobalState {
             return;
         }
         let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
+        let client_named = self.client_named_excluded_paths();
         let (excluded, watch_only): (Vec<VfsEntry>, Vec<VfsEntry>) = {
             let vfs = self.vfs.read();
             (0..vfs.num_file_ids())
                 .map(FileId)
                 .filter(|&file_id| vfs.exists(file_id))
                 .map(|file_id| (file_id, vfs.file_path(file_id).clone()))
-                .filter(|(_, path)| self.is_source_excluded(path.as_path(), &mut resolved))
+                .filter(|(_, path)| {
+                    self.is_source_excluded(path.as_path(), &mut resolved)
+                        && !client_named.contains(path.as_path())
+                })
                 .partition(|(_, path)| project_model::is_bsl_source_path(path.as_path()))
         };
         if !watch_only.is_empty() {
@@ -866,7 +872,9 @@ impl GlobalState {
             }
         }
         for uri in self.mem_docs.uris() {
-            if uri.to_file_path().is_ok_and(|path| self.is_source_excluded_resolved(&path)) {
+            if !self.client_named_excluded.contains(&uri)
+                && uri.to_file_path().is_ok_and(|path| self.is_source_excluded_resolved(&path))
+            {
                 crate::handlers::notification::withdraw_document_diagnostics(self, &uri);
             }
         }
@@ -936,6 +944,7 @@ impl GlobalState {
 
         let Some(allowed_roots) = self.workspace_allowed_roots() else { return };
         let open_paths = self.open_doc_paths();
+        let client_named = self.client_named_excluded_paths();
 
         let source_root_id = SourceRootId(0);
         let mut dropped_paths = Vec::new();
@@ -952,6 +961,7 @@ impl GlobalState {
                     vfs_path.as_path(),
                     Some(&allowed_roots),
                     &open_paths,
+                    &client_named,
                     &self.source_exclusions,
                     &mut resolved,
                 ) {
@@ -1006,6 +1016,62 @@ impl GlobalState {
         self.mem_docs.uris().into_iter().filter_map(|u| u.to_file_path().ok()).collect()
     }
 
+    /// Paths of the open documents the client named while `[source].exclude` covered
+    /// them: the exclusion does not apply to these, and to nothing else. Each path is
+    /// given in the client's spelling and in the canonical one a shared session keys
+    /// the VFS by, so a symlink or case alias still matches the admitted file.
+    fn client_named_excluded_paths(&self) -> HashSet<PathBuf> {
+        self.client_named_excluded
+            .iter()
+            .filter_map(|u| u.to_file_path().ok())
+            .flat_map(|path| {
+                let canonical = canonicalize_shared_path(&path);
+                [path, canonical]
+            })
+            .collect()
+    }
+
+    /// The `FileId`s of the client-named excluded documents currently in the VFS.
+    fn client_named_excluded_file_ids(&self) -> Vec<FileId> {
+        let paths = self.client_named_excluded_paths();
+        let vfs = self.vfs.read();
+        let mut ids: Vec<FileId> = paths
+            .into_iter()
+            .filter_map(|path| vfs.file_id(&VfsPath::new(path)))
+            .chain(
+                self.client_named_excluded
+                    .iter()
+                    .filter_map(|uri| self.open_file_uri_ids.get(uri).copied()),
+            )
+            .collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        ids
+    }
+
+    /// Make the client-named excluded documents the detached members of root(0): they
+    /// are analysed, but the project-wide indexes other files resolve through (the
+    /// module index and a module's sibling bodies) do not see them, so opening a copy
+    /// of a module under an excluded directory changes no other file's analysis.
+    pub(crate) fn sync_detached_sources(&mut self) {
+        use base_db::{SourceDatabase, BSL_SOURCE_ROOT};
+        let ids = self.client_named_excluded_file_ids();
+        if self.analysis_host.is_shared() {
+            if let Some(view) = self.analysis_host.view_mut() {
+                view.set_detached_files(ids);
+            }
+            return;
+        }
+        let db = self.analysis_host.raw_database_mut();
+        let Some(input) = db.try_source_root_input(BSL_SOURCE_ROOT) else { return };
+        let root = input.root(db).clone();
+        let wanted = root.clone().with_detached(ids);
+        if wanted != root {
+            self.analysis_host.request_cancellation();
+            self.analysis_host.raw_database_mut().set_source_root(BSL_SOURCE_ROOT, wanted);
+        }
+    }
+
     /// Whether the editor currently has this path open as a document. Checks the
     /// `FileId` open-set (the authority `process_changes` uses to choose overlay
     /// vs disk) as well as the URL-keyed buffer set, because the file-watcher's
@@ -1034,6 +1100,7 @@ impl GlobalState {
 
         let allowed_roots = self.workspace_allowed_roots();
         let open_paths = self.open_doc_paths();
+        let client_named = self.client_named_excluded_paths();
 
         let vfs = self.vfs.read();
 
@@ -1058,6 +1125,7 @@ impl GlobalState {
                 path.as_path(),
                 allowed_roots.as_deref(),
                 &open_paths,
+                &client_named,
                 &self.source_exclusions,
                 &mut resolved,
             ) {
@@ -1074,6 +1142,7 @@ impl GlobalState {
 
         let bsl_files = bsl_file_set.len();
         drop(vfs);
+        let detached = self.client_named_excluded_file_ids();
 
         if bsl_files == 0 {
             tracing::warn!(
@@ -1088,9 +1157,13 @@ impl GlobalState {
             // Publish the fresh set unconditionally — even empty — so a reload that
             // removed the last `.bsl` file clears the previous root(0) instead of
             // leaving stale entries alive.
-            db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(bsl_file_set));
+            db.set_source_root(
+                BSL_SOURCE_ROOT,
+                SourceRoot::new_local(bsl_file_set).with_detached(detached),
+            );
 
-            let bsl_ids: Vec<_> = db.source_root_input(BSL_SOURCE_ROOT).root(db).iter().collect();
+            let bsl_ids: Vec<_> =
+                db.source_root_input(BSL_SOURCE_ROOT).root(db).file_set().iter().collect();
             for file_id in bsl_ids {
                 db.set_file_source_root(file_id, BSL_SOURCE_ROOT);
             }
@@ -1266,7 +1339,7 @@ impl GlobalState {
         if !project_model::is_bsl_source_path(&path) {
             return Err(anyhow!("File is not BSL, LSP unsupported: {}", url));
         }
-        if self.is_source_excluded_resolved(&path) {
+        if self.is_source_excluded_resolved(&path) && !self.client_named_excluded.contains(url) {
             return Err(crate::excluded_document::excluded_from_project(url));
         }
 
@@ -1357,10 +1430,11 @@ fn path_in_workspace(
     path: &Path,
     allowed_roots: Option<&[PathBuf]>,
     open_paths: &HashSet<PathBuf>,
+    client_named_excluded: &HashSet<PathBuf>,
     exclusions: &stdx::path_exclusion::ExcludedPaths,
     resolved: &mut stdx::path_exclusion::ResolvedDirs,
 ) -> bool {
-    if exclusions.is_excluded_resolving(path, resolved) {
+    if exclusions.is_excluded_resolving(path, resolved) && !client_named_excluded.contains(path) {
         return false;
     }
     let Some(allowed_roots) = allowed_roots else { return true };

@@ -35,19 +35,43 @@ pub struct SourceRoot {
     kind: SourceRootKind,
 
     file_set: FileSet,
+
+    /// Members analysed on their own but not part of the project the root describes
+    /// (a frontend's documents the client asked about individually). Each is a full
+    /// member of the file set — it has a root, a text and diagnostics — yet project-wide
+    /// scans ([`Self::iter`]) and path lookups of project bodies leave it out, so holding
+    /// one changes the analysis of no other file.
+    detached: std::collections::BTreeSet<FileId>,
 }
 
 impl SourceRoot {
     pub fn new_local(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Local, file_set }
+        SourceRoot { kind: SourceRootKind::Local, file_set, detached: Default::default() }
     }
 
     pub fn new_library(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Library, file_set }
+        SourceRoot { kind: SourceRootKind::Library, file_set, detached: Default::default() }
     }
 
     pub fn new_metadata(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Metadata, file_set }
+        SourceRoot { kind: SourceRootKind::Metadata, file_set, detached: Default::default() }
+    }
+
+    /// This root with `detached` as its detached members, limited to files it holds.
+    pub fn with_detached(mut self, detached: impl IntoIterator<Item = FileId>) -> Self {
+        let file_set = &self.file_set;
+        self.detached =
+            detached.into_iter().filter(|id| file_set.path_for_file(id).is_some()).collect();
+        self
+    }
+
+    /// Whether `file_id` is a detached member: analysed, but not part of the project.
+    pub fn is_detached(&self, file_id: FileId) -> bool {
+        self.detached.contains(&file_id)
+    }
+
+    pub fn detached(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.detached.iter().copied()
     }
 
     pub fn is_library(&self) -> bool {
@@ -58,8 +82,12 @@ impl SourceRoot {
         &self.file_set
     }
 
+    /// The members of the project this root describes: every file except the detached
+    /// ones. Project-wide scans (indexes, call graphs, workspace symbols, metadata
+    /// rename) enumerate this; storage bookkeeping that must reach every file the root
+    /// holds walks [`Self::file_set`] instead.
     pub fn iter(&self) -> impl Iterator<Item = FileId> + '_ {
-        self.file_set.iter()
+        self.file_set.iter().filter(|file_id| !self.detached.contains(file_id))
     }
 
     pub fn durability(&self) -> salsa::Durability {
@@ -74,7 +102,7 @@ impl SourceRoot {
     /// `FileSet`. See [`FileSet::estimated_heap_size`] for the counting
     /// convention, including its Arc-sharing over-count caveat.
     pub fn estimated_heap_size(&self) -> usize {
-        self.file_set.estimated_heap_size()
+        self.file_set.estimated_heap_size() + self.detached.len() * std::mem::size_of::<FileId>()
     }
 }
 
@@ -379,6 +407,23 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&id1));
         assert!(ids.contains(&id2));
+    }
+
+    #[test]
+    fn a_detached_member_is_held_but_not_iterated_as_part_of_the_project() {
+        let mut file_set = FileSet::new();
+        let member = FileId(0);
+        let detached = FileId(1);
+        file_set.insert(member, VfsPath::from(PathBuf::from("/src/A.bsl")));
+        file_set.insert(detached, VfsPath::from(PathBuf::from("/tmp/B.bsl")));
+
+        // An id the root does not hold is not recorded as detached.
+        let root = SourceRoot::new_local(file_set).with_detached([detached, FileId(7)]);
+        assert!(root.is_detached(detached));
+        assert!(!root.is_detached(FileId(7)));
+        assert_eq!(root.iter().collect::<Vec<_>>(), vec![member]);
+        assert_eq!(root.file_set().iter().count(), 2, "the root still holds the detached file");
+        assert_ne!(root, root.clone().with_detached([]), "the mark is part of the input");
     }
 
     #[test]

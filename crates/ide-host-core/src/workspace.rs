@@ -361,7 +361,7 @@ impl WorkspaceBackend {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let path = path.as_path().to_path_buf();
                 let file_state = db.try_file_revision_input(file_id).map_or(
@@ -386,7 +386,7 @@ impl WorkspaceBackend {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let path = path.as_path().to_path_buf();
                 let file_state = db.try_file_revision_input(file_id).map_or(
@@ -439,7 +439,7 @@ impl WorkspaceSnapshot {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let Some(revision) = db.try_file_revision_input(file_id) else { continue };
                 let path = path.as_path().to_path_buf();
@@ -492,6 +492,9 @@ pub struct EditorView {
     generation: u64,
     disk: WorkspaceSnapshot,
     open: HashMap<FileId, (PathBuf, Arc<str>)>,
+    /// Open documents that are detached members of the BSL root (see
+    /// [`SourceRoot::is_detached`]); reapplied whenever the root is rebuilt.
+    detached: std::collections::HashSet<FileId>,
 }
 
 impl EditorView {
@@ -508,6 +511,7 @@ impl EditorView {
             generation: 0,
             disk: snapshot.clone(),
             open: HashMap::new(),
+            detached: Default::default(),
         };
         view.seed_cancellable(&snapshot, &mut cancelled).then_some(view)
     }
@@ -535,6 +539,7 @@ impl EditorView {
         if prepared.generation < self.generation {
             return false;
         }
+        prepared.detached = std::mem::take(&mut self.detached);
         for (file_id, (path, text)) in self.open.drain() {
             prepared.open(file_id, path, text);
         }
@@ -557,6 +562,26 @@ impl EditorView {
             }],
         );
         self.open.insert(file_id, (path, text));
+        self.apply_detached();
+    }
+
+    /// Set which open documents are detached members of the BSL root: analysed on
+    /// their own, left out of the project-wide indexes other files read.
+    pub fn set_detached_files(&mut self, detached: impl IntoIterator<Item = FileId>) {
+        let detached: std::collections::HashSet<FileId> = detached.into_iter().collect();
+        if detached != self.detached {
+            self.detached = detached;
+            self.apply_detached();
+        }
+    }
+
+    fn apply_detached(&mut self) {
+        let Some(input) = self.db.try_source_root_input(BSL_SOURCE_ROOT) else { return };
+        let root = input.root(&self.db).clone();
+        let wanted = root.clone().with_detached(self.detached.iter().copied());
+        if wanted != root {
+            self.db.set_source_root(BSL_SOURCE_ROOT, wanted);
+        }
     }
 
     pub fn change(&mut self, file_id: FileId, text: Arc<str>) -> bool {
@@ -584,7 +609,9 @@ impl EditorView {
         if self.open.remove(&file_id).is_none() {
             return false;
         }
+        self.detached.remove(&file_id);
         self.restore_disk_file(file_id);
+        self.apply_detached();
         true
     }
 
@@ -682,7 +709,7 @@ impl EditorView {
             }
             let current = self.db.try_source_root_input(root_id).map(|input| input.root(&self.db));
             let current_ids: Vec<_> =
-                current.as_ref().map(|root| root.iter().collect()).unwrap_or_default();
+                current.as_ref().map(|root| root.file_set().iter().collect()).unwrap_or_default();
             let mut batch = Vec::new();
             for file_id in &current_ids {
                 if changed.contains(file_id)
@@ -1462,6 +1489,32 @@ mod tests {
         assert!(view.catch_up_deltas(stand.backend.snapshot(), std::slice::from_ref(&change)));
 
         assert_eq!(view.database().config_revision(&root), before);
+    }
+
+    #[test]
+    fn a_detached_open_document_stays_detached_across_edits_and_replacement_until_close() {
+        fn detached(view: &EditorView, file_id: FileId) -> bool {
+            view.db.source_root_input(BSL_SOURCE_ROOT).root(&view.db).is_detached(file_id)
+        }
+        let (dir, backend, path) = disk_backend();
+        let outside = dir.path().join("excluded/Copy.bsl");
+        let copy = backend.catalog().intern_path(outside.clone());
+        let mut active = EditorView::new(backend.snapshot());
+        active.open(FileId(0), path, Arc::from("project file"));
+        active.open(copy, outside, Arc::from("client-named copy"));
+        active.set_detached_files([copy]);
+        assert!(detached(&active, copy));
+        assert!(!detached(&active, FileId(0)));
+
+        active.change(copy, Arc::from("edited copy"));
+        assert!(detached(&active, copy), "an edit rebuilt the root without the mark");
+        assert!(active.replace_from_prepared(EditorView::new(backend.snapshot())));
+        assert!(detached(&active, copy), "a replacement storage lost the mark");
+        assert!(!detached(&active, FileId(0)));
+
+        active.close(copy);
+        assert!(!detached(&active, copy));
+        assert!(active.detached.is_empty());
     }
 
     #[test]

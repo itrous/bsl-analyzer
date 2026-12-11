@@ -38,7 +38,7 @@ impl FrozenFilePaths {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let path = path.as_path().to_path_buf();
                 forward.insert(path.clone(), file_id);

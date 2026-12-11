@@ -420,6 +420,11 @@ pub struct GlobalState {
     /// loader walks — the one test every way into the VFS asks. Shared so a request's
     /// frozen view carries it without re-deriving it.
     pub(crate) source_exclusions: Arc<stdx::path_exclusion::ExcludedPaths>,
+    /// Documents the client opened while `[source].exclude` covered their path. A path the
+    /// client names is a path the user is looking at, so the buffer is analysed; the
+    /// exclusion still keeps the directory out of the index, which never learns of the
+    /// siblings. Entries leave on didClose.
+    pub(crate) client_named_excluded: std::collections::HashSet<Url>,
     /// Parent configs the workspace `bsl-analyzer.toml` inherits through `extends`
     /// (best effort, missing ones included): watched like the config itself, so an
     /// edit to a shared parent reloads the project.
@@ -744,6 +749,7 @@ impl GlobalState {
             workspace_root: None,
             project: None,
             source_exclusions: Default::default(),
+            client_named_excluded: Default::default(),
             config_extends_paths: Vec::new(),
             diagnostics_baseline: Arc::new(
                 ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::Disabled,
@@ -1241,6 +1247,7 @@ impl GlobalState {
             mem_docs: self.mem_docs.clone(),
             workspace_root: self.workspace_root.clone(),
             project: self.project.clone(),
+            client_named_excluded: self.client_named_excluded.clone(),
             diagnostics_baseline: Arc::clone(&self.diagnostics_baseline),
             diagnostics_config: self.diagnostics_config.clone(),
             position_encoding: self.position_encoding,
@@ -1270,6 +1277,8 @@ impl GlobalState {
             return;
         }
         self.analysis_host.prepare_view();
+        // The new storage's open documents must come back as detached members.
+        self.sync_detached_sources();
         self.shared_view_epoch = self.shared_view_epoch.wrapping_add(1);
         self.shared_view_seeded = false;
         self.shared_seed_queued = true;
@@ -1565,6 +1574,7 @@ pub struct GlobalStateSnapshot {
     pub mem_docs: MemDocs,
     pub workspace_root: Option<PathBuf>,
     pub project: Option<Project>,
+    pub client_named_excluded: std::collections::HashSet<Url>,
     pub diagnostics_baseline: Arc<ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot>,
     pub diagnostics_config: DiagnosticsConfigInput,
     pub position_encoding: PositionEncoding,
@@ -1586,7 +1596,9 @@ impl GlobalStateSnapshot {
         }
         // An excluded document keeps the FileId it had before the exclusion, tombstoned;
         // it must not be answered for as if it were still analysed.
-        if self.project.as_ref().is_some_and(|project| project.is_source_excluded(&path)) {
+        if self.project.as_ref().is_some_and(|project| project.is_source_excluded(&path))
+            && !self.client_named_excluded.contains(url)
+        {
             return Err(crate::excluded_document::excluded_from_project(url));
         }
 
@@ -2288,10 +2300,22 @@ mod vfs_race_tests {
             },
         )
         .unwrap();
-        assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(queries.clone())).is_none(),
-            "didOpen admitted a document matched by an exclusion pattern"
-        );
+        // The pattern keeps the file out of the scan above; a client that names it gets
+        // the buffer analysed, and the file leaves again with the buffer.
+        let queries_id = state
+            .vfs
+            .read()
+            .file_id(&vfs::VfsPath::new(queries.clone()))
+            .expect("didOpen admits a client-named document matched by an exclusion pattern");
+        assert!(state.open_files.contains(&queries_id));
+        crate::handlers::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: queries_uri.clone() },
+            },
+        )
+        .unwrap();
+        assert!(!state.vfs.read().exists(queries_id));
         assert!(!state.diagnostics_tokens.contains_key(&queries_uri));
     }
 
@@ -2417,10 +2441,18 @@ mod vfs_race_tests {
             },
         )
         .unwrap();
+        // The scan above keeps the directory out; the client naming one file admits only it.
         assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(descriptorless_hidden.clone())).is_none(),
-            "descriptorless didOpen bypassed the project exclusion"
+            state.vfs.read().file_id(&vfs::VfsPath::new(descriptorless_hidden.clone())).is_some(),
+            "a client-named document under the exclusion was refused"
         );
+        crate::handlers::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: hidden_uri.clone() },
+            },
+        )
+        .unwrap();
         assert!(!state.diagnostics_tokens.contains_key(&hidden_uri));
 
         let ext_str = ext.to_string_lossy().into_owned();

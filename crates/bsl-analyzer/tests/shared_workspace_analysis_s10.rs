@@ -613,20 +613,17 @@ async fn unknown_and_excluded_rooted_paths_do_not_collide() {
         "ДатьСтроку",
         test_utils::wait::ceiling(Duration::from_secs(45)),
     );
+    // The client named this file, so it is analysed - from its own buffer. What must not
+    // happen is the collision: its root-relative path equals provider A's, and the answer
+    // may point only at the excluded file itself.
     assert!(
-        excluded_definition["error"].is_object() && excluded_definition["result"].is_null(),
-        "excluded root-relative duplicate must be rejected before resolving provider A: {excluded_definition}"
-    );
-    assert!(
-        excluded_definition["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("excluded from the project")),
-        "excluded didOpen is retained only in the editor buffer, not the analyzed VFS, and the error says which of the two it is: {excluded_definition}"
+        excluded_definition["error"].is_null(),
+        "an opened excluded document is analysed from its buffer: {excluded_definition}"
     );
     assert_eq!(
-        excluded_definition["error"]["code"],
-        json!(lsp_server::ErrorCode::InternalError as i32),
-        "frontend admission errors retain the existing JSON-RPC mapping: {excluded_definition}"
+        excluded_definition["result"]["uri"],
+        json!(excluded_uri),
+        "the excluded duplicate resolves inside itself, never to provider A: {excluded_definition}"
     );
 
     let unknown_path = root.path().join("not-present/CommonModules/Неизвестный/Ext/Module.bsl");

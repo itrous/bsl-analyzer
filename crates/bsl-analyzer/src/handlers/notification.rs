@@ -18,8 +18,14 @@ fn is_handled_uri(uri: &Url) -> bool {
 }
 
 /// Whether `uri` names a document the project's `[source].exclude` took out. Such a
-/// document stays in the editor's buffer set but is never analysed.
+/// document stays in the editor's buffer set but is never analysed - unless the client
+/// opened it while it was excluded: a path the client names is one the user is looking at.
 pub(crate) fn is_excluded_document(state: &GlobalState, uri: &Url) -> bool {
+    !state.client_named_excluded.contains(uri) && path_matches_source_exclusion(state, uri)
+}
+
+/// Whether the exclusions cover the path of `uri`, whoever asked for it.
+fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
     let project = state.project.clone().or_else(|| {
         state.analysis_host.owner().and_then(|owner| match owner.project() {
             mcp_server::WorkspaceRead::Ready(project) => Some(project),
@@ -36,6 +42,39 @@ pub(crate) fn is_excluded_document(state: &GlobalState, uri: &Url) -> bool {
                 && state.source_exclusions.is_excluded_resolved(&path)
         }
     })
+}
+
+/// After a reload installed new exclusions: a client-named document they no longer cover
+/// is an ordinary member of the project from now on, analysed and indexed like any other.
+/// The opposite move is not made here: a document open before an exclusion began to
+/// cover it is withdrawn, not admitted (the asymmetry the owner kept).
+pub(crate) fn forget_lifted_client_named(state: &mut GlobalState) {
+    let lifted: Vec<Url> = state
+        .client_named_excluded
+        .iter()
+        .filter(|uri| !path_matches_source_exclusion(state, uri))
+        .cloned()
+        .collect();
+    for uri in &lifted {
+        state.client_named_excluded.remove(uri);
+    }
+}
+
+/// The first project a session adopts (a shared session learns it from the owner after
+/// the editor already restored its tabs): every open document its exclusions cover was
+/// opened while they were in force, only not yet known, so it is client-named. Later
+/// adoptions do not do this — a document open before an exclusion began to cover it is
+/// withdrawn.
+pub(crate) fn name_documents_opened_before_the_first_project(state: &mut GlobalState) {
+    let covered: Vec<Url> = state
+        .opened_document_uris()
+        .into_iter()
+        .filter(|uri| is_handled_uri(uri) && path_matches_source_exclusion(state, uri))
+        .collect();
+    for uri in covered {
+        tracing::info!(%uri, "document opened before the project was known is excluded; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri);
+    }
 }
 
 /// Cancel whatever diagnostics work is pending for `uri` and clear what was published
@@ -276,6 +315,20 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
     let overlays: Vec<_> =
         documents.iter().filter(|(_, id, _, _)| overlay_ids.insert(*id)).collect();
     let current: rustc_hash::FxHashSet<_> = documents.iter().map(|(_, id, _, _)| *id).collect();
+    // A client-named excluded file whose buffer was closed while the disk gate was held
+    // leaves the VFS, as an undeferred close would take it out, instead of turning
+    // into a disk-backed member of the index it never belonged to.
+    let closed_excluded: Vec<(vfs::FileId, vfs::VfsPath)> = {
+        let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
+        previous
+            .difference(&current)
+            .filter(|file_id| state.is_file_id_excluded(**file_id, &mut resolved))
+            .filter_map(|file_id| {
+                let vfs = state.vfs.read();
+                vfs.exists(*file_id).then(|| (*file_id, vfs.file_path(*file_id).clone()))
+            })
+            .collect()
+    };
     state.analysis_host.request_cancellation();
     state.open_files = current.clone();
     state.open_file_uri_ids = documents.iter().map(|(uri, id, _, _)| (uri.clone(), *id)).collect();
@@ -290,15 +343,24 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
             }
         }
         let mut vfs = state.vfs.write();
+        for (_, path) in &closed_excluded {
+            vfs.set_file_contents(path.clone(), None);
+        }
         for (_, _, path, text) in &overlays {
             vfs.set_file_contents(vfs::VfsPath::new(path), Some(text.clone()));
         }
         let _ = vfs.take_changes();
         drop(vfs);
+        if !closed_excluded.is_empty() {
+            state.mark_shared_view_changed();
+        }
         state.mark_shared_buffers_changed();
     } else {
         {
             let mut vfs = state.vfs.write();
+            for (_, path) in &closed_excluded {
+                vfs.set_file_contents(path.clone(), None);
+            }
             for (_, _, path, text) in &overlays {
                 vfs.set_file_contents(vfs::VfsPath::new(path), Some(text.clone()));
             }
@@ -306,6 +368,9 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
         state.process_changes(false);
         let db = state.analysis_host.raw_database_mut();
         for file_id in previous.difference(&current) {
+            if closed_excluded.iter().any(|(evicted, _)| evicted == file_id) {
+                continue;
+            }
             if let Some(input) = db.try_file_revision_input(*file_id) {
                 let revision = input.revision(db);
                 db.set_file_revision_from_disk(*file_id, revision);
@@ -322,6 +387,7 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
     for (uri, _, _, _) in documents {
         state.enqueue_pending_diagnostics(uri);
     }
+    state.sync_detached_sources();
     state.metadata_rename.buffers_deferred = false;
     Ok(())
 }
@@ -346,6 +412,9 @@ pub(crate) fn open_shared_document(
     state.open_files.insert(file_id);
     if let Some(view) = state.analysis_host.view_mut() {
         view.open(file_id, path.clone(), Arc::from(text));
+    }
+    if state.client_named_excluded.contains(uri) {
+        state.sync_detached_sources();
     }
     state.mark_shared_buffers_changed();
     state.schedule_shared_seed();
@@ -383,18 +452,20 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
 
     state.mem_docs.insert(uri.clone(), text.clone(), version);
 
+    // `exclude` keeps a directory out of the index; it does not refuse a buffer the
+    // client opened. Only this one file is admitted: nothing walks its directory.
+    // Recorded before the disk gate: a deferred open is replayed later, and the
+    // replay must already know the client named this path.
+    if path_matches_source_exclusion(state, &uri) {
+        tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri.clone());
+    }
+
     let Ok(_disk_read) = state.prepare_disk_read() else {
         state.metadata_rename.buffers_deferred = true;
         state.enqueue_pending_diagnostics(uri);
         return Ok(());
     };
-
-    // The buffer is kept, so that lifting the exclusion later brings back the
-    // editor's text; the file itself gets no FileId, no text input and no analysis.
-    if is_excluded_document(state, &uri) {
-        tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; not analysed");
-        return Ok(());
-    }
 
     let file_id = state.vfs_file_for_url(&uri)?;
     if state.analysis_host.is_shared() {
@@ -416,6 +487,9 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     let process_start = Instant::now();
     state.process_changes(!vfs_done);
     let process_changes_ms = process_start.elapsed().as_millis() as u64;
+    if state.client_named_excluded.contains(&uri) {
+        state.sync_detached_sources();
+    }
 
     // An open buffer must be the resident overlay. The VFS dedups by content
     // hash, so a reopen whose buffer matches the last known content produces no
@@ -610,6 +684,61 @@ pub fn handle_did_change(
     Ok(())
 }
 
+/// didClose of a buffer admitted despite `[source].exclude`: the file leaves analysis again
+/// instead of becoming a disk-backed member of the index, which it never was.
+fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
+    let file_id = crate::lsp::file_id(state, uri).ok();
+    if let Some(file_id) = file_id {
+        if let Some(token) = state.preload_tokens.remove(&file_id) {
+            token.cancel();
+        }
+        // Another spelling of the same file may still be open; its buffer keeps the id
+        // and becomes the file's text, the least URI first so hash order cannot choose.
+        let held_elsewhere = state
+            .open_file_uri_ids
+            .iter()
+            .filter(|(other, id)| {
+                **id == file_id && *other != uri && state.mem_docs.contains(other)
+            })
+            .map(|(other, _)| other)
+            .min()
+            .and_then(|other| state.mem_docs.get(other))
+            .map(|text| Arc::<str>::from(text.as_str()));
+        if let Some(text) = held_elsewhere {
+            if let Some(view) = state.analysis_host.view_mut() {
+                view.change(file_id, Arc::clone(&text));
+            }
+            let path = state.vfs.read().file_path(file_id).clone();
+            state.vfs.write().set_file_contents(path, Some(text));
+            if state.analysis_host.owner().is_none() {
+                state.process_changes(!state.vfs_done);
+            } else {
+                let _ = state.vfs.write().take_changes();
+                state.mark_shared_buffers_changed();
+            }
+        } else {
+            state.open_files.remove(&file_id);
+            if let Some(view) = state.analysis_host.view_mut() {
+                view.close(file_id);
+            }
+            let path = state.vfs.read().file_path(file_id).clone();
+            state.vfs.write().set_file_contents(path, None);
+            if state.analysis_host.owner().is_none() {
+                state.process_changes(!state.vfs_done);
+            } else {
+                let _ = state.vfs.write().take_changes();
+                state.mark_shared_view_changed();
+            }
+        }
+    }
+    state.client_named_excluded.remove(uri);
+    state.sync_detached_sources();
+    state.scope_dirty_docs.remove(uri);
+    withdraw_document_diagnostics(state, uri);
+    state.mem_docs.remove(uri);
+    state.open_file_uri_ids.remove(uri);
+}
+
 pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentParams) -> Result<()> {
     let _p = tracing::info_span!("handle_did_close", uri = %params.text_document.uri).entered();
 
@@ -618,6 +747,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     let Ok(_disk_read) = state.prepare_disk_read() else {
         state.metadata_rename.buffers_deferred = true;
         state.mem_docs.remove(&uri);
+        state.client_named_excluded.remove(&uri);
         state.scope_dirty_docs.remove(&uri);
         if let Some(token) = state.diagnostics_tokens.remove(&uri) {
             token.cancel();
@@ -640,6 +770,17 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     };
 
     tracing::debug!("Document closed: {}", uri);
+
+    if state.client_named_excluded.contains(&uri) {
+        // Only while the exclusion still covers the path: a reload that lifted it made
+        // the file an ordinary member of the project, which closes like any other.
+        if path_matches_source_exclusion(state, &uri) {
+            close_client_named_excluded(state, &uri);
+            return Ok(());
+        }
+        state.client_named_excluded.remove(&uri);
+        state.sync_detached_sources();
+    }
 
     if is_excluded_document(state, &uri) {
         state.scope_dirty_docs.remove(&uri);
@@ -1359,8 +1500,128 @@ mod tests {
         assert!(state.diagnostics_tokens.contains_key(&params.text_document.uri));
     }
 
+    /// A standalone state whose exclusions cover `.tmp/Hidden.bsl`, with that file on disk.
+    fn excluded_fixture() -> (GlobalState, impl Sized, tempfile::TempDir, std::path::PathBuf, Url) {
+        let (mut state, receiver) = create_test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let hidden_dir = dir.path().join(".tmp");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        let hidden = hidden_dir.join("Hidden.bsl");
+        std::fs::write(&hidden, "Процедура Скрытая() КонецПроцедуры").unwrap();
+        let uri = Url::from_file_path(&hidden).unwrap();
+        state.source_exclusions = Arc::new(project_model::ExcludedPaths::new([hidden_dir]));
+        (state, receiver, dir, hidden, uri)
+    }
+
+    fn open_text(state: &mut GlobalState, uri: &Url, text: &str) {
+        handle_did_open(
+            state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_owned(),
+                    version: 1,
+                    text: text.to_owned(),
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    fn close(state: &mut GlobalState, uri: &Url) {
+        handle_did_close(
+            state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn did_open_keeps_an_excluded_buffer_without_creating_a_vfs_file() {
+    fn an_excluded_did_open_deferred_by_the_disk_gate_is_analysed_on_replay() {
+        let (mut state, _receiver, _dir, hidden, uri) = excluded_fixture();
+        let writer =
+            state.workspace_disk_gate().begin_write(std::time::Duration::ZERO, &|| false).unwrap();
+        open_text(&mut state, &uri, "Процедура Отложенная() КонецПроцедуры");
+        assert!(state.metadata_rename.buffers_deferred);
+        assert!(state.client_named_excluded.contains(&uri));
+        writer.finish();
+        let _read = state.try_disk_read().unwrap();
+        replay_open_documents_after_disk_transaction(&mut state).unwrap();
+        let file_id = state
+            .vfs
+            .read()
+            .file_id(&vfs::VfsPath::new(hidden))
+            .expect("the replay admits the client-named buffer");
+        assert!(state.open_files.contains(&file_id));
+        assert_eq!(
+            &*state.analysis_host.analysis().file_text(file_id),
+            "Процедура Отложенная() КонецПроцедуры"
+        );
+    }
+
+    #[test]
+    fn an_excluded_did_close_deferred_by_the_disk_gate_takes_the_file_out_on_replay() {
+        let (mut state, _receiver, _dir, _hidden, uri) = excluded_fixture();
+        state.vfs_done = false;
+        open_text(&mut state, &uri, "Процедура Несохраненная() КонецПроцедуры");
+        let file_id = crate::lsp::file_id(&state, &uri).unwrap();
+        let writer =
+            state.workspace_disk_gate().begin_write(std::time::Duration::ZERO, &|| false).unwrap();
+        close(&mut state, &uri);
+        writer.finish();
+        let _read = state.try_disk_read().unwrap();
+        replay_open_documents_after_disk_transaction(&mut state).unwrap();
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(!state.open_files.contains(&file_id));
+        assert!(!state.vfs.read().exists(file_id), "the excluded file outlived its buffer");
+    }
+
+    #[test]
+    fn closing_a_client_named_buffer_after_its_exclusion_was_lifted_keeps_the_file() {
+        let (mut state, _receiver, _dir, _hidden, uri) = excluded_fixture();
+        open_text(&mut state, &uri, "Процедура Несохраненная() КонецПроцедуры");
+        let file_id = crate::lsp::file_id(&state, &uri).unwrap();
+        assert!(state.client_named_excluded.contains(&uri));
+        // What a reload that drops the exclusion installs.
+        state.source_exclusions = Arc::new(project_model::ExcludedPaths::default());
+        close(&mut state, &uri);
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(
+            state.vfs.read().exists(file_id),
+            "a file no longer excluded closes like any member of the project"
+        );
+    }
+
+    #[test]
+    fn a_reload_that_lifts_the_exclusion_makes_an_open_client_named_buffer_a_member() {
+        use base_db::SourceDatabase as _;
+        let (mut state, _receiver, dir, _hidden, uri) = excluded_fixture();
+        let config = dir.path().join("bsl-analyzer.toml");
+        std::fs::write(&config, "[source]\nroot = \".\"\nexclude = [\".tmp\"]\n").unwrap();
+        state.set_workspace_root(dir.path().to_path_buf()).unwrap();
+        open_text(&mut state, &uri, "Процедура Метод() Экспорт\nКонецПроцедуры\n");
+        let file_id = crate::lsp::file_id(&state, &uri).unwrap();
+        let detached = |state: &GlobalState| {
+            let db = state.analysis_host.raw_database();
+            db.source_root_input(base_db::BSL_SOURCE_ROOT).root(db).is_detached(file_id)
+        };
+        assert!(state.client_named_excluded.contains(&uri));
+        assert!(detached(&state));
+
+        std::fs::write(&config, "[source]\nroot = \".\"\n").unwrap();
+        assert!(state.reload_project_config());
+        assert!(
+            !state.client_named_excluded.contains(&uri),
+            "the exemption outlived the exclusion"
+        );
+        assert!(!detached(&state), "a file no longer excluded stayed out of the project");
+        assert!(state.open_files.contains(&file_id));
+    }
+
+    #[test]
+    fn did_open_admits_an_excluded_buffer_only_while_the_client_holds_it() {
         let (mut state, _receiver) = create_test_state();
         let dir = tempfile::tempdir().unwrap();
         let hidden_dir = dir.path().join(".tmp");
@@ -1385,13 +1646,13 @@ mod tests {
         .unwrap();
 
         assert!(state.mem_docs.contains(&uri), "the editor buffer must survive exclusion");
-        assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())).is_none(),
-            "didOpen admitted an excluded document to the VFS"
-        );
-        assert!(state.open_files.is_empty());
-        assert!(state.diagnostics_tokens.is_empty());
-        assert!(state.preload_tokens.is_empty());
+        let file_id = state
+            .vfs
+            .read()
+            .file_id(&vfs::VfsPath::new(hidden.clone()))
+            .expect("a client-named document is admitted to the VFS");
+        assert!(state.open_files.contains(&file_id));
+        assert!(state.diagnostics_tokens.contains_key(&uri));
 
         handle_did_change(
             &mut state,
@@ -1406,8 +1667,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.mem_docs.get(&uri).as_deref(), Some("Процедура ЕщеОдна() КонецПроцедуры"));
-        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())).is_none());
-        assert!(state.diagnostics_tokens.is_empty());
+        assert_eq!(
+            state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())),
+            Some(file_id),
+            "an edit keeps the identity of the admitted file"
+        );
 
         handle_did_close(
             &mut state,
@@ -1418,8 +1682,10 @@ mod tests {
         .unwrap();
         assert!(!state.mem_docs.contains(&uri));
         assert!(!state.scope_dirty_docs.contains(&uri));
-        assert!(state.diagnostics_tokens.is_empty());
-        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden)).is_none());
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(!state.open_files.contains(&file_id));
+        assert!(!state.vfs.read().exists(file_id), "the excluded file outlived its buffer");
+        assert!(state.vfs_file_for_url(&uri).is_err(), "the exclusion applies again");
     }
 
     #[test]
@@ -1470,7 +1736,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn did_open_cannot_create_an_unsaved_vfs_file_through_an_excluded_symlink_alias() {
+    fn did_open_through_an_excluded_symlink_alias_is_recognised_as_excluded() {
         let (mut state, _receiver) = create_test_state();
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
@@ -1497,13 +1763,10 @@ mod tests {
         )
         .unwrap();
 
+        // The exclusion is recognised through the alias, so the document is admitted as a
+        // client-named buffer rather than through an unrecognised second spelling.
         assert!(state.mem_docs.contains(&uri));
-        assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(unsaved)).is_none(),
-            "an excluded unsaved alias entered the VFS"
-        );
-        assert!(state.open_files.is_empty());
-        assert!(state.diagnostics_tokens.is_empty());
+        assert!(state.client_named_excluded.contains(&uri));
     }
 
     #[test]

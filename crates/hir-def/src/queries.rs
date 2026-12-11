@@ -1540,6 +1540,8 @@ pub fn module_index_query(
         tracing::info_span!("module_index", file_count = source_root.iter().count()).entered();
 
     let file_set = source_root.file_set();
+    // `iter` yields the project's members only: a detached member is analysed against
+    // the project but must not answer for a module name, or join a module's bodies.
     let paths: Vec<(FileId, String)> = source_root
         .iter()
         .filter_map(|file_id| {
