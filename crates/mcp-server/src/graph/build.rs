@@ -27,7 +27,7 @@ use stdx::batch::BatchBudget;
 /// inference scale with its bytes, and 500 modules of a large configuration range
 /// from under a megabyte to well over a hundred, so the byte cap is what bounds
 /// the build's peak while the resident method index resolves cross-batch calls.
-pub(super) const GRAPH_BUILD_BATCH: BatchBudget = BatchBudget::files(500).with_bytes(32 << 20);
+pub(crate) const GRAPH_BUILD_BATCH: BatchBudget = BatchBudget::files(500).with_bytes(32 << 20);
 
 #[cfg(test)]
 fn graph_build_path(path: &Path) -> PathBuf {
@@ -472,6 +472,25 @@ impl GraphState {
         let recovery_through = Some(ticket.recovery_cutoff);
         let force_project_reload = ticket.forced;
 
+        // Try centralized PostgreSQL Graph Baseline + local overlay first when configured.
+        // Falls back transparently to local SQLite cache/build if PG graph baseline is not
+        // configured, not migrated, has no snapshot, or encounters structural XML drift.
+        match self.try_publish_postgres_baseline(
+            &workspace_root,
+            generation,
+            observed_through,
+            forced_through,
+            recovery_through,
+        ) {
+            PublishAttemptOutcome::Published => {
+                return bsl_search::lifecycle::Outcome::Completed;
+            }
+            PublishAttemptOutcome::FallBack => {}
+            PublishAttemptOutcome::Refused(failure) => {
+                return self.record_load_failure(is_reload, failure);
+            }
+        }
+
         // On the initial load, reuse a cached build from a previous process run if it
         // still matches the workspace — turning a multi-minute rebuild into a stat
         // walk plus an open. A reload is skipped here: it only fires once drift has
@@ -661,6 +680,167 @@ impl GraphState {
         #[cfg(test)]
         lock_recover(&self.incremental_decisions).push(outcome);
         PublishAttemptOutcome::FallBack
+    }
+
+    fn try_publish_postgres_baseline(
+        &self,
+        workspace_root: &Path,
+        generation: u64,
+        observed_through: u64,
+        forced_through: Option<u64>,
+        recovery_through: Option<u64>,
+    ) -> PublishAttemptOutcome {
+        if std::env::var("BSL_GRAPH_PG_BASELINE").ok().as_deref() == Some("0") {
+            return PublishAttemptOutcome::FallBack;
+        }
+        let Ok(model_project) = project_model::Project::new(workspace_root) else {
+            return PublishAttemptOutcome::FallBack;
+        };
+        let baseline_cfg = &model_project.config.search.baseline;
+        if baseline_cfg.backend != project_model::SearchBaselineBackend::Postgres
+            || !baseline_cfg.postgres.is_configured()
+        {
+            return PublishAttemptOutcome::FallBack;
+        }
+        let resolved = match project_model::resolve_postgres_url(
+            &baseline_cfg.postgres,
+            project_model::PostgresAccessMode::Reader,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::debug!(%error, "PG graph baseline reader credentials unavailable; falling back to local SQLite");
+                return PublishAttemptOutcome::FallBack;
+            }
+        };
+        let pool_max = std::env::var("BSL_SEARCH_PG_POOL_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(2);
+        let adapter = match bsl_search::PostgresGraphBaselineAdapter::new(
+            &resolved.url,
+            baseline_cfg.postgres.schema.as_deref().unwrap_or("public"),
+            Some(pool_max),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                tracing::debug!(%error, "could not connect PG graph baseline pool; falling back to local SQLite");
+                return PublishAttemptOutcome::FallBack;
+            }
+        };
+        if let Err(error) = adapter.verify_ready() {
+            tracing::debug!(%error, "PG graph baseline schema not ready; falling back to local SQLite");
+            return PublishAttemptOutcome::FallBack;
+        }
+        let branch = project_model::current_git_branch(workspace_root);
+        let commit = project_model::current_git_commit(workspace_root);
+        let snapshot = match adapter.resolve_snapshot(branch.as_deref(), commit.as_deref(), None) {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                tracing::debug!(
+                    "no published PG graph baseline snapshot found; falling back to local SQLite"
+                );
+                return PublishAttemptOutcome::FallBack;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "failed resolving PG graph baseline snapshot; falling back to local SQLite");
+                return PublishAttemptOutcome::FallBack;
+            }
+        };
+
+        let project =
+            crate::graph::ProjectSnapshot::load_excluding(workspace_root, &self.cache_exclusions());
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let Some(fp) = super::scan::fingerprint_of_project(&universe.stats, &project) else {
+            return PublishAttemptOutcome::FallBack;
+        };
+        let overlay = match crate::graph_pg_overlay::build_pg_graph_overlay(
+            &adapter,
+            &snapshot,
+            &project,
+            &universe,
+            fp,
+            GRAPH_BUILD_BATCH,
+        ) {
+            Ok(crate::graph_pg_overlay::PgOverlayOutcome::Ready(overlay)) => *overlay,
+            Ok(crate::graph_pg_overlay::PgOverlayOutcome::Fallback(reason)) => {
+                tracing::info!(
+                    %reason,
+                    snapshot_id = %snapshot.snapshot_id,
+                    "PG graph baseline overlay fell back to local SQLite build"
+                );
+                return PublishAttemptOutcome::FallBack;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    snapshot_id = %snapshot.snapshot_id,
+                    "PG graph baseline overlay construction failed; falling back to local SQLite build"
+                );
+                return PublishAttemptOutcome::FallBack;
+            }
+        };
+
+        let overlay_files = overlay.masked_files.len();
+        let snapshot_id = snapshot.snapshot_id.clone();
+        let backend = crate::graph_pg_overlay::PgGraphBackend::new(adapter, snapshot, overlay);
+        let files = universe.files.len();
+        let force_stale = !universe.clean();
+        *lock_recover(&self.scan) = None;
+        let topology_changed = lock_recover(&self.inner)
+            .published
+            .as_ref()
+            .is_some_and(|p| p.fingerprint.topology != fp.topology);
+        let enumerated: std::collections::HashSet<bsl_search::FileKey> = project
+            .search_roots
+            .as_ref()
+            .map(|roots| universe.stats.iter().filter_map(|stat| stat.key(roots)).collect())
+            .unwrap_or_default();
+        let empty_unread: [bsl_search::FileKey; 0] = [];
+        let recovery = self.recovery_proof_with_roots(
+            generation,
+            Some(&empty_unread[..]),
+            crate::graph::snapshot::RecoveryCoverage::WalkedKeys {
+                scope: crate::graph::snapshot::recovery_scope_of(&project),
+                enumerated: &enumerated,
+                complete: universe.clean(),
+                straddled: force_stale,
+            },
+            project.search_roots.as_ref(),
+        );
+        if let Err(error) = install_failure(self.install_pg_overlay_snapshot(
+            backend,
+            Published {
+                generation,
+                fingerprint: fp,
+                stale: false,
+                reload: ReloadState::Idle,
+                force_stale,
+                search_roots: project.search_roots.clone(),
+                observed_through: Some(observed_through),
+            },
+            GraphStatus::Ready { files },
+            forced_through,
+            recovery_through,
+            recovery,
+        )) {
+            return PublishAttemptOutcome::Refused(error);
+        }
+        self.finish_cold_build_ticker();
+        self.ensure_hub_roots(
+            &project.scan_roots,
+            super::scan::topology_u64(&project.configs),
+            project.declaration_epoch,
+        );
+        self.notify_graph_published(topology_changed);
+        tracing::info!(
+            snapshot_id = %snapshot_id,
+            files,
+            overlay_files,
+            generation,
+            "published PostgreSQL graph baseline with local overlay"
+        );
+        PublishAttemptOutcome::Published
     }
 
     fn try_incremental_reload(

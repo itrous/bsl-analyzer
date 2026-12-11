@@ -7,6 +7,7 @@ mod engine;
 mod error;
 mod external_baseline;
 mod fingerprint;
+pub mod graph_baseline;
 mod hybrid;
 mod index;
 mod key_carriers;
@@ -65,6 +66,11 @@ pub use external_baseline::{
     SemanticPublishPhase, SemanticPublishProgress,
 };
 pub use fingerprint::{fingerprint_documents, fingerprint_indexed_documents};
+pub use graph_baseline::{
+    GraphEdgeRecord, GraphFileRecord, GraphGcReport, GraphHeadRecord, GraphNodeRecord,
+    GraphOverviewCounts, GraphPublishInput, GraphPublishReport, GraphSnapshotRecord,
+    GraphUnresolvedCallRecord, PostgresGraphBaselineAdapter, GRAPH_PG_SCHEMA_VERSION,
+};
 pub use hybrid::{fuse_smart, FusedHit, Modality};
 pub use index::{SearchResult, VectorIndex};
 pub use local_baseline::LocalStoreBaselineAdapter;

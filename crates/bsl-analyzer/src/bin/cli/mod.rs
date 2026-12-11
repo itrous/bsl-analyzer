@@ -7,6 +7,7 @@ pub mod deps;
 pub mod diagnostics_baseline;
 pub mod extension;
 pub mod format;
+pub mod graph_baseline;
 pub mod logging;
 pub mod lsp;
 pub mod mcp;

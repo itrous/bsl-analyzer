@@ -61,6 +61,7 @@ use cli::{
     diagnostics_baseline::{self, DiagnosticsCommand},
     extension::{self, ExtensionCommands},
     format::run_format,
+    graph_baseline::{self, GraphCommand},
     logging::{expand_log_file_path, non_empty_env, start_logging, PID_PLACEHOLDER},
     lsp::run_lsp_server,
     mcp::{self, McpCommand},
@@ -198,6 +199,11 @@ enum Commands {
     Search {
         #[command(subcommand)]
         command: SearchCommand,
+    },
+
+    Graph {
+        #[command(subcommand)]
+        command: GraphCommand,
     },
 
     Rules {
@@ -414,6 +420,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some(Commands::Extension { command }) => extension::run(command),
         Some(Commands::Dap) => run_dap_server(),
         Some(Commands::Search { command }) => search_baseline::run(command),
+        Some(Commands::Graph { command }) => graph_baseline::run(command),
         Some(Commands::PlatformHelp { command }) => platform_help_cli::run(command),
         Some(Commands::Rules { command }) => rules::run(command),
         Some(Commands::Deps {
