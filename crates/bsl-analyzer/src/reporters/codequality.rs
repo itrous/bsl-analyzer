@@ -207,6 +207,7 @@ mod tests {
             message: format!("{code} finding"),
             severity: severity.to_string(),
             start_line,
+            start_line_platform: None,
             start_column: 0,
             end_line: start_line,
             end_column: 1,

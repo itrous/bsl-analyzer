@@ -189,6 +189,7 @@ mod tests {
                 message: "Line too long".to_string(),
                 severity: "Warning".to_string(),
                 start_line: 10,
+                start_line_platform: None,
                 start_column: 0,
                 end_line: 10,
                 end_column: 150,
