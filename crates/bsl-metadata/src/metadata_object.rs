@@ -1549,6 +1549,32 @@ mod tests {
         merged.apply_extension_overlay(&partial);
         assert!(merged.absent_conditional_standard_attribute("ЭтоГруппа"));
         assert!(merged.absent_conditional_standard_attribute("Code"));
+
+        // An overlay that enables hierarchy without naming HierarchyType leaves
+        // IsFolder unknown and must clear the base's absence proof for it.
+        let mut hierarchical_only = merged.clone();
+        let enable_hierarchy = crate::xml_parser::parse_catalog_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Catalog uuid="aaaaaaaa-0000-0000-0000-000000000004"><Properties><Name>Тест</Name><Hierarchical>true</Hierarchical></Properties></Catalog></MetaDataObject>"#,
+        ).unwrap();
+        hierarchical_only.apply_extension_overlay(&enable_hierarchy);
+        assert!(!hierarchical_only.absent_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(hierarchical_only.unknown_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(!hierarchical_only.absent_conditional_standard_attribute("Родитель"));
+        assert!(!hierarchical_only.unknown_conditional_standard_attribute("Родитель"));
+        assert!(hierarchical_only.absent_conditional_standard_attribute("Code"));
+
+        // Likewise, an overlay that supplies HierarchyType=HierarchyFoldersAndItems
+        // without repeating <Hierarchical> clears a base HierarchyOfItems refutation.
+        let mut items_base = crate::xml_parser::parse_catalog_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Catalog uuid="aaaaaaaa-0000-0000-0000-000000000005"><Properties><Name>Тест</Name><Hierarchical>true</Hierarchical><HierarchyType>HierarchyOfItems</HierarchyType></Properties></Catalog></MetaDataObject>"#,
+        ).unwrap();
+        assert!(items_base.absent_conditional_standard_attribute("ЭтоГруппа"));
+        let folders_type_only = crate::xml_parser::parse_catalog_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Catalog uuid="aaaaaaaa-0000-0000-0000-000000000006"><Properties><Name>Тест</Name><HierarchyType>HierarchyFoldersAndItems</HierarchyType></Properties></Catalog></MetaDataObject>"#,
+        ).unwrap();
+        items_base.apply_extension_overlay(&folders_type_only);
+        assert!(!items_base.absent_conditional_standard_attribute("ЭтоГруппа"));
+        assert!(items_base.unknown_conditional_standard_attribute("ЭтоГруппа"));
     }
 
     #[test]

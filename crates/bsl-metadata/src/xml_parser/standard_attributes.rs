@@ -29,6 +29,7 @@ pub(crate) struct MdoProperties {
     pub dependence_on_calculation_types: Option<String>,
     explicit_hierarchical: Option<bool>,
     hierarchical_explicitly_supplied: bool,
+    hierarchy_type_explicitly_supplied: bool,
     code_length_explicitly_supplied: bool,
     description_length_explicitly_supplied: bool,
     number_length_explicitly_supplied: bool,
@@ -62,6 +63,7 @@ impl MdoProperties {
             }
         });
         let hierarchical = child_bool(props_node, "Hierarchical");
+        let hierarchy_type_explicitly_supplied = find_child(props_node, "HierarchyType").is_some();
         let hierarchy_type = child_text(props_node, "HierarchyType").map(str::to_owned);
         let check_unique = child_bool(props_node, "CheckUnique");
         let periodicity =
@@ -106,6 +108,7 @@ impl MdoProperties {
             dependence_on_calculation_types,
             explicit_hierarchical,
             hierarchical_explicitly_supplied,
+            hierarchy_type_explicitly_supplied,
             code_length_explicitly_supplied,
             description_length_explicitly_supplied,
             number_length_explicitly_supplied,
@@ -144,14 +147,19 @@ impl MdoProperties {
                         self.number_length_explicitly_supplied && self.number_length.is_none()
                     }
                     PresenceCondition::Hierarchical => {
-                        (self.hierarchical_explicitly_supplied
-                            && self.explicit_hierarchical.is_none())
-                            || (mdo_type == MdoType::Catalog
-                                && spec.kind == StandardKind::IsFolder
-                                && self.explicit_hierarchical == Some(true)
-                                && self.hierarchy_type.as_deref().is_some_and(|v| {
-                                    v != "HierarchyFoldersAndItems" && v != "HierarchyOfItems"
-                                }))
+                        if mdo_type == MdoType::Catalog && spec.kind == StandardKind::IsFolder {
+                            let mentioned = self.hierarchical_explicitly_supplied
+                                || self.hierarchy_type_explicitly_supplied;
+                            let refuted = self.explicit_hierarchical == Some(false)
+                                || self.hierarchy_type.as_deref() == Some("HierarchyOfItems");
+                            let satisfied = self.explicit_hierarchical == Some(true)
+                                && self.hierarchy_type.as_deref()
+                                    == Some("HierarchyFoldersAndItems");
+                            mentioned && !refuted && !satisfied
+                        } else {
+                            self.hierarchical_explicitly_supplied
+                                && self.explicit_hierarchical.is_none()
+                        }
                     }
                     PresenceCondition::HasOwners => {
                         self.owners_explicitly_supplied
