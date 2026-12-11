@@ -35,19 +35,43 @@ pub struct SourceRoot {
     kind: SourceRootKind,
 
     file_set: FileSet,
+
+    /// Members analysed on their own but not part of the project the root describes:
+    /// documents a client opened under `[source].exclude`. Each is a full member of the
+    /// file set — it has a root, a text and diagnostics — yet derived project-wide
+    /// indexes built from the root's paths leave it out, so opening one changes the
+    /// analysis of no other file.
+    detached: std::collections::BTreeSet<FileId>,
 }
 
 impl SourceRoot {
     pub fn new_local(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Local, file_set }
+        SourceRoot { kind: SourceRootKind::Local, file_set, detached: Default::default() }
     }
 
     pub fn new_library(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Library, file_set }
+        SourceRoot { kind: SourceRootKind::Library, file_set, detached: Default::default() }
     }
 
     pub fn new_metadata(file_set: FileSet) -> Self {
-        SourceRoot { kind: SourceRootKind::Metadata, file_set }
+        SourceRoot { kind: SourceRootKind::Metadata, file_set, detached: Default::default() }
+    }
+
+    /// This root with `detached` as its detached members, limited to files it holds.
+    pub fn with_detached(mut self, detached: impl IntoIterator<Item = FileId>) -> Self {
+        let file_set = &self.file_set;
+        self.detached =
+            detached.into_iter().filter(|id| file_set.path_for_file(id).is_some()).collect();
+        self
+    }
+
+    /// Whether `file_id` is a detached member: analysed, but not part of the project.
+    pub fn is_detached(&self, file_id: FileId) -> bool {
+        self.detached.contains(&file_id)
+    }
+
+    pub fn detached(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.detached.iter().copied()
     }
 
     pub fn is_library(&self) -> bool {
@@ -74,7 +98,7 @@ impl SourceRoot {
     /// `FileSet`. See [`FileSet::estimated_heap_size`] for the counting
     /// convention, including its Arc-sharing over-count caveat.
     pub fn estimated_heap_size(&self) -> usize {
-        self.file_set.estimated_heap_size()
+        self.file_set.estimated_heap_size() + self.detached.len() * std::mem::size_of::<FileId>()
     }
 }
 

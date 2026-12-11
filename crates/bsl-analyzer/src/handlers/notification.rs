@@ -354,6 +354,7 @@ pub(crate) fn replay_open_documents_after_disk_transaction(state: &mut GlobalSta
     for (uri, _, _, _) in documents {
         state.enqueue_pending_diagnostics(uri);
     }
+    state.sync_detached_sources();
     state.metadata_rename.buffers_deferred = false;
     Ok(())
 }
@@ -378,6 +379,9 @@ pub(crate) fn open_shared_document(
     state.open_files.insert(file_id);
     if let Some(view) = state.analysis_host.view_mut() {
         view.open(file_id, path.clone(), Arc::from(text));
+    }
+    if state.client_named_excluded.contains(uri) {
+        state.sync_detached_sources();
     }
     state.mark_shared_buffers_changed();
     state.schedule_shared_seed();
@@ -450,6 +454,9 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     let process_start = Instant::now();
     state.process_changes(!vfs_done);
     let process_changes_ms = process_start.elapsed().as_millis() as u64;
+    if state.client_named_excluded.contains(&uri) {
+        state.sync_detached_sources();
+    }
 
     // An open buffer must be the resident overlay. The VFS dedups by content
     // hash, so a reopen whose buffer matches the last known content produces no
@@ -673,6 +680,7 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
         }
     }
     state.client_named_excluded.remove(uri);
+    state.sync_detached_sources();
     state.scope_dirty_docs.remove(uri);
     withdraw_document_diagnostics(state, uri);
     state.mem_docs.remove(uri);
@@ -719,6 +727,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
             return Ok(());
         }
         state.client_named_excluded.remove(&uri);
+        state.sync_detached_sources();
     }
 
     if is_excluded_document(state, &uri) {

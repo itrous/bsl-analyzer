@@ -165,3 +165,105 @@ fn closing_the_buffer_takes_the_excluded_file_out_again() {
     );
     assert!(stand.state.vfs_file_for_url(&stand.excluded_open).is_err());
 }
+
+/// A copy of a common module under an excluded directory, the real module and a file
+/// that calls it. The copy's path sorts before the real one (`.tmp` < `src`), which is
+/// exactly when a path-ordered index would let the copy answer for the module's name.
+struct CopyStand {
+    state: GlobalState,
+    _dir: tempfile::TempDir,
+    real: Url,
+    copy: Url,
+    consumer: Url,
+}
+
+const REAL_MODULE: &str = "Процедура Метод() Экспорт\nКонецПроцедуры\n";
+const COPY_MODULE: &str = "Процедура Другой() Экспорт\nКонецПроцедуры\n";
+const CONSUMER: &str =
+    "Процедура Тест()\n    Общий.Метод();\n    Общий.Другой();\nКонецПроцедуры\n";
+
+fn copy_stand() -> CopyStand {
+    let mut state = create_test_state();
+    state.init_empty_source_root();
+    state.vfs_done = true;
+    let dir = tempfile::tempdir().unwrap();
+    let module = |root: &std::path::Path| root.join("CommonModules/Общий/Ext/Module.bsl");
+    let hidden_dir = dir.path().join(".tmp");
+    let real = module(&dir.path().join("src"));
+    let copy = module(&hidden_dir);
+    let consumer = dir.path().join("src/Consumer.bsl");
+    for (path, text) in [(&real, REAL_MODULE), (&copy, COPY_MODULE), (&consumer, CONSUMER)] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    state.source_exclusions = Arc::new(project_model::ExcludedPaths::new([hidden_dir]));
+    let url = |path: &std::path::Path| Url::from_file_path(path).unwrap();
+    CopyStand { real: url(&real), copy: url(&copy), consumer: url(&consumer), state, _dir: dir }
+}
+
+fn open_text(state: &mut GlobalState, uri: &Url, text: &str) {
+    crate::handlers::handle_did_open(
+        state,
+        DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "bsl".to_owned(),
+                version: 1,
+                text: text.to_owned(),
+            },
+        },
+    )
+    .unwrap();
+}
+
+fn common_module_file(state: &GlobalState) -> Option<vfs::FileId> {
+    use hir::DefDatabase as _;
+    state
+        .analysis_host
+        .raw_database()
+        .module_index(base_db::BSL_SOURCE_ROOT)
+        .resolve_common_module(&hir::Name::new("Общий"))
+}
+
+fn full(items: &[lsp_types::Diagnostic]) -> Vec<String> {
+    let mut items: Vec<_> = items
+        .iter()
+        .map(|item| format!("{:?}@{}: {}", item.code, item.range.start.line, item.message))
+        .collect();
+    items.sort();
+    items
+}
+
+#[test]
+fn an_opened_excluded_copy_of_a_module_changes_no_other_file() {
+    let mut stand = copy_stand();
+    open_text(&mut stand.state, &stand.real, REAL_MODULE);
+    open_text(&mut stand.state, &stand.consumer, CONSUMER);
+    let real_id = stand.state.vfs_file_for_url(&stand.real).unwrap();
+    assert_eq!(common_module_file(&stand.state), Some(real_id));
+    let before = full(&pull(&stand.state, &stand.consumer).unwrap());
+
+    open_text(&mut stand.state, &stand.copy, COPY_MODULE);
+    let copy_id = stand.state.vfs_file_for_url(&stand.copy).unwrap();
+    {
+        let db = stand.state.analysis_host.raw_database();
+        let root = db.source_root_input(base_db::BSL_SOURCE_ROOT).root(db);
+        assert!(root.file_set().path_for_file(&copy_id).is_some(), "the copy is analysed");
+        assert!(root.is_detached(copy_id), "the copy is not part of the project");
+    }
+    assert!(pull(&stand.state, &stand.copy).is_ok(), "the copy itself is analysed");
+    assert_eq!(
+        common_module_file(&stand.state),
+        Some(real_id),
+        "the excluded copy answered for the module's name"
+    );
+    assert_eq!(
+        full(&pull(&stand.state, &stand.consumer).unwrap()),
+        before,
+        "opening the excluded copy changed another file's diagnostics"
+    );
+
+    close(&mut stand.state, &stand.copy);
+    assert_eq!(common_module_file(&stand.state), Some(real_id));
+    assert_eq!(full(&pull(&stand.state, &stand.consumer).unwrap()), before);
+}

@@ -1277,6 +1277,8 @@ impl GlobalState {
             return;
         }
         self.analysis_host.prepare_view();
+        // The new storage's open documents must come back as detached members.
+        self.sync_detached_sources();
         self.shared_view_epoch = self.shared_view_epoch.wrapping_add(1);
         self.shared_view_seeded = false;
         self.shared_seed_queued = true;

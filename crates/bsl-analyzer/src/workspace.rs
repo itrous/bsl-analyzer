@@ -1029,6 +1029,47 @@ impl GlobalState {
             .collect()
     }
 
+    /// The `FileId`s of the client-named excluded documents currently in the VFS.
+    fn client_named_excluded_file_ids(&self) -> Vec<FileId> {
+        let paths = self.client_named_excluded_paths();
+        let vfs = self.vfs.read();
+        let mut ids: Vec<FileId> = paths
+            .into_iter()
+            .filter_map(|path| vfs.file_id(&VfsPath::new(path)))
+            .chain(
+                self.client_named_excluded
+                    .iter()
+                    .filter_map(|uri| self.open_file_uri_ids.get(uri).copied()),
+            )
+            .collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        ids
+    }
+
+    /// Make the client-named excluded documents the detached members of root(0): they
+    /// are analysed, but the project-wide indexes other files resolve through (the
+    /// module index and a module's sibling bodies) do not see them, so opening a copy
+    /// of a module under an excluded directory changes no other file's analysis.
+    pub(crate) fn sync_detached_sources(&mut self) {
+        use base_db::{SourceDatabase, BSL_SOURCE_ROOT};
+        let ids = self.client_named_excluded_file_ids();
+        if self.analysis_host.is_shared() {
+            if let Some(view) = self.analysis_host.view_mut() {
+                view.set_detached_files(ids);
+            }
+            return;
+        }
+        let db = self.analysis_host.raw_database_mut();
+        let Some(input) = db.try_source_root_input(BSL_SOURCE_ROOT) else { return };
+        let root = input.root(db).clone();
+        let wanted = root.clone().with_detached(ids);
+        if wanted != root {
+            self.analysis_host.request_cancellation();
+            self.analysis_host.raw_database_mut().set_source_root(BSL_SOURCE_ROOT, wanted);
+        }
+    }
+
     /// Whether the editor currently has this path open as a document. Checks the
     /// `FileId` open-set (the authority `process_changes` uses to choose overlay
     /// vs disk) as well as the URL-keyed buffer set, because the file-watcher's
@@ -1099,6 +1140,7 @@ impl GlobalState {
 
         let bsl_files = bsl_file_set.len();
         drop(vfs);
+        let detached = self.client_named_excluded_file_ids();
 
         if bsl_files == 0 {
             tracing::warn!(
@@ -1113,7 +1155,10 @@ impl GlobalState {
             // Publish the fresh set unconditionally — even empty — so a reload that
             // removed the last `.bsl` file clears the previous root(0) instead of
             // leaving stale entries alive.
-            db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(bsl_file_set));
+            db.set_source_root(
+                BSL_SOURCE_ROOT,
+                SourceRoot::new_local(bsl_file_set).with_detached(detached),
+            );
 
             let bsl_ids: Vec<_> = db.source_root_input(BSL_SOURCE_ROOT).root(db).iter().collect();
             for file_id in bsl_ids {
