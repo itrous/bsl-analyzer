@@ -18,8 +18,14 @@ fn is_handled_uri(uri: &Url) -> bool {
 }
 
 /// Whether `uri` names a document the project's `[source].exclude` took out. Such a
-/// document stays in the editor's buffer set but is never analysed.
+/// document stays in the editor's buffer set but is never analysed - unless the client
+/// opened it while it was excluded: a path the client names is one the user is looking at.
 pub(crate) fn is_excluded_document(state: &GlobalState, uri: &Url) -> bool {
+    !state.client_named_excluded.contains(uri) && path_matches_source_exclusion(state, uri)
+}
+
+/// Whether the exclusions cover the path of `uri`, whoever asked for it.
+fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
     let project = state.project.clone().or_else(|| {
         state.analysis_host.owner().and_then(|owner| match owner.project() {
             mcp_server::WorkspaceRead::Ready(project) => Some(project),
@@ -389,11 +395,11 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
         return Ok(());
     };
 
-    // The buffer is kept, so that lifting the exclusion later brings back the
-    // editor's text; the file itself gets no FileId, no text input and no analysis.
-    if is_excluded_document(state, &uri) {
-        tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; not analysed");
-        return Ok(());
+    // `exclude` keeps a directory out of the index; it does not refuse a buffer the
+    // client opened. Only this one file is admitted: nothing walks its directory.
+    if path_matches_source_exclusion(state, &uri) {
+        tracing::info!(%uri, "didOpen: document is excluded by [source].exclude; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri.clone());
     }
 
     let file_id = state.vfs_file_for_url(&uri)?;
@@ -610,6 +616,41 @@ pub fn handle_did_change(
     Ok(())
 }
 
+/// didClose of a buffer admitted despite `[source].exclude`: the file leaves analysis again
+/// instead of becoming a disk-backed member of the index, which it never was.
+fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
+    let file_id = crate::lsp::file_id(state, uri).ok();
+    if let Some(file_id) = file_id {
+        if let Some(token) = state.preload_tokens.remove(&file_id) {
+            token.cancel();
+        }
+        // Another spelling of the same file may still be open; its buffer keeps the id.
+        let held_elsewhere = state
+            .open_file_uri_ids
+            .iter()
+            .any(|(other, id)| *id == file_id && other != uri && state.mem_docs.contains(other));
+        if !held_elsewhere {
+            state.open_files.remove(&file_id);
+            if let Some(view) = state.analysis_host.view_mut() {
+                view.close(file_id);
+            }
+            let path = state.vfs.read().file_path(file_id).clone();
+            state.vfs.write().set_file_contents(path, None);
+            if state.analysis_host.owner().is_none() {
+                state.process_changes(!state.vfs_done);
+            } else {
+                let _ = state.vfs.write().take_changes();
+                state.mark_shared_view_changed();
+            }
+        }
+    }
+    state.client_named_excluded.remove(uri);
+    state.scope_dirty_docs.remove(uri);
+    withdraw_document_diagnostics(state, uri);
+    state.mem_docs.remove(uri);
+    state.open_file_uri_ids.remove(uri);
+}
+
 pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentParams) -> Result<()> {
     let _p = tracing::info_span!("handle_did_close", uri = %params.text_document.uri).entered();
 
@@ -618,6 +659,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     let Ok(_disk_read) = state.prepare_disk_read() else {
         state.metadata_rename.buffers_deferred = true;
         state.mem_docs.remove(&uri);
+        state.client_named_excluded.remove(&uri);
         state.scope_dirty_docs.remove(&uri);
         if let Some(token) = state.diagnostics_tokens.remove(&uri) {
             token.cancel();
@@ -640,6 +682,11 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     };
 
     tracing::debug!("Document closed: {}", uri);
+
+    if state.client_named_excluded.contains(&uri) {
+        close_client_named_excluded(state, &uri);
+        return Ok(());
+    }
 
     if is_excluded_document(state, &uri) {
         state.scope_dirty_docs.remove(&uri);
@@ -1360,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn did_open_keeps_an_excluded_buffer_without_creating_a_vfs_file() {
+    fn did_open_admits_an_excluded_buffer_only_while_the_client_holds_it() {
         let (mut state, _receiver) = create_test_state();
         let dir = tempfile::tempdir().unwrap();
         let hidden_dir = dir.path().join(".tmp");
@@ -1385,13 +1432,13 @@ mod tests {
         .unwrap();
 
         assert!(state.mem_docs.contains(&uri), "the editor buffer must survive exclusion");
-        assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())).is_none(),
-            "didOpen admitted an excluded document to the VFS"
-        );
-        assert!(state.open_files.is_empty());
-        assert!(state.diagnostics_tokens.is_empty());
-        assert!(state.preload_tokens.is_empty());
+        let file_id = state
+            .vfs
+            .read()
+            .file_id(&vfs::VfsPath::new(hidden.clone()))
+            .expect("a client-named document is admitted to the VFS");
+        assert!(state.open_files.contains(&file_id));
+        assert!(state.diagnostics_tokens.contains_key(&uri));
 
         handle_did_change(
             &mut state,
@@ -1406,8 +1453,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.mem_docs.get(&uri).as_deref(), Some("Процедура ЕщеОдна() КонецПроцедуры"));
-        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())).is_none());
-        assert!(state.diagnostics_tokens.is_empty());
+        assert_eq!(
+            state.vfs.read().file_id(&vfs::VfsPath::new(hidden.clone())),
+            Some(file_id),
+            "an edit keeps the identity of the admitted file"
+        );
 
         handle_did_close(
             &mut state,
@@ -1418,8 +1468,10 @@ mod tests {
         .unwrap();
         assert!(!state.mem_docs.contains(&uri));
         assert!(!state.scope_dirty_docs.contains(&uri));
-        assert!(state.diagnostics_tokens.is_empty());
-        assert!(state.vfs.read().file_id(&vfs::VfsPath::new(hidden)).is_none());
+        assert!(!state.client_named_excluded.contains(&uri));
+        assert!(!state.open_files.contains(&file_id));
+        assert!(!state.vfs.read().exists(file_id), "the excluded file outlived its buffer");
+        assert!(state.vfs_file_for_url(&uri).is_err(), "the exclusion applies again");
     }
 
     #[test]
@@ -1470,7 +1522,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn did_open_cannot_create_an_unsaved_vfs_file_through_an_excluded_symlink_alias() {
+    fn did_open_through_an_excluded_symlink_alias_is_recognised_as_excluded() {
         let (mut state, _receiver) = create_test_state();
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
@@ -1497,13 +1549,10 @@ mod tests {
         )
         .unwrap();
 
+        // The exclusion is recognised through the alias, so the document is admitted as a
+        // client-named buffer rather than through an unrecognised second spelling.
         assert!(state.mem_docs.contains(&uri));
-        assert!(
-            state.vfs.read().file_id(&vfs::VfsPath::new(unsaved)).is_none(),
-            "an excluded unsaved alias entered the VFS"
-        );
-        assert!(state.open_files.is_empty());
-        assert!(state.diagnostics_tokens.is_empty());
+        assert!(state.client_named_excluded.contains(&uri));
     }
 
     #[test]
