@@ -36,11 +36,11 @@ pub struct SourceRoot {
 
     file_set: FileSet,
 
-    /// Members analysed on their own but not part of the project the root describes:
-    /// documents a client opened under `[source].exclude`. Each is a full member of the
-    /// file set — it has a root, a text and diagnostics — yet derived project-wide
-    /// indexes built from the root's paths leave it out, so opening one changes the
-    /// analysis of no other file.
+    /// Members analysed on their own but not part of the project the root describes
+    /// (a frontend's documents the client asked about individually). Each is a full
+    /// member of the file set — it has a root, a text and diagnostics — yet project-wide
+    /// scans ([`Self::iter`]) and path lookups of project bodies leave it out, so holding
+    /// one changes the analysis of no other file.
     detached: std::collections::BTreeSet<FileId>,
 }
 

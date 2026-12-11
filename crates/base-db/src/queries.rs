@@ -367,7 +367,8 @@ pub fn resolve_vfs_path_query(
     let source_root = source_root_input.root(db);
     let file_set = source_root.file_set();
     let vfs_path = VfsPath::new(PathBuf::from(vfs_path_str));
-    file_set.file_for_path(&vfs_path).copied()
+    // A constructed path asks for a body of the project; a detached member is not one.
+    file_set.file_for_path(&vfs_path).copied().filter(|&file_id| !source_root.is_detached(file_id))
 }
 
 /// Resolve a CONSTRUCTED candidate path whose trailing components may differ
@@ -409,7 +410,7 @@ fn resolve_vfs_path_ci_scan_query(
         vfs_path_str.replace('\\', "/").split('/').map(str::to_owned).collect();
     let source_root = source_root_input.root(db);
     let file_set = source_root.file_set();
-    for file in file_set.iter() {
+    for file in source_root.iter() {
         let Some(path) = file_set.path_for_file(&file) else { continue };
         let real_str = path.as_path().to_string_lossy().replace('\\', "/");
         let real: Vec<&str> = real_str.split('/').collect();
@@ -494,6 +495,29 @@ mod ci_resolution_tests {
         let db = ResolveDb::default();
         let input = SourceRootInput::new(&db, crate::SourceRoot::new_local(file_set_of(paths)));
         (db, input)
+    }
+
+    /// A constructed path names a body of the project: a detached member at that path
+    /// (a document a client opened on its own) does not answer, in either spelling.
+    #[test]
+    fn a_constructed_path_does_not_resolve_to_a_detached_member() {
+        let db = ResolveDb::default();
+        let paths = ["/cf/Catalogs/Товары/Ext/ManagerModule.bsl"];
+        let root = crate::SourceRoot::new_local(file_set_of(&paths));
+        let input = SourceRootInput::new(&db, root.clone());
+        let exact = paths[0].to_owned();
+        let other_case = "/cf/catalogs/Товары/ext/managermodule.bsl".to_owned();
+        let modes = [M::Ci, M::Exact, M::Ci, M::Ci];
+        assert_eq!(resolve_vfs_path_query(&db, input, exact.clone()), Some(vfs::FileId(0)));
+        assert_eq!(
+            resolve_vfs_path_ci_query(&db, input, other_case.clone(), &modes),
+            Some(vfs::FileId(0))
+        );
+
+        let mut db = db;
+        input.set_root(&mut db).to(root.with_detached([vfs::FileId(0)]));
+        assert_eq!(resolve_vfs_path_query(&db, input, exact), None);
+        assert_eq!(resolve_vfs_path_ci_query(&db, input, other_case, &modes), None);
     }
 
     #[test]
