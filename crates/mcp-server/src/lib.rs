@@ -15,6 +15,7 @@ mod diagnostics_state;
 mod drift_classify;
 mod graph;
 mod graph_db;
+pub mod graph_pg_overlay;
 mod graph_query;
 mod http;
 mod indexing;

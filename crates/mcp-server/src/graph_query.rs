@@ -21,6 +21,7 @@ use line_index::TextRange;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::graph_db::SCHEMA_VERSION;
+use crate::graph_pg_overlay::PgGraphBackend;
 use crate::tools::location as loc;
 use bsl_search::FileKey;
 
@@ -31,20 +32,21 @@ thread_local! {
 }
 
 /// A node as stored, before projection to a [`NodeRef`].
-struct StoredNode {
-    id: String,
-    kind: String,
-    name: String,
-    qualified: String,
-    module: Option<String>,
-    file: Option<FileKey>,
-    name_offset: Option<u32>,
-    sig_end: Option<u32>,
-    src_start: Option<u32>,
-    src_end: Option<u32>,
-    dispatch: Option<String>,
-    is_export: Option<bool>,
-    addressable: bool,
+#[derive(Debug, Clone)]
+pub(crate) struct StoredNode {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) qualified: String,
+    pub(crate) module: Option<String>,
+    pub(crate) file: Option<FileKey>,
+    pub(crate) name_offset: Option<u32>,
+    pub(crate) sig_end: Option<u32>,
+    pub(crate) src_start: Option<u32>,
+    pub(crate) src_end: Option<u32>,
+    pub(crate) dispatch: Option<String>,
+    pub(crate) is_export: Option<bool>,
+    pub(crate) addressable: bool,
 }
 
 /// The full declaration signature, from the keyword line containing `name_offset` through
@@ -195,7 +197,7 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredNode> {
 /// `method/file/<rel>::<name>` (the `::` member separator). The half-open upper bound is
 /// the prefix with its last (ASCII separator) byte incremented, so the scan rides the
 /// `id` primary-key index and never matches a sibling scope. `None` for a non-module id.
-fn method_id_range(module_id: &str) -> Option<(String, String)> {
+pub(crate) fn method_id_range(module_id: &str) -> Option<(String, String)> {
     let scope = module_id.strip_prefix("module/")?;
     if scope.is_empty() {
         return None;
@@ -330,7 +332,7 @@ impl ide::ExternalNameSource for GraphNameSource<'_> {
 }
 
 /// Map a stored node kind to the agent-facing static label `NodeRef` expects.
-fn node_kind(kind: &str) -> &'static str {
+pub(crate) fn node_kind(kind: &str) -> &'static str {
     match kind {
         "module" => "module",
         "mdo" => "mdo",
@@ -356,7 +358,7 @@ fn dispatch_labels(stored: &Option<String>) -> Vec<&'static str> {
     labels
 }
 
-fn edge_kind(kind: &str) -> &'static str {
+pub(crate) fn edge_kind(kind: &str) -> &'static str {
     match kind {
         "manager_creates" => "manager_creates",
         "manager_access" => "manager_access",
@@ -375,7 +377,7 @@ fn edge_kind(kind: &str) -> &'static str {
     }
 }
 
-fn provenance(p: &str) -> &'static str {
+pub(crate) fn provenance(p: &str) -> &'static str {
     match p {
         "inferred" => "inferred",
         "visibility_blocked" => "visibility_blocked",
@@ -385,10 +387,17 @@ fn provenance(p: &str) -> &'static str {
     }
 }
 
+/// Storage backend for [`GraphDb`]: either a local SQLite snapshot file or a
+/// centralized PostgreSQL Graph Baseline composed with a local overlay (#252).
+enum GraphBackend {
+    Sqlite(Connection),
+    PostgresOverlay(PgGraphBackend),
+}
+
 /// A read-only handle to a built graph database. Handles onto the published file are lent
 /// by [`crate::graph::GraphStore`]; nothing else opens that file.
 pub(crate) struct GraphDb {
-    conn: Connection,
+    backend: GraphBackend,
 }
 
 /// The graph-derived usage summary for a symbol: total inbound edges and the top calling
@@ -425,11 +434,43 @@ impl GraphDb {
         Ok(db)
     }
 
+    /// Wrap a composite PostgreSQL Graph Baseline + Local Overlay backend.
+    pub(crate) fn from_postgres_overlay(backend: PgGraphBackend) -> Self {
+        Self { backend: GraphBackend::PostgresOverlay(backend) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sqlite_conn(&self) -> Option<&Connection> {
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => Some(conn),
+            GraphBackend::PostgresOverlay(_) => None,
+        }
+    }
+
     fn meta(&self, key: &str) -> anyhow::Result<Option<String>> {
-        self.conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()
-            .with_context(|| format!("reading meta key {key}"))
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+                .optional()
+                .with_context(|| format!("reading meta key {key}")),
+            GraphBackend::PostgresOverlay(pg) => {
+                let s = pg.snapshot();
+                let val = match key {
+                    "schema_version" => Some(s.schema_version.to_string()),
+                    "publication_id" => Some(pg.publication_id()),
+                    "revision" => Some("1".to_owned()),
+                    "fingerprint" => Some(s.fingerprint.to_string()),
+                    "topology_fp" => Some(s.topology_fp.to_string()),
+                    "platform_help_fp" => Some(s.platform_help_fp.to_string()),
+                    "files" => Some(s.file_count.to_string()),
+                    "nodes" => Some(s.node_count.to_string()),
+                    "edges" => Some(s.edge_count.to_string()),
+                    "force_stale" => Some("0".to_owned()),
+                    _ => None,
+                };
+                Ok(val)
+            }
+        }
     }
 
     fn validate_meta(&self) -> anyhow::Result<()> {
@@ -459,11 +500,16 @@ impl GraphDb {
         Ok(())
     }
 
-    /// SQLite's own consistency check of the whole file.
+    /// SQLite's own consistency check of the whole file (no-op for PG baseline).
     pub(crate) fn quick_check(&self) -> anyhow::Result<()> {
-        let verdict: String = self.conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        anyhow::ensure!(verdict == "ok", "quick_check: {verdict}");
-        Ok(())
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                let verdict: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+                anyhow::ensure!(verdict == "ok", "quick_check: {verdict}");
+                Ok(())
+            }
+            GraphBackend::PostgresOverlay(_) => Ok(()),
+        }
     }
 
     /// The build's freshness token — `(revision, fingerprint, force_stale)` — read
@@ -521,7 +567,14 @@ impl GraphDb {
     /// computes needs the paths themselves. Absent key → 0, which is honest only
     /// because `SCHEMA_VERSION` gates out artefacts built before the key existed.
     pub fn unread_files(&self) -> usize {
-        crate::graph_db::read_unread_paths(&self.conn).len()
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => crate::graph_db::read_unread_paths(conn).len(),
+            GraphBackend::PostgresOverlay(pg) => {
+                serde_json::from_str::<Vec<serde_json::Value>>(&pg.snapshot().unread_paths_json)
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            }
+        }
     }
 
     /// The structured modules themselves, for the probe that asks whether any of them can be
@@ -529,7 +582,10 @@ impl GraphDb {
     /// through the roots of the candidate publication and read strictly — an error is an error,
     /// not an empty set. Only this form may speak for what a publication still owes.
     pub fn unread_keys_strict(&self) -> anyhow::Result<Vec<bsl_search::FileKey>> {
-        crate::graph_db::read_unread_keys_strict(&self.conn)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => crate::graph_db::read_unread_keys_strict(conn),
+            GraphBackend::PostgresOverlay(_) => Ok(Vec::new()),
+        }
     }
 
     /// The content hash stored for every indexed file, by durable key; empty when the rows
@@ -537,7 +593,10 @@ impl GraphDb {
     pub(crate) fn stored_fingerprints(
         &self,
     ) -> std::collections::HashMap<bsl_search::FileKey, [u8; 32]> {
-        crate::graph_db::stored_fingerprints_in(&self.conn)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => crate::graph_db::stored_fingerprints_in(conn),
+            GraphBackend::PostgresOverlay(_) => std::collections::HashMap::new(),
+        }
     }
 
     /// The signature hash stored for every indexed file, by durable key; empty when the rows
@@ -545,7 +604,10 @@ impl GraphDb {
     pub(crate) fn stored_sig_hashes(
         &self,
     ) -> std::collections::HashMap<bsl_search::FileKey, Option<u64>> {
-        crate::graph_db::stored_sig_hashes_in(&self.conn)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => crate::graph_db::stored_sig_hashes_in(conn),
+            GraphBackend::PostgresOverlay(_) => std::collections::HashMap::new(),
+        }
     }
 
     /// The content hashes recorded with the stat identity they were read under.
@@ -553,7 +615,10 @@ impl GraphDb {
         &self,
         roots: &bsl_search::WorkspaceRoots,
     ) -> Vec<(std::path::PathBuf, crate::graph::content_hash::Observation)> {
-        crate::graph_db::read_stored_observations_in(&self.conn, roots)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => crate::graph_db::read_stored_observations_in(conn, roots),
+            GraphBackend::PostgresOverlay(_) => Vec::new(),
+        }
     }
 
     /// The callers a signature change must re-project with, or `None` when a point patch
@@ -563,23 +628,55 @@ impl GraphDb {
         sig_changed: &[(&str, &crate::graph_db::ModuleProfile)],
         roots: Option<&bsl_search::WorkspaceRoots>,
     ) -> anyhow::Result<Option<Vec<std::path::PathBuf>>> {
-        crate::graph_db::caller_delta_plan_in(&self.conn, sig_changed, roots)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                crate::graph_db::caller_delta_plan_in(conn, sig_changed, roots)
+            }
+            GraphBackend::PostgresOverlay(_) => Ok(None),
+        }
     }
 
     fn count(&self, sql: &str) -> anyhow::Result<usize> {
-        let n: i64 = self.conn.query_row(sql, [], |r| r.get(0)).context("counting graph rows")?;
-        Ok(n as usize)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                let n: i64 =
+                    conn.query_row(sql, [], |r| r.get(0)).context("counting graph rows")?;
+                Ok(n as usize)
+            }
+            GraphBackend::PostgresOverlay(_) => Ok(0),
+        }
     }
 
     fn fetch_node(&self, id: &str) -> anyhow::Result<Option<StoredNode>> {
-        self.conn
-            .query_row(
-                &format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?1"),
-                params![id],
-                row_to_stored,
-            )
-            .optional()
-            .with_context(|| format!("fetching node {id}"))
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => conn
+                .query_row(
+                    &format!("SELECT {NODE_COLUMNS} FROM nodes WHERE id = ?1"),
+                    params![id],
+                    row_to_stored,
+                )
+                .optional()
+                .with_context(|| format!("fetching node {id}")),
+            GraphBackend::PostgresOverlay(pg) => pg.fetch_node(id),
+        }
+    }
+
+    fn fetch_nodes_batch(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, StoredNode>> {
+        match &self.backend {
+            GraphBackend::Sqlite(_) => {
+                let mut map = std::collections::HashMap::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(n) = self.fetch_node(id)? {
+                        map.insert(id.clone(), n);
+                    }
+                }
+                Ok(map)
+            }
+            GraphBackend::PostgresOverlay(pg) => pg.fetch_nodes_batch(ids),
+        }
     }
 
     /// Resolve a durable id to a stored node, mirroring the in-memory resolver:
@@ -687,12 +784,20 @@ impl GraphDb {
             }
             _ => return Ok(Err(GraphError::NotFound { id: id.to_string() })),
         };
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT {NODE_COLUMNS} FROM nodes WHERE kind = ?1 AND id LIKE ?2"))?;
-        let rows = stmt.query_map(params![sql_kind, format!("{prefix}%")], row_to_stored)?;
-        for row in rows {
-            let node = row?;
+        let candidates = match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {NODE_COLUMNS} FROM nodes WHERE kind = ?1 AND id LIKE ?2"
+                ))?;
+                let rows =
+                    stmt.query_map(params![sql_kind, format!("{prefix}%")], row_to_stored)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            GraphBackend::PostgresOverlay(pg) => {
+                pg.fetch_nodes_by_kind_prefix(sql_kind, &prefix)?
+            }
+        };
+        for node in candidates {
             if node.id.to_lowercase() == target {
                 return Ok(Ok(node));
             }
@@ -705,56 +810,67 @@ impl GraphDb {
     /// `method/<scope>/…` rows; the first member supplies the module's file and display
     /// name. `None` when the module has no methods (then `node` reports `not_found`).
     fn synthesize_module_node(&self, id: &str) -> anyhow::Result<Option<StoredNode>> {
-        let Some((lo, hi)) = method_id_range(id) else { return Ok(None) };
-        let first: Option<(Option<String>, Option<String>, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT file_root_id, file_path, module FROM nodes WHERE kind = 'method' AND id >= ?1 AND id < ?2 \
-                 ORDER BY id LIMIT 1",
-                params![lo, hi],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .context("probing module members")?;
-        let Some((file_root_id, file_path, module_display)) = first else { return Ok(None) };
-        let file = match (file_root_id, file_path) {
-            (Some(root_id), Some(path)) => Some(FileKey::new(root_id, path)),
-            _ => None,
-        };
-        let name = module_display.clone().unwrap_or_else(|| id.to_string());
-        Ok(Some(StoredNode {
-            id: id.to_string(),
-            kind: "module".to_string(),
-            name: name.clone(),
-            qualified: name,
-            module: module_display,
-            file,
-            name_offset: None,
-            sig_end: None,
-            src_start: None,
-            src_end: None,
-            dispatch: None,
-            is_export: None,
-            addressable: true,
-        }))
+        match &self.backend {
+            GraphBackend::PostgresOverlay(pg) => pg.synthesize_module_node(id),
+            GraphBackend::Sqlite(conn) => {
+                let Some((lo, hi)) = method_id_range(id) else { return Ok(None) };
+                let first: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT file_root_id, file_path, module FROM nodes WHERE kind = 'method' AND id >= ?1 AND id < ?2 \
+                         ORDER BY id LIMIT 1",
+                        params![lo, hi],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .context("probing module members")?;
+                let Some((file_root_id, file_path, module_display)) = first else {
+                    return Ok(None);
+                };
+                let file = match (file_root_id, file_path) {
+                    (Some(root_id), Some(path)) => Some(FileKey::new(root_id, path)),
+                    _ => None,
+                };
+                let name = module_display.clone().unwrap_or_else(|| id.to_string());
+                Ok(Some(StoredNode {
+                    id: id.to_string(),
+                    kind: "module".to_string(),
+                    name: name.clone(),
+                    qualified: name,
+                    module: module_display,
+                    file,
+                    name_offset: None,
+                    sig_end: None,
+                    src_start: None,
+                    src_end: None,
+                    dispatch: None,
+                    is_export: None,
+                    addressable: true,
+                }))
+            }
+        }
     }
 
     /// The member methods of a `module/<scope>` node, addressed by the `method/<scope>/…`
     /// id prefix (the durable scope, NOT the `module` display column).
     fn module_members(&self, module_id: &str) -> anyhow::Result<Vec<ide::ModuleMethod>> {
-        let Some((lo, hi)) = method_id_range(module_id) else { return Ok(Vec::new()) };
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, is_export FROM nodes WHERE kind = 'method' AND id >= ?1 AND id < ?2 \
-             ORDER BY name",
-        )?;
-        let rows = stmt.query_map(params![lo, hi], |r| {
-            Ok(ide::ModuleMethod {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                is_export: r.get::<_, Option<i64>>(2)?.map(|v| v != 0),
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().context("listing module members")
+        match &self.backend {
+            GraphBackend::PostgresOverlay(pg) => pg.module_members(module_id),
+            GraphBackend::Sqlite(conn) => {
+                let Some((lo, hi)) = method_id_range(module_id) else { return Ok(Vec::new()) };
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, is_export FROM nodes WHERE kind = 'method' AND id >= ?1 AND id < ?2 \
+                     ORDER BY name",
+                )?;
+                let rows = stmt.query_map(params![lo, hi], |r| {
+                    Ok(ide::ModuleMethod {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        is_export: r.get::<_, Option<i64>>(2)?.map(|v| v != 0),
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().context("listing module members")
+            }
+        }
     }
 
     /// The true distinct-module count: every module that owns a method (derived from the
@@ -763,16 +879,19 @@ impl GraphDb {
     /// Counting `kind='module'` rows alone undercounts, since module nodes are synthesized
     /// on demand and not generally stored — the symptom the agent saw as `modules=13`.
     fn count_modules(&self) -> anyhow::Result<usize> {
+        let GraphBackend::Sqlite(conn) = &self.backend else {
+            return Ok(0);
+        };
         let mut modules: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
-            let mut stmt = self.conn.prepare("SELECT id FROM nodes WHERE kind='module'")?;
+            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE kind='module'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for id in rows {
                 modules.insert(id?);
             }
         }
         {
-            let mut stmt = self.conn.prepare("SELECT id FROM nodes WHERE kind='method'")?;
+            let mut stmt = conn.prepare("SELECT id FROM nodes WHERE kind='method'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for id in rows {
                 if let Some(module) = ide::module_id_of_method(&id?) {
@@ -797,6 +916,10 @@ impl GraphDb {
         if query.is_empty() {
             return Ok(ide::ResolveResult::new(query, Vec::new(), 0));
         }
+        let conn = match &self.backend {
+            GraphBackend::PostgresOverlay(pg) => return pg.resolve(query, limit),
+            GraphBackend::Sqlite(conn) => conn,
+        };
         let mut ranker = ide::ResolveRanker::new(query, limit);
         // Only matched ids are remembered: storing every row of a multi-million-node
         // graph in `HashSet` + `Vec` just to rank top-`limit` matches allocates ~800 MiB
@@ -810,7 +933,7 @@ impl GraphDb {
         let mut module_buf = String::new();
         let mut last_module_buf = String::new();
         {
-            let mut stmt = self.conn.prepare("SELECT id, kind FROM nodes")?;
+            let mut stmt = conn.prepare("SELECT id, kind FROM nodes")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next().context("scanning nodes for resolve")? {
                 let id = row
@@ -926,12 +1049,37 @@ impl GraphDb {
     }
 
     fn in_degree(&self, id: &str) -> anyhow::Result<usize> {
-        let d: Option<i64> = self
-            .conn
-            .query_row("SELECT degree FROM in_degree WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()
-            .context("reading in_degree")?;
-        Ok(d.unwrap_or(0) as usize)
+        match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                let d: Option<i64> = conn
+                    .query_row("SELECT degree FROM in_degree WHERE id = ?1", params![id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .context("reading in_degree")?;
+                Ok(d.unwrap_or(0) as usize)
+            }
+            GraphBackend::PostgresOverlay(pg) => {
+                let map = pg.in_degree_batch(&[id.to_owned()])?;
+                Ok(map.get(id).copied().unwrap_or(0))
+            }
+        }
+    }
+
+    fn in_degree_batch(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, usize>> {
+        match &self.backend {
+            GraphBackend::Sqlite(_) => {
+                let mut map = std::collections::HashMap::with_capacity(ids.len());
+                for id in ids {
+                    map.insert(id.clone(), self.in_degree(id)?);
+                }
+                Ok(map)
+            }
+            GraphBackend::PostgresOverlay(pg) => pg.in_degree_batch(ids),
+        }
     }
 
     fn slice_checked(
@@ -1202,7 +1350,7 @@ impl GraphDb {
 
     /// Wrap an open connection.
     fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self { backend: GraphBackend::Sqlite(conn) }
     }
 
     /// Cold-start overview: node/edge tallies, the most-called nodes, and the
@@ -1212,6 +1360,31 @@ impl GraphDb {
         top_n: usize,
         roots: Option<&bsl_search::WorkspaceRoots>,
     ) -> anyhow::Result<GraphOverview> {
+        if let GraphBackend::PostgresOverlay(pg) = &self.backend {
+            let (counts, top_nodes) = pg.overview_raw(top_n)?;
+            let top_by_centrality = top_nodes
+                .iter()
+                .map(|n| self.node_ref(n, GraphDetail::Signatures, roots))
+                .collect();
+            let edge_provenance = PgGraphBackend::edge_provenance_map(&counts);
+            return Ok(GraphOverview {
+                modules: counts.modules,
+                methods: counts.methods,
+                mdos: counts.mdos,
+                attributes: counts.attributes,
+                tabular_sections: counts.tabular_sections,
+                forms: counts.forms,
+                form_items: counts.form_items,
+                form_attributes: counts.form_attributes,
+                nodes: counts.nodes,
+                edges: counts.edges,
+                top_by_centrality,
+                incomplete: false,
+                edge_provenance,
+                client_to_server_edges: counts.client_to_server_edges,
+            });
+        }
+        let GraphBackend::Sqlite(conn) = &self.backend else { unreachable!() };
         let nodes = self.count("SELECT COUNT(*) FROM nodes")?;
         let methods = self.count("SELECT COUNT(*) FROM nodes WHERE kind='method'")?;
         let modules = self.count_modules()?;
@@ -1229,7 +1402,7 @@ impl GraphDb {
         let mut edge_provenance = std::collections::BTreeMap::new();
         {
             let mut stmt =
-                self.conn.prepare("SELECT provenance, COUNT(*) FROM edges GROUP BY provenance")?;
+                conn.prepare("SELECT provenance, COUNT(*) FROM edges GROUP BY provenance")?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?;
             for row in rows {
@@ -1239,9 +1412,8 @@ impl GraphDb {
         }
 
         let top_ids: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM in_degree ORDER BY degree DESC, id ASC LIMIT ?1")?;
+            let mut stmt =
+                conn.prepare("SELECT id FROM in_degree ORDER BY degree DESC, id ASC LIMIT ?1")?;
             let rows = stmt.query_map(params![top_n as i64], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -1298,14 +1470,45 @@ impl GraphDb {
         provenance_filter: &[String],
         kind_filter: &[String],
     ) -> anyhow::Result<Vec<StoredEdge>> {
-        let mut edges = Vec::new();
-        if matches!(dir, Direction::Out | Direction::Both) {
-            self.collect_edges("from_id", node_id, provenance_filter, kind_filter, &mut edges)?;
+        self.directed_edges_batch(&[node_id.to_owned()], dir, provenance_filter, kind_filter)
+    }
+
+    fn directed_edges_batch(
+        &self,
+        frontier: &[String],
+        dir: Direction,
+        provenance_filter: &[String],
+        kind_filter: &[String],
+    ) -> anyhow::Result<Vec<StoredEdge>> {
+        match &self.backend {
+            GraphBackend::PostgresOverlay(pg) => {
+                pg.directed_edges_batch(frontier, dir, provenance_filter, kind_filter)
+            }
+            GraphBackend::Sqlite(_) => {
+                let mut edges = Vec::new();
+                for node_id in frontier {
+                    if matches!(dir, Direction::Out | Direction::Both) {
+                        self.collect_edges(
+                            "from_id",
+                            node_id,
+                            provenance_filter,
+                            kind_filter,
+                            &mut edges,
+                        )?;
+                    }
+                    if matches!(dir, Direction::In | Direction::Both) {
+                        self.collect_edges(
+                            "to_id",
+                            node_id,
+                            provenance_filter,
+                            kind_filter,
+                            &mut edges,
+                        )?;
+                    }
+                }
+                Ok(edges)
+            }
         }
-        if matches!(dir, Direction::In | Direction::Both) {
-            self.collect_edges("to_id", node_id, provenance_filter, kind_filter, &mut edges)?;
-        }
-        Ok(edges)
     }
 
     fn collect_edges(
@@ -1316,7 +1519,8 @@ impl GraphDb {
         kind_filter: &[String],
         out: &mut Vec<StoredEdge>,
     ) -> anyhow::Result<()> {
-        let mut stmt = self.conn.prepare(&format!(
+        let GraphBackend::Sqlite(conn) = &self.backend else { return Ok(()) };
+        let mut stmt = conn.prepare(&format!(
             "SELECT from_id, to_id, kind, provenance, call_start, call_end, call_absent, crosses \
              FROM edges WHERE {column} = ?1",
         ))?;
@@ -1370,28 +1574,36 @@ impl GraphDb {
 
         for _ in 0..depth {
             let mut next = Vec::new();
-            for node_id in &frontier {
-                for edge in self.directed_edges(
-                    node_id,
-                    params.dir,
-                    &params.provenance_filter,
-                    &params.edge_kind_filter,
-                )? {
-                    let downstream = &edge.from == node_id;
-                    let other = if downstream { edge.to.clone() } else { edge.from.clone() };
-                    if other != root.id {
-                        if downstream {
-                            out_reached.insert(other.clone());
-                        } else {
-                            in_reached.insert(other.clone());
-                        }
+            let frontier_set: std::collections::HashSet<&str> =
+                frontier.iter().map(String::as_str).collect();
+            let hop_edges = self.directed_edges_batch(
+                &frontier,
+                params.dir,
+                &params.provenance_filter,
+                &params.edge_kind_filter,
+            )?;
+            for edge in hop_edges {
+                let from_in = frontier_set.contains(edge.from.as_str());
+                let to_in = frontier_set.contains(edge.to.as_str());
+                if from_in && matches!(params.dir, Direction::Out | Direction::Both) {
+                    if edge.to != root.id {
+                        out_reached.insert(edge.to.clone());
                     }
-                    out_edges.push(edge);
-                    if seen.insert(other.clone()) {
-                        next.push(other.clone());
-                        discovered.push(other);
+                    if seen.insert(edge.to.clone()) {
+                        next.push(edge.to.clone());
+                        discovered.push(edge.to.clone());
                     }
                 }
+                if to_in && matches!(params.dir, Direction::In | Direction::Both) {
+                    if edge.from != root.id {
+                        in_reached.insert(edge.from.clone());
+                    }
+                    if seen.insert(edge.from.clone()) {
+                        next.push(edge.from.clone());
+                        discovered.push(edge.from.clone());
+                    }
+                }
+                out_edges.push(edge);
             }
             if next.is_empty() {
                 break;
@@ -1403,10 +1615,12 @@ impl GraphDb {
         let in_total =
             matches!(params.dir, Direction::In | Direction::Both).then_some(in_reached.len());
 
-        // Centrality-ranked tail-drop of discovered (non-root) nodes.
+        // Centrality-ranked tail-drop of discovered (non-root) nodes (batched to avoid N+1 on PG).
+        let degrees = self.in_degree_batch(&discovered)?;
         let mut ranked: Vec<(usize, String)> = Vec::with_capacity(discovered.len());
         for id in discovered {
-            ranked.push((self.in_degree(&id)?, id));
+            let deg = degrees.get(&id).copied().unwrap_or(0);
+            ranked.push((deg, id));
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let total = ranked.len();
@@ -1418,10 +1632,12 @@ impl GraphDb {
         }
         let kept: std::collections::HashSet<&String> = ranked.iter().map(|(_, id)| id).collect();
 
+        let kept_ids: Vec<String> = ranked.iter().map(|(_, id)| id.clone()).collect();
+        let fetched_nodes = self.fetch_nodes_batch(&kept_ids)?;
         let mut nodes = Vec::with_capacity(ranked.len());
         for (_, id) in &ranked {
-            if let Some(n) = self.fetch_node(id)? {
-                nodes.push(self.node_ref(&n, params.detail, roots));
+            if let Some(n) = fetched_nodes.get(id) {
+                nodes.push(self.node_ref(n, params.detail, roots));
             }
         }
 
@@ -1665,13 +1881,21 @@ impl GraphDb {
         let mut attr_hi = attr_lo.clone();
         let last = attr_hi.pop().expect("attribute prefix ends in '/'"); // ASCII '/'
         attr_hi.push(((last as u8) + 1) as char);
-        let mut stmt = self.conn.prepare(REFERENCING_FILES_SQL)?;
-        let rows = stmt
-            .query_map(params![mdo_id, attr_lo, attr_hi], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("collecting referencing files")?;
+        let rows = match &self.backend {
+            GraphBackend::Sqlite(conn) => {
+                let mut stmt = conn.prepare(REFERENCING_FILES_SQL)?;
+                let collected = stmt
+                    .query_map(params![mdo_id, attr_lo, attr_hi], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("collecting referencing files")?;
+                collected
+            }
+            GraphBackend::PostgresOverlay(pg) => {
+                pg.referencing_files_keys(mdo_id, &attr_lo, &attr_hi)?
+            }
+        };
         Ok(rows
             .into_iter()
             .filter_map(|(root_id, path)| match roots {
@@ -1863,17 +2087,18 @@ impl bsl_search::GraphContextProvider for GraphDbContextProvider {
     }
 }
 
-struct StoredEdge {
-    from: String,
-    to: String,
-    kind: String,
-    provenance: String,
+#[derive(Debug, Clone)]
+pub(crate) struct StoredEdge {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) kind: String,
+    pub(crate) provenance: String,
     /// The call's byte range in the `from` node's file, when this row records one.
-    call_start: Option<u32>,
-    call_end: Option<u32>,
+    pub(crate) call_start: Option<u32>,
+    pub(crate) call_end: Option<u32>,
     /// The contract code for why there is no range, when there is none.
-    call_absent: Option<String>,
-    crosses: bool,
+    pub(crate) call_absent: Option<String>,
+    pub(crate) crosses: bool,
 }
 
 /// What one served edge answers when its caller asked where its call is written.
@@ -2296,7 +2521,8 @@ mod tests {
         .unwrap();
         let db = GraphDb::from_connection(conn);
         let plan: Vec<String> = db
-            .conn
+            .sqlite_conn()
+            .unwrap()
             .prepare(&format!("EXPLAIN QUERY PLAN {}", super::REFERENCING_FILES_SQL))
             .unwrap()
             .query_map(

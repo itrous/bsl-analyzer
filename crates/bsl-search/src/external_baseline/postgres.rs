@@ -3497,11 +3497,16 @@ fn load_snapshot_file_rows(
 pub fn ensure_the_roots_mean_the_same_elsewhere(
     documents: &[IndexedDocument],
 ) -> Result<(), SearchError> {
-    let unportable: BTreeSet<&str> = documents
-        .iter()
-        .map(|document| document.root_id.as_str())
-        .filter(|root_id| names_an_absolute_place(root_id))
-        .collect();
+    ensure_root_ids_portable(documents.iter().map(|document| document.root_id.as_str()))
+}
+
+/// Validates that a sequence of `root_id` strings are portable across machines (not absolute host
+/// paths).
+pub fn ensure_root_ids_portable<'a>(
+    root_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), SearchError> {
+    let unportable: BTreeSet<&str> =
+        root_ids.into_iter().filter(|root_id| names_an_absolute_place(root_id)).collect();
     if unportable.is_empty() {
         return Ok(());
     }

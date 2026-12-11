@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 mod postgres;
-pub use postgres::ensure_the_roots_mean_the_same_elsewhere;
+pub use postgres::{ensure_root_ids_portable, ensure_the_roots_mean_the_same_elsewhere};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineSnapshotRecord {

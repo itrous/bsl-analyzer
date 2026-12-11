@@ -156,13 +156,29 @@ impl SnapshotPool {
     }
 }
 
-/// The file an installed publication is served from: a handle opened on demand must find the
-/// same file — not another one renamed to its name — holding the same publication.
+/// The backing store an installed publication is served from: either a local SQLite file
+/// (where handles opened on demand must verify path identity and token) or an in-memory
+/// composite PostgreSQL Graph Baseline + Local Overlay backend.
 #[derive(Clone)]
-struct InstalledSource {
-    path: PathBuf,
-    identity: GraphPathIdentity,
-    token: (u64, crate::graph_db::GraphFp, bool),
+enum InstalledSource {
+    Sqlite {
+        path: PathBuf,
+        identity: GraphPathIdentity,
+        token: (u64, crate::graph_db::GraphFp, bool),
+    },
+    PostgresOverlay {
+        backend: Box<crate::graph_pg_overlay::PgGraphBackend>,
+        token: (u64, crate::graph_db::GraphFp, bool),
+        unread_files: usize,
+    },
+}
+
+impl InstalledSource {
+    fn token(&self) -> (u64, crate::graph_db::GraphFp, bool) {
+        match self {
+            Self::Sqlite { token, .. } | Self::PostgresOverlay { token, .. } => *token,
+        }
+    }
 }
 
 /// Whether the store lends handles, as this process's ownership of the graph file allows.
@@ -378,7 +394,7 @@ impl GraphStore {
         Some(GraphStoreStatus {
             generation: served.then_some(pool.generation),
             idle_force_stale: served
-                .then(|| pool.source.as_ref().map(|source| source.token.2))
+                .then(|| pool.source.as_ref().map(|source| source.token().2))
                 .flatten(),
         })
     }
@@ -441,65 +457,85 @@ impl GraphStore {
                 }
                 if pool.handles() < SNAPSHOT_POOL_CAP {
                     if let Some(source) = pool.source.clone() {
-                        let (path, token) = (source.path.clone(), source.token);
-                        pool.opening += 1;
-                        drop(pool);
-                        let opened = std::panic::catch_unwind(|| {
-                            GraphPathIdentity::read(&path).map_err(anyhow::Error::from).and_then(
-                                |identity| {
-                                    anyhow::ensure!(
-                                        identity == source.identity,
-                                        "another file is at the graph's path"
-                                    );
-                                    PooledSnapshotEntry::open(&path)
-                                },
-                            )
-                        });
-                        pool = lock_recover(&self.shared.pool);
-                        pool.opening -= 1;
-                        self.shared.returned.notify_all();
-                        let opened = match opened {
-                            Ok(opened) => opened,
-                            Err(panic) => {
+                        match source {
+                            InstalledSource::PostgresOverlay { backend, token, unread_files } => {
+                                let entry = PooledSnapshotEntry {
+                                    generation: token.0,
+                                    fingerprint: token.1,
+                                    force_stale: token.2,
+                                    db: GraphDb::from_postgres_overlay(*backend),
+                                    unread_files,
+                                };
+                                pool.lent += 1;
+                                let workspace_roots = pool.roots.clone();
+                                return Ok(GraphSnapshot::lent(
+                                    entry,
+                                    self.clone(),
+                                    workspace_roots,
+                                ));
+                            }
+                            InstalledSource::Sqlite { path, identity, token } => {
+                                pool.opening += 1;
                                 drop(pool);
-                                std::panic::resume_unwind(panic);
-                            }
-                        };
-                        if pool.source.as_ref().is_none_or(|served| served.token != token) {
-                            // Another publication was installed meanwhile: ask again.
-                            continue;
-                        }
-                        match opened {
-                            Ok(entry)
-                                if entry.token() == token
-                                    && pool
-                                        .source
-                                        .as_ref()
-                                        .is_some_and(|served| served.token == token) =>
-                            {
-                                if pool.admission == Admission::Open && !pool.installing {
-                                    pool.lent += 1;
-                                    let workspace_roots = pool.roots.clone();
-                                    return Ok(GraphSnapshot::lent(
-                                        entry,
-                                        self.clone(),
-                                        workspace_roots,
-                                    ));
+                                let opened = std::panic::catch_unwind(|| {
+                                    GraphPathIdentity::read(&path)
+                                        .map_err(anyhow::Error::from)
+                                        .and_then(|actual_identity| {
+                                            anyhow::ensure!(
+                                                actual_identity == identity,
+                                                "another file is at the graph's path"
+                                            );
+                                            PooledSnapshotEntry::open(&path)
+                                        })
+                                });
+                                pool = lock_recover(&self.shared.pool);
+                                pool.opening -= 1;
+                                self.shared.returned.notify_all();
+                                let opened = match opened {
+                                    Ok(opened) => opened,
+                                    Err(panic) => {
+                                        drop(pool);
+                                        std::panic::resume_unwind(panic);
+                                    }
+                                };
+                                if pool.source.as_ref().is_none_or(|served| served.token() != token)
+                                {
+                                    // Another publication was installed meanwhile: ask again.
+                                    continue;
                                 }
-                                continue;
-                            }
-                            Ok(entry) => {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    found = ?entry.token(),
-                                    expected = ?token,
-                                    "the graph file no longer holds the installed publication"
-                                );
-                                return Err(GraphReadError::Changed);
-                            }
-                            Err(error) => {
-                                tracing::warn!(path = %path.display(), %error, "could not open a graph read handle");
-                                return Err(GraphReadError::Unavailable);
+                                match opened {
+                                    Ok(entry)
+                                        if entry.token() == token
+                                            && pool
+                                                .source
+                                                .as_ref()
+                                                .is_some_and(|served| served.token() == token) =>
+                                    {
+                                        if pool.admission == Admission::Open && !pool.installing {
+                                            pool.lent += 1;
+                                            let workspace_roots = pool.roots.clone();
+                                            return Ok(GraphSnapshot::lent(
+                                                entry,
+                                                self.clone(),
+                                                workspace_roots,
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                    Ok(entry) => {
+                                        tracing::warn!(
+                                            path = %path.display(),
+                                            found = ?entry.token(),
+                                            expected = ?token,
+                                            "the graph file no longer holds the installed publication"
+                                        );
+                                        return Err(GraphReadError::Changed);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(path = %path.display(), %error, "could not open a graph read handle");
+                                        return Err(GraphReadError::Unavailable);
+                                    }
+                                }
                             }
                         }
                     }
@@ -569,8 +605,12 @@ impl GraphStore {
             return;
         };
         let mut pool = lock_recover(&self.shared.pool);
-        if let Some(source) = pool.source.as_mut().filter(|source| source.path == path) {
-            source.identity = identity;
+        if let Some(InstalledSource::Sqlite { path: src_path, identity: src_id, .. }) =
+            pool.source.as_mut()
+        {
+            if *src_path == path {
+                *src_id = identity;
+            }
         }
     }
 
@@ -659,7 +699,46 @@ impl GraphStore {
         let unread_files = entry.unread_files;
         let closing = std::mem::take(&mut pool.entries);
         pool.generation = entry.generation;
-        pool.source = Some(InstalledSource { path, identity, token: entry.token() });
+        pool.source = Some(InstalledSource::Sqlite { path, identity, token: entry.token() });
+        pool.entries.push(entry);
+        pool.roots = roots;
+        pool.installed = true;
+        pool.unusable = None;
+        drop(pool);
+        drop(closing);
+        self.shared.returned.notify_all();
+        Some(unread_files)
+    }
+
+    /// Serve a composite PostgreSQL Graph Baseline + Local Overlay publication from memory.
+    pub(super) fn install_pg_overlay(
+        &self,
+        backend: crate::graph_pg_overlay::PgGraphBackend,
+        generation: u64,
+        fingerprint: crate::graph_db::GraphFp,
+        force_stale: bool,
+        unread_files: usize,
+        roots: Option<bsl_search::WorkspaceRoots>,
+    ) -> Option<usize> {
+        let mut pool = lock_recover(&self.shared.pool);
+        if pool.admission == Admission::Retired {
+            return None;
+        }
+        let closing = std::mem::take(&mut pool.entries);
+        let token = (generation, fingerprint, force_stale);
+        let entry = PooledSnapshotEntry {
+            generation,
+            fingerprint,
+            force_stale,
+            db: GraphDb::from_postgres_overlay(backend.clone()),
+            unread_files,
+        };
+        pool.generation = generation;
+        pool.source = Some(InstalledSource::PostgresOverlay {
+            backend: Box::new(backend),
+            token,
+            unread_files,
+        });
         pool.entries.push(entry);
         pool.roots = roots;
         pool.installed = true;
@@ -805,22 +884,47 @@ pub(super) struct PreparedSnapshotPool {
     /// The one handle opened and checked before the publication is installed; the rest of the
     /// pool opens on demand once it is.
     entry: Option<PooledSnapshotEntry>,
+    /// Optional composite PostgreSQL Graph Baseline + Local Overlay backend (when installing
+    /// an in-memory PG baseline publication instead of a local SQLite file).
+    pg_backend: Option<Box<crate::graph_pg_overlay::PgGraphBackend>>,
     path: PathBuf,
     /// The artefact's own unread set, read STRICTLY and bound to the generation validated
     /// above. `None` when the metadata would not read: that is a failure to look, and it says
     /// nothing at all about what this publication owes.
     declared_unread: Option<Vec<bsl_search::FileKey>>,
-    path_identity: GraphPathIdentity,
+    path_identity: Option<GraphPathIdentity>,
     expected_generation: u64,
     expected_fingerprint: crate::graph_db::GraphFp,
     expected_force_stale: bool,
     /// The file stays in use while this handle is prepared and not yet installed.
-    _file_use: FileUse,
+    _file_use: Option<FileUse>,
     /// Reads held back since a replacement was renamed in, until this pool is installed.
     pause: Option<ReplacementPause>,
 }
 
 impl PreparedSnapshotPool {
+    /// Wrap a ready PostgreSQL Graph Baseline + Local Overlay backend for installation
+    /// through the single [`GraphState::install_prepared_snapshot`] path.
+    pub(super) fn from_pg_overlay(
+        backend: crate::graph_pg_overlay::PgGraphBackend,
+        expected_generation: u64,
+        expected_fingerprint: crate::graph_db::GraphFp,
+        expected_force_stale: bool,
+    ) -> Self {
+        Self {
+            entry: None,
+            pg_backend: Some(Box::new(backend)),
+            path: PathBuf::new(),
+            declared_unread: Some(Vec::new()),
+            path_identity: None,
+            expected_generation,
+            expected_fingerprint,
+            expected_force_stale,
+            _file_use: None,
+            pause: None,
+        }
+    }
+
     /// Keep new reads waiting until this pool is installed: the file under it was just
     /// replaced, and nothing of the previous publication may be lent in between.
     pub(super) fn hold_reads(&mut self, pause: ReplacementPause) {
@@ -1099,13 +1203,14 @@ impl GraphState {
             Some(entry.db.unread_keys_strict().map_err(SnapshotPrepareError::Open)?);
         Ok(PreparedSnapshotPool {
             entry: Some(entry),
+            pg_backend: None,
             path,
             declared_unread,
-            path_identity: after,
+            path_identity: Some(after),
             expected_generation,
             expected_fingerprint,
             expected_force_stale,
-            _file_use: file_use,
+            _file_use: Some(file_use),
             pause: None,
         })
     }
@@ -1189,29 +1294,42 @@ impl GraphState {
                 prepared.expected_fingerprint,
                 prepared.expected_force_stale,
             );
-            let path = self.graph_db_path().ok_or_else(|| {
-                SnapshotInstallError::Operation("graph path unavailable".to_owned())
-            })?;
-            match GraphPathIdentity::read(&path) {
-                Ok(identity) if identity == prepared.path_identity => {}
-                Ok(_) => return Err(SnapshotInstallError::Changed),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if prepared.pg_backend.is_some() {
+                if (published.generation, published.fingerprint, published.force_stale) != expected
+                {
                     return Err(SnapshotInstallError::Changed);
                 }
-                Err(error) => return Err(SnapshotInstallError::Operation(error.to_string())),
-            }
-            let validation = &prepared
-                .entry
-                .as_ref()
-                .ok_or_else(|| SnapshotInstallError::Operation("empty snapshot pool".to_owned()))?
-                .db;
-            let actual = validation
-                .freshness_token()
-                .map_err(|error| SnapshotInstallError::Operation(error.to_string()))?;
-            if actual != expected
-                || (published.generation, published.fingerprint, published.force_stale) != expected
-            {
-                return Err(SnapshotInstallError::Changed);
+            } else {
+                let path = self.graph_db_path().ok_or_else(|| {
+                    SnapshotInstallError::Operation("graph path unavailable".to_owned())
+                })?;
+                let expected_identity = prepared.path_identity.as_ref().ok_or_else(|| {
+                    SnapshotInstallError::Operation("missing snapshot path identity".to_owned())
+                })?;
+                match GraphPathIdentity::read(&path) {
+                    Ok(identity) if identity == *expected_identity => {}
+                    Ok(_) => return Err(SnapshotInstallError::Changed),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(SnapshotInstallError::Changed);
+                    }
+                    Err(error) => return Err(SnapshotInstallError::Operation(error.to_string())),
+                }
+                let validation = &prepared
+                    .entry
+                    .as_ref()
+                    .ok_or_else(|| {
+                        SnapshotInstallError::Operation("empty snapshot pool".to_owned())
+                    })?
+                    .db;
+                let actual = validation
+                    .freshness_token()
+                    .map_err(|error| SnapshotInstallError::Operation(error.to_string()))?;
+                if actual != expected
+                    || (published.generation, published.fingerprint, published.force_stale)
+                        != expected
+                {
+                    return Err(SnapshotInstallError::Changed);
+                }
             }
             let observed_through = published.observed_through;
             // What only a probe can heal: a scan that could not vouch for itself, and files
@@ -1235,14 +1353,31 @@ impl GraphState {
             let mut recovery = recovery;
             recovery.straddled |= published.force_stale;
             let mut inner = lock_recover(&self.inner);
-            let entry =
-                prepared.entry.take().expect("a prepared pool holds its handle until installed");
-            inner.indexing_unread_files = self.store.install(
-                prepared.path.clone(),
-                prepared.path_identity.clone(),
-                entry,
-                published.search_roots.clone(),
-            );
+            if let Some(backend) = prepared.pg_backend.take() {
+                inner.indexing_unread_files = self.store.install_pg_overlay(
+                    *backend,
+                    published.generation,
+                    published.fingerprint,
+                    published.force_stale,
+                    0,
+                    published.search_roots.clone(),
+                );
+            } else {
+                let entry = prepared
+                    .entry
+                    .take()
+                    .expect("a prepared pool holds its handle until installed");
+                let identity = prepared
+                    .path_identity
+                    .clone()
+                    .expect("SQLite prepared pool carries path identity");
+                inner.indexing_unread_files = self.store.install(
+                    prepared.path.clone(),
+                    identity,
+                    entry,
+                    published.search_roots.clone(),
+                );
+            }
             inner.published = Some(published);
             inner.status = status;
             // Inside the publishing critical section, under `inner`: a reader holding it never
@@ -2184,7 +2319,12 @@ mod tests {
             graph.prepare_snapshot_pool(generation, fingerprint, force_stale).unwrap();
         let mut entry = prepared.entry.take().unwrap();
         entry.generation = generation + 1;
-        graph.store.install(prepared.path.clone(), prepared.path_identity.clone(), entry, roots);
+        graph.store.install(
+            prepared.path.clone(),
+            prepared.path_identity.clone().expect("sqlite pool has path identity"),
+            entry,
+            roots,
+        );
         assert!(
             provider.try_graph_context(module, "Главная", "procedure").is_err(),
             "a render against a newer publication fails, so its mark is kept"
@@ -2580,7 +2720,10 @@ mod tests {
             graph.prepare_snapshot_pool(generation, fingerprint, force_stale).unwrap();
         let mut entry = prepared.entry.take().unwrap();
         entry.generation = generation + 1;
-        let (path, identity) = (prepared.path.clone(), prepared.path_identity.clone());
+        let (path, identity) = (
+            prepared.path.clone(),
+            prepared.path_identity.clone().expect("sqlite pool has path identity"),
+        );
 
         let old = graph.snapshot().expect("the published pool lends a handle");
         let publishing = graph.store.clone();
