@@ -748,6 +748,25 @@ mod contract_surface {
                     prune
                       execute
                       source-dir (-s)
+              graph
+                baseline
+                  publish
+                    branch
+                    commit
+                    parent-snapshot-id
+                    snapshot-id
+                    source-dir (-s)
+                    sqlite
+                  inspect
+                    limit
+                    source-dir (-s)
+                  admin
+                    migrate
+                      source-dir (-s)
+                    prune
+                      execute
+                      keep-last
+                      source-dir (-s)
               rules
                 export
                   format = sonarqube | json
