@@ -1338,8 +1338,10 @@ mod property_tests {
         )
     }
 
-    fn parse(title: &str, type_name_en: &str) -> Option<PropertyInfo> {
-        let dir = unique_tmpdir("title");
+    // The page is always written as `Prop.html`, so the directory is what keeps two tests
+    // apart: `tag` is the caller's own test name, never a word shared by the module.
+    fn parse(tag: &str, title: &str, type_name_en: &str) -> Option<PropertyInfo> {
+        let dir = unique_tmpdir(tag);
         let path = dir.join("Prop.html");
         fs::write(&path, synthetic_property_page(title)).unwrap();
         let mut counter: u32 = 0;
@@ -1350,7 +1352,7 @@ mod property_tests {
 
     #[test]
     fn scalar_property_title_extracts_property_name() {
-        let info = parse("Запрос.Параметры (Query.Parameters)", "Query")
+        let info = parse("scalar-title", "Запрос.Параметры (Query.Parameters)", "Query")
             .expect("scalar property page must parse");
         assert_eq!(info.name, "Параметры");
         assert_eq!(info.english_name, "Parameters");
@@ -1360,6 +1362,7 @@ mod property_tests {
     #[test]
     fn composite_property_title_extracts_rightmost_segment() {
         let info = parse(
+            "composite-rightmost",
             "РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;.ДополнительныеСвойства \
              (InformationRegisterRecordSet.&lt;Information register name&gt;.AdditionalProperties)",
             "InformationRegisterRecordSet",
@@ -1373,6 +1376,7 @@ mod property_tests {
     #[test]
     fn composite_property_with_placeholder_segment_still_parses_real_name() {
         let info = parse(
+            "composite-placeholder-qualifier",
             "РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;.Отбор \
              (InformationRegisterRecordSet.&lt;Information register name&gt;.Filter)",
             "InformationRegisterRecordSet",
@@ -1384,8 +1388,82 @@ mod property_tests {
 
     #[test]
     fn composite_placeholder_property_name_is_still_dropped() {
-        let info = parse("Структура.&lt;Имя ключа&gt; (Structure.&lt;Key name&gt;)", "Structure");
+        let info = parse(
+            "placeholder-property-name",
+            "Структура.&lt;Имя ключа&gt; (Structure.&lt;Key name&gt;)",
+            "Structure",
+        );
         assert!(info.is_none(), "placeholder-as-property-name must still be dropped");
+    }
+
+    // Every page of this module is written as `Prop.html`, so two tests sharing a directory would
+    // have one of them parse the other's page: the placeholder verdict flips to `Some` and the
+    // test above fails for a reason that is not about parsing at all. The four run together off
+    // one barrier, which is the pressure under which that used to happen. What forbids the sharing
+    // lives in `stdx::test_temp` and is pinned deterministically there; this test only shows the
+    // four verdicts surviving the pressure, so a green run here is not on its own a proof about
+    // any naming scheme. The second pass feeds the fourth slot a real property name and demands
+    // `Some`, so a pass cannot mean the pages never arrived at all.
+    #[test]
+    fn concurrent_pages_keep_their_own_verdicts() {
+        use std::sync::{Arc, Barrier};
+
+        let placeholder = "Структура.&lt;Имя ключа&gt; (Structure.&lt;Key name&gt;)";
+        let real = "Структура.Количество (Structure.Count)";
+        for (fourth_title, fourth_expected) in [(placeholder, None), (real, Some("Количество"))]
+        {
+            for round in 0..64 {
+                let cases: [(&str, &str, &str, Option<&str>); 4] = [
+                    (
+                        "concurrent-scalar",
+                        "Запрос.Параметры (Query.Parameters)",
+                        "Query",
+                        Some("Параметры"),
+                    ),
+                    (
+                        "concurrent-composite",
+                        concat!(
+                            "РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;",
+                            ".ДополнительныеСвойства (InformationRegisterRecordSet",
+                            ".&lt;Information register name&gt;.AdditionalProperties)"
+                        ),
+                        "InformationRegisterRecordSet",
+                        Some("ДополнительныеСвойства"),
+                    ),
+                    (
+                        "concurrent-qualifier",
+                        concat!(
+                            "РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;.Отбор ",
+                            "(InformationRegisterRecordSet",
+                            ".&lt;Information register name&gt;.Filter)"
+                        ),
+                        "InformationRegisterRecordSet",
+                        Some("Отбор"),
+                    ),
+                    ("concurrent-fourth", fourth_title, "Structure", fourth_expected),
+                ];
+
+                let barrier = Arc::new(Barrier::new(cases.len()));
+                let handles: Vec<_> = cases
+                    .into_iter()
+                    .map(|(tag, title, type_name_en, expected)| {
+                        let barrier = Arc::clone(&barrier);
+                        std::thread::spawn(move || {
+                            barrier.wait();
+                            let got = parse(tag, title, type_name_en);
+                            assert_eq!(
+                                got.as_ref().map(|info| info.name.as_str()),
+                                expected,
+                                "{tag} parsed another test's page (round {round})"
+                            );
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    handle.join().expect("a concurrent parse must not panic");
+                }
+            }
+        }
     }
 }
 

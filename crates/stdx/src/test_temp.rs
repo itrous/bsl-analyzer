@@ -29,9 +29,29 @@ pub fn root() -> &'static Path {
 
 /// Fresh empty directory inside [`root`]; `name` stays in the path to show which test made it.
 pub fn unique_dir(name: &str) -> PathBuf {
-    let dir = root().join(format!("{name}-{}", COUNTER.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&dir).expect("failed to create a test temp directory");
-    dir
+    claim_dir(root(), name, &COUNTER)
+}
+
+// Only a directory made by this call is handed out. `create_dir_all` would accept one that
+// already exists, so any naming scheme that ever repeats a name - a clock read twice inside one
+// tick, a counter restarted, a leftover planted by hand - would give two callers the same
+// directory, and files they write under equal names would overwrite each other with no error at
+// all. Creating exclusively turns that into another turn of the counter.
+//
+// The counter is a parameter so a test can hand in its own: the process-wide one moves whenever
+// any other test asks for a directory, and a test that has to know which name comes next cannot
+// share it.
+fn claim_dir(root: &Path, name: &str, counter: &AtomicU64) -> PathBuf {
+    loop {
+        let dir = root.join(format!("{name}-{}", counter.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                panic!("failed to create the test temp directory {}: {err}", dir.display())
+            }
+        }
+    }
 }
 
 // Only a directory made by this call is used. Whatever already holds the name may be the leftover
@@ -84,6 +104,60 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.is_dir() && b.is_dir());
         assert!(a.starts_with(root()));
+    }
+
+    // A name already on disk is never handed out a second time. This is what keeps two callers
+    // asking under one name - which is how concurrent tests of a single binary ask - from sharing
+    // a directory and overwriting each other's files under equal file names.
+    #[test]
+    fn a_taken_dir_name_is_skipped() {
+        let root = unique_dir("claim");
+        let counter = AtomicU64::new(0);
+        let squatted = root.join("page-0");
+        std::fs::create_dir_all(&squatted).unwrap();
+        std::fs::write(squatted.join("planted"), "").unwrap();
+
+        let claimed = claim_dir(&root, "page", &counter);
+
+        assert_ne!(claimed, squatted, "a name already taken must not be handed out");
+        assert_eq!(claimed, root.join("page-1"), "the counter moves on to the next name");
+        assert_eq!(std::fs::read_dir(&claimed).unwrap().count(), 0, "the claim starts empty");
+        assert!(squatted.join("planted").exists(), "the squatter keeps its files");
+    }
+
+    // The invariant above, exercised the way it is actually leaned on: many callers asking under
+    // one name at the same instant. It cannot pin the naming scheme by itself - a clock-based name
+    // repeats only sometimes, and a run that happens not to collide proves nothing - so it stands
+    // beside the deterministic test, not instead of it.
+    #[test]
+    fn concurrent_callers_of_one_name_get_their_own_dirs() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let threads = 8;
+        let made: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..64 {
+            let barrier = Arc::new(Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let made = Arc::clone(&made);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        made.lock().unwrap().push(unique_dir("shared-name"));
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
+
+        let mut dirs = made.lock().unwrap().clone();
+        let drawn = dirs.len();
+        dirs.sort();
+        dirs.dedup();
+        assert_eq!(dirs.len(), drawn, "two concurrent callers were handed the same directory");
+        assert!(dirs.iter().all(|dir| dir.is_dir()));
     }
 
     #[test]
