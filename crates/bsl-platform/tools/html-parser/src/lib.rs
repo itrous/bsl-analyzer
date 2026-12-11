@@ -1398,12 +1398,12 @@ mod property_tests {
 
     // Every page of this module is written as `Prop.html`, so two tests sharing a directory would
     // have one of them parse the other's page: the placeholder verdict flips to `Some` and the
-    // test above fails for a reason that is not about parsing at all. The four run together off
-    // one barrier, which is the pressure under which that used to happen. What forbids the sharing
-    // lives in `stdx::test_temp` and is pinned deterministically there; this test only shows the
-    // four verdicts surviving the pressure, so a green run here is not on its own a proof about
-    // any naming scheme. The second pass feeds the fourth slot a real property name and demands
-    // `Some`, so a pass cannot mean the pages never arrived at all.
+    // test above fails for a reason that is not about parsing at all. All four slots run together
+    // off one barrier under the same tag, which is the pressure under which that used to happen.
+    // What forbids the sharing lives in `stdx::test_temp` and is pinned deterministically there;
+    // this test only shows the four verdicts surviving the pressure, so a green run here is not on
+    // its own a proof about any naming scheme. The second pass feeds the fourth slot a real
+    // property name and demands `Some`, so a pass cannot mean the pages never arrived at all.
     #[test]
     fn concurrent_pages_keep_their_own_verdicts() {
         use std::sync::{Arc, Barrier};
@@ -1446,15 +1446,15 @@ mod property_tests {
                 let barrier = Arc::new(Barrier::new(cases.len()));
                 let handles: Vec<_> = cases
                     .into_iter()
-                    .map(|(tag, title, type_name_en, expected)| {
+                    .map(|(slot, title, type_name_en, expected)| {
                         let barrier = Arc::clone(&barrier);
                         std::thread::spawn(move || {
                             barrier.wait();
-                            let got = parse(tag, title, type_name_en);
+                            let got = parse("concurrent", title, type_name_en);
                             assert_eq!(
                                 got.as_ref().map(|info| info.name.as_str()),
                                 expected,
-                                "{tag} parsed another test's page (round {round})"
+                                "{slot} parsed another test's page (round {round})"
                             );
                         })
                     })
