@@ -1304,8 +1304,12 @@ fn apply_shared_project(
     root: std::path::PathBuf,
     project: project_model::Project,
 ) {
+    let first_project = state.project.is_none();
     state.adopt_shared_project(root, project);
     crate::handlers::notification::forget_lifted_client_named(state);
+    if first_project {
+        crate::handlers::notification::name_documents_opened_before_the_first_project(state);
+    }
     let excluded: Vec<_> = state
         .opened_document_uris()
         .into_iter()
@@ -8189,6 +8193,154 @@ mod tests {
         let analysis = state.analysis_host.view().expect("editor view").analysis();
         assert_ne!(&*analysis.file_text(file_id), buffer, "the buffer left the view");
         drop(analysis);
+        drop(state);
+        drop(owner);
+        drop(backend);
+    }
+
+    /// Two spellings of one excluded file (a symlinked directory) share a FileId in a shared
+    /// session; closing one leaves the other's buffer as the file's text.
+    #[cfg(unix)]
+    #[test]
+    fn closing_one_spelling_of_a_client_named_file_hands_the_text_to_the_other() {
+        let root = tempfile::tempdir().expect("create shared workspace");
+        std::fs::write(
+            root.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
+        )
+        .expect("write project config");
+        let hidden = root.path().join("Hidden");
+        std::fs::create_dir(&hidden).expect("create the excluded directory");
+        let file = hidden.join("F.bsl");
+        std::fs::write(&file, "Процедура НаДиске() КонецПроцедуры\n").expect("write source");
+        let alias = tempfile::tempdir().expect("create alias parent");
+        let alias_dir = alias.path().join("Link");
+        std::os::unix::fs::symlink(&hidden, &alias_dir).expect("symlink the excluded directory");
+
+        let project = mcp_server::project::at(root.path()).expect("load test workspace project");
+        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache = mcp_server::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(cache_parent.path()),
+            root.path(),
+            None,
+        )
+        .expect("create explicit disposable cache");
+        let backend = mcp_server::SharedState::shared_workspace_with_cache_and_prefixes(
+            root.path().to_path_buf(),
+            cache,
+            None,
+        )
+        .expect("create disk-only owner for test workspace");
+        let owner = backend.workspace_handle();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new_shared(sender, owner.clone());
+        state.vfs_done = true;
+        apply_shared_project(&mut state, root.path().to_path_buf(), project);
+
+        let open = |state: &mut GlobalState, uri: &lsp_types::Url, text: &str| {
+            crate::handlers::notification::handle_did_open(
+                state,
+                lsp_types::DidOpenTextDocumentParams {
+                    text_document: lsp_types::TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: "bsl".to_owned(),
+                        version: 1,
+                        text: text.to_owned(),
+                    },
+                },
+            )
+            .expect("open a spelling");
+        };
+        let direct = lsp_types::Url::from_file_path(&file).unwrap();
+        let aliased = lsp_types::Url::from_file_path(alias_dir.join("F.bsl")).unwrap();
+        let kept = "Процедура Оставшаяся() КонецПроцедуры\n";
+        open(&mut state, &aliased, kept);
+        open(&mut state, &direct, "Процедура Закрываемая() КонецПроцедуры\n");
+        let file_id = crate::lsp::file_id(&state, &direct).unwrap();
+        assert_eq!(crate::lsp::file_id(&state, &aliased).unwrap(), file_id, "one file, one id");
+
+        crate::handlers::notification::handle_did_close(
+            &mut state,
+            lsp_types::DidCloseTextDocumentParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: direct.clone() },
+            },
+        )
+        .expect("close one spelling");
+        assert!(state.open_files.contains(&file_id), "the other spelling still holds the file");
+        let analysis = state.analysis_host.view().expect("editor view").analysis();
+        assert_eq!(&*analysis.file_text(file_id), kept, "the closed buffer's text stayed");
+        drop(analysis);
+        drop(state);
+        drop(owner);
+        drop(backend);
+    }
+
+    /// A tab the editor restored before the owner published the project was opened while
+    /// the exclusion was in force, only not yet known: the first adoption names it, so it
+    /// stays analysed (as a detached member) instead of being withdrawn.
+    #[test]
+    fn a_shared_session_keeps_an_excluded_tab_opened_before_the_first_project() {
+        use base_db::SourceDatabase as _;
+        let root = tempfile::tempdir().expect("create shared workspace");
+        std::fs::write(
+            root.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
+        )
+        .expect("write project config");
+        let hidden = root.path().join("Hidden");
+        std::fs::create_dir(&hidden).expect("create the excluded directory");
+        let opened = hidden.join("Restored.bsl");
+        std::fs::write(&opened, "Процедура НаДиске() КонецПроцедуры\n").expect("write source");
+
+        let project = mcp_server::project::at(root.path()).expect("load test workspace project");
+        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache = mcp_server::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(cache_parent.path()),
+            root.path(),
+            None,
+        )
+        .expect("create explicit disposable cache");
+        let backend = mcp_server::SharedState::shared_workspace_with_cache_and_prefixes(
+            root.path().to_path_buf(),
+            cache,
+            None,
+        )
+        .expect("create disk-only owner for test workspace");
+        let owner = backend.workspace_handle();
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let mut state = GlobalState::new_shared(sender, owner.clone());
+        state.vfs_done = true;
+
+        let buffer = "Процедура Восстановленная() КонецПроцедуры\n";
+        let uri = lsp_types::Url::from_file_path(&opened).unwrap();
+        crate::handlers::notification::handle_did_open(
+            &mut state,
+            lsp_types::DidOpenTextDocumentParams {
+                text_document: lsp_types::TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_owned(),
+                    version: 1,
+                    text: buffer.to_owned(),
+                },
+            },
+        )
+        .expect("open the restored tab");
+        // Whether the owner had answered yet is a race; what the session knew at didOpen
+        // while it was still loading is no exemption at all.
+        state.client_named_excluded.clear();
+        assert!(state.project.is_none(), "no project adopted yet");
+
+        apply_shared_project(&mut state, root.path().to_path_buf(), project);
+
+        assert!(state.client_named_excluded.contains(&uri), "the first project names the tab");
+        let file_id = state.vfs_file_for_url(&uri).expect("the restored tab is analysed");
+        assert!(state.open_files.contains(&file_id), "the restored tab was withdrawn");
+        let view = state.analysis_host.view().expect("open editor view");
+        let db = view.database();
+        assert!(db.source_root_input(base_db::BSL_SOURCE_ROOT).root(db).is_detached(file_id));
+        assert_eq!(&*view.analysis().file_text(file_id), buffer, "analysed from the buffer");
         drop(state);
         drop(owner);
         drop(backend);

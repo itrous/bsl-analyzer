@@ -60,6 +60,23 @@ pub(crate) fn forget_lifted_client_named(state: &mut GlobalState) {
     }
 }
 
+/// The first project a session adopts (a shared session learns it from the owner after
+/// the editor already restored its tabs): every open document its exclusions cover was
+/// opened while they were in force, only not yet known, so it is client-named. Later
+/// adoptions do not do this — a document open before an exclusion began to cover it is
+/// withdrawn.
+pub(crate) fn name_documents_opened_before_the_first_project(state: &mut GlobalState) {
+    let covered: Vec<Url> = state
+        .opened_document_uris()
+        .into_iter()
+        .filter(|uri| is_handled_uri(uri) && path_matches_source_exclusion(state, uri))
+        .collect();
+    for uri in covered {
+        tracing::info!(%uri, "document opened before the project was known is excluded; analysed as a client-named buffer");
+        state.client_named_excluded.insert(uri);
+    }
+}
+
 /// Cancel whatever diagnostics work is pending for `uri` and clear what was published
 /// for it, from either stream. The generation moves on too: a result already computed
 /// and queued must not be published after the withdrawal, while the buffer stays open.
@@ -675,12 +692,31 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
         if let Some(token) = state.preload_tokens.remove(&file_id) {
             token.cancel();
         }
-        // Another spelling of the same file may still be open; its buffer keeps the id.
+        // Another spelling of the same file may still be open; its buffer keeps the id
+        // and becomes the file's text, the least URI first so hash order cannot choose.
         let held_elsewhere = state
             .open_file_uri_ids
             .iter()
-            .any(|(other, id)| *id == file_id && other != uri && state.mem_docs.contains(other));
-        if !held_elsewhere {
+            .filter(|(other, id)| {
+                **id == file_id && *other != uri && state.mem_docs.contains(other)
+            })
+            .map(|(other, _)| other)
+            .min()
+            .and_then(|other| state.mem_docs.get(other))
+            .map(|text| Arc::<str>::from(text.as_str()));
+        if let Some(text) = held_elsewhere {
+            if let Some(view) = state.analysis_host.view_mut() {
+                view.change(file_id, Arc::clone(&text));
+            }
+            let path = state.vfs.read().file_path(file_id).clone();
+            state.vfs.write().set_file_contents(path, Some(text));
+            if state.analysis_host.owner().is_none() {
+                state.process_changes(!state.vfs_done);
+            } else {
+                let _ = state.vfs.write().take_changes();
+                state.mark_shared_buffers_changed();
+            }
+        } else {
             state.open_files.remove(&file_id);
             if let Some(view) = state.analysis_host.view_mut() {
                 view.close(file_id);
