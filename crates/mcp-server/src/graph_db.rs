@@ -925,7 +925,7 @@ pub(crate) fn read_unread_paths(conn: &rusqlite::Connection) -> Vec<bsl_search::
 /// Cut `modules` into the batches one streaming pass loads together, weighing each
 /// module by the byte length the universe's scan recorded for it (a module the scan
 /// did not stat weighs nothing and is bounded by the file cap alone).
-fn plan_batches<'a>(
+pub(crate) fn plan_batches<'a>(
     universe: &crate::graph::universe::ScannedUniverse,
     modules: &'a [ModuleId],
     file_paths: &FxHashMap<FileId, PathBuf>,

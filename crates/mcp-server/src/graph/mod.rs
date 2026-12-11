@@ -11,7 +11,7 @@
 //! freshness token is a monotonic *generation*, recorded in the built file's `meta`
 //! so a served response's revision always describes the exact build it serves.
 
-mod build;
+pub(crate) mod build;
 pub(crate) mod byte_budget;
 pub(crate) mod content_hash;
 mod debt;
