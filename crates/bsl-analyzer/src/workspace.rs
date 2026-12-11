@@ -1015,9 +1015,18 @@ impl GlobalState {
     }
 
     /// Paths of the open documents the client named while `[source].exclude` covered
-    /// them: the exclusion does not apply to these, and to nothing else.
+    /// them: the exclusion does not apply to these, and to nothing else. Each path is
+    /// given in the client's spelling and in the canonical one a shared session keys
+    /// the VFS by, so a symlink or case alias still matches the admitted file.
     fn client_named_excluded_paths(&self) -> HashSet<PathBuf> {
-        self.client_named_excluded.iter().filter_map(|u| u.to_file_path().ok()).collect()
+        self.client_named_excluded
+            .iter()
+            .filter_map(|u| u.to_file_path().ok())
+            .flat_map(|path| {
+                let canonical = canonicalize_shared_path(&path);
+                [path, canonical]
+            })
+            .collect()
     }
 
     /// Whether the editor currently has this path open as a document. Checks the

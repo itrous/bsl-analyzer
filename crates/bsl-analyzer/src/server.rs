@@ -1919,7 +1919,8 @@ fn request_origin_matches(
         && current_source_roots
             .iter()
             .any(|root| path.starts_with(crate::workspace::canonicalize_shared_path(root)))
-        && !project.is_source_excluded(&uri_path);
+        && (state.client_named_excluded.contains(&origin.uri)
+            || !project.is_source_excluded(&uri_path));
     state.mem_docs.identity(&origin.uri) == Some(origin.identity)
         && state.workspace_root == origin.workspace_root
         && current_source_roots == origin.source_roots
