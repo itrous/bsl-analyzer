@@ -381,7 +381,8 @@ fn resolve_borrowed_form_candidate(
     let head = candidate.len().checked_sub(modes.len())?;
     let source_root = db.source_root_input(source_root).root(db);
     let file_set = source_root.file_set();
-    file_set.iter().find(|file| {
+    // Project members only: a detached member is not a base body of the project.
+    source_root.iter().find(|file| {
         let Some(path) = file_set.path_for_file(file) else { return false };
         let real_str = path.as_path().to_string_lossy().replace('\\', "/");
         let real: Vec<&str> = real_str.split('/').collect();
