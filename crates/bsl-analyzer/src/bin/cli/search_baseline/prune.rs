@@ -17,9 +17,11 @@ use super::{
 
 type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-pub(super) fn run(args: SearchBaselineAdminPruneArgs) -> CliResult<()> {
-    let project = project_model::Project::new(&args.source_dir)?;
-    project.warn_about_external_discovery_rejections();
+pub(super) fn run(
+    args: SearchBaselineAdminPruneArgs,
+    external: Option<&postgres::ExternalBaseline>,
+) -> CliResult<()> {
+    let project = postgres::load_project(&args.source_dir, external)?;
     let policy = &project.config.search.baseline.workspace_code.policy;
     if !policy.is_configured() {
         return Err(io::Error::new(

@@ -14,10 +14,19 @@ mod snapshot_id;
 
 #[derive(Subcommand)]
 pub enum SearchCommand {
-    Baseline {
-        #[command(subcommand)]
-        command: SearchBaselineCommand,
-    },
+    Baseline(SearchBaselineArgs),
+}
+
+#[derive(Args)]
+pub struct SearchBaselineArgs {
+    /// External infrastructure TOML whose `[search.baseline]` overrides backend,
+    /// PostgreSQL and embedding leaves. CLI wins over `BSL_SEARCH_BASELINE_CONFIG`;
+    /// the path is relative to the current directory.
+    #[arg(long = "baseline-config", global = true, value_name = "PATH")]
+    baseline_config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: SearchBaselineCommand,
 }
 
 #[derive(Subcommand)]
@@ -201,34 +210,46 @@ pub struct SearchBaselineAdminMigrateArgs {
 
 pub fn run(command: SearchCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
     match command {
-        SearchCommand::Baseline { command } => match command {
-            SearchBaselineCommand::Publish(args) => {
-                bsl_analyzer::help_bootstrap::bootstrap_for_root(&args.source_dir, None);
-                publish::run(args)
+        SearchCommand::Baseline(args) => {
+            // Before every operation, including SQLite-only ones on a configured
+            // target: a bad limit is a launch error, not a surprise at first connect.
+            super::baseline_config::pool_max()?;
+            let external =
+                super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+            let external = external.as_ref();
+            match args.command {
+                SearchBaselineCommand::Publish(args) => {
+                    bsl_analyzer::help_bootstrap::bootstrap_for_root(&args.source_dir, None);
+                    publish::run(args, external)
+                }
+                SearchBaselineCommand::Inspect { command } => match command {
+                    SearchBaselineInspectCommand::ListSnapshots(args) => {
+                        inspect::list_snapshots(args, external)
+                    }
+                    SearchBaselineInspectCommand::ShowSnapshot(args) => {
+                        inspect::show_snapshot(args, external)
+                    }
+                    SearchBaselineInspectCommand::ListFileObjects(args) => {
+                        inspect::list_file_objects(args, external)
+                    }
+                    SearchBaselineInspectCommand::ShowFileObject(args) => {
+                        inspect::show_file_object(args, external)
+                    }
+                    SearchBaselineInspectCommand::ListEmbeddings(args) => {
+                        inspect::list_embeddings(args, external)
+                    }
+                    SearchBaselineInspectCommand::ShowEmbeddingCoverage(args) => {
+                        inspect::show_embedding_coverage(args, external)
+                    }
+                    SearchBaselineInspectCommand::Retention(args) => retention::run(args, external),
+                },
+                SearchBaselineCommand::Admin { command } => match command {
+                    SearchBaselineAdminCommand::Migrate(args) => admin::migrate(args, external),
+                    SearchBaselineAdminCommand::Gc(args) => admin::gc(args, external),
+                    SearchBaselineAdminCommand::Prune(args) => prune::run(args, external),
+                },
             }
-            SearchBaselineCommand::Inspect { command } => match command {
-                SearchBaselineInspectCommand::ListSnapshots(args) => inspect::list_snapshots(args),
-                SearchBaselineInspectCommand::ShowSnapshot(args) => inspect::show_snapshot(args),
-                SearchBaselineInspectCommand::ListFileObjects(args) => {
-                    inspect::list_file_objects(args)
-                }
-                SearchBaselineInspectCommand::ShowFileObject(args) => {
-                    inspect::show_file_object(args)
-                }
-                SearchBaselineInspectCommand::ListEmbeddings(args) => {
-                    inspect::list_embeddings(args)
-                }
-                SearchBaselineInspectCommand::ShowEmbeddingCoverage(args) => {
-                    inspect::show_embedding_coverage(args)
-                }
-                SearchBaselineInspectCommand::Retention(args) => retention::run(args),
-            },
-            SearchBaselineCommand::Admin { command } => match command {
-                SearchBaselineAdminCommand::Migrate(args) => admin::migrate(args),
-                SearchBaselineAdminCommand::Gc(args) => admin::gc(args),
-                SearchBaselineAdminCommand::Prune(args) => prune::run(args),
-            },
-        },
+        }
     }
 }
 

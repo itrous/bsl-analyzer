@@ -18,7 +18,8 @@ use crate::ports::{
 use postgres::{GenericClient, NoTls, Row, Transaction};
 use r2d2_postgres::{r2d2::Pool, PostgresConnectionManager};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::ffi::OsStr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SCHEMA_METADATA_TABLE: &str = "_schema_metadata_";
@@ -95,6 +96,55 @@ const SEMANTIC_PUBLICATION_COMPLETE_PREFIX: &str = "semantic_publication_complet
 /// branch on those exact error kinds and never treat them as retryable.
 const STORAGE_READINESS_TTL: Duration = Duration::from_secs(60);
 
+/// The environment knob that bounds one adapter's r2d2 pool.
+pub const POSTGRES_POOL_MAX_ENV: &str = "BSL_SEARCH_PG_POOL_MAX";
+const POSTGRES_POOL_MAX_DEFAULT: u32 = 4;
+const POSTGRES_POOL_MAX_LIMIT: u32 = 16;
+
+/// A value of [`POSTGRES_POOL_MAX_ENV`] outside the accepted range.
+///
+/// The message names the variable rather than the parsed value: an operator sees it
+/// once at startup and has to find the knob, not the number they mistyped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostgresPoolMaxError;
+
+impl std::fmt::Display for PostgresPoolMaxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{POSTGRES_POOL_MAX_ENV} must be an integer in 1..=16")
+    }
+}
+
+impl std::error::Error for PostgresPoolMaxError {}
+
+/// `None` means the variable is absent and the default applies. A present but empty,
+/// non-numeric, non-UTF-8 or out-of-range value is an error; silently falling back
+/// would let a typo change capacity without a word.
+pub fn parse_postgres_pool_max(value: Option<&OsStr>) -> Result<u32, PostgresPoolMaxError> {
+    let Some(value) = value else {
+        return Ok(POSTGRES_POOL_MAX_DEFAULT);
+    };
+    let text = value.to_str().ok_or(PostgresPoolMaxError)?.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(PostgresPoolMaxError);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|value| (1..=POSTGRES_POOL_MAX_LIMIT).contains(value))
+        .ok_or(PostgresPoolMaxError)
+}
+
+/// The pool size this process applies to every adapter it builds.
+///
+/// Cached for the process lifetime, including the error: adapters are built lazily
+/// by both corpora and by refreshes, and two of them must not disagree about the
+/// limit because the environment changed between reads.
+pub fn postgres_pool_max() -> Result<u32, SearchError> {
+    static POOL_MAX: OnceLock<Result<u32, PostgresPoolMaxError>> = OnceLock::new();
+    POOL_MAX
+        .get_or_init(|| parse_postgres_pool_max(std::env::var_os(POSTGRES_POOL_MAX_ENV).as_deref()))
+        .map_err(|error| SearchError::ExternalBaseline(error.to_string()))
+}
+
 /// How long the pool waits for a connection before a call fails.
 ///
 /// Test builds give a pool aimed at port 1 50 ms: that is the endpoint the fixtures use for
@@ -128,9 +178,19 @@ impl PostgresBaselineAdapter {
             SearchError::ExternalBaseline(format!("invalid connection string: {err}"))
         })?;
         let connection_timeout = connection_timeout(&pg_config);
+        Self::with_pool_max(config, schema, pg_config, connection_timeout, postgres_pool_max()?)
+    }
+
+    fn with_pool_max(
+        config: ExternalBaselineConfig,
+        schema: String,
+        pg_config: postgres::Config,
+        connection_timeout: Duration,
+        pool_max: u32,
+    ) -> Result<Self, SearchError> {
         let manager = PostgresConnectionManager::new(pg_config, NoTls);
         let pool = Pool::builder()
-            .max_size(4)
+            .max_size(pool_max)
             .connection_timeout(connection_timeout)
             .build_unchecked(manager);
         Ok(Self {
@@ -4836,14 +4896,15 @@ fn query_string_column(
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_snapshot_summary, effective_snapshot_totals_batch, file_object_id_for,
-        fingerprint_file_documents, fold_visible_files, group_documents_by_file,
-        load_snapshot_catalog, materialize_visible_snapshot_file_map,
-        materialize_visible_snapshot_files, semantic_publication_complete,
-        semantic_publish_phase_count, semantic_publish_plan, semantic_publish_strategy,
-        unique_content_object_rows, CarrierObligation, ContentObjectRow, EffectiveSnapshotSummary,
-        PgPooledConnection, PostgresBaselineAdapter, SemanticPublishPlan, SemanticPublishStrategy,
-        VisibleFileKey, VisibleSnapshotFile, MAP_READ_STATEMENTS, ROOTED_CARRIER_KEYS,
+        connection_timeout, effective_snapshot_summary, effective_snapshot_totals_batch,
+        file_object_id_for, fingerprint_file_documents, fold_visible_files,
+        group_documents_by_file, load_snapshot_catalog, materialize_visible_snapshot_file_map,
+        materialize_visible_snapshot_files, parse_postgres_pool_max, postgres_pool_max,
+        semantic_publication_complete, semantic_publish_phase_count, semantic_publish_plan,
+        semantic_publish_strategy, unique_content_object_rows, CarrierObligation, ContentObjectRow,
+        EffectiveSnapshotSummary, PgPooledConnection, PostgresBaselineAdapter,
+        PostgresPoolMaxError, SemanticPublishPlan, SemanticPublishStrategy, VisibleFileKey,
+        VisibleSnapshotFile, MAP_READ_STATEMENTS, POSTGRES_POOL_MAX_ENV, ROOTED_CARRIER_KEYS,
         TOKEN_LAYOUT_PARTS_TABLE,
     };
     use crate::domain::{
@@ -4857,6 +4918,7 @@ mod tests {
     use crate::workspace_roots::CONFIGURATION_ROOT_ID;
     use crate::{BaselineRef, IndexedDocument};
     use std::collections::HashMap;
+    use std::time::Duration;
 
     #[test]
     fn foreign_absolute_root_ids_are_refused_without_a_connection() {
@@ -9383,5 +9445,145 @@ mod tests {
         assert!(content().contains(&"shared".to_owned()), "content shared with h stays");
         assert_eq!(documents(&adapter), before, "the kept snapshots read back the same");
         assert_eq!(adapter.garbage_collect(false).unwrap().orphan_content_objects, 0);
+    }
+
+    fn adapter_with_explicit_pool_max(max: u32) -> PostgresBaselineAdapter {
+        let config = ExternalBaselineConfig::postgres("postgres://127.0.0.1:1/bsl".to_owned());
+        let pg_config = config.connection.parse().unwrap();
+        let timeout = connection_timeout(&pg_config);
+        PostgresBaselineAdapter::with_pool_max(
+            config,
+            "bsl_search".to_owned(),
+            pg_config,
+            timeout,
+            max,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn postgres_pool_max_config_parses_values_and_rejects_invalid_ones() {
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_postgres_pool_max(None).unwrap(), 4);
+        for (raw, expected) in [("1", 1), ("2", 2), ("16", 16), (" 2 ", 2), ("007", 7)] {
+            assert_eq!(parse_postgres_pool_max(Some(OsStr::new(raw))).unwrap(), expected, "{raw}");
+        }
+        for raw in ["", " ", "two", "0", "17", "-1", "1x", "99999999999999999999"] {
+            assert_eq!(
+                parse_postgres_pool_max(Some(OsStr::new(raw))),
+                Err(PostgresPoolMaxError),
+                "{raw}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                parse_postgres_pool_max(Some(OsStr::from_bytes(b"\xff"))),
+                Err(PostgresPoolMaxError)
+            );
+        }
+        assert_eq!(
+            PostgresPoolMaxError.to_string(),
+            "BSL_SEARCH_PG_POOL_MAX must be an integer in 1..=16"
+        );
+    }
+
+    #[test]
+    fn postgres_pool_max_config_applies_to_the_constructed_pool() {
+        assert_eq!(adapter_with_explicit_pool_max(2).pool.max_size(), 2);
+        assert_eq!(adapter_with_explicit_pool_max(4).pool.max_size(), 4);
+    }
+
+    #[test]
+    fn postgres_pool_max_config_caches_the_first_value_for_the_process() {
+        const CHILD: &str = "BSL_POOL_MAX_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "external_baseline::postgres::tests::postgres_pool_max_config_caches_the_first_value_for_the_process",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(POSTGRES_POOL_MAX_ENV, "2")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert_eq!(postgres_pool_max().unwrap(), 2);
+        std::env::set_var(POSTGRES_POOL_MAX_ENV, "5");
+        assert_eq!(postgres_pool_max().unwrap(), 2, "the first accessor value is cached");
+    }
+
+    #[test]
+    #[ignore = "необязательный тест: требует живую PostgreSQL; запуск: BSL_TEST_PG_URL=... cargo test -p bsl-search postgres_pool_max_live -- --ignored --test-threads=1"]
+    fn postgres_pool_max_live_bounds_one_adapter() {
+        let url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
+        let schema = unique_schema("pool");
+        let config = ExternalBaselineConfig::postgres(url).with_schema(&schema);
+        let pg_config = config.connection.parse().unwrap();
+        let adapter = PostgresBaselineAdapter::with_pool_max(
+            config,
+            schema.clone(),
+            pg_config,
+            Duration::from_secs(5),
+            2,
+        )
+        .unwrap();
+        let guard = TestSchemaGuard { adapter: adapter.clone(), schema };
+        adapter.migrate_storage().unwrap();
+
+        let first = adapter.pool.get().unwrap();
+        let second = adapter.pool.get().unwrap();
+        let blocked = adapter.pool.get_timeout(Duration::from_millis(150));
+        assert!(blocked.is_err(), "a third concurrent checkout must wait for a free connection");
+        drop(first);
+        let third = adapter.pool.get_timeout(Duration::from_secs(5)).unwrap();
+        drop((second, third));
+
+        // An independent adapter keeps its own limit.
+        assert_eq!(adapter_with_explicit_pool_max(2).pool.max_size(), 2);
+        drop(guard);
+    }
+
+    /// The production constructor, not the explicit builder, must apply the env limit.
+    ///
+    /// The accessor caches the first value for the process, so the only honest place to
+    /// observe `new()` with a different environment is a child process.
+    #[test]
+    fn postgres_pool_max_config_wires_the_production_constructor() {
+        const CHILD: &str = "BSL_POOL_MAX_CONSTRUCTOR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "external_baseline::postgres::tests::postgres_pool_max_config_wires_the_production_constructor",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(POSTGRES_POOL_MAX_ENV, "2")
+                .env_remove("BSL_TEST_PG_URL")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert_eq!(
+            std::env::var_os(POSTGRES_POOL_MAX_ENV).as_deref(),
+            Some(std::ffi::OsStr::new("2"))
+        );
+        let adapter = PostgresBaselineAdapter::new(ExternalBaselineConfig::postgres(
+            "postgres://127.0.0.1:1/bsl".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(
+            adapter.pool.max_size(),
+            2,
+            "the production constructor must take the limit from the environment"
+        );
     }
 }

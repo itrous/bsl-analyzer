@@ -2,10 +2,14 @@ use std::{error::Error, io};
 
 use super::{postgres, SearchBaselineAdminGcArgs, SearchBaselineAdminMigrateArgs};
 
-pub(super) fn gc(args: SearchBaselineAdminGcArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub(super) fn gc(
+    args: SearchBaselineAdminGcArgs,
+    external: Option<&postgres::ExternalBaseline>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Migrator,
+        external,
     )?;
     let report = adapter.garbage_collect(args.execute)?;
     print!("{}", render_gc(&report, args.execute));
@@ -33,9 +37,9 @@ fn render_gc(report: &bsl_search::BaselineGcReport, executed: bool) -> String {
 
 pub(super) fn migrate(
     args: SearchBaselineAdminMigrateArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let project = project_model::Project::new(&args.source_dir)?;
-    project.warn_about_external_discovery_rejections();
+    let project = postgres::load_project(&args.source_dir, external)?;
     let resolved_pg = postgres::resolve_project_url(
         &project.config.search.baseline.postgres,
         project_model::PostgresAccessMode::Migrator,

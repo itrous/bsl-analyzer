@@ -2194,6 +2194,23 @@ fn resolve_workspace_support_status(
     )
 }
 
+/// The schemas both corpora actually connect to: the environment override first,
+/// then the merged configuration.
+///
+/// Shared with the broker identity, which must change whenever a corpus would land
+/// in a different schema. The fallback chain is the one the bootstrap uses; a second
+/// copy for identity would drift from it.
+pub fn effective_baseline_schemas(
+    config: &project_model::SearchBaselineConfig,
+) -> (Option<String>, Option<String>) {
+    let workspace = resolve_schema(&["BSL_SEARCH_BASELINE_PG_SCHEMA"], &config.postgres);
+    let reference = resolve_schema(
+        &["BSL_SEARCH_REFERENCE_PG_SCHEMA", "BSL_SEARCH_BASELINE_PG_SCHEMA"],
+        &config.postgres,
+    );
+    (workspace, reference)
+}
+
 fn resolve_schema(schema_keys: &[&str], postgres: &SearchPostgresConfig) -> Option<String> {
     resolve_env_value(schema_keys)
         .filter(|v| !v.trim().is_empty())
