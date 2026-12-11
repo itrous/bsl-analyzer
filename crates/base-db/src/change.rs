@@ -36,7 +36,7 @@ impl FileChange {
         if let Some(roots) = self.roots {
             for (idx, root) in roots.into_iter().enumerate() {
                 let root_id = SourceRootId(idx as u32);
-                let file_count = root.iter().count();
+                let file_count = root.file_set().iter().count();
 
                 if root.is_library() {
                     library_files += file_count;
@@ -44,7 +44,7 @@ impl FileChange {
                     user_files += file_count;
                 }
 
-                for file_id in root.iter() {
+                for file_id in root.file_set().iter() {
                     db.set_file_source_root(file_id, root_id);
                 }
 

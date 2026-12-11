@@ -118,9 +118,9 @@ pub(crate) fn apply_source_batch_cancellable(
     }
 
     // Finish the read and drop the Salsa value before the first tracked write.
-    let mut file_set = {
+    let (mut file_set, detached) = {
         let source_root = db.source_root_input(source_root_id).root(db);
-        source_root.file_set().clone()
+        (source_root.file_set().clone(), source_root.detached().collect::<Vec<_>>())
     };
     let mut effects = SourceBatchEffects::default();
 
@@ -182,7 +182,8 @@ pub(crate) fn apply_source_batch_cancellable(
         return None;
     }
     if effects.file_set_changed {
-        db.set_source_root(source_root_id, SourceRoot::new_local(file_set));
+        // Detached members stay detached while they remain in the root.
+        db.set_source_root(source_root_id, SourceRoot::new_local(file_set).with_detached(detached));
     }
     Some(effects)
 }

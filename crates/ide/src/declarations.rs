@@ -348,7 +348,8 @@ impl<'a> FormMember<'a> {
         let member = Name::new(self.member);
 
         let mut out = Vec::new();
-        for file_id in file_set.iter() {
+        // Project members only: a detached member declares nothing for the project.
+        for file_id in source_root.iter() {
             db.unwind_if_revision_cancelled();
             let Some(path) = file_set.path_for_file(&file_id) else { continue };
             let Some(key) = parse_form_module_path(&path.as_path().to_string_lossy()) else {

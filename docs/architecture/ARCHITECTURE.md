@@ -184,7 +184,11 @@ Workspace и reference baseline сохраняют план подключени
 storage происходит в фоне из owner-prepared source/metadata inputs. Salsa IDs
 между storages не передаются. Дельты догоняют view с сохранением его buffers;
 при разрыве журнала новый storage готовится вне event loop. Последний `didClose`
-освобождает editor storage. Исключённые документы остаются только в MemDocs.
+освобождает editor storage. Исключённые (`[source].exclude`) документы остаются
+только в MemDocs, кроме тех, что клиент открыл, пока исключение их покрывало: такой
+буфер анализируется как отсоединённый член BSL root (`SourceRoot::is_detached`) —
+у него есть текст и диагностики, но индекс модулей и группы тел модуля, через
+которые разрешаются другие файлы, его не видят; при `didClose` он уходит из VFS.
 
 Resident writer и admissions сериализованы FIFO; новые readers не обходят
 ожидающего writer. Request-owned clones освобождаются перед передачей результата
