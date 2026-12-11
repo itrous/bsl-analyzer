@@ -296,6 +296,13 @@ impl OverlayRetry {
         self.state.lock().unwrap().disarmed
     }
 
+    /// Whether a pass would be taken right now, without taking one: the test seam for the
+    /// "nothing is due" verdict.
+    #[cfg(test)]
+    pub(crate) fn should_run_for_test(&self) -> bool {
+        self.should_run(false)
+    }
+
     /// Completed passes so far — the single-flight proof in tests.
     #[cfg(test)]
     pub(crate) fn pass_count(&self) -> usize {
@@ -352,6 +359,21 @@ impl OverlayRetry {
             if !due {
                 if self.lease.is_superseded() {
                     self.disarm_superseded(&mut state);
+                    continue;
+                }
+                // A verdict that the point path settles needs its own owner: a dirty mark (a
+                // revert, a deletion, a touch) is answered by the backlog, never by a pass, so
+                // an `OverlaySyncing` written while that mark was still live would never be
+                // turned back into `Ready`. The re-derivation takes the engine admission, so
+                // the state lock is released for it; a wake that lands meanwhile is honoured by
+                // the comparison below rather than slept off.
+                drop(state);
+                self.resettle_runtime_status();
+                state = match self.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                if (state.fresh_epoch, state.obligation, state.failed, state.disarmed) != seen {
                     continue;
                 }
                 #[cfg(test)]
@@ -412,14 +434,23 @@ impl OverlayRetry {
         if obligation {
             return true;
         }
+        // The significant difference from a bare signal read: with no embedder in the engine,
+        // "entries lack vectors" is a permanent fact, not work. A lexical pass is still due for
+        // an uninitialized overlay, a withheld rescan or unread keys, so the driver keeps serving
+        // those without ever spinning on vectors it cannot produce.
         let signals = match self.engine.acquire_for_owner(&self.stop) {
             Ok(guard) => match guard.as_ref() {
-                Some(engine) => engine.workspace_overlay_retry_signals().ok(),
+                Some(engine) => engine
+                    .workspace_overlay_retry_signals()
+                    .ok()
+                    .map(|signals| (signals, engine.has_semantic())),
                 None => None,
             },
             Err(_) => None,
         };
-        signals.map(|signals| signals.demands_a_pass()).unwrap_or(true)
+        signals
+            .map(|(signals, has_semantic)| signals.demands_a_pass_with_semantic(has_semantic))
+            .unwrap_or(true)
     }
 
     /// Whether an overlay pass is running right now.
@@ -449,27 +480,91 @@ impl OverlayRetry {
         }
     }
 
+    /// Turn an `OverlaySyncing` verdict into `Ready` once the point path has settled the debt it
+    /// was waiting on. The point backlog wakes this driver after every progress, and `should_run`
+    /// correctly refuses a pass when nothing is left, so without this nobody re-derives the
+    /// verdict and the runtime (and with it the query gate) stays "syncing" for good. Only the
+    /// external-overlay mode owns that verdict here; a local index's readiness is a pass's own.
+    fn resettle_runtime_status(&self) {
+        let overlay_mode = match self.engine.acquire_for_owner(&self.stop) {
+            Ok(guard) => guard.as_ref().is_some_and(|engine| engine.serves_external_baseline()),
+            Err(_) => false,
+        };
+        if !overlay_mode {
+            return;
+        }
+        let syncing = match self.semantic_runtime.lock() {
+            Ok(runtime) => matches!(*runtime, SemanticRuntimeStatus::OverlaySyncing),
+            Err(_) => false,
+        };
+        if syncing {
+            self.settle_derived_runtime_status(SemanticRuntimeStatus::Ready);
+        }
+    }
+
+    /// The runtime verdict a pass may DERIVE from its own outcome. A verdict is only as strong as
+    /// the published engine's semantic capability and the overlay's real debt: without a semantic
+    /// engine this driver says nothing about the runtime (a lexical pass failure belongs to
+    /// `overlay_warmup`), `OverlaySyncing` needs one, and `Ready` additionally needs a re-read of
+    /// the debt — a finished batch is not full readiness.
+    fn settle_derived_runtime_status(&self, status: SemanticRuntimeStatus) {
+        let evidence = match self.engine.acquire_for_owner(&self.stop) {
+            Ok(guard) => guard.as_ref().map(|engine| {
+                (engine.has_semantic(), engine.try_workspace_overlay_retry_signals())
+            }),
+            Err(_) => return,
+        };
+        let Some((has_semantic, signals)) = evidence else {
+            // Nothing published yet (or already gone): initialization owns the runtime slot.
+            return;
+        };
+        let status = match status {
+            SemanticRuntimeStatus::OverlaySyncing
+            | SemanticRuntimeStatus::Failed(_)
+            | SemanticRuntimeStatus::Ready
+                if !has_semantic =>
+            {
+                return;
+            }
+            SemanticRuntimeStatus::Ready => match signals {
+                Some(signals) if signals.demands_a_pass() || signals.pending_dirty_paths > 0 => {
+                    SemanticRuntimeStatus::OverlaySyncing
+                }
+                Some(_) => SemanticRuntimeStatus::Ready,
+                None => return,
+            },
+            other => other,
+        };
+        self.set_runtime_status(status);
+    }
+
     fn run_pass(&self) -> super::WorkspaceSearchApply<OverlayWarmupState, String> {
         #[cfg(test)]
         self.passes_started.fetch_add(1, Ordering::SeqCst);
         let _active = PassActive::raise(&self.pass_active);
-        super::SharedState::set_overlay_warmup_state(
-            &self.overlay_warmup,
-            OverlayWarmupState::Pending,
-        );
-        // The syncing status is shown only for a pass that can actually reach the engine;
-        // flipping it while the engine is absent would mask a terminal init `Failed`.
-        let engine_present = self
+        // The syncing status is shown only for a pass that can actually reach a semantic engine;
+        // flipping it while the engine is absent would mask a terminal init `Failed`, and marking
+        // the warmup `Pending` before that check would erase a startup verdict the init just
+        // recorded (a clean overlay, a lexical-only one).
+        let (engine_present, engine_semantic) = self
             .engine
             .acquire_for_owner(&self.stop)
-            .map(|guard| guard.as_ref().is_some())
-            .unwrap_or(false);
+            .map(|guard| {
+                guard.as_ref().map(|engine| (true, engine.has_semantic())).unwrap_or((false, false))
+            })
+            .unwrap_or((false, false));
+        if engine_present {
+            super::SharedState::set_overlay_warmup_state(
+                &self.overlay_warmup,
+                OverlayWarmupState::Pending,
+            );
+        }
         if engine_present && self.lease.is_superseded() {
             self.set_runtime_status(SemanticRuntimeStatus::Failed(
                 "workspace cache ownership was superseded; reconnect to use the new daemon"
                     .to_owned(),
             ));
-        } else if engine_present {
+        } else if engine_semantic {
             self.set_runtime_status(SemanticRuntimeStatus::OverlaySyncing);
         }
         let stop = self.stop.clone();
@@ -529,15 +624,30 @@ impl OverlayRetry {
         }
         if engine_present {
             match &outcome {
-                super::WorkspaceSearchApply::Applied(_) => {
-                    self.set_runtime_status(SemanticRuntimeStatus::Ready);
-                }
+                super::WorkspaceSearchApply::Applied(
+                    OverlayWarmupState::NoLocalDiffs | OverlayWarmupState::Synced { .. },
+                ) => self.settle_derived_runtime_status(SemanticRuntimeStatus::Ready),
+                // Semantic work tried and not finished (an incomplete scan, an owed pass, a
+                // withheld entry, or a per-file embedding refusal): the runtime says so, and the
+                // exact reason stays in `overlay_warmup`.
+                super::WorkspaceSearchApply::Applied(
+                    OverlayWarmupState::Pending
+                    | OverlayWarmupState::Superseded
+                    | OverlayWarmupState::Incomplete { .. }
+                    | OverlayWarmupState::EmbeddingFailed(_),
+                ) => self.settle_derived_runtime_status(SemanticRuntimeStatus::OverlaySyncing),
+                // Lexical-only: nothing semantic exists to sync, so the runtime keeps whatever
+                // the boot said about the embedder.
+                super::WorkspaceSearchApply::Applied(OverlayWarmupState::LexicalOnly) => {}
+                super::WorkspaceSearchApply::Applied(
+                    OverlayWarmupState::Skipped(_) | OverlayWarmupState::Failed(_),
+                ) => {}
                 // Nothing to say about a pass that was asked to stop: the status it would
                 // write is about work nobody is doing any more.
                 super::WorkspaceSearchApply::TransientRefusal
                 | super::WorkspaceSearchApply::Stopping => {}
                 super::WorkspaceSearchApply::OperationError(error) => {
-                    self.set_runtime_status(SemanticRuntimeStatus::Failed(format!(
+                    self.settle_derived_runtime_status(SemanticRuntimeStatus::Failed(format!(
                         "workspace overlay embedding failed: {error}"
                     )));
                 }
@@ -581,12 +691,34 @@ impl OverlayRetry {
                 state.obligation = false;
                 state.next_allowed = now;
             }
-            super::WorkspaceSearchApply::Applied(
-                OverlayWarmupState::Incomplete { .. } | OverlayWarmupState::Superseded,
-            ) => {
+            super::WorkspaceSearchApply::Applied(OverlayWarmupState::Incomplete { .. }) => {
                 state.streak = state.streak.saturating_add(1);
                 state.obligation = true;
                 state.next_allowed = now + retry_delay(state.streak);
+            }
+            // An internally superseded pass (a point edit landed mid-flight, or an excluded
+            // tokenless entry kept its debt) owes an immediate new Phase A: it is not a failure
+            // and backoff would only delay the one pass that can settle the keys.
+            super::WorkspaceSearchApply::Applied(OverlayWarmupState::Superseded) => {
+                state.streak = 0;
+                state.obligation = true;
+                state.next_allowed = now;
+            }
+            // A lexical-only pass has no semantic work left to do and must not keep the driver
+            // awake for vectors nobody can embed. It is not a terminal disarm: a later config or
+            // mode change may still bring an embedder.
+            super::WorkspaceSearchApply::Applied(OverlayWarmupState::LexicalOnly) => {
+                state.streak = 0;
+                state.obligation = false;
+                state.disarmed = false;
+                state.next_allowed = now;
+            }
+            // A per-file embedding refusal waits for a fresh signal (a new edit or drift), the
+            // same policy as an HTTP failure — but it is not terminal: the overlay itself is
+            // published and serving lexically.
+            super::WorkspaceSearchApply::Applied(OverlayWarmupState::EmbeddingFailed(_)) => {
+                state.failed = true;
+                state.obligation = false;
             }
             // A stop is answered by leaving, and the worker's loop does that at its next
             // look. The obligation stands untouched: nothing about the work has changed.
@@ -608,7 +740,7 @@ impl OverlayRetry {
             super::WorkspaceSearchApply::OperationError(error) => {
                 state.failed = true;
                 state.obligation = false;
-                self.set_runtime_status(SemanticRuntimeStatus::Failed(format!(
+                self.settle_derived_runtime_status(SemanticRuntimeStatus::Failed(format!(
                     "workspace overlay embedding failed: {error}"
                 )));
             }
@@ -617,8 +749,7 @@ impl OverlayRetry {
             | super::WorkspaceSearchApply::Applied(
                 OverlayWarmupState::Pending
                 | OverlayWarmupState::Skipped(_)
-                | OverlayWarmupState::Failed(_)
-                | OverlayWarmupState::EmbeddingFailed(_),
+                | OverlayWarmupState::Failed(_),
             ) => {
                 state.disarmed = true;
                 state.obligation = false;
@@ -750,7 +881,10 @@ mod tests {
         *retry.semantic_runtime.lock().unwrap() =
             SemanticRuntimeStatus::EmbeddingFailed(main_failure);
         let failed = retry.run_pass();
-        assert!(matches!(failed, super::super::WorkspaceSearchApply::OperationError(_)));
+        assert!(
+            matches!(failed, super::super::WorkspaceSearchApply::OperationError(_)),
+            "a Phase-B embedding refusal leaves the published lexical overlay and fails the pass"
+        );
         let overlay_failure = retry
             .overlay_warmup
             .lock()
@@ -771,17 +905,13 @@ mod tests {
         *retry.semantic_runtime.lock().unwrap() =
             SemanticRuntimeStatus::EmbeddingFailed(main_failure);
         std::fs::write(&path, "Процедура Малая()\nКонецПроцедуры").unwrap();
-        let guard = retry.engine.lock().unwrap();
-        let next = Arc::clone(&retry);
-        let attempt = std::thread::spawn(move || next.run_pass());
-        let cleared_at_start = wait_for(1000, || {
-            matches!(*retry.overlay_warmup.lock().unwrap(), OverlayWarmupState::Pending)
-        });
-        drop(guard);
-        let recovered = attempt.join().unwrap();
-        assert!(cleared_at_start, "an admitted attempt clears only its own previous failure");
+        let recovered = retry.run_pass();
         assert!(matches!(recovered, super::super::WorkspaceSearchApply::Applied(_)));
-        assert!(retry.overlay_warmup.lock().unwrap().embedding_failure().is_none());
+        let cleared = retry.overlay_warmup.lock().unwrap().clone();
+        assert!(
+            cleared.embedding_failure().is_none(),
+            "an admitted attempt clears only its own previous failure: {cleared:?}"
+        );
         assert_eq!(retry.semantic_runtime.lock().unwrap().embedding_failure(), Some(main_failure));
     }
 
@@ -1085,12 +1215,45 @@ mod tests {
         assert_eq!((s.streak, s.obligation, s.disarmed), (1, true, false));
 
         let mut s = state();
+        s.streak = 2;
         dummy.settle_outcome(
             &mut s,
             super::super::WorkspaceSearchApply::Applied(OverlayWarmupState::Superseded),
             0,
         );
-        assert_eq!((s.streak, s.obligation, s.disarmed), (1, true, false));
+        assert_eq!(
+            (s.streak, s.obligation, s.disarmed),
+            (0, true, false),
+            "an internally superseded pass owes an immediate new Phase A, not a backoff"
+        );
+
+        let mut s = state();
+        dummy.settle_outcome(
+            &mut s,
+            super::super::WorkspaceSearchApply::Applied(OverlayWarmupState::LexicalOnly),
+            0,
+        );
+        assert_eq!(
+            (s.streak, s.obligation, s.disarmed),
+            (0, false, false),
+            "lexical-only clears the obligation without disarming"
+        );
+
+        let mut s = state();
+        dummy.settle_outcome(
+            &mut s,
+            super::super::WorkspaceSearchApply::Applied(OverlayWarmupState::EmbeddingFailed(
+                bsl_search::EmbeddingFailure::new(
+                    bsl_search::EmbeddingFailureCode::EmbeddingInputTooLarge,
+                ),
+            )),
+            0,
+        );
+        assert_eq!(
+            (s.obligation, s.failed, s.disarmed),
+            (false, true, false),
+            "a per-file embedding refusal waits for a fresh signal and stays retryable"
+        );
 
         let mut s = state();
         dummy.settle_outcome(
@@ -1887,5 +2050,683 @@ mod tests {
             "the driver's pass attaches the missing vectors"
         );
         retry.stop();
+    }
+}
+
+#[cfg(test)]
+mod lexical_first_driver_tests {
+    use super::*;
+    use crate::state::test_support::{env_lock, mock_semantic_config, spawn_mock_embedding_server};
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// A pass without an embedder publishes the lexical overlay, records `LexicalOnly`, and then
+    /// parks: entries that lack vectors are a permanent fact, not work, and the verdict is not a
+    /// terminal disarm.
+    #[test]
+    fn a_pass_without_an_embedder_publishes_lexically_and_parks() {
+        let _lock = env_lock();
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("Changed.bsl"), "Процедура Локальная()\nКонецПроцедуры")
+            .unwrap();
+        let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
+        engine.set_workspace_roots(roots(dir.path()));
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(
+                outcome,
+                crate::state::WorkspaceSearchApply::Applied(OverlayWarmupState::LexicalOnly)
+            ),
+            "a pass without an embedder is lexical-only"
+        );
+        {
+            let engine = retry.engine.lock().unwrap();
+            let served = engine.as_ref().unwrap();
+            assert_eq!(
+                served.workspace_overlay_lexical_hits_read_only("Локальная", 10).unwrap().0.len(),
+                1,
+                "the local edit is serving"
+            );
+            assert!(served.workspace_overlay_retry_signals().unwrap().unembedded_entries > 0);
+        }
+        assert!(
+            !retry.should_run(false),
+            "vectors nobody can embed must not keep the driver awake"
+        );
+        assert!(!retry.is_disarmed(), "lexical-only is a verdict, not a terminal disarm");
+        assert_eq!(*retry.semantic_runtime.lock().unwrap(), SemanticRuntimeStatus::Disabled);
+    }
+
+    /// A clean overlay over a warm cache reaches a finite verdict on its own pass: no second pass
+    /// is due, and the runtime slot carries the derived readiness instead of a lingering
+    /// `OverlaySyncing`.
+    #[test]
+    fn a_clean_overlay_reaches_a_finite_verdict_without_another_pass() {
+        let _lock = env_lock();
+        let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
+        let dir = tempdir().unwrap();
+        let mut engine =
+            SearchEngine::new(&dir.path().join("search.db"), mock_semantic_config(&mock)).unwrap();
+        engine.set_workspace_roots(roots(dir.path()));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(
+                outcome,
+                crate::state::WorkspaceSearchApply::Applied(OverlayWarmupState::NoLocalDiffs)
+            ),
+            "an empty working tree against an empty manifest has no local diffs"
+        );
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::Ready,
+            "a clean, debt-free overlay is ready without a retry pass"
+        );
+        assert!(!retry.should_run(false), "nothing is left to pass over");
+    }
+}
+
+#[cfg(test)]
+mod incomplete_scan_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_recording_embedding_server,
+    };
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// An unclean scan is a reason to repeat the pass, not a reason to withhold vectors for the
+    /// files it COULD read: Phase B runs anyway, so one unreadable subtree never starves the
+    /// semantic half of every readable edit for the whole session.
+    #[cfg(unix)]
+    #[test]
+    fn an_incomplete_scan_still_embeds_the_files_it_could_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = env_lock();
+        let (url, requests) = spawn_recording_embedding_server();
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(workspace.join("Changed.bsl"), "Процедура Читаемая()\nКонецПроцедуры")
+            .unwrap();
+        let closed = workspace.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("Hidden.bsl"), "Процедура Скрытая()\nКонецПроцедуры").unwrap();
+
+        let mut engine =
+            SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&url)).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() {
+            // Running as root: permissions cannot hide anything.
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let outcome = retry.run_pass();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                crate::state::WorkspaceSearchApply::Applied(OverlayWarmupState::Incomplete { .. })
+            ),
+            "the pass still reports what it could not vouch for"
+        );
+        {
+            let requests = requests.lock().unwrap();
+            assert!(
+                requests.inputs.iter().any(|input| input.contains("Читаемая")),
+                "the readable file was embedded: {:?}",
+                requests.inputs
+            );
+        }
+        let engine = retry.engine.lock().unwrap();
+        assert_eq!(
+            engine.as_ref().unwrap().workspace_overlay_retry_signals().unwrap().unembedded_entries,
+            0,
+            "the readable file's vectors are attached"
+        );
+    }
+}
+
+#[cfg(test)]
+mod settled_debt_tests {
+    use super::*;
+    use crate::state::test_support::{env_lock, mock_semantic_config, spawn_mock_embedding_server};
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// A mark that arrives after the pass's own Phase A is answered by the point path, not by a
+    /// pass. The pass may not claim `Ready` over it — and once the point refresh settles it, the
+    /// driver's next wake must re-derive `Ready` instead of leaving `OverlaySyncing` latched for
+    /// the rest of the session.
+    #[test]
+    fn a_settled_point_debt_turns_a_latched_syncing_verdict_into_ready() {
+        let _lock = env_lock();
+        let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
+        let dir = tempdir().unwrap();
+        let mut engine =
+            SearchEngine::new(&dir.path().join("search.db"), mock_semantic_config(&mock)).unwrap();
+        engine.set_workspace_roots(roots(dir.path()));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let outcome = retry.run_pass();
+        assert!(matches!(
+            outcome,
+            crate::state::WorkspaceSearchApply::Applied(OverlayWarmupState::NoLocalDiffs)
+        ));
+        assert_eq!(*retry.semantic_runtime.lock().unwrap(), SemanticRuntimeStatus::Ready);
+
+        // A mark lands after that pass: the semantic half does not cover it yet.
+        retry
+            .engine
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_workspace_key_dirty(bsl_search::FileKey::configuration("Touched.bsl"))
+            .unwrap();
+        retry.settle_derived_runtime_status(SemanticRuntimeStatus::Ready);
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::OverlaySyncing,
+            "a live mark is not served semantics"
+        );
+
+        // The point path answers the mark (here: an interactive refresh sees the file is gone);
+        // no pass is due afterwards, so the re-derivation is the only thing that can recover.
+        retry
+            .engine
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspace_overlay_lexical_hits("Touched", 10)
+            .unwrap();
+        assert_eq!(
+            retry
+                .engine
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .workspace_overlay_retry_signals()
+                .unwrap()
+                .pending_dirty_paths,
+            0,
+            "the point refresh settled the mark"
+        );
+        assert!(!retry.should_run(false), "and left nothing for a pass");
+
+        retry.resettle_runtime_status();
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::Ready,
+            "the settled debt turns into a ready verdict"
+        );
+    }
+}
+
+#[cfg(test)]
+mod refused_file_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_recording_embedding_server,
+    };
+    use bsl_search::{SearchEngine, TokenPolicy};
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// A file whose semantic preparation Phase A refused must not reach Phase B even when the
+    /// scan is ALSO unclean: its fallback inputs are tokenless, `batch_ranges` would reject them
+    /// before any request, and the pass would end in `OperationError` instead of the paced
+    /// `Incomplete` verdict. The refusal is reported (or outranked by `Incomplete`) and the file
+    /// waits for the next Phase A with the active token profile.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_file_never_reaches_phase_b_even_over_an_incomplete_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = env_lock();
+        let (url, requests) = spawn_recording_embedding_server();
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let tokenizer = workspace.join("tokenizer.json");
+        let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#;
+        std::fs::write(&tokenizer, artifact).unwrap();
+        use sha2::{Digest, Sha256};
+        let hash =
+            Sha256::digest(artifact).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let policy = TokenPolicy::load(&tokenizer, &hash, 1).unwrap();
+        let mut config = mock_semantic_config(&url);
+        config.embedder.token_policy = Some(policy);
+
+        std::fs::write(workspace.join("Refused.bsl"), "Процедура СлишкомБольшая()\nКонецПроцедуры")
+            .unwrap();
+        let closed = workspace.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("Hidden.bsl"), "Процедура Скрытая()\nКонецПроцедуры").unwrap();
+
+        let mut engine = SearchEngine::new(&workspace.join("search.db"), config).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let outcome = retry.run_pass();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                crate::state::WorkspaceSearchApply::Applied(OverlayWarmupState::Incomplete { .. })
+            ),
+            "an unclean scan keeps its paced verdict instead of failing the pass"
+        );
+        assert!(
+            requests.lock().unwrap().inputs.is_empty(),
+            "the refused file's tokenless inputs were never sent"
+        );
+        assert!(
+            !retry.semantic_runtime.lock().unwrap().is_failed(),
+            "the refusal is not a runtime failure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod residual_debt_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_latched_embedding_server,
+    };
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// A point edit that lands while Phase B is in flight leaves the paid batch without a
+    /// matching document: C attaches nothing, the debt survives, and the pass says `Superseded`
+    /// (an immediate new Phase A must re-plan the file) instead of `Pending`/`Synced`. The next
+    /// pass embeds the new inputs and the semantic half becomes ready.
+    #[test]
+    fn a_point_edit_during_phase_b_leaves_a_superseded_verdict() {
+        let _lock = env_lock();
+        let (url, latch) = spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(workspace.join("Changed.bsl"), "Процедура Первая()\nКонецПроцедуры")
+            .unwrap();
+        let mut engine =
+            SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&url)).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let attempt = Arc::clone(&retry);
+        let pass = std::thread::spawn(move || attempt.run_pass());
+        latch.wait_for_request();
+
+        // The edit lands while the old input's answer is still held by the endpoint; the
+        // interactive point path republishes the file lexically with its new inputs.
+        std::fs::write(workspace.join("Changed.bsl"), "Процедура Вторая()\nКонецПроцедуры")
+            .unwrap();
+        {
+            let guard = retry.engine.lock().unwrap();
+            let engine = guard.as_ref().unwrap();
+            assert!(engine.mark_workspace_path_dirty(workspace.join("Changed.bsl")).unwrap());
+            engine.workspace_overlay_stats().unwrap();
+            let (hits, _) = engine.workspace_overlay_lexical_hits_read_only("Вторая", 10).unwrap();
+            assert_eq!(hits.len(), 1, "the point path serves the edit while B is in flight");
+            assert!(
+                engine.workspace_overlay_retry_signals().unwrap().unembedded_entries > 0,
+                "the new input still owes a vector"
+            );
+        }
+
+        latch.release();
+        let outcome = pass.join().expect("the overlay pass thread joins");
+        assert!(
+            matches!(
+                outcome,
+                super::super::WorkspaceSearchApply::Applied(OverlayWarmupState::Superseded)
+            ),
+            "residual debt is an internal supersession, not a finished semantic half: {outcome:?}"
+        );
+        assert!(matches!(*retry.overlay_warmup.lock().unwrap(), OverlayWarmupState::Superseded));
+        assert_ne!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::Ready,
+            "partial vectors never announce readiness"
+        );
+        {
+            let mut state = retry.state.lock().unwrap();
+            retry.settle_outcome(&mut state, outcome, 0);
+            assert!(state.obligation, "a superseded pass owes the next Phase A");
+            assert_eq!(state.streak, 0, "the immediate repeat is not a backoff");
+            assert!(!state.disarmed, "the debt is work, not a terminal verdict");
+        }
+
+        // The next pass plans the current file, embeds its inputs and reaches readiness.
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(
+                outcome,
+                super::super::WorkspaceSearchApply::Applied(
+                    OverlayWarmupState::Synced { .. } | OverlayWarmupState::NoLocalDiffs
+                )
+            ),
+            "the follow-up pass attaches the current input: {outcome:?}"
+        );
+        assert_eq!(*retry.semantic_runtime.lock().unwrap(), SemanticRuntimeStatus::Ready);
+    }
+}
+
+#[cfg(test)]
+mod early_pass_tests {
+    use super::*;
+
+    /// A pass that starts before the engine is published has no verdict to write and no failure
+    /// to latch: the boot's init worker owns the startup outcome and an early pass must not erase
+    /// it (or leave a permanent `Failed` behind for work it never attempted).
+    #[test]
+    fn an_early_pass_before_publication_keeps_the_startup_verdict() {
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(None));
+        *retry.overlay_warmup.lock().unwrap() = OverlayWarmupState::LexicalOnly;
+        *retry.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Disabled;
+
+        let outcome = retry.run_pass();
+
+        assert!(
+            matches!(outcome, super::super::WorkspaceSearchApply::TransientRefusal),
+            "an unpublished engine is a transient wait: {outcome:?}"
+        );
+        assert!(
+            matches!(*retry.overlay_warmup.lock().unwrap(), OverlayWarmupState::LexicalOnly),
+            "the startup verdict recorded by init survives an early pass"
+        );
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::Disabled,
+            "no engine means no runtime verdict to write"
+        );
+        assert!(!retry.is_failed(), "an unpublished engine is not a failure");
+        assert!(!retry.is_disarmed(), "the owed pass is still retryable");
+        assert!(retry.should_run(false), "once the engine appears the pass is still due");
+    }
+}
+
+#[cfg(test)]
+mod refused_file_recovery_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_recording_embedding_server,
+    };
+    use bsl_search::{SearchEngine, TokenPolicy};
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// A per-file semantic refusal is not a process-lifetime configuration failure: it stays in
+    /// `overlay_warmup`, keeps the lexical half serving, and a corrected file plus a fresh signal
+    /// brings the semantic half back to `Ready`.
+    #[test]
+    fn a_file_semantic_refusal_never_latches_the_runtime_and_recovers() {
+        let _lock = env_lock();
+        let (url, requests) = spawn_recording_embedding_server();
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let tokenizer = workspace.join("tokenizer.json");
+        let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#;
+        std::fs::write(&tokenizer, artifact).unwrap();
+        use sha2::{Digest, Sha256};
+        let hash =
+            Sha256::digest(artifact).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let policy = TokenPolicy::load(&tokenizer, &hash, 1).unwrap();
+        let mut config = mock_semantic_config(&url);
+        config.embedder.token_policy = Some(policy);
+
+        std::fs::write(
+            workspace.join("Long.bsl"),
+            "Процедура СлишкомДлинная()\n    А = Один + Два + Три + Четыре + Пять + Шесть + Семь + Восемь;\n    Б = Девять + Десять + Одиннадцать + Двенадцать + Тринадцать;\n    В = Четырнадцать + Пятнадцать + Шестнадцать + Семнадцать;\nКонецПроцедуры",
+        )
+        .unwrap();
+        let mut engine = SearchEngine::new(&workspace.join("search.db"), config).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(
+                outcome,
+                super::super::WorkspaceSearchApply::Applied(OverlayWarmupState::EmbeddingFailed(_))
+            ),
+            "the file's semantic preparation is refused, the pass itself is not: {outcome:?}"
+        );
+        assert!(
+            matches!(*retry.overlay_warmup.lock().unwrap(), OverlayWarmupState::EmbeddingFailed(_)),
+            "the refusal is visible where the status renders it"
+        );
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::OverlaySyncing,
+            "a per-file refusal is not a process-lifetime semantic failure"
+        );
+        // What the worker's own settle does with that outcome: wait for a fresh signal, without
+        // disarming the pass a corrected file will need.
+        {
+            let mut state = retry.state.lock().unwrap();
+            retry.settle_outcome(&mut state, outcome, 0);
+            assert!(state.failed, "a refused file waits for a fresh signal, not a retry loop");
+            assert!(!state.disarmed, "a corrected file can still recover this");
+        }
+        {
+            let engine = retry.engine.lock().unwrap();
+            let served = engine.as_ref().unwrap();
+            assert_eq!(
+                served
+                    .workspace_overlay_lexical_hits_read_only("СлишкомДлинная", 10)
+                    .unwrap()
+                    .0
+                    .len(),
+                1,
+                "the refused file's lexical half still serves"
+            );
+        }
+        assert!(
+            requests.lock().unwrap().inputs.is_empty(),
+            "the tokenless fallback document was never sent"
+        );
+
+        // The offending file is fixed on disk (here: removed): the next Phase A re-plans the
+        // workspace, no file must be refused any more, and the semantic half reaches a clean
+        // verdict instead of staying locked behind the old failure.
+        std::fs::remove_file(workspace.join("Long.bsl")).unwrap();
+        retry.kick_fresh();
+        assert!(!retry.is_failed(), "a fresh signal reopens the obligation");
+
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(
+                outcome,
+                super::super::WorkspaceSearchApply::Applied(
+                    OverlayWarmupState::Synced { .. } | OverlayWarmupState::NoLocalDiffs
+                )
+            ),
+            "the corrected file reaches a clean semantic verdict: {outcome:?}"
+        );
+        assert_eq!(
+            *retry.semantic_runtime.lock().unwrap(),
+            SemanticRuntimeStatus::Ready,
+            "the recovered pass restores semantic readiness"
+        );
+        assert!(
+            !matches!(
+                *retry.overlay_warmup.lock().unwrap(),
+                OverlayWarmupState::EmbeddingFailed(_)
+            ),
+            "the refusal does not survive the corrected workspace"
+        );
+        assert!(requests.lock().unwrap().inputs.is_empty(), "nothing was refused any more");
+    }
+}
+
+#[cfg(test)]
+mod batch_rollback_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_failing_after_embedding_server,
+    };
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// I4: the batch that landed before a later batch failed is persisted AND attached, while the
+    /// lexical half keeps serving. Only the pass outcome reports the failure — nothing rolls the
+    /// publication back, and the unpaid inputs stay owed.
+    #[test]
+    fn a_failed_later_batch_keeps_the_lexical_plan_and_the_paid_vectors() {
+        let _lock = env_lock();
+        let (url, recorded) = spawn_failing_after_embedding_server(1, vec![1.0, 0.0, 0.0]);
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        for name in ["First", "Second", "Third"] {
+            std::fs::write(
+                workspace.join(format!("{name}.bsl")),
+                format!(
+                    "Процедура {name}()\n    Сообщить(\"{}\");\nКонецПроцедуры\n",
+                    "x".repeat(140)
+                ),
+            )
+            .unwrap();
+        }
+        let mut config = mock_semantic_config(&url);
+        // One input per batch: two of these requests would not fit the byte budget.
+        config.embedder.max_request_bytes = 400;
+        let mut engine = SearchEngine::new(&workspace.join("search.db"), config).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        engine.set_serves_external_baseline(true).unwrap();
+        engine
+            .store()
+            .save_baseline_manifest(&bsl_search::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let retry = OverlayRetry::unstarted_for_test(crate::state::shared_engine(Some(engine)));
+
+        let outcome = retry.run_pass();
+        assert!(
+            matches!(outcome, crate::state::WorkspaceSearchApply::OperationError(_)),
+            "the failed batch is a pass failure: {outcome:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            2,
+            "the first batch was paid and the next one reached the failing endpoint"
+        );
+
+        let engine = retry.engine.lock().unwrap();
+        let served = engine.as_ref().unwrap();
+        let (hits, _hidden) =
+            served.workspace_overlay_lexical_hits_read_only("Процедура", 10).unwrap();
+        assert!(!hits.is_empty(), "the lexical plan still serves after the failed batch");
+        let signals = served.workspace_overlay_retry_signals().unwrap();
+        assert!(signals.initialized);
+        assert!(signals.unembedded_entries > 0, "the unpaid inputs stay owed");
+        assert!(
+            !served.workspace_overlay_embedding_cache_snapshot().unwrap().is_empty(),
+            "the paid batch is attached to the live overlay"
+        );
+        let paid_on_disk = bsl_search::Store::open_existing(served.db_path())
+            .unwrap()
+            .load_overlay_embedding_cache(
+                served.embedding_storage_identity().unwrap_or("unset"),
+                served.embedding_dimension().unwrap_or(0),
+            )
+            .unwrap();
+        assert_eq!(paid_on_disk.len(), 1, "the paid batch survived on disk");
     }
 }

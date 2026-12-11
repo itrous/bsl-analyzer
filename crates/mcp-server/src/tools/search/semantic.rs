@@ -102,6 +102,30 @@ pub(super) fn semantic_code_hits(
             return Ok(CodeHits::Unavailable(SemanticUnavailable::NotConfigured));
         }
 
+        // The overlay's semantic half is built in the background. Until it is finished, a query
+        // embed would pay the remote round-trip for vectors that cannot yet cover the local
+        // edits, while the lexical answer is already complete for them. This is checked before
+        // the embed and covers the whole window after a point publication, not only an active
+        // pass: the debt itself is the evidence.
+        if matches!(workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay) {
+            let pending = matches!(semantic_runtime, SemanticRuntimeStatus::OverlaySyncing)
+                || engine
+                    .try_workspace_overlay_retry_signals()
+                    .map(|signals| {
+                        !signals.initialized
+                            || signals.needs_full_rescan
+                            || signals.pending_dirty_paths > 0
+                            || signals.unread_keys > 0
+                            || signals.unembedded_entries > 0
+                    })
+                    // A contended cache lock proves nothing is caught up; refusing the embed is
+                    // the only answer that cannot hide an unpaid debt.
+                    .unwrap_or(true);
+            if pending {
+                return Ok(CodeHits::Unavailable(SemanticUnavailable::OverlayPending));
+            }
+        }
+
         // SQLite can still serve lexical rows when a persisted profile claim belongs to a
         // different embedding input. Its native vector index is then intentionally empty;
         // refuse before embedding the query so an empty semantic result cannot look complete.
@@ -525,6 +549,292 @@ mod tests {
         .unwrap();
 
         assert!(matches!(outcome, CodeHits::Unavailable(SemanticUnavailable::RuntimeFailed)));
+    }
+
+    /// With the overlay's semantic half unfinished, the query is refused BEFORE the embed: the
+    /// unreachable endpoint would otherwise turn the answer into an embedding failure instead of
+    /// the honest "warmup pending", and would pay a remote round-trip for vectors that cannot yet
+    /// cover the local edits. A clean overlay lets the same call through to the baseline check.
+    #[test]
+    fn overlay_debt_refuses_the_query_embed_before_it_happens() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(workspace.join("Changed.bsl"), "Процедура Правка()\nКонецПроцедуры")
+            .unwrap();
+        let db_path = workspace.join("workspace-search.db");
+        let config = SearchConfig {
+            embedder: EmbedderConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                model: "test-model".to_owned(),
+                dim: Some(8),
+                api_key: None,
+                provider: None,
+                ..Default::default()
+            },
+            ..SearchConfig::default()
+        };
+        let mut engine = SearchEngine::new(&db_path, config).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.set_serves_external_baseline(true).unwrap();
+        let shared = crate::state::shared_engine(Some(engine));
+        // The policy gate above this one needs a configured baseline; a non-postgres selection
+        // passes it so the overlay gate is what the assertions below observe.
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+
+        let pending = semantic_code_hits(
+            &shared,
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(Mutex::new(SemanticRuntimeStatus::OverlaySyncing)),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            None,
+            "обработка проведения документа",
+            10,
+        )
+        .unwrap();
+        assert!(
+            matches!(pending, CodeHits::Unavailable(SemanticUnavailable::OverlayPending)),
+            "a syncing overlay refuses the query embed"
+        );
+
+        // The debt itself (an overlay that was never built) is enough, even with a `Ready` runtime.
+        let debt = semantic_code_hits(
+            &shared,
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(Mutex::new(SemanticRuntimeStatus::Ready)),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            None,
+            "обработка проведения документа",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(debt, CodeHits::Unavailable(SemanticUnavailable::OverlayPending)));
+
+        // Control: the same call over a published, debt-free overlay reaches the baseline check
+        // (which answers `BaselineRequired` here — no external baseline actor is wired).
+        shared.lock().unwrap().as_ref().unwrap().initialize_workspace_overlay_clean().unwrap();
+        let clean = semantic_code_hits(
+            &shared,
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(Mutex::new(SemanticRuntimeStatus::Ready)),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            None,
+            "обработка проведения документа",
+            10,
+        )
+        .unwrap();
+        assert!(
+            matches!(clean, CodeHits::Unavailable(SemanticUnavailable::BaselineRequired)),
+            "the gate must let a caught-up overlay through"
+        );
+    }
+
+    /// The gate must cover EVERY debt the overlay can owe, not only the two the ordering test
+    /// happens to create: a query is refused while the overlay is uninitialized, carries unread
+    /// keys, needs a full rescan, still has point marks, or still owes vectors.
+    #[test]
+    fn every_overlay_debt_refuses_the_query_embed() {
+        use bsl_search::{BaselineHashMode, FileKey, PublishOutcome};
+        use std::ops::ControlFlow;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let config = SearchConfig {
+            embedder: EmbedderConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                model: "test-model".to_owned(),
+                dim: Some(8),
+                api_key: None,
+                provider: None,
+                ..Default::default()
+            },
+            ..SearchConfig::default()
+        };
+        let mut engine = SearchEngine::new(&workspace.join("workspace-search.db"), config).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.set_serves_external_baseline(true).unwrap();
+        let shared = crate::state::shared_engine(Some(engine));
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+        let ask = || {
+            semantic_code_hits(
+                &shared,
+                &tokio_util::sync::CancellationToken::new(),
+                &Arc::new(Mutex::new(SemanticRuntimeStatus::Ready)),
+                WorkspaceSearchMode::PostgresRemoteOverlay,
+                Some(&configured),
+                None,
+                "обработка проведения документа",
+                10,
+            )
+            .unwrap()
+        };
+        let signals =
+            || shared.lock().unwrap().as_ref().unwrap().workspace_overlay_retry_signals().unwrap();
+        let publish_lexically = || {
+            let guard = shared.lock().unwrap();
+            let engine = guard.as_ref().unwrap();
+            let dirty = engine.workspace_overlay_publication_baseline().unwrap();
+            let warm = engine.workspace_overlay_embedding_cache_snapshot().unwrap();
+            let planned = SearchEngine::plan_workspace_overlay_standalone(
+                engine.db_path(),
+                None,
+                engine.workspace_roots().unwrap(),
+                true,
+                BaselineHashMode::NormalizedChunks,
+                warm,
+                None,
+                &dirty.retry_distrusted(),
+            )
+            .unwrap();
+            let (plan, cached, failure) = planned.into_parts();
+            assert!(failure.is_none());
+            let mut staged =
+                engine.stage_workspace_overlay_lexical_publication(plan, cached, &dirty).unwrap();
+            let outcome = engine
+                .apply_staged_workspace_overlay_lexical_publication(&mut staged, &mut || {
+                    ControlFlow::Continue(())
+                });
+            assert!(matches!(outcome, ControlFlow::Continue(Ok(PublishOutcome::Applied { .. }))));
+        };
+
+        // Never built: every change on disk is owed and none of it is counted.
+        assert!(!signals().initialized);
+        assert!(matches!(ask(), CodeHits::Unavailable(SemanticUnavailable::OverlayPending)));
+
+        // Control: a published, debt-free overlay lets the same call through to the baseline
+        // check, so `OverlayPending` above is the debt and not a blanket refusal.
+        shared.lock().unwrap().as_ref().unwrap().initialize_workspace_overlay_clean().unwrap();
+        assert!(matches!(ask(), CodeHits::Unavailable(SemanticUnavailable::BaselineRequired)));
+
+        // Vectors still owed by a published lexical overlay.
+        std::fs::write(workspace.join("Edit.bsl"), "Процедура Правка()\nКонецПроцедуры").unwrap();
+        publish_lexically();
+        let owed = signals();
+        assert!(owed.initialized, "the lexical half published");
+        assert!(owed.unembedded_entries > 0, "the semantic half is owed: {owed:?}");
+        assert_eq!(owed.pending_dirty_paths, 0, "no point mark is outstanding: {owed:?}");
+        assert!(matches!(ask(), CodeHits::Unavailable(SemanticUnavailable::OverlayPending)));
+
+        // A point mark is debt the query path must not paper over either.
+        shared.lock().unwrap().as_ref().unwrap().initialize_workspace_overlay_clean().unwrap();
+        shared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mark_workspace_key_dirty(FileKey::configuration("Touched.bsl"))
+            .unwrap();
+        let marked = signals();
+        assert!(marked.initialized && marked.unembedded_entries == 0, "{marked:?}");
+        assert_eq!(marked.pending_dirty_paths, 1, "{marked:?}");
+        assert!(matches!(ask(), CodeHits::Unavailable(SemanticUnavailable::OverlayPending)));
+    }
+
+    /// A scan that could not read everything withheld its removals and left keys unread: both are
+    /// overlay debt, and the query refuses to embed over either.
+    #[cfg(unix)]
+    #[test]
+    fn an_unclean_scan_refuses_the_query_embed() {
+        use bsl_search::BaselineHashMode;
+        use std::ops::ControlFlow;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        // Two different scan debts: a file the walk saw but could not read (`unread_keys`) and
+        // a subtree the walk could not even enter (an unclean scan, so removals are withheld).
+        let hidden_file = workspace.join("Hidden.bsl");
+        std::fs::write(&hidden_file, "Процедура Скрытая()\nКонецПроцедуры").unwrap();
+        let closed = workspace.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("Deeper.bsl"), "Процедура Глубокая()\nКонецПроцедуры").unwrap();
+        let config = SearchConfig {
+            embedder: EmbedderConfig {
+                base_url: "http://127.0.0.1:1".to_owned(),
+                model: "test-model".to_owned(),
+                dim: Some(8),
+                api_key: None,
+                provider: None,
+                ..Default::default()
+            },
+            ..SearchConfig::default()
+        };
+        let mut engine = SearchEngine::new(&workspace.join("workspace-search.db"), config).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.set_serves_external_baseline(true).unwrap();
+        let shared = crate::state::shared_engine(Some(engine));
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+
+        std::fs::set_permissions(&hidden_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() || std::fs::read_to_string(&hidden_file).is_ok() {
+            // Running as root: permissions cannot hide anything.
+            std::fs::set_permissions(&hidden_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        {
+            let guard = shared.lock().unwrap();
+            let engine = guard.as_ref().unwrap();
+            let dirty = engine.workspace_overlay_publication_baseline().unwrap();
+            let warm = engine.workspace_overlay_embedding_cache_snapshot().unwrap();
+            let planned = SearchEngine::plan_workspace_overlay_standalone(
+                engine.db_path(),
+                None,
+                engine.workspace_roots().unwrap(),
+                true,
+                BaselineHashMode::NormalizedChunks,
+                warm,
+                None,
+                &dirty.retry_distrusted(),
+            )
+            .unwrap();
+            let (plan, cached, _) = planned.into_parts();
+            let mut staged =
+                engine.stage_workspace_overlay_lexical_publication(plan, cached, &dirty).unwrap();
+            let outcome = engine
+                .apply_staged_workspace_overlay_lexical_publication(&mut staged, &mut || {
+                    ControlFlow::Continue(())
+                });
+            assert!(matches!(outcome, ControlFlow::Continue(Ok(_))));
+        }
+        std::fs::set_permissions(&hidden_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let owed =
+            shared.lock().unwrap().as_ref().unwrap().workspace_overlay_retry_signals().unwrap();
+        assert!(owed.needs_full_rescan, "withheld removals demand a clean rescan: {owed:?}");
+        assert!(owed.unread_keys > 0, "the unreadable subtree left keys unread: {owed:?}");
+        assert_eq!(owed.unembedded_entries, 0, "nothing readable is owed vectors: {owed:?}");
+        let outcome = semantic_code_hits(
+            &shared,
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(Mutex::new(SemanticRuntimeStatus::Ready)),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            None,
+            "обработка проведения документа",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(outcome, CodeHits::Unavailable(SemanticUnavailable::OverlayPending)));
     }
 
     #[test]

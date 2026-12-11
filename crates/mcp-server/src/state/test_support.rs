@@ -68,8 +68,8 @@ impl Drop for EnvVarGuard {
 
 pub(super) use fixtures::{mock_embedding_env, write_common_module, write_common_module_tree};
 pub(crate) use fixtures::{
-    mock_semantic_config, spawn_mock_embedding_server, spawn_recording_embedding_server,
-    EmbeddingRequests,
+    mock_semantic_config, spawn_failing_after_embedding_server, spawn_latched_embedding_server,
+    spawn_mock_embedding_server, spawn_recording_embedding_server, EmbeddingRequests,
 };
 
 /// Explicit local fixtures for the handler acceptance tests: no environment changes,
@@ -143,6 +143,116 @@ mod fixtures {
     /// a live service. Returns the base URL; the detached server thread stops on process exit.
     pub(crate) fn spawn_mock_embedding_server(vector: Vec<f32>) -> String {
         serve_embeddings(move |_, inputs| vec![vector.clone(); inputs.len().max(1)])
+    }
+
+    /// An embedding endpoint a test can HOLD: the request arrives, the responder waits, and the
+    /// test decides when the answer lands. It exists to prove ordering — what the daemon serves
+    /// while a remote embed is in flight — rather than elapsed time.
+    pub(crate) struct EmbeddingLatch {
+        arrived: std::sync::Mutex<usize>,
+        arrived_cv: std::sync::Condvar,
+        inputs: std::sync::Mutex<Vec<String>>,
+        open: std::sync::Mutex<bool>,
+        open_cv: std::sync::Condvar,
+    }
+
+    impl EmbeddingLatch {
+        fn new() -> Self {
+            Self {
+                arrived: std::sync::Mutex::new(0),
+                arrived_cv: std::sync::Condvar::new(),
+                inputs: std::sync::Mutex::new(Vec::new()),
+                open: std::sync::Mutex::new(false),
+                open_cv: std::sync::Condvar::new(),
+            }
+        }
+
+        fn arrive_and_wait(&self, inputs: &[String]) {
+            {
+                let mut arrived = self.arrived.lock().unwrap();
+                *arrived += 1;
+                self.inputs.lock().unwrap().extend(inputs.iter().cloned());
+                self.arrived_cv.notify_all();
+            }
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.open_cv.wait(open).unwrap();
+            }
+        }
+
+        /// Block until the endpoint has received at least one embedding batch.
+        pub(crate) fn wait_for_request(&self) {
+            let mut arrived = self.arrived.lock().unwrap();
+            while *arrived == 0 {
+                let (next, timeout) = self
+                    .arrived_cv
+                    .wait_timeout(
+                        arrived,
+                        test_utils::wait::hang_guard(std::time::Duration::from_secs(10)),
+                    )
+                    .unwrap();
+                arrived = next;
+                assert!(!timeout.timed_out(), "the embedding endpoint never received a batch");
+            }
+        }
+
+        /// Embedding batches the endpoint has received so far.
+        pub(crate) fn request_count(&self) -> usize {
+            *self.arrived.lock().unwrap()
+        }
+
+        /// Every text the endpoint was asked to embed, in arrival order.
+        pub(crate) fn recorded_inputs(&self) -> Vec<String> {
+            self.inputs.lock().unwrap().clone()
+        }
+
+        /// Let the held answer through.
+        pub(crate) fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.open_cv.notify_all();
+        }
+    }
+
+    /// [`spawn_mock_embedding_server`] whose answers wait for [`EmbeddingLatch::release`].
+    pub(crate) fn spawn_latched_embedding_server(
+        vector: Vec<f32>,
+    ) -> (String, std::sync::Arc<EmbeddingLatch>) {
+        let latch = std::sync::Arc::new(EmbeddingLatch::new());
+        let gate = std::sync::Arc::clone(&latch);
+        let url = serve_embeddings(move |request_line, inputs| {
+            if request_line.starts_with("POST ") && !inputs.is_empty() {
+                gate.arrive_and_wait(inputs);
+            }
+            vec![vector.clone(); inputs.len().max(1)]
+        });
+        (url, latch)
+    }
+
+    /// An endpoint that answers the first `succeed` batches with `vector` and every later one
+    /// with an all-zero vector, which the client rejects as an invalid response. It records every
+    /// text it was asked to embed, so a test can prove that a batch paid for before the failure
+    /// survived it.
+    pub(crate) fn spawn_failing_after_embedding_server(
+        succeed: usize,
+        vector: Vec<f32>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let accepted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let recorded: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counter = std::sync::Arc::clone(&accepted);
+        let log = std::sync::Arc::clone(&recorded);
+        let zero = vec![0.0; vector.len()];
+        let url = serve_embeddings(move |request_line, inputs| {
+            if !request_line.starts_with("POST ") || inputs.is_empty() {
+                return vec![vector.clone()];
+            }
+            log.lock().unwrap().extend(inputs.iter().cloned());
+            let mut accepted = counter.lock().unwrap();
+            *accepted += 1;
+            let answer = if *accepted <= succeed { vector.clone() } else { zero.clone() };
+            vec![answer; inputs.len()]
+        });
+        (url, recorded)
     }
 
     /// What a recording endpoint was asked: every text sent for embedding, in arrival order,

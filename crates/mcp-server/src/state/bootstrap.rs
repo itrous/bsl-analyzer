@@ -79,23 +79,36 @@ fn initial_semantic_runtime_status(
         .map_or(SemanticRuntimeStatus::Disabled, SemanticRuntimeStatus::EmbeddingFailed)
 }
 
+/// The runtime verdict recorded in the SAME admitted publication as the engine. In the overlay
+/// mode it is derived from the startup Phase A's own outcome, so a clean overlay is not reported
+/// as "still syncing" and a failed or absent embedder does not hide the lexical verdict.
 fn semantic_runtime_status_after_publish(
     engine: &SearchEngine,
     mode: &WorkspaceSearchMode,
     indexing: bool,
     prefixes: &super::types::EmbeddingPrefixes,
     open_failure: Option<EmbeddingFailure>,
+    overlay: Option<&OverlayWarmupState>,
 ) -> SemanticRuntimeStatus {
-    open_failure
-        .or_else(|| token_profile_failure(prefixes))
-        .map(SemanticRuntimeStatus::EmbeddingFailed)
-        .unwrap_or_else(|| {
-            if indexing {
-                SemanticRuntimeStatus::Indexing
-            } else {
-                SharedState::semantic_runtime_status_for_mode(engine, mode)
+    if let Some(failure) = open_failure.or_else(|| token_profile_failure(prefixes)) {
+        return SemanticRuntimeStatus::EmbeddingFailed(failure);
+    }
+    if indexing {
+        return SemanticRuntimeStatus::Indexing;
+    }
+    if matches!(mode, WorkspaceSearchMode::PostgresRemoteOverlay) {
+        if !engine.has_semantic() {
+            return SemanticRuntimeStatus::Disabled;
+        }
+        return match overlay {
+            Some(OverlayWarmupState::NoLocalDiffs | OverlayWarmupState::Synced { .. }) => {
+                SemanticRuntimeStatus::Ready
             }
-        })
+            Some(OverlayWarmupState::LexicalOnly) => SemanticRuntimeStatus::Disabled,
+            _ => SemanticRuntimeStatus::OverlaySyncing,
+        };
+    }
+    SharedState::semantic_runtime_status_for_mode(engine, mode)
 }
 
 fn resolve_token_profile(
@@ -1031,7 +1044,11 @@ impl SharedState {
                     baseline.start_resolution(plan);
                 }
                 // The overlay retry driver owns missing vectors after point refreshes in
-                // either workspace mode, and owns the startup diff warmup in Postgres mode.
+                // either workspace mode, and owns the semantic Phase B in Postgres mode. In
+                // Postgres mode it exists even with no (or an unusable) embedding configuration:
+                // the lexical pass must not depend on the embedder, and its early passes before
+                // publication simply pace ("nothing to do yet") instead of latching a failure.
+                // The init thread keeps the configuration error for its own verdict.
                 if !workspace_lease.coordination_failed()
                     && matches!(
                         workspace_search_mode,
@@ -1039,37 +1056,41 @@ impl SharedState {
                             | WorkspaceSearchMode::SqliteLocal
                     )
                 {
-                    let retry =
-                        match Self::embedding_config_with_prefixes(Some(&embedding_prefixes)) {
-                            Ok(Some(_)) => Some(super::overlay_retry::OverlayRetry::spawn(
-                                Arc::clone(&search_engine),
-                                owners.clone(),
-                                Arc::clone(&overlay_warmup),
-                                Arc::clone(&semantic_runtime),
-                                workspace_lease.clone(),
-                                embedding_publish_retry_budget,
-                            )),
-                            Ok(None) => {
-                                Self::set_overlay_warmup_state(
-                                    &overlay_warmup,
-                                    OverlayWarmupState::Skipped(
-                                        "no embedder configured".to_owned(),
-                                    ),
-                                );
-                                None
-                            }
-                            Err(error) => {
-                                Self::set_semantic_runtime_status(
-                                    &semantic_runtime,
-                                    SemanticRuntimeStatus::from_search_error(&error),
-                                );
-                                Self::set_overlay_warmup_state(
-                                    &overlay_warmup,
-                                    OverlayWarmupState::from_search_error(&error),
-                                );
-                                None
-                            }
-                        };
+                    let config = Self::embedding_config_with_prefixes(Some(&embedding_prefixes));
+                    let overlay_mode =
+                        matches!(workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay);
+                    // Overlay mode always gets the driver; local mode only when it has vectors
+                    // to fill in.
+                    let spawn = overlay_mode || matches!(config, Ok(Some(_)));
+                    let retry = if spawn {
+                        Some(super::overlay_retry::OverlayRetry::spawn(
+                            Arc::clone(&search_engine),
+                            owners.clone(),
+                            Arc::clone(&overlay_warmup),
+                            Arc::clone(&semantic_runtime),
+                            workspace_lease.clone(),
+                            embedding_publish_retry_budget,
+                        ))
+                    } else {
+                        // Local mode without an embedder has no semantic work at all; the
+                        // recorded verdict is that no pass ran.
+                        if let Err(error) = &config {
+                            Self::set_semantic_runtime_status(
+                                &semantic_runtime,
+                                SemanticRuntimeStatus::from_search_error(error),
+                            );
+                            Self::set_overlay_warmup_state(
+                                &overlay_warmup,
+                                OverlayWarmupState::from_search_error(error),
+                            );
+                        } else {
+                            Self::set_overlay_warmup_state(
+                                &overlay_warmup,
+                                OverlayWarmupState::Skipped("no embedder configured".to_owned()),
+                            );
+                        }
+                        None
+                    };
                     *overlay_retry.lock().unwrap_or_else(|poison| poison.into_inner()) = retry;
                 }
                 #[cfg(test)]
@@ -1085,6 +1106,7 @@ impl SharedState {
                     workspace_search_initializing,
                     index_progress,
                     semantic_runtime,
+                    overlay_warmup,
                     source_dir,
                     change_hub,
                     sink_lease,
@@ -1250,6 +1272,7 @@ impl SharedState {
         initializing: Arc<AtomicBool>,
         index_progress: Arc<IndexProgress>,
         semantic_runtime: Arc<Mutex<SemanticRuntimeStatus>>,
+        overlay_warmup: Arc<Mutex<OverlayWarmupState>>,
         workspace_root: PathBuf,
         change_hub: WorkspaceChangeHub,
         sink_lease: crate::change_hub::CursorLease,
@@ -1361,21 +1384,9 @@ impl SharedState {
                 };
 
                 let pending_embed = init.pending_embed.take();
+                let startup_overlay = init.startup_overlay.take();
                 let needs_overlay_warmup =
                     matches!(init.mode, WorkspaceSearchMode::PostgresRemoteOverlay);
-
-                // When the fused build deferred embeddings, mark the runtime `Indexing`
-                // BEFORE the engine becomes visible. The published engine still has an
-                // empty vector index; without this ordering a concurrent semantic query
-                // could reach `engine.search` on that empty index and return a silent
-                // zero instead of degrading to lexical.
-                let status_after_publish = semantic_runtime_status_after_publish(
-                    &init.engine,
-                    &init.mode,
-                    pending_embed.is_some(),
-                    &embedding_prefixes,
-                    init.semantic_failure,
-                );
 
                 // `context_dirty` persists across restarts, so a prior run may have left marks
                 // nothing of this run placed. Capture whether any survive AND the mark
@@ -1453,11 +1464,28 @@ impl SharedState {
                     }
                 }
 
+                // The runtime verdict is derived AFTER the startup overlay outcome is known: a
+                // clean overlay is `Ready`, an unfinished one is `OverlaySyncing`, and a
+                // configuration refusal keeps its typed failure. When the fused build deferred
+                // embeddings, `Indexing` wins — the published engine still has an empty vector
+                // index, and without that ordering a concurrent semantic query could reach
+                // `engine.search` on it and return a silent zero instead of degrading.
+                let status_after_publish = semantic_runtime_status_after_publish(
+                    &init.engine,
+                    &init.mode,
+                    pending_embed.is_some(),
+                    &embedding_prefixes,
+                    init.semantic_failure,
+                    startup_overlay.as_ref(),
+                );
+
                 // Host publication follows the long-lived order used by incremental mutations:
                 // engine mutex first, then the lease lifecycle mutex and file lock inside the
-                // callback. Status becomes visible in the same admitted group as the engine.
+                // callback. Status AND the startup overlay outcome become visible in the same
+                // admitted group as the engine.
                 let mut engine_to_publish = Some(init.engine);
                 let mut status_to_set = Some(status_after_publish);
+                let mut overlay_to_set = startup_overlay;
                 let published = Self::publish_engine_with_retry(
                     &search_engine,
                     &owners,
@@ -1466,6 +1494,9 @@ impl SharedState {
                             *slot = engine_to_publish.take();
                             if let Some(status) = status_to_set.take() {
                                 Self::set_semantic_runtime_status(&semantic_runtime, status);
+                            }
+                            if let Some(outcome) = overlay_to_set.take() {
+                                Self::set_overlay_warmup_state(&overlay_warmup, outcome);
                             }
                             Ok(())
                         }))
@@ -1968,6 +1999,74 @@ impl SharedState {
                 outcome => return outcome,
             }
         }
+    }
+
+    /// Phase A of the PostgreSQL overlay, run while the engine is still unpublished: plan the
+    /// local diff with no network, then publish the lexical cache, hidden paths and fingerprint
+    /// rows. The semantic half is the retry driver's and is recorded as still owed.
+    fn startup_lexical_overlay(
+        engine: &SearchEngine,
+        lease: &crate::workspace_lease::WorkspaceLease,
+        stop: &super::OwnerStop,
+    ) -> Result<Option<OverlayWarmupState>, SearchError> {
+        let Some(roots) = engine.workspace_roots().cloned() else {
+            return Ok(Some(OverlayWarmupState::LexicalOnly));
+        };
+        let embedder_config = engine.embedder_config();
+        let embedder_available = embedder_config.is_some();
+        let dirty_before = engine.workspace_overlay_publication_baseline()?;
+        let warm_cache = engine.workspace_overlay_embedding_cache_snapshot()?;
+        let planned = SearchEngine::plan_workspace_overlay_standalone(
+            engine.db_path(),
+            embedder_config,
+            &roots,
+            true,
+            BaselineHashMode::NormalizedChunks,
+            warm_cache,
+            engine.graph_context_provider(),
+            &dirty_before.retry_distrusted(),
+        )?;
+        let (plan, cached_vectors, semantic_failure) = planned.into_parts();
+        let embedded_paid = cached_vectors.len();
+        let plan_empty = plan.is_empty();
+        let scan_unreadable = plan.scan_unreadable();
+        let scan_canonical_fallbacks = plan.scan_canonical_fallbacks();
+        let mut staged = engine.stage_workspace_overlay_lexical_publication(
+            plan,
+            cached_vectors,
+            &dirty_before,
+        )?;
+        let published = Self::startup_apply_checkpointed_value(lease, stop, |checkpoint| {
+            engine.apply_staged_workspace_overlay_lexical_publication(&mut staged, checkpoint)
+        })?;
+        let Some(published) = published else {
+            return Ok(None);
+        };
+        let (overlay_files, unread_keys, gate_deferred, persist_ok) = match published {
+            bsl_search::PublishOutcome::Applied {
+                gate_deferred,
+                persist_ok,
+                overlay_files,
+                unread_keys,
+                ..
+            } => (overlay_files, unread_keys, gate_deferred, persist_ok),
+            bsl_search::PublishOutcome::Superseded => {
+                return Ok(Some(OverlayWarmupState::Superseded));
+            }
+        };
+        let unembedded = engine.workspace_overlay_retry_signals()?.unembedded_entries;
+        Ok(Some(Self::lexical_warmup_outcome(
+            plan_empty,
+            overlay_files,
+            embedded_paid,
+            scan_unreadable,
+            scan_canonical_fallbacks,
+            unread_keys + gate_deferred,
+            !persist_ok,
+            semantic_failure,
+            embedder_available,
+            unembedded,
+        )))
     }
 
     /// Publish the engine into the shared slot, retrying the lease the way every startup
@@ -2516,6 +2615,13 @@ impl SharedState {
                 "workspace overlay-only baseline initialized; baseline search served from Postgres"
             );
 
+            // Phase A runs HERE, on the still-unpublished engine: the local diff, its hidden
+            // paths and the lexical overlay are published WITH the engine instead of waiting for
+            // a background pass that used to need the embedder. Phase B is the driver's.
+            let Some(startup_overlay) = Self::startup_lexical_overlay(&engine, lease, stop)? else {
+                return Ok(None);
+            };
+
             if !graph.validate_workspace_scope() {
                 return Err(bsl_search::SearchError::Index(
                     "workspace cache scope changed before search publication".to_owned(),
@@ -2527,6 +2633,7 @@ impl SharedState {
                 semantic_failure,
                 pending_embed: None,
                 overlay_init: OverlayInit::RemoteWarmup,
+                startup_overlay: Some(startup_overlay),
             }));
         }
 
@@ -2602,6 +2709,7 @@ impl SharedState {
                 semantic_failure,
                 pending_embed,
                 overlay_init,
+                startup_overlay: None,
             }));
         }
 
@@ -2708,6 +2816,7 @@ impl SharedState {
                 semantic_failure,
                 pending_embed,
                 overlay_init,
+                startup_overlay: None,
             }));
         }
 
@@ -2783,7 +2892,26 @@ impl SharedState {
             semantic_failure,
             pending_embed: None,
             overlay_init,
+            startup_overlay: None,
         }))
+    }
+
+    /// The unmanaged boot for tests outside this module: the engine plus the startup overlay
+    /// verdict, with the production init struct's fields left private.
+    #[cfg(test)]
+    pub(crate) fn init_workspace_search_engine_for_test(
+        workspace_root: &std::path::Path,
+        mode: WorkspaceSearchMode,
+        external_baseline: Option<Arc<ExternalBaselineService>>,
+    ) -> Option<(SearchEngine, Option<OverlayWarmupState>)> {
+        Self::init_workspace_search_engine_unmanaged(
+            workspace_root,
+            None,
+            mode,
+            external_baseline,
+            &GraphState::disabled(),
+        )
+        .map(|init| (init.engine, init.startup_overlay))
     }
 
     #[cfg(test)]
@@ -3404,6 +3532,7 @@ mod tests {
             false,
             &prefixes,
             opened.semantic_failure,
+            None,
         )));
         let status = crate::tools::search::search_status(
             crate::McpProfile::Workspace,
@@ -3521,6 +3650,7 @@ mod tests {
             false,
             &profile,
             opened.semantic_failure,
+            None,
         )));
         let status = crate::tools::search::search_status(
             crate::McpProfile::Workspace,
@@ -4488,6 +4618,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             IndexProgress::new(),
             Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled)),
+            Arc::new(Mutex::new(crate::state::OverlayWarmupState::Pending)),
             workspace.clone(),
             hub.clone(),
             crate::change_hub::CursorLease::new(hub),
@@ -4567,6 +4698,7 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             IndexProgress::new(),
             Arc::new(Mutex::new(SemanticRuntimeStatus::Disabled)),
+            Arc::new(Mutex::new(crate::state::OverlayWarmupState::Pending)),
             workspace,
             hub,
             lease,
