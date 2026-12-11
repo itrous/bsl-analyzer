@@ -168,6 +168,14 @@ pub struct McpServeArgs {
     #[arg(long = "cache-dir")]
     cache_dir: Option<PathBuf>,
 
+    /// External infrastructure TOML whose `[search.baseline]` overrides backend,
+    /// PostgreSQL and embedding leaves for this run, the broker and its daemon.
+    /// CLI wins over `BSL_SEARCH_BASELINE_CONFIG`; the path is taken relative to the
+    /// current directory. A daemon receives it as this absolute argument, never
+    /// through the environment, so both processes merge the same file.
+    #[arg(long = "baseline-config", value_name = "PATH")]
+    baseline_config: Option<PathBuf>,
+
     /// Connection mode. Without this flag, the workspace profile defaults to `broker`
     /// unless `BSL_MCP_BROKER=0`; the reference profile defaults to direct `stdio`.
     /// Explicit `stdio` serves one client directly. `broker`
@@ -475,6 +483,26 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     let http_options = validate_serve_args(&args)?;
     if let Some(ref options) = http_options {
         warn_on_wildcard_allowlist(&options.allowed_hosts);
+    }
+    // Both early gates run before a credential helper, a pool or a daemon exists:
+    // a typo in either knob must stop the launch, not surface on the first search.
+    super::baseline_config::pool_max()?;
+    let external = super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+    if let Some(over) = &external {
+        if !mcp_server::project::set_baseline_override(over.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a different external baseline config override is already installed",
+            )
+            .into());
+        }
+        // Validate the merge before identity, cache or daemon: a structurally valid
+        // file can still leave a required PostgreSQL field absent.
+        let mut config = match args.source_dir.as_deref() {
+            Some(dir) => project_model::ProjectConfig::load(dir)?.unwrap_or_default(),
+            None => project_model::ProjectConfig::default(),
+        };
+        over.apply_to(&mut config)?;
     }
     let raw_password =
         resolve_onec_password(&args.onec_password, env::var("BSL_ONEC_PASSWORD").ok());
@@ -909,6 +937,10 @@ fn env_broker_override() -> Option<bool> {
 /// The broker proxy: connect to (or launch) the shared per-project backend and relay
 /// stdio to it. The backend is this same binary re-executed with `--mode daemon` and
 /// the same launch parameters, so it resolves to the same backend identity.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the daemon argv is assembled once; each parameter is a separate launch decision"
+)]
 fn daemon_command(
     executable: &Path,
     source_dir: &Path,
@@ -916,6 +948,8 @@ fn daemon_command(
     args: &McpServeArgs,
     topology_fp: u64,
     embedding_prefixes: &mcp_server::EmbeddingPrefixes,
+    baseline_external: Option<&Path>,
+    pool_max: u32,
 ) -> mcp_server::broker::proxy::BrokerCommand {
     let mut cmd = mcp_server::broker::proxy::BrokerCommand::new(executable);
     cmd.arg("mcp")
@@ -930,6 +964,14 @@ fn daemon_command(
     cmd.arg("--cache-dir").arg(workspace_cache.declared_base());
     cmd.env(mcp_server::WORKSPACE_CACHE_SCOPE_ENV, workspace_cache.scope_stamp());
     cmd.env_remove(mcp_server::WORKSPACE_CACHE_BASE_ENV);
+    // The daemon's only source of truth for the patch is the absolute argv argument
+    // below. An inherited variable would merge the file again under a path the proxy
+    // did not key on, or keep a stale value after the operator unset it.
+    cmd.env_remove(super::baseline_config::BASELINE_CONFIG_ENV);
+    cmd.env(bsl_search::POSTGRES_POOL_MAX_ENV, pool_max.to_string());
+    if let Some(path) = baseline_external {
+        cmd.arg("--baseline-config").arg(path);
+    }
     // The daemon must resolve the same project this proxy keyed on, and its own
     // config file cannot tell it about a source set that came from argv.
     cmd.args(args.source_set.to_args());
@@ -972,8 +1014,8 @@ fn resolve_embedding_prefixes(
             ],
         );
     }
-    let config = source_dir.map(project_model::Project::new).transpose()?;
-    let embedding = config.as_ref().map(|project| &project.config.search.baseline.embedding);
+    let config = mcp_server::project::config(source_dir)?;
+    let embedding = config.as_ref().map(|config| &config.search.baseline.embedding);
     let query_env = env::var("EMBEDDING_QUERY_PREFIX").ok();
     let document_env = env::var("EMBEDDING_DOCUMENT_PREFIX").ok();
     let mut profile = resolve_embedding_prefix_values(
@@ -1024,11 +1066,11 @@ fn resolve_embedding_prefix_values(
 }
 
 fn resolve_token_profile(
-    project: Option<&project_model::Project>,
+    config: Option<&project_model::ProjectConfig>,
     workspace: Option<&Path>,
 ) -> Result<Option<mcp_server::EmbeddingTokenProfile>, Box<dyn Error + Send + Sync>> {
     resolve_token_profile_values(
-        project,
+        config,
         workspace,
         [
             env::var_os(mcp_server::broker::EMBEDDING_MAX_INPUT_TOKENS_ENV),
@@ -1044,18 +1086,13 @@ fn resolve_token_profile(
 }
 
 fn resolve_token_profile_values(
-    project: Option<&project_model::Project>,
+    config: Option<&project_model::ProjectConfig>,
     workspace: Option<&Path>,
     frozen: [Option<std::ffi::OsString>; 3],
     environment: [Option<std::ffi::OsString>; 3],
 ) -> Result<Option<mcp_server::EmbeddingTokenProfile>, Box<dyn Error + Send + Sync>> {
-    mcp_server::resolve_embedding_token_profile_values(
-        project.map(|project| &project.config),
-        workspace,
-        frozen,
-        environment,
-    )
-    .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
+    mcp_server::resolve_embedding_token_profile_values(config, workspace, frozen, environment)
+        .map_err(|error| Box::new(error) as Box<dyn Error + Send + Sync>)
 }
 
 fn run_mcp_broker(
@@ -1071,6 +1108,8 @@ fn run_mcp_broker(
     shared::prepare_platform_identity(&source)?;
     let identity = shared::identity(&source, &cache)?;
     let prefixes = resolve_embedding_prefixes(Some(&source))?;
+    let pool_max =
+        super::baseline_config::pool_max().map_err(|error| anyhow::anyhow!("{error}"))?;
     let command = daemon_command(
         &env::current_exe()?,
         &source,
@@ -1078,6 +1117,8 @@ fn run_mcp_broker(
         args,
         mcp_server::broker::workspace_topology_fingerprint(&source),
         &prefixes,
+        mcp_server::project::baseline_override().map(|over| over.path()),
+        pool_max,
     );
     let context = shared::McpContext {
         enable_tools: args.enable_tools.clone(),
@@ -2110,10 +2151,14 @@ mod tests {
                 "a58e529fb53e63963f904605eee152d54676591a555ca3072b51bdb680e993c9",
             )),
         ];
-        let resolved =
-            resolve_token_profile_values(Some(&project), Some(dir.path()), [None, None, None], env)
-                .unwrap()
-                .unwrap();
+        let resolved = resolve_token_profile_values(
+            Some(&project.config),
+            Some(dir.path()),
+            [None, None, None],
+            env,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(resolved.max_input_tokens, 8192);
         assert_eq!(resolved.tokenizer_file, artifact.canonicalize().unwrap());
         assert_eq!(
@@ -2205,7 +2250,7 @@ mod tests {
             query: "query: ".to_owned(),
             document: "document: ".to_owned(),
             token_profile: resolve_token_profile_values(
-                Some(&project),
+                Some(&project.config),
                 Some(dir.path()),
                 [None, None, None],
                 [None, None, None],
@@ -2222,6 +2267,8 @@ mod tests {
             &serve_args(McpServeMode::Broker, None),
             42,
             &broker,
+            None,
+            4,
         );
         let frozen = |key: &str| {
             command
@@ -2262,6 +2309,8 @@ mod tests {
             &serve_args(McpServeMode::Broker, None),
             42,
             &without_profile,
+            None,
+            4,
         );
         assert!(command.get_envs().any(|(name, value)| name
             == std::ffi::OsStr::new(mcp_server::broker::EMBEDDING_MAX_INPUT_TOKENS_ENV)
@@ -3039,6 +3088,8 @@ mod tests {
             &args,
             42,
             &embedding_prefixes,
+            None,
+            4,
         );
         let argv = command.get_args().map(PathBuf::from).collect::<Vec<_>>();
         let flag = argv.iter().position(|arg| arg == "--cache-dir").unwrap();
@@ -3087,6 +3138,8 @@ mod tests {
             &args,
             42,
             &mcp_server::EmbeddingPrefixes::default(),
+            None,
+            4,
         );
         let argv = command.get_args().map(PathBuf::from).collect::<Vec<_>>();
 
@@ -3118,6 +3171,8 @@ mod tests {
             &args,
             42,
             &mcp_server::EmbeddingPrefixes::default(),
+            None,
+            4,
         );
         let argv: Vec<String> =
             command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -3629,6 +3684,7 @@ mod tests {
             source_dir: Some(std::path::PathBuf::from(".")),
             enable_tools: Vec::new(),
             cache_dir: None,
+            baseline_config: None,
             mode: Some(mode),
             backend_pid: None,
             host: None,
@@ -3921,5 +3977,52 @@ mod tests {
             assert!(command.daemon_log_file_for(Some("1")).is_none());
         }
         assert!(serve_command(McpServeMode::Daemon, dir.path()).is_daemon());
+    }
+
+    #[test]
+    fn daemon_command_forwards_the_external_baseline_and_clears_its_env() {
+        let source = tempfile::tempdir().unwrap();
+        let canonical_source = source.path().canonicalize().unwrap();
+        let cache = test_cache_layout(&canonical_source, None);
+        let external = std::path::PathBuf::from("/etc/bsl-analyzer/baseline.toml");
+        let command = daemon_command(
+            PathBuf::from("bsl-analyzer").as_path(),
+            &canonical_source,
+            &cache,
+            &serve_args(McpServeMode::Broker, None),
+            42,
+            &mcp_server::EmbeddingPrefixes::default(),
+            Some(&external),
+            2,
+        );
+
+        let argv: Vec<_> = command.get_args().collect();
+        let expected = [
+            std::ffi::OsStr::new("--baseline-config"),
+            std::ffi::OsStr::new("/etc/bsl-analyzer/baseline.toml"),
+        ];
+        assert!(argv.windows(2).any(|pair| pair == expected), "{argv:?}");
+        let env: Vec<_> = command.get_envs().collect();
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(crate::cli::baseline_config::BASELINE_CONFIG_ENV)
+                && value.is_none()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(bsl_search::POSTGRES_POOL_MAX_ENV)
+                && *value == Some(std::ffi::OsStr::new("2"))
+        }));
+
+        // Without a patch the flag is absent, but an inherited variable still never passes.
+        let command = daemon_command(
+            PathBuf::from("bsl-analyzer").as_path(),
+            &canonical_source,
+            &cache,
+            &serve_args(McpServeMode::Broker, None),
+            42,
+            &mcp_server::EmbeddingPrefixes::default(),
+            None,
+            4,
+        );
+        assert!(!command.get_args().any(|arg| arg == std::ffi::OsStr::new("--baseline-config")));
     }
 }

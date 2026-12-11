@@ -246,7 +246,8 @@ pub(crate) mod measured_alloc {
 static MEASURED_ALLOC: measured_alloc::Measuring = measured_alloc::Measuring;
 
 pub use baseline::{
-    resolve_project_baseline_diagnostics, BaselineConfigDiagnostics, BaselineResolutionSummary,
+    effective_baseline_schemas, resolve_project_baseline_diagnostics, BaselineConfigDiagnostics,
+    BaselineResolutionSummary,
 };
 pub use cache::{
     expected_scope_from_env, rotated_log_path, CacheOrigin, WorkspaceCacheLayout,

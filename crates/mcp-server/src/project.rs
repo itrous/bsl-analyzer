@@ -23,6 +23,13 @@ use project_model::{Project, ProjectConfig, ProjectError, SourceSetOverride};
 
 static OVERRIDE: OnceLock<SourceSetOverride> = OnceLock::new();
 
+/// The external `[search.baseline]` infrastructure patch this process was launched with.
+///
+/// Like the source set it is process state: a server process serves one workspace
+/// for its whole life, and every path that re-derives a project from a bare path —
+/// including the reference bootstrap without a root — has to see the same patch.
+static BASELINE_OVERRIDE: OnceLock<project_model::ExternalSearchBaseline> = OnceLock::new();
+
 /// The root table each workspace's search engine serves, by the workspace's canonical spelling.
 static SERVED_ROOTS: LazyLock<RwLock<HashMap<PathBuf, bsl_search::WorkspaceRoots>>> =
     LazyLock::new(RwLock::default);
@@ -43,6 +50,53 @@ pub fn source_set_override() -> Option<&'static SourceSetOverride> {
     OVERRIDE.get()
 }
 
+/// Installs the external baseline patch for this process.
+///
+/// Must run before anything builds a project: the broker keys its daemon on the
+/// merged configuration, and a key computed before the patch would name a different
+/// backend than the one the daemon serves.
+pub fn set_baseline_override(over: project_model::ExternalSearchBaseline) -> bool {
+    BASELINE_OVERRIDE.set(over).is_ok()
+}
+
+/// The external baseline patch installed for this process, if any.
+pub fn baseline_override() -> Option<&'static project_model::ExternalSearchBaseline> {
+    BASELINE_OVERRIDE.get()
+}
+
+fn apply_baseline_override(config: &mut ProjectConfig) -> Result<(), ProjectError> {
+    match BASELINE_OVERRIDE.get() {
+        Some(over) => over.apply_to(config).map_err(ProjectError::ConfigLoad),
+        None => Ok(()),
+    }
+}
+
+/// The merged project configuration for an optional root.
+///
+/// `None` stays `None` only when neither a project file nor a patch contributes
+/// anything; a patch against an absent project is a real configuration of defaults
+/// plus the patch. The reference bootstrap takes this path because it has no root
+/// when the reference profile serves without a workspace.
+pub fn config(project_root: Option<&Path>) -> Result<Option<ProjectConfig>, ProjectError> {
+    let loaded = match project_root {
+        Some(root) => ProjectConfig::load(root)?,
+        None => None,
+    };
+    match (loaded, BASELINE_OVERRIDE.get()) {
+        (Some(mut config), Some(over)) => {
+            over.apply_to(&mut config).map_err(ProjectError::ConfigLoad)?;
+            Ok(Some(config))
+        }
+        (Some(config), None) => Ok(Some(config)),
+        (None, Some(over)) => {
+            let mut config = ProjectConfig::default();
+            over.apply_to(&mut config).map_err(ProjectError::ConfigLoad)?;
+            Ok(Some(config))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Derivations performed by [`at`] on this thread. Thread-local, because tests share one
@@ -61,6 +115,7 @@ pub fn at(root: &Path) -> Result<Project, ProjectError> {
     #[cfg(test)]
     AT_DERIVATIONS.with(|derivations| derivations.set(derivations.get() + 1));
     let mut config = ProjectConfig::load(root)?.unwrap_or_default();
+    apply_baseline_override(&mut config)?;
     if let Some(source_set) = OVERRIDE.get() {
         source_set.apply_to(&mut config);
     }
@@ -146,5 +201,75 @@ pub fn warn_about_rejected_roots(rejected: &[bsl_search::RejectedRoot]) {
             reason = ?rejection.reason,
             "extension root is not registered in the search index",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference corpus is built without a workspace root, so the patch must
+    /// reach `config(None)` there too — and it must stay the snapshot the process
+    /// installed even after the file is rewritten.
+    ///
+    /// Runs in a child process: the override is process state and must not leak
+    /// into the other tests of this binary.
+    #[test]
+    fn external_baseline_mcp_corpora_and_process_snapshot() {
+        const CHILD: &str = "BSL_BASELINE_CONFIG_CHILD";
+        const DIR: &str = "BSL_BASELINE_CONFIG_CHILD_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("external.toml"),
+                "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"first-host\"\ndbname = \"db\"\nschema = \"schema\"\nvault_role_base = \"role\"\n[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\n",
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "project::tests::external_baseline_mcp_corpora_and_process_snapshot",
+                ])
+                .env(CHILD, "1")
+                .env(DIR, dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        assert_eq!(std::env::var_os(CHILD).as_deref(), Some(std::ffi::OsStr::new("1")));
+        let path = dir.join("external.toml");
+        let over = project_model::ExternalSearchBaseline::load(&path).unwrap();
+        assert!(set_baseline_override(over));
+
+        let merged = config(None).unwrap().expect("a patch against defaults is still a config");
+        assert_eq!(merged.search.baseline.postgres.host.as_deref(), Some("first-host"));
+        // The workspace path goes through `at`, which builds a `Project`: assert that the
+        // patch reaches it too, not only the root-less accessor the reference uses.
+        let workspace = at(&dir).unwrap();
+        assert_eq!(workspace.config.search.baseline.postgres.host.as_deref(), Some("first-host"));
+
+        std::fs::write(
+            &path,
+            "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"second-host\"\ndbname = \"db\"\nschema = \"schema\"\nvault_role_base = \"role\"\n[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\n",
+        )
+        .unwrap();
+        let again = config(None).unwrap().unwrap();
+        assert_eq!(
+            again.search.baseline.postgres.host.as_deref(),
+            Some("first-host"),
+            "a running process keeps its snapshot"
+        );
+
+        let fresh = project_model::ExternalSearchBaseline::load(&path).unwrap();
+        let mut defaults = ProjectConfig::default();
+        fresh.apply_to(&mut defaults).unwrap();
+        assert_eq!(defaults.search.baseline.postgres.host.as_deref(), Some("second-host"));
     }
 }

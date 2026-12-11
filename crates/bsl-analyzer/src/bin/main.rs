@@ -657,6 +657,7 @@ mod contract_surface {
                 serve
                   allowed_hosts !config
                   backend-pid
+                  baseline-config
                   cache-dir
                   config !allowed_hosts !host !port
                   configuration-root
@@ -702,8 +703,10 @@ mod contract_surface {
               dap
               search
                 baseline
+                  baseline-config
                   publish
                     allow-non-policy-branch
+                    baseline-config
                     branch
                     commit
                     corpus = workspace-code | reference
@@ -711,41 +714,53 @@ mod contract_surface {
                     snapshot-id
                     source-dir (-s)
                   inspect
+                    baseline-config
                     list-snapshots
+                      baseline-config
                       branch
                       commit
                       corpus = workspace-code | reference
                       limit
                       source-dir (-s)
                     show-snapshot
+                      baseline-config
                       snapshot-id
                       source-dir (-s)
                     list-file-objects
+                      baseline-config
                       collection
                       limit
                       source-dir (-s)
                     show-file-object
+                      baseline-config
                       file-object-id
                       source-dir (-s)
                     list-embeddings
+                      baseline-config
                       dimension
                       model
                       source-dir (-s)
                     show-embedding-coverage
+                      baseline-config
                       dimension
                       model
                       source-dir (-s)
                     retention
+                      baseline-config
                       branch
                       limit
                       source-dir (-s)
                   admin
+                    baseline-config
                     migrate
+                      baseline-config
                       source-dir (-s)
                     gc
+                      baseline-config
                       execute
                       source-dir (-s)
                     prune
+                      baseline-config
                       execute
                       source-dir (-s)
               graph

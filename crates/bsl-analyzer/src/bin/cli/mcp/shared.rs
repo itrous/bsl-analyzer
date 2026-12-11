@@ -53,6 +53,16 @@ pub(crate) fn identity(
     let embedding = resolve_embedding_prefixes(Some(source)).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config_hash = blake3::Hasher::new();
     config_hash.update(&settings);
+    // The merged config records the file's schema, but an environment schema wins
+    // over it at connect time. Key on where the corpora actually land, or a client
+    // with a different schema variable would attach to a daemon serving another one.
+    let (workspace_schema, reference_schema) =
+        mcp_server::effective_baseline_schemas(&config.search.baseline);
+    config_hash.update(format!("{workspace_schema:?}\0{reference_schema:?}").as_bytes());
+    config_hash.update(b"\0pool-max\0");
+    config_hash.update(
+        &bsl_search::postgres_pool_max().map_err(|error| anyhow::anyhow!("{error}"))?.to_le_bytes(),
+    );
     config_hash.update(&mcp_server::broker::workspace_topology_fingerprint(source).to_le_bytes());
     config_hash.update(
         &mcp_server::broker::embedding_config_fingerprint_with_prefixes(&embedding).to_le_bytes(),
@@ -1194,5 +1204,128 @@ mod tests {
                 serde_json::to_value(&message).unwrap()
             );
         }
+    }
+
+    /// The broker identity must move when the merged infrastructure moves, or a
+    /// client with another endpoint attaches to a daemon serving the old one.
+    #[test]
+    fn safe_config_fingerprint_covers_the_infrastructure_settings() {
+        let base = project_model::ProjectConfig::default();
+        let fingerprint = |config: &project_model::ProjectConfig| safe_config_fingerprint(config);
+
+        let mut host = base.clone();
+        host.search.baseline.postgres.host = Some("other-host".to_owned());
+        let mut schema = base.clone();
+        schema.search.baseline.postgres.schema = Some("other-schema".to_owned());
+        let mut role = base.clone();
+        role.search.baseline.postgres.vault_role_base = Some("other-role".to_owned());
+        let mut backend = base.clone();
+        backend.search.baseline.backend = project_model::SearchBaselineBackend::Postgres;
+        let mut embedding = base.clone();
+        embedding.search.baseline.embedding.model = Some("other-model".to_owned());
+
+        let reference = fingerprint(&base);
+        for (name, config) in [
+            ("host", host),
+            ("schema", schema),
+            ("role", role),
+            ("backend", backend),
+            ("embedding", embedding),
+        ] {
+            assert_ne!(reference, fingerprint(&config), "{name} must change the identity");
+        }
+
+        // Helper arguments and URL userinfo stay out: they can carry secrets.
+        let mut secret = base.clone();
+        secret.search.baseline.postgres.credential_helper.program = Some("same".to_owned());
+        secret.search.baseline.postgres.credential_helper.args = vec!["first".to_owned()];
+        let mut other_secret = secret.clone();
+        other_secret.search.baseline.postgres.credential_helper.args = vec!["second".to_owned()];
+        assert_eq!(fingerprint(&secret), fingerprint(&other_secret));
+    }
+
+    /// The broker key must follow every setting that decides where a corpus lands:
+    /// the merged config, the environment schema and the pool limit. Helper arguments
+    /// stay out, because a client changing them must still attach to the same daemon.
+    ///
+    /// Each derivation runs in a child process: the pool limit is cached for a
+    /// process lifetime, and an environment schema is process state too.
+    #[test]
+    fn external_baseline_broker_identity() {
+        const CHILD: &str = "BSL_BASELINE_IDENTITY_CHILD";
+        const DIR: &str = "BSL_BASELINE_IDENTITY_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("bsl-analyzer.toml");
+            let write_helper = |args: &str| {
+                std::fs::write(
+                    &config,
+                    format!(
+                        "[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\nargs = [{args}]\n"
+                    ),
+                )
+                .unwrap();
+            };
+            write_helper("\"first\"");
+            let digest = |envs: &[(&str, &str)]| -> String {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "cli::mcp::shared::tests::external_baseline_broker_identity",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env(DIR, dir.path());
+                for key in [
+                    "BSL_SEARCH_BASELINE_CONFIG",
+                    "BSL_SEARCH_BASELINE_PG_SCHEMA",
+                    "BSL_SEARCH_REFERENCE_PG_SCHEMA",
+                    "BSL_SEARCH_PG_POOL_MAX",
+                ] {
+                    command.env_remove(key);
+                }
+                for (key, value) in envs {
+                    command.env(key, value);
+                }
+                let output = command.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    stdout,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix("DIGEST="))
+                    .unwrap_or_else(|| panic!("child printed no digest: {stdout}"))
+                    .to_owned()
+            };
+
+            let base = digest(&[]);
+            assert_eq!(base, digest(&[]), "the same input must give the same key");
+            assert_ne!(
+                base,
+                digest(&[("BSL_SEARCH_BASELINE_PG_SCHEMA", "other-schema")]),
+                "an environment schema must move the key"
+            );
+            assert_ne!(
+                base,
+                digest(&[("BSL_SEARCH_PG_POOL_MAX", "2")]),
+                "the pool limit must move the key"
+            );
+            write_helper("\"second\"");
+            assert_eq!(base, digest(&[]), "helper arguments must not move the key");
+            return;
+        };
+
+        let source = dir;
+        let project = mcp_server::project::at(&source).unwrap();
+        let cache =
+            mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)
+                .unwrap();
+        let identity = identity(&source, &cache).unwrap();
+        println!("DIGEST={}", mcp_server::broker::SharedBackendKey::new(identity).digest());
     }
 }
