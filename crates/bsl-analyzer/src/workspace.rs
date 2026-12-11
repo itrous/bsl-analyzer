@@ -786,11 +786,13 @@ impl GlobalState {
             self.show_error_message(format!("bsl-analyzer: project config reload failed: {e}"));
             return false;
         }
+        crate::handlers::notification::forget_lifted_client_named(self);
         // Let excluded sources flow through the VFS removal batch while their
         // FileIds are still in SourceRoot, so the batch can tombstone their text.
         self.evict_excluded_sources();
         self.prune_stale_workspace_files();
         self.readmit_open_documents();
+        self.sync_detached_sources();
         true
     }
 
@@ -1160,7 +1162,8 @@ impl GlobalState {
                 SourceRoot::new_local(bsl_file_set).with_detached(detached),
             );
 
-            let bsl_ids: Vec<_> = db.source_root_input(BSL_SOURCE_ROOT).root(db).iter().collect();
+            let bsl_ids: Vec<_> =
+                db.source_root_input(BSL_SOURCE_ROOT).root(db).file_set().iter().collect();
             for file_id in bsl_ids {
                 db.set_file_source_root(file_id, BSL_SOURCE_ROOT);
             }

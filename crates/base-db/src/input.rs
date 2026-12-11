@@ -82,8 +82,12 @@ impl SourceRoot {
         &self.file_set
     }
 
+    /// The members of the project this root describes: every file except the detached
+    /// ones. Project-wide scans (indexes, call graphs, workspace symbols, metadata
+    /// rename) enumerate this; storage bookkeeping that must reach every file the root
+    /// holds walks [`Self::file_set`] instead.
     pub fn iter(&self) -> impl Iterator<Item = FileId> + '_ {
-        self.file_set.iter()
+        self.file_set.iter().filter(|file_id| !self.detached.contains(file_id))
     }
 
     pub fn durability(&self) -> salsa::Durability {
@@ -403,6 +407,23 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&id1));
         assert!(ids.contains(&id2));
+    }
+
+    #[test]
+    fn a_detached_member_is_held_but_not_iterated_as_part_of_the_project() {
+        let mut file_set = FileSet::new();
+        let member = FileId(0);
+        let detached = FileId(1);
+        file_set.insert(member, VfsPath::from(PathBuf::from("/src/A.bsl")));
+        file_set.insert(detached, VfsPath::from(PathBuf::from("/tmp/B.bsl")));
+
+        // An id the root does not hold is not recorded as detached.
+        let root = SourceRoot::new_local(file_set).with_detached([detached, FileId(7)]);
+        assert!(root.is_detached(detached));
+        assert!(!root.is_detached(FileId(7)));
+        assert_eq!(root.iter().collect::<Vec<_>>(), vec![member]);
+        assert_eq!(root.file_set().iter().count(), 2, "the root still holds the detached file");
+        assert_ne!(root, root.clone().with_detached([]), "the mark is part of the input");
     }
 
     #[test]

@@ -361,7 +361,7 @@ impl WorkspaceBackend {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let path = path.as_path().to_path_buf();
                 let file_state = db.try_file_revision_input(file_id).map_or(
@@ -386,7 +386,7 @@ impl WorkspaceBackend {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let path = path.as_path().to_path_buf();
                 let file_state = db.try_file_revision_input(file_id).map_or(
@@ -439,7 +439,7 @@ impl WorkspaceSnapshot {
         for id in [base_db::BSL_SOURCE_ROOT, base_db::METADATA_SOURCE_ROOT] {
             let Some(input) = db.try_source_root_input(id) else { continue };
             let root = input.root(db);
-            for file_id in root.iter() {
+            for file_id in root.file_set().iter() {
                 let Some(path) = root.file_set().path_for_file(&file_id) else { continue };
                 let Some(revision) = db.try_file_revision_input(file_id) else { continue };
                 let path = path.as_path().to_path_buf();
@@ -709,7 +709,7 @@ impl EditorView {
             }
             let current = self.db.try_source_root_input(root_id).map(|input| input.root(&self.db));
             let current_ids: Vec<_> =
-                current.as_ref().map(|root| root.iter().collect()).unwrap_or_default();
+                current.as_ref().map(|root| root.file_set().iter().collect()).unwrap_or_default();
             let mut batch = Vec::new();
             for file_id in &current_ids {
                 if changed.contains(file_id)

@@ -1540,11 +1540,10 @@ pub fn module_index_query(
         tracing::info_span!("module_index", file_count = source_root.iter().count()).entered();
 
     let file_set = source_root.file_set();
-    // A detached member is analysed against the project but is not part of it: it
-    // must not answer for a module name, or join a module's bodies, for other files.
+    // `iter` yields the project's members only: a detached member is analysed against
+    // the project but must not answer for a module name, or join a module's bodies.
     let paths: Vec<(FileId, String)> = source_root
         .iter()
-        .filter(|&file_id| !source_root.is_detached(file_id))
         .filter_map(|file_id| {
             let vfs_path = file_set.path_for_file(&file_id)?;
             let path = vfs_path.as_path();

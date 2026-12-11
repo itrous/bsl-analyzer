@@ -1305,6 +1305,7 @@ fn apply_shared_project(
     project: project_model::Project,
 ) {
     state.adopt_shared_project(root, project);
+    crate::handlers::notification::forget_lifted_client_named(state);
     let excluded: Vec<_> = state
         .opened_document_uris()
         .into_iter()
@@ -1320,6 +1321,7 @@ fn apply_shared_project(
         crate::handlers::notification::withdraw_document_diagnostics(state, &uri);
     }
     readmit_shared_documents(state);
+    state.sync_detached_sources();
 }
 
 /// Put back into the view the open documents the exclusions no longer cover, with the

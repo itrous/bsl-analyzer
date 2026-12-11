@@ -44,6 +44,22 @@ fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
     })
 }
 
+/// After a reload installed new exclusions: a client-named document they no longer cover
+/// is an ordinary member of the project from now on, analysed and indexed like any other.
+/// The opposite move is not made here: a document open before an exclusion began to
+/// cover it is withdrawn, not admitted (the asymmetry the owner kept).
+pub(crate) fn forget_lifted_client_named(state: &mut GlobalState) {
+    let lifted: Vec<Url> = state
+        .client_named_excluded
+        .iter()
+        .filter(|uri| !path_matches_source_exclusion(state, uri))
+        .cloned()
+        .collect();
+    for uri in &lifted {
+        state.client_named_excluded.remove(uri);
+    }
+}
+
 /// Cancel whatever diagnostics work is pending for `uri` and clear what was published
 /// for it, from either stream. The generation moves on too: a result already computed
 /// and queued must not be published after the withdrawal, while the buffer stays open.
@@ -1540,6 +1556,32 @@ mod tests {
             state.vfs.read().exists(file_id),
             "a file no longer excluded closes like any member of the project"
         );
+    }
+
+    #[test]
+    fn a_reload_that_lifts_the_exclusion_makes_an_open_client_named_buffer_a_member() {
+        use base_db::SourceDatabase as _;
+        let (mut state, _receiver, dir, _hidden, uri) = excluded_fixture();
+        let config = dir.path().join("bsl-analyzer.toml");
+        std::fs::write(&config, "[source]\nroot = \".\"\nexclude = [\".tmp\"]\n").unwrap();
+        state.set_workspace_root(dir.path().to_path_buf()).unwrap();
+        open_text(&mut state, &uri, "Процедура Метод() Экспорт\nКонецПроцедуры\n");
+        let file_id = crate::lsp::file_id(&state, &uri).unwrap();
+        let detached = |state: &GlobalState| {
+            let db = state.analysis_host.raw_database();
+            db.source_root_input(base_db::BSL_SOURCE_ROOT).root(db).is_detached(file_id)
+        };
+        assert!(state.client_named_excluded.contains(&uri));
+        assert!(detached(&state));
+
+        std::fs::write(&config, "[source]\nroot = \".\"\n").unwrap();
+        assert!(state.reload_project_config());
+        assert!(
+            !state.client_named_excluded.contains(&uri),
+            "the exemption outlived the exclusion"
+        );
+        assert!(!detached(&state), "a file no longer excluded stayed out of the project");
+        assert!(state.open_files.contains(&file_id));
     }
 
     #[test]
