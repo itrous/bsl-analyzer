@@ -841,10 +841,7 @@ struct StoredUnreadFileKey {
 }
 
 fn path_is_bsl(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bsl"))
+    bsl_conventions::str_has_extension(path, bsl_conventions::BSL_EXTENSION)
 }
 
 /// Build a local overlay for `workspace_root` on top of the selected PostgreSQL baseline

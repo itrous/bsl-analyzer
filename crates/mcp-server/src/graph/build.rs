@@ -808,8 +808,9 @@ impl GraphState {
             },
             project.search_roots.as_ref(),
         );
-        if let Err(error) = install_failure(self.install_pg_overlay_snapshot(
-            backend,
+        let prepared = PreparedSnapshotPool::from_pg_overlay(backend, generation, fp, force_stale);
+        if let Err(error) = install_failure(self.install_prepared_snapshot(
+            prepared,
             Published {
                 generation,
                 fingerprint: fp,

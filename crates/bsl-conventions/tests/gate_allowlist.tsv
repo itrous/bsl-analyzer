@@ -76,6 +76,8 @@ crates/ide/src/graph.rs	form	2	вне-класса: вид узла графа
 crates/ide/src/symbol_info/form/card.rs	form	1	вне-класса: вид символа
 crates/mcp-server/src/contract.rs	form	1	вне-класса: вид узла графа
 crates/mcp-server/src/graph_query.rs	form	5	вне-класса: вид узла графа
+crates/mcp-server/src/graph_pg_overlay.rs	form	1	вне-класса: вид узла графа
+crates/bsl-search/src/graph_baseline.rs	form	1	вне-класса: вид узла графа
 crates/mcp-server/src/lib.rs	form	5	вне-класса: имя source metadata action и его параметров
 crates/mcp-server/src/tools/graph.rs	form	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/diagnostics/snippet.rs	form	1	вне-класса: вид модуля-хоста в ответе snippet
@@ -86,6 +88,7 @@ crates/ide/src/symbol_info.rs	form	1	вне-класса: вид символа
 crates/ide/src/symbol_info.rs	module	3	вне-класса: вид символа
 crates/mcp-server/src/contract.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/graph_query.rs	module	10	вне-класса: вид узла графа
+crates/mcp-server/src/graph_pg_overlay.rs	module	5	вне-класса: вид узла графа
 crates/mcp-server/src/lib.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/graph.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/location.rs	module	1	вне-класса: вид узла графа

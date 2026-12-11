@@ -1498,16 +1498,14 @@ fn incremental_safety_check(
         .map(|e| e.to_id.as_str())
         .filter(|t| t.starts_with("mdo/") || t.starts_with("attribute/"))
         .collect();
-    // Narrow case (B) to objects actually present in `casing_variants`: dropping a reference
-    // to a non-ambiguous object cannot change the canonical spelling used by surviving callers,
-    // so ordinary feature-branch edits stay on the incremental path instead of bailing to a
-    // full rebuild.
+    // A surviving reference is one from BSL source outside the changed set. The
+    // kind says so; `file` alone no longer does, now that an object carries one.
     let survivors_sql = "SELECT COUNT(*) FROM edges e JOIN nodes n ON e.from_id = n.id \
          WHERE e.to_id = ?1 AND n.kind IN ('method','module') \
            AND NOT EXISTS (SELECT 1 FROM changed_file_keys changed \
                            WHERE changed.root_id = n.file_root_id \
                              AND changed.path = n.file_path)";
-    for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str()) && touches_variant(x)) {
+    for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
             anyhow::bail!(
