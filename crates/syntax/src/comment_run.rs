@@ -121,19 +121,29 @@ fn runs_of(tokens: &[LineToken], line_breaks: &[usize]) -> Vec<CommentRun> {
 }
 
 /// Переводы строки, которые несёт токен. Кроме `NEWLINE` это одиночные `\r`
-/// пробельного токена: платформа считает их переводом строки, и комментарий
-/// на них кончается. `\r` в конце пробельного токена перед `NEWLINE` — часть
-/// того же перевода, как и в лексеме комментария.
+/// пробельного токена и хвост лексемы комментария: платформа считает их
+/// переводом строки, и комментарий на них кончается. Хвостовой прогон `\r`
+/// перед `NEWLINE` — терминатор строки: платформа сводит `\r\r\n` к одному
+/// переводу, но каждый `\r` перед ним — отдельный, поэтому прогон из трёх и
+/// более `\r` даёт больше одного перевода.
 fn line_breaks_of(kind: SyntaxKind, text: &str, next: Option<SyntaxKind>) -> usize {
+    let trailing_carriage_returns = text.len() - text.trim_end_matches('\r').len();
     match kind {
         SyntaxKind::NEWLINE => 1,
         SyntaxKind::WHITESPACE => {
             let carriage_returns = text.matches('\r').count();
             if next == Some(SyntaxKind::NEWLINE) {
-                carriage_returns - (text.len() - text.trim_end_matches('\r').len())
+                // At most the last two `\r` join the `\n` into a single `\r\r\n`.
+                carriage_returns - trailing_carriage_returns.min(2)
             } else {
                 carriage_returns
             }
+        }
+        // Лексер забирает `\r` перед `\n` в лексему комментария, до `NEWLINE` они
+        // не доходят, но переводом строки остаются — кроме двух, которые
+        // платформа читает как часть `\r\n`/`\r\r\n`.
+        SyntaxKind::COMMENT if next == Some(SyntaxKind::NEWLINE) => {
+            trailing_carriage_returns.saturating_sub(2)
         }
         _ => 0,
     }
@@ -171,7 +181,9 @@ fn collect_runs(
                 }
                 current.push(CommentLine { owns_line: at_line_start, range });
                 at_line_start = false;
-                newlines = 0;
+                // Хвостовые `\r` лексемы уже несут часть терминатора строки: их
+                // разрывы идут в счёт, а `NEWLINE` следом добавляет свой.
+                newlines = line_breaks;
             }
             // Код серию не закрывает: комментарий кончается вместе со строкой,
             // поэтому между комментариями соседних строк может стоять только
@@ -250,6 +262,26 @@ mod tests {
         let left = tokens[..index].iter().rev().map(|t| t.kind).find(|k| !k.is_trivia());
         let right = tokens[index + 1..].iter().map(|t| t.kind).find(|k| !k.is_trivia());
         is_string_text_between(left, right)
+    }
+
+    #[test]
+    fn trailing_carriage_returns_count_each_break_but_the_crlf_sequence() {
+        use SyntaxKind::{COMMENT, NEWLINE, WHITESPACE};
+
+        // `\r\n` and `\r\r\n` are one break for the platform: the trailing `\r`
+        // joins the `NEWLINE` token. Every earlier `\r` is a break of its own.
+        assert_eq!(line_breaks_of(WHITESPACE, "\r", Some(NEWLINE)), 0);
+        assert_eq!(line_breaks_of(WHITESPACE, "\r\r", Some(NEWLINE)), 0);
+        assert_eq!(line_breaks_of(WHITESPACE, "\r\r\r", Some(NEWLINE)), 1);
+        assert_eq!(line_breaks_of(WHITESPACE, "\r\r\r\r", Some(NEWLINE)), 2);
+        assert_eq!(line_breaks_of(WHITESPACE, "\r ", Some(NEWLINE)), 1);
+        assert_eq!(line_breaks_of(WHITESPACE, "\r", Some(COMMENT)), 1);
+        // The lexer folds `\r` before `\n` into the comment lemma; the last two form
+        // the terminator with the following `NEWLINE`, the rest stay breaks.
+        assert_eq!(line_breaks_of(COMMENT, "// а\r", Some(NEWLINE)), 0);
+        assert_eq!(line_breaks_of(COMMENT, "// а\r\r", Some(NEWLINE)), 0);
+        assert_eq!(line_breaks_of(COMMENT, "// а\r\r\r", Some(NEWLINE)), 1);
+        assert_eq!(line_breaks_of(COMMENT, "// а", Some(NEWLINE)), 0);
     }
 
     #[test]

@@ -166,6 +166,7 @@ mod tests {
             message: message.to_string(),
             severity: "Warning".to_string(),
             start_line: line,
+            start_line_platform: None,
             start_column: 0,
             end_line: line,
             end_column: 1,

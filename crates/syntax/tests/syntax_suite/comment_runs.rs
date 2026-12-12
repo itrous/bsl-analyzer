@@ -107,6 +107,15 @@ fn lone_cr_between_comments_continues_the_run() {
 }
 
 #[test]
+fn three_carriage_returns_before_a_newline_break_the_run() {
+    // `\r\r\n` is one break for the platform, and every `\r` above it is another:
+    // `\r\r\r\n` separates the comments by an empty line.
+    assert_eq!(run_lines("// а\r\r\r\n// б\n"), vec![(0, 0), (1, 1)]);
+    // Control: `\r\r\n` alone is one break, so the comments stay adjacent.
+    assert_eq!(run_lines("// а\r\r\n// б\n"), vec![(0, 1)]);
+}
+
+#[test]
 fn comment_after_code_and_lone_cr_owns_its_line() {
     let code = "А = 1;\r// б\n";
     assert_eq!(owned_lines(code, &runs(code)[0]), vec![(0, true)]);
