@@ -765,7 +765,9 @@ mod contract_surface {
                       source-dir (-s)
               graph
                 baseline
+                  baseline-config
                   publish
+                    baseline-config
                     branch
                     commit
                     parent-snapshot-id
@@ -773,12 +775,16 @@ mod contract_surface {
                     source-dir (-s)
                     sqlite
                   inspect
+                    baseline-config
                     limit
                     source-dir (-s)
                   admin
+                    baseline-config
                     migrate
+                      baseline-config
                       source-dir (-s)
                     prune
+                      baseline-config
                       execute
                       keep-last
                       source-dir (-s)

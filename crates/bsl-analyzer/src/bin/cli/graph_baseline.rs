@@ -4,10 +4,19 @@ use clap::{Args, Subcommand};
 
 #[derive(Subcommand)]
 pub enum GraphCommand {
-    Baseline {
-        #[command(subcommand)]
-        command: GraphBaselineCommand,
-    },
+    Baseline(GraphBaselineArgs),
+}
+
+#[derive(Args)]
+pub struct GraphBaselineArgs {
+    /// External infrastructure TOML whose `[search.baseline]` overrides backend,
+    /// PostgreSQL and embedding leaves. CLI wins over `BSL_SEARCH_BASELINE_CONFIG`;
+    /// the path is relative to the current directory.
+    #[arg(long = "baseline-config", global = true, value_name = "PATH")]
+    baseline_config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: GraphBaselineCommand,
 }
 
 #[derive(Subcommand)]
@@ -87,26 +96,48 @@ pub struct GraphBaselineAdminPruneArgs {
 
 pub fn run(command: GraphCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
     match command {
-        GraphCommand::Baseline { command } => match command {
-            GraphBaselineCommand::Publish(args) => run_publish(args),
-            GraphBaselineCommand::Inspect(args) => run_inspect(args),
-            GraphBaselineCommand::Admin { command } => match command {
-                GraphBaselineAdminCommand::Migrate(args) => run_migrate(args),
-                GraphBaselineAdminCommand::Prune(args) => run_prune(args),
-            },
-        },
+        GraphCommand::Baseline(args) => {
+            let external =
+                super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+            let pool_max = super::baseline_config::pool_max()?;
+            match args.command {
+                GraphBaselineCommand::Publish(cmd) => run_publish(cmd, external.as_ref(), pool_max),
+                GraphBaselineCommand::Inspect(cmd) => run_inspect(cmd, external.as_ref(), pool_max),
+                GraphBaselineCommand::Admin { command } => match command {
+                    GraphBaselineAdminCommand::Migrate(cmd) => {
+                        run_migrate(cmd, external.as_ref(), pool_max)
+                    }
+                    GraphBaselineAdminCommand::Prune(cmd) => {
+                        run_prune(cmd, external.as_ref(), pool_max)
+                    }
+                },
+            }
+        }
     }
+}
+
+fn load_project_with_baseline(
+    source_dir: &std::path::Path,
+    external: Option<&project_model::ExternalSearchBaseline>,
+) -> Result<project_model::Project, Box<dyn Error + Send + Sync>> {
+    let mut project = project_model::Project::new(source_dir)?;
+    project.warn_about_external_discovery_rejections();
+    if let Some(over) = external {
+        over.apply_to(&mut project.config)?;
+    }
+    Ok(project)
 }
 
 fn connect_adapter(
     source_dir: &std::path::Path,
+    external: Option<&project_model::ExternalSearchBaseline>,
+    pool_max: u32,
     mode: project_model::PostgresAccessMode,
 ) -> Result<
     (project_model::Project, bsl_search::PostgresGraphBaselineAdapter),
     Box<dyn Error + Send + Sync>,
 > {
-    let project = project_model::Project::new(source_dir)?;
-    project.warn_about_external_discovery_rejections();
+    let project = load_project_with_baseline(source_dir, external)?;
     let resolved =
         project_model::resolve_postgres_url(&project.config.search.baseline.postgres, mode)
             .map_err(|error| {
@@ -115,11 +146,6 @@ fn connect_adapter(
                     format!("failed to resolve PostgreSQL {} credentials: {error}", mode.as_str()),
                 )
             })?;
-    let pool_max = std::env::var("BSL_SEARCH_PG_POOL_MAX")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(2);
     let adapter = bsl_search::PostgresGraphBaselineAdapter::new(
         &resolved.url,
         project.config.search.baseline.postgres.schema.as_deref().unwrap_or("public"),
@@ -138,9 +164,17 @@ impl Drop for TempSqliteCleanup {
     }
 }
 
-fn run_publish(args: GraphBaselinePublishArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (project, adapter) =
-        connect_adapter(&args.source_dir, project_model::PostgresAccessMode::Writer)?;
+fn run_publish(
+    args: GraphBaselinePublishArgs,
+    external: Option<&project_model::ExternalSearchBaseline>,
+    pool_max: u32,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (project, adapter) = connect_adapter(
+        &args.source_dir,
+        external,
+        pool_max,
+        project_model::PostgresAccessMode::Writer,
+    )?;
 
     let branch = args.branch.or_else(|| project_model::current_git_branch(&project.root));
     let commit = args.commit.or_else(|| project_model::current_git_commit(&project.root));
@@ -198,9 +232,17 @@ fn run_publish(args: GraphBaselinePublishArgs) -> Result<(), Box<dyn Error + Sen
     Ok(())
 }
 
-fn run_inspect(args: GraphBaselineInspectArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (_project, adapter) =
-        connect_adapter(&args.source_dir, project_model::PostgresAccessMode::Reader)?;
+fn run_inspect(
+    args: GraphBaselineInspectArgs,
+    external: Option<&project_model::ExternalSearchBaseline>,
+    pool_max: u32,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (_project, adapter) = connect_adapter(
+        &args.source_dir,
+        external,
+        pool_max,
+        project_model::PostgresAccessMode::Reader,
+    )?;
     let mut snapshots = adapter.list_snapshots()?;
     snapshots.truncate(args.limit);
     let heads = adapter.list_heads()?;
@@ -227,9 +269,17 @@ fn run_inspect(args: GraphBaselineInspectArgs) -> Result<(), Box<dyn Error + Sen
     Ok(())
 }
 
-fn run_migrate(args: GraphBaselineAdminMigrateArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (_project, adapter) =
-        connect_adapter(&args.source_dir, project_model::PostgresAccessMode::Migrator)?;
+fn run_migrate(
+    args: GraphBaselineAdminMigrateArgs,
+    external: Option<&project_model::ExternalSearchBaseline>,
+    pool_max: u32,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (_project, adapter) = connect_adapter(
+        &args.source_dir,
+        external,
+        pool_max,
+        project_model::PostgresAccessMode::Migrator,
+    )?;
     adapter.migrate()?;
     let output = serde_json::json!({
         "status": "migrated",
@@ -240,9 +290,17 @@ fn run_migrate(args: GraphBaselineAdminMigrateArgs) -> Result<(), Box<dyn Error 
     Ok(())
 }
 
-fn run_prune(args: GraphBaselineAdminPruneArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (_project, adapter) =
-        connect_adapter(&args.source_dir, project_model::PostgresAccessMode::Writer)?;
+fn run_prune(
+    args: GraphBaselineAdminPruneArgs,
+    external: Option<&project_model::ExternalSearchBaseline>,
+    pool_max: u32,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (_project, adapter) = connect_adapter(
+        &args.source_dir,
+        external,
+        pool_max,
+        project_model::PostgresAccessMode::Writer,
+    )?;
     let report = adapter.prune_snapshots(args.keep_last, args.execute)?;
     let output = serde_json::json!({
         "status": if report.executed { "pruned" } else { "dry_run" },
@@ -253,4 +311,61 @@ fn run_prune(args: GraphBaselineAdminPruneArgs) -> Result<(), Box<dyn Error + Se
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_baseline_applies_external_override_over_project_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bsl-analyzer.toml"),
+            r#"
+[search.baseline]
+backend = "postgres"
+
+[search.baseline.postgres]
+host = "old-host"
+port = 5432
+dbname = "bsl_search"
+schema = "old_schema"
+vault_role_base = "old-role"
+
+[search.baseline.postgres.credential_helper]
+program = "./old-helper"
+args = ["--legacy"]
+"#,
+        )
+        .unwrap();
+        let patch_path = dir.path().join("override.toml");
+        std::fs::write(
+            &patch_path,
+            r#"
+[search.baseline]
+backend = "postgres"
+
+[search.baseline.postgres]
+host = "192.168.3.9"
+port = 5433
+dbname = "bsl_search"
+schema = "bsl_niagara_ut"
+vault_role_base = "bsl-search"
+
+[search.baseline.postgres.credential_helper]
+program = "/usr/local/bin/bsl-pg-helper"
+args = []
+"#,
+        )
+        .unwrap();
+        let external = project_model::ExternalSearchBaseline::load(&patch_path).unwrap();
+        let project = load_project_with_baseline(dir.path(), Some(&external)).unwrap();
+        let pg = &project.config.search.baseline.postgres;
+        assert_eq!(pg.host.as_deref(), Some("192.168.3.9"));
+        assert_eq!(pg.port, Some(5433));
+        assert_eq!(pg.schema.as_deref(), Some("bsl_niagara_ut"));
+        assert_eq!(pg.credential_helper.program.as_deref(), Some("/usr/local/bin/bsl-pg-helper"));
+        assert!(pg.credential_helper.args.is_empty());
+    }
 }
