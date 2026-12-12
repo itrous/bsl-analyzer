@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Metadata references project settings",
+  "description": "Validation of the metadata references limit in JSON project configuration. Other project settings are accepted by this fragment.",
+  "type": "object",
+  "properties": {
+    "features": {
+      "type": "object",
+      "properties": {
+        "metadataReferencesMaxFiles": { "$ref": "#/$defs/fileLimit" },
+        "metadata_references_max_files": { "$ref": "#/$defs/fileLimit" }
+      },
+      "not": { "required": ["metadataReferencesMaxFiles", "metadata_references_max_files"] }
+    }
+  },
+  "$defs": {
+    "fileLimit": {
+      "description": "Maximum unique semantic candidate files (BSL and XML) in one LSP metadata references request.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 10000
+    }
+  }
+}

@@ -19,6 +19,8 @@ pub enum CallValueEffectTarget {
 /// A call effect described by the overlay. Positions are zero-based signature parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallValueEffect {
+    /// The result describes the exception of the innermost active handler.
+    CurrentExceptionToResult,
     ArgumentToResult(usize),
     ArgumentToReceiver(usize),
     ReceiverToResult,
@@ -96,6 +98,12 @@ pub(crate) fn resolve(
             return Err(invalid("parameter_count is only valid for no_argument_writeback"));
         }
         let effect = match effect_name.as_str() {
+            "current_exception_to_result"
+                if matches!(target, Target::GlobalFunction(_))
+                    && !entry.contains_key("parameter_index") =>
+            {
+                CallValueEffect::CurrentExceptionToResult
+            }
             "argument_to_result" => {
                 CallValueEffect::ArgumentToResult(parameter_number("parameter_index")?)
             }

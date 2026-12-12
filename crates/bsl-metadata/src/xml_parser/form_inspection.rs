@@ -11,7 +11,7 @@ use super::helpers::{child_text, find_child};
 use super::type_parser::parse_type_xml;
 
 /// A declared XML property, preserving namespaces and attributes of choice values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PropertyValue {
     pub namespace: Option<String>,
     pub name: String,
@@ -68,7 +68,7 @@ impl PropertyValue {
 }
 
 /// `None` means the property was not stated; an empty node is explicitly empty.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChoiceProperties {
     pub choice_parameters: Option<PropertyValue>,

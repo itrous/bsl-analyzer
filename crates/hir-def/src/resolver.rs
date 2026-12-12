@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use bsl_metadata::MdObject;
-
 use crate::configs::ConfigsDatabase;
 use crate::module_interface::ModuleInterface;
 use crate::scope::{ExprScopes, ScopeId};
@@ -328,11 +326,9 @@ impl Resolver {
         let Some(module_id) = self.module_id() else { return Vec::new() };
         let mut names = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
-        for cfg in db.configurations(module_id.file_id).iter() {
-            for cm in cfg.configuration.common_modules() {
-                if cm.is_global() && seen.insert(intern::NormName::intern(cm.name())) {
-                    names.push(Name::new(cm.name()));
-                }
+        for name in db.global_common_module_candidates(module_id.file_id) {
+            if seen.insert(intern::NormName::intern(name.as_str())) {
+                names.push(name);
             }
         }
         names

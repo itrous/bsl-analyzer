@@ -6,7 +6,7 @@ use bsl_metadata::{
 };
 use vfs::FileId;
 
-use crate::DefDatabase;
+use crate::{DefDatabase, Name};
 
 use bsl_config::VisibleConfig;
 
@@ -213,6 +213,19 @@ pub trait ConfigsDatabase: DefDatabase {
     /// base first, then the file's dependency chain in order (own extension
     /// last). Never includes an unrelated sibling extension.
     fn configurations(&self, file_id: FileId) -> Vec<VisibleConfig>;
+
+    /// Raw global-common-module candidates in the file's visible roots, before
+    /// deduplication and the effective overlay flag check in the resolver.
+    /// Databases with metadata listings can enumerate just the module metadata.
+    fn global_common_module_candidates(&self, file_id: FileId) -> Vec<Name> {
+        use bsl_metadata::traits::MdObject;
+        self.configurations(file_id)
+            .iter()
+            .flat_map(|cfg| cfg.configuration.common_modules())
+            .filter(|module| module.is_global())
+            .map(|module| Name::new(module.name()))
+            .collect()
+    }
 
     /// EVERY registered root (base, all extensions, then the external objects)
     /// — the inventory view for index/graph builders covering the whole

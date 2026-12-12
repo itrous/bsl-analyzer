@@ -39,13 +39,8 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         .get_bool(DiagnosticCode::PrivilegedModuleMethodCall, "validateNestedCalls")
         .unwrap_or(DEFAULT_VALIDATE_NESTED_CALLS);
 
-    let privileged_modules: FxHashSet<String> = ctx
-        .visible_configurations()
-        .iter()
-        .flat_map(|vc| vc.config.configuration.common_modules().to_vec())
-        .filter(|m| m.is_privileged())
-        .map(|m| m.name().fold_lower())
-        .collect();
+    let privileged_modules: FxHashSet<String> =
+        ctx.privileged_common_module_names().into_iter().map(|name| name.fold_lower()).collect();
 
     if privileged_modules.is_empty() {
         return Vec::new();
