@@ -77,14 +77,19 @@ pub fn run(command: CacheCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 }
 
-/// Family directory to act on: `--cache-dir`, else `BSL_CACHE_DIR`, else the OS cache directory.
+/// Family directory to act on, and whether the automatic sweep reaches it.
+///
+/// Family directory: `--cache-dir`, else `BSL_CACHE_DIR`, else the OS cache directory.
 ///
 /// A workspace that lives under the system temp directory is served by a throwaway family
 /// instead, which these commands do not reach by default: it has no stable location to name, and
 /// a run that wants it passes `--cache-dir`.
-fn family(cache_dir: Option<&Path>) -> std::io::Result<PathBuf> {
-    let base = match cache_dir {
-        Some(path) => std::path::absolute(path)?,
+///
+/// The automatic sweep only ever runs on the default base (an explicit `--cache-dir` may be
+/// shared or user-owned), so a family reached through an override is reported as not swept.
+fn family(cache_dir: Option<&Path>) -> std::io::Result<(PathBuf, bool)> {
+    let (base, sweep_applies) = match cache_dir {
+        Some(path) => (std::path::absolute(path)?, false),
         None => match std::env::var_os(mcp_server::WORKSPACE_CACHE_BASE_ENV) {
             // An empty override is refused here as `mcp serve` refuses it, so both read the
             // variable the same way instead of the command silently listing another family.
@@ -94,11 +99,11 @@ fn family(cache_dir: Option<&Path>) -> std::io::Result<PathBuf> {
                     "selected cache base is empty",
                 ))
             }
-            Some(value) => std::path::absolute(PathBuf::from(value))?,
-            None => mcp_server::default_persistent_base()?,
+            Some(value) => (std::path::absolute(PathBuf::from(value))?, false),
+            None => (mcp_server::default_persistent_base()?, true),
         },
     };
-    Ok(mcp_server::family_in_base(&base))
+    Ok((mcp_server::family_in_base(&base), sweep_applies))
 }
 
 /// A family directory that does not exist means nothing has been cached under this base yet - a
@@ -125,7 +130,7 @@ fn missing_family(family: &Path) -> String {
 
 fn list(args: CacheListArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     let now = SystemTime::now();
-    let family = family(args.common.cache_dir.as_deref())?;
+    let (family, sweep_applies) = family(args.common.cache_dir.as_deref())?;
     let Some(inventory) = read(&family, &[], now)? else {
         match args.common.format {
             CacheOutputFormat::Text => print!("{}", missing_family(&family)),
@@ -144,9 +149,12 @@ fn list(args: CacheListArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     };
     match args.common.format {
-        CacheOutputFormat::Text => print!("{}", render_list(&inventory, now)),
+        CacheOutputFormat::Text => print!("{}", render_list(&inventory, now, sweep_applies)),
         CacheOutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&list_json(&inventory, now))?)
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&list_json(&inventory, now, sweep_applies))?
+            )
         }
     }
     Ok(())
@@ -154,7 +162,7 @@ fn list(args: CacheListArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn prune(args: CachePruneArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     let now = SystemTime::now();
-    let family = family(args.common.cache_dir.as_deref())?;
+    let (family, sweep_applies) = family(args.common.cache_dir.as_deref())?;
     let Some(inventory) = read(&family, &args.dirs, now)? else {
         match args.common.format {
             CacheOutputFormat::Text => print!("{}", missing_family(&family)),
@@ -196,14 +204,20 @@ fn prune(args: CachePruneArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
                 args.execute,
                 &removed,
                 &failed,
-                now
+                now,
+                sweep_applies
             ))?
         ),
     }
-    if failed.is_empty() {
+    if failed.is_empty() && inventory.unknown_names.is_empty() {
         Ok(())
     } else {
-        Err(format!("{} cache directories could not be removed", failed.len()).into())
+        Err(format!(
+            "{} cache directories could not be removed, {} named directories were not found",
+            failed.len(),
+            inventory.unknown_names.len()
+        )
+        .into())
     }
 }
 
@@ -250,12 +264,20 @@ fn lease_line(entry: &CacheEntry) -> String {
     }
 }
 
-fn entry_block(entry: &CacheEntry, now: SystemTime) -> String {
+fn entry_block(entry: &CacheEntry, now: SystemTime, sweep_applies: bool) -> String {
     let verdict = match entry.selection {
         Selection::Prune(_) => "prune would remove",
         Selection::Keep(_) => "prune would keep",
     };
-    let sweep = if entry.sweep_would_remove { "yes" } else { "no" };
+    // The automatic sweep only runs on the default base, so an explicit family must not claim
+    // what it "would" do there.
+    let sweep = if !sweep_applies {
+        "not swept (only the default base is swept)"
+    } else if entry.sweep_would_remove {
+        "yes"
+    } else {
+        "no"
+    };
     format!(
         "  {}\n    size:      {} in {} files, last write {}\n    workspace: {}\n    \
          lease:     {}\n    sweep:     {sweep}\n    {verdict}: {}\n",
@@ -269,7 +291,7 @@ fn entry_block(entry: &CacheEntry, now: SystemTime) -> String {
     )
 }
 
-fn render_list(inventory: &FamilyInventory, now: SystemTime) -> String {
+fn render_list(inventory: &FamilyInventory, now: SystemTime, sweep_applies: bool) -> String {
     let mut out = format!("Workspace cache family {}\n", inventory.family.display());
     if inventory.entries.is_empty() {
         out.push_str("  (no cache directories)\n");
@@ -284,7 +306,7 @@ fn render_list(inventory: &FamilyInventory, now: SystemTime) -> String {
         mib(left_behind.map(|entry| entry.size_bytes).sum()),
     ));
     for entry in &inventory.entries {
-        out.push_str(&entry_block(entry, now));
+        out.push_str(&entry_block(entry, now, sweep_applies));
     }
     out.push_str(&format!(
         "\n  `cache prune` would remove {} of them, reclaiming {}. The `sweep` line is what the \
@@ -406,10 +428,15 @@ fn entry_json(entry: &CacheEntry, now: SystemTime) -> serde_json::Value {
     })
 }
 
-fn list_json(inventory: &FamilyInventory, now: SystemTime) -> serde_json::Value {
+fn list_json(
+    inventory: &FamilyInventory,
+    now: SystemTime,
+    sweep_applies: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "family": inventory.family.display().to_string(),
         "exists": true,
+        "sweep_applies": sweep_applies,
         "truncated": inventory.truncated,
         "total_size_bytes": inventory.total_size(),
         "reclaimable_bytes": inventory.reclaimable(),
@@ -427,10 +454,12 @@ fn prune_json(
     removed: &[String],
     failed: &[(String, String)],
     now: SystemTime,
+    sweep_applies: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "family": inventory.family.display().to_string(),
         "exists": true,
+        "sweep_applies": sweep_applies,
         "executed": executed,
         "truncated": inventory.truncated,
         "unknown_names": inventory.unknown_names,
@@ -528,7 +557,7 @@ mod tests {
     fn list_states_both_verdicts_for_a_directory_with_no_identity() {
         let fixture = Fixture::new();
         fixture.entry("aa", 2 * 1024 * 1024);
-        let rendered = render_list(&fixture.read(&[]), later());
+        let rendered = render_list(&fixture.read(&[]), later(), true);
         assert!(rendered.contains("size:      2.0 MB in 1 files"), "{rendered}");
         assert!(rendered.contains("workspace: not recorded"), "{rendered}");
         assert!(rendered.contains("lease:     absent"), "{rendered}");
@@ -541,11 +570,19 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_base_does_not_claim_what_the_sweep_would_do() {
+        let fixture = Fixture::new();
+        fixture.entry("aa", 1024);
+        let rendered = render_list(&fixture.read(&[]), later(), false);
+        assert!(rendered.contains("sweep:     not swept"), "{rendered}");
+    }
+
+    #[test]
     fn list_names_the_live_writer_as_the_reason_it_is_kept() {
         let fixture = Fixture::new();
         let dir = fixture.entry("aa", 1024);
         live_lease(&dir);
-        let rendered = render_list(&fixture.read(&[]), later());
+        let rendered = render_list(&fixture.read(&[]), later(), true);
         assert!(rendered.contains("lease:     live"), "{rendered}");
         assert!(rendered.contains("prune would keep: a live writer holds its lease"), "{rendered}");
     }
@@ -560,7 +597,7 @@ mod tests {
         let gone = fixture.entry("bb", 1024);
         let missing = fixture.path().join("no-such-tree");
         fs::write(gone.join("workspace.path"), missing.to_string_lossy().as_bytes()).unwrap();
-        let rendered = render_list(&fixture.read(&[]), later());
+        let rendered = render_list(&fixture.read(&[]), later(), true);
         assert!(rendered.contains("tree present)"), "{rendered}");
         assert!(rendered.contains("tree gone)"), "{rendered}");
         assert!(rendered.contains("(marker, tree"), "{rendered}");
@@ -573,7 +610,7 @@ mod tests {
     #[test]
     fn an_empty_family_says_so_instead_of_printing_a_total() {
         let fixture = Fixture::new();
-        let rendered = render_list(&fixture.read(&[]), later());
+        let rendered = render_list(&fixture.read(&[]), later(), true);
         assert!(rendered.contains("(no cache directories)"), "{rendered}");
     }
 
@@ -689,7 +726,7 @@ mod tests {
         let dir = fixture.entry("aa", 1024);
         live_lease(&dir);
         fixture.entry("bb", 1024);
-        let value = list_json(&fixture.read(&[]), later());
+        let value = list_json(&fixture.read(&[]), later(), true);
         let entries = value["entries"].as_array().unwrap();
         let live = entries.iter().find(|entry| entry["name"] == "aa").unwrap();
         assert_eq!(live["lease"], "live");
@@ -723,7 +760,7 @@ mod tests {
         fs::create_dir_all(family.join("aa")).unwrap();
         fs::write(family.join("aa").join("bsl-graph.db"), b"x").unwrap();
         let inventory = read_family(&family, &[], later()).unwrap();
-        let json = serde_json::to_string(&list_json(&inventory, later())).unwrap();
+        let json = serde_json::to_string(&list_json(&inventory, later(), true)).unwrap();
         assert!(json.contains("nonutf"), "{json}");
     }
 
@@ -732,7 +769,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.entry("aa", 1024);
         let before = fixture.snapshot();
-        let value = prune_json(&fixture.read(&[]), false, &[], &[], later());
+        let value = prune_json(&fixture.read(&[]), false, &[], &[], later(), true);
         assert_eq!(value["executed"], false);
         assert_eq!(value["removed"].as_array().unwrap().len(), 0);
         assert_eq!(value["reclaimable_bytes"], 1024);
@@ -768,7 +805,8 @@ mod tests {
     #[test]
     fn an_explicit_cache_dir_names_the_family_under_it() {
         let dir = tempfile::tempdir().unwrap();
-        let resolved = family(Some(dir.path())).unwrap();
+        let (resolved, sweep_applies) = family(Some(dir.path())).unwrap();
         assert_eq!(resolved, dir.path().join("workspaces").join("v1"));
+        assert!(!sweep_applies, "the automatic sweep never runs on an explicit base");
     }
 }
