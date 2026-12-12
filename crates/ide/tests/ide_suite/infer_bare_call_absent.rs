@@ -163,13 +163,18 @@ fn implicit_object_methods_are_not_absent() {
     );
 }
 
+/// The receiver of an object module is `ЭтотОбъект`, and the kind's method surface is
+/// attested, so a bare call of a name neither the platform type nor the module owns is a
+/// proven miss. While that surface could not be completed, this asserted silence: a guess
+/// there is a false finding per call.
 #[test]
-fn an_object_module_does_not_claim_absence_without_a_complete_receiver_surface() {
+fn an_object_module_claims_absence_once_its_receiver_surface_is_attested() {
     let text = "Процедура Тест()\n    СовсемНеизвестныйВызов();\nКонецПроцедуры\n";
     let (db, file_id) = setup_at(CATALOG_OBJECT_MODULE, text);
-    assert!(
-        absent_bare_calls(&db, file_id).is_empty(),
-        "a metadata-backed receiver without attested member completeness cannot prove absence"
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec!["СовсемНеизвестныйВызов".to_string()],
+        "the name nothing owns is reported once the receiver's method surface is attested"
     );
 }
 
@@ -343,10 +348,10 @@ fn a_client_only_module_compiles_only_client_branches() {
 
 /// The bare calls an ordinary form module reaches: the form type (`Закрыть`,
 /// `Обновить`), its extensions (`ЗаписатьВФорме`), the platform type of the object its
-/// MAIN ATTRIBUTE holds (`ПолучитьМакет`) and the exports of that object's module.
-/// While the bundled platform snapshot lacks member-surface attestations for ordinary
-/// form types, calls stay silent here; attested absence verdicts are pinned in
-/// `platform_help_ordinary_form_attested`.
+/// MAIN ATTRIBUTE holds (`ПолучитьМакет`) and the exports of that object's module. The
+/// object kinds' method surface is attested, so the one name none of those owns is
+/// reported and the other five stay resolved; the attested absence verdicts of the form
+/// types themselves are pinned in `platform_help_ordinary_form_attested`.
 const ORDINARY_FORM_CALLS: &str = "Процедура Тест()
     СовсемНеизвестныйВызов();
         Закрыть();
@@ -379,9 +384,11 @@ fn an_ordinary_form_is_judged_against_its_main_attributes_object() {
         ORDINARY_FORM_CALLS,
         &[(DATA_PROCESSOR_OBJECT_MODULE, DATA_PROCESSOR_EXPORT)],
     );
-    assert!(
-        absent_bare_calls(&db, file_id).is_empty(),
-        "unattested ordinary-form surfaces must not report absent bare calls: {:?}",
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec!["СовсемНеизвестныйВызов".to_string()],
+        "only the name neither the form, its extensions, the main attribute's object nor \
+         that object's module owns is reported: {:?}",
         absent_bare_calls(&db, file_id)
     );
 }
@@ -423,11 +430,16 @@ fn the_path_owner_is_not_the_form_owner() {
     );
     let (form_members, indeterminate) = bare_rhs_read_partition(&db, file_id);
     assert!(form_members.is_empty(), "path owner export must not resolve: {form_members:?}");
+    // The read and the call are decided by different surfaces. The main attribute holds a
+    // data processor, whose PROPERTY surface is the configuration's own and stays
+    // unattested, so the read keeps its indeterminate verdict; its METHOD surface is
+    // attested, so the call of a name the form's surface does not own is a proven miss.
+    assert_eq!(indeterminate, vec!["ЭкспортПутевогоВладельца".to_string()]);
     assert_eq!(
-        indeterminate,
-        vec!["ЭкспортПутевогоВладельца".to_string(), "ЭкспортПутевогоВладельца".to_string()]
+        absent_bare_calls(&db, file_id),
+        vec!["ЭкспортПутевогоВладельца".to_string()],
+        "an export of the path owner's object module is not reachable by a bare call here"
     );
-    assert!(absent_bare_calls(&db, file_id).is_empty());
 }
 
 /// A form with no sidecar at all keeps its silence as well.
@@ -630,7 +642,9 @@ fn an_unread_object_module_does_not_swallow_common_module_calls() {
 }
 
 /// The read surface must not move a call verdict: a bare CALL of a manager export must
-/// not resolve its callee through the read surface, leaving it to the call channel.
+/// not resolve its callee through the read surface. With the object kind's method surface
+/// attested the callee is decided absent - a manager module's export is not reachable by a
+/// bare call from the form - while its read origin stays `None`.
 #[test]
 fn a_bare_call_of_a_manager_export_is_still_reported() {
     let text = "Процедура Тест()
@@ -653,8 +667,12 @@ fn a_bare_call_of_a_manager_export_is_still_reported() {
         None,
         "a bare call callee must not resolve to a manager export via the read surface"
     );
-    assert!(inference.bare_name_read_is_indeterminate(callee));
-    assert!(absent_bare_calls(&db, file_id).is_empty());
+    assert!(!inference.bare_name_read_is_indeterminate(callee));
+    assert_eq!(
+        absent_bare_calls(&db, file_id),
+        vec!["ЭкспортМенеджера".to_string()],
+        "the attested method surface reports a manager export called bare"
+    );
 }
 
 /// The standard attributes of the main attribute's object are read bare too; the
