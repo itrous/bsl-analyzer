@@ -1520,7 +1520,11 @@ fn schema_json() -> Value {
             "reload": "none | running | failed — background reload state",
             "freshness": format!(
                 "the location contract's envelope: {{ source, revision, topology_fingerprint, \
-                 stale, completeness }}. `source` is always `{}` here — this tool answers from \
+                 stale, completeness, build }}. `build` is {{ commit, committed }}, the build of \
+                 the process that answered — a long-lived resident keeps the code it started \
+                 with, so compare it with the binary on disk when an answer looks out of date; \
+                 absent when the build could not determine its commit. \
+                 `source` is always `{}` here — this tool answers from \
                  the resident database and from nothing else; the contract's full vocabulary of \
                  sources ({}) is in docs/mcp/LOCATION_CONTRACT.md. `completeness` is \
                  {{ status: complete | partial, reasons: [{{ code, detail }}] }} with code one \
@@ -1640,6 +1644,27 @@ mod tests {
             body["finding"]["range"].as_str().unwrap().contains("DEPRECATED"),
             "the legacy range is marked, not silently kept",
         );
+    }
+
+    /// The build key reaches a real tool response, not only the envelope type: the `snippet`
+    /// action's answer dates itself to the code that produced it. Both branches are expressed
+    /// because the stamp is a compile-time property of the test binary.
+    #[test]
+    fn a_snippet_answer_names_the_build_that_produced_it() {
+        let answer = snippet_envelope(
+            Freshness { revision: 1, topology: 2, stale: false, reload: "none" },
+            loc::Completeness::complete(),
+            json!({}),
+        )
+        .structured_content
+        .expect("structuredContent");
+
+        match build_info::commit() {
+            Some(commit) => {
+                assert_eq!(answer["freshness"]["build"]["commit"], commit, "{answer}");
+            }
+            None => assert!(answer["freshness"].get("build").is_none(), "{answer}"),
+        }
     }
 
     /// The `schema` action exists so a consumer can write one branch per value it may see.
