@@ -367,15 +367,35 @@ fn evaluate(
     }
 }
 
+/// Whether the assignment changes `target` itself: its new value is derived from
+/// the prior value and the derivation is not a proven identity. The handler then
+/// leaves state the caller can observe, exactly as `target + 1` does.
 fn updates_counter(body: &Body, target: &str, value: ExprIdx) -> bool {
-    let Expr::BinaryOp { lhs, rhs, op } = body.expr_idx(value) else { return false };
-    let nonzero_number = |expr| matches!(body.expr_idx(expr), Expr::Literal(Literal::Number(number)) if **number != 0.0);
-    (matches!(op, BinaryOp::Add | BinaryOp::Sub)
-        && place(body, *lhs).as_deref() == Some(target)
-        && nonzero_number(*rhs))
-        || (*op == BinaryOp::Add
-            && place(body, *rhs).as_deref() == Some(target)
-            && nonzero_number(*lhs))
+    let reads_target = |expr| place(body, expr).is_some_and(|place| place.as_str() == target);
+    match body.expr_idx(value) {
+        Expr::BinaryOp { lhs, rhs, op } => {
+            (reads_target(*lhs) || reads_target(*rhs))
+                && !is_identity_update(body, target, *lhs, *rhs, *op)
+        }
+        Expr::UnaryOp { expr, op: UnaryOp::Neg } => reads_target(*expr),
+        _ => false,
+    }
+}
+
+/// `T + 0`, `0 + T`, `T - 0`, `T * 1`, `1 * T` and `T / 1` keep the value.
+fn is_identity_update(body: &Body, target: &str, lhs: ExprIdx, rhs: ExprIdx, op: BinaryOp) -> bool {
+    let number = |expr| match body.expr_idx(expr) {
+        Expr::Literal(Literal::Number(number)) => Some(**number),
+        _ => None,
+    };
+    let target_on_lhs = place(body, lhs).as_deref() == Some(target);
+    match op {
+        BinaryOp::Add => number(if target_on_lhs { rhs } else { lhs }) == Some(0.0),
+        BinaryOp::Sub => target_on_lhs && number(rhs) == Some(0.0),
+        BinaryOp::Mul => number(if target_on_lhs { rhs } else { lhs }) == Some(1.0),
+        BinaryOp::Div => target_on_lhs && number(rhs) == Some(1.0),
+        _ => false,
+    }
 }
 
 struct OutcomeTransfer(Contexts);
