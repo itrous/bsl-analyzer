@@ -99,3 +99,17 @@ fn platform_line_of_a_cr_crlf_tail_is_the_line_below_it() {
     assert_eq!(index.platform_line(1), 1);
     assert_eq!(index.platform_line(2), 1);
 }
+
+#[test]
+fn is_cr_crlf_tail_names_only_the_crlf_halves() {
+    // The same text as above: the empty lines 1 and 4 are the `\r\n` halves of the two
+    // `\r\r\n` sequences, the lone `\r`s on 3 and the terminator of 0 are not.
+    let text = "А;\r\r\nБ;\r\r\r\nВ;";
+    let index = LineIndex::new(text);
+
+    assert_eq!(index.len_lines(), 6);
+    let tails: Vec<u32> =
+        (0..index.len_lines()).filter(|&line| index.is_cr_crlf_tail(line)).collect();
+    assert_eq!(tails, vec![1, 4]);
+    assert!(!index.is_cr_crlf_tail(index.len_lines()));
+}

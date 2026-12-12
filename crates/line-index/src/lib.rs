@@ -89,10 +89,8 @@ impl LineIndex {
     /// Whether `line` is the `\r\n` half of a `\r\r\n`: an empty line for an LSP client,
     /// but no line of the module for the platform, which reads the whole sequence as one
     /// line break.
-    pub fn is_cr_crlf_tail(&self, text: &str, line: u32) -> bool {
-        let Some(start) = self.try_line_start(line) else { return false };
-        let start = usize::from(start);
-        start > 0 && text.as_bytes()[start - 1] == b'\r' && text[start..].starts_with("\r\n")
+    pub fn is_cr_crlf_tail(&self, line: u32) -> bool {
+        self.cr_crlf_tail_lines.binary_search(&line).is_ok()
     }
 
     /// The number `line` has in the platform compiler's count of module lines. A lone `\r`
