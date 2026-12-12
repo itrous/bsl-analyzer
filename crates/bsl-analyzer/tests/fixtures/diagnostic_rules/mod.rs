@@ -113,7 +113,7 @@ pub fn session_log(dir: &Path) -> String {
     logs.iter()
         .map(|path| {
             read_live_log(path)
-                .unwrap_or_else(|error| panic!("reading {} kept failing: {error}", path.display()))
+                .unwrap_or_else(|error| panic!("reading {} failed: {error}", path.display()))
         })
         .collect::<Vec<_>>()
         .join("\n")
