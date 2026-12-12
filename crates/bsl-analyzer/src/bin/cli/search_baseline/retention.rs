@@ -34,9 +34,11 @@ pub(super) struct SnapshotRetentionAssessment {
     pub(super) reason: String,
 }
 
-pub(super) fn run(args: SearchBaselineRetentionArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let project = project_model::Project::new(&args.source_dir)?;
-    project.warn_about_external_discovery_rejections();
+pub(super) fn run(
+    args: SearchBaselineRetentionArgs,
+    external: Option<&postgres::ExternalBaseline>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let project = postgres::load_project(&args.source_dir, external)?;
     let policy = &project.config.search.baseline.workspace_code.policy;
     require_configured(policy)?;
 

@@ -9,10 +9,12 @@ use super::{
 
 pub(super) fn list_snapshots(
     args: SearchBaselineListSnapshotsArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let corpus = args.corpus.map(corpus_cli_to_domain);
     let snapshots = adapter.list_snapshots(
@@ -49,10 +51,12 @@ pub(super) fn list_snapshots(
 
 pub(super) fn show_snapshot(
     args: SearchBaselineShowSnapshotArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let Some(details) = adapter.snapshot_details(&args.snapshot_id)? else {
         return Err(io::Error::new(
@@ -93,10 +97,12 @@ pub(super) fn show_snapshot(
 
 pub(super) fn list_file_objects(
     args: SearchBaselineListFileObjectsArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let file_objects = adapter.list_file_objects(args.collection.as_deref(), args.limit)?;
 
@@ -120,10 +126,12 @@ pub(super) fn list_file_objects(
 
 pub(super) fn show_file_object(
     args: SearchBaselineShowFileObjectArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let Some(details) = adapter.file_object_details(&args.file_object_id)? else {
         return Err(io::Error::new(
@@ -167,10 +175,12 @@ fn render_file_object_reference(reference: &bsl_search::BaselineFileObjectRefere
 
 pub(super) fn list_embeddings(
     args: SearchBaselineListEmbeddingsArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let models = adapter.list_embedding_models(args.model_id.as_deref(), args.dimension)?;
 
@@ -192,10 +202,12 @@ pub(super) fn list_embeddings(
 
 pub(super) fn show_embedding_coverage(
     args: SearchBaselineShowEmbeddingCoverageArgs,
+    external: Option<&postgres::ExternalBaseline>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let adapter = postgres::build_project_adapter(
         &args.source_dir,
         project_model::PostgresAccessMode::Reader,
+        external,
     )?;
     let coverage = adapter.embedding_coverage(args.model_id.as_deref(), args.dimension)?;
 

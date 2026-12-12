@@ -55,15 +55,17 @@ fn distinct_files(documents: &[bsl_search::IndexedDocument]) -> usize {
         .len()
 }
 
-pub(super) fn run(args: SearchBaselinePublishArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub(super) fn run(
+    args: SearchBaselinePublishArgs,
+    external: Option<&postgres::ExternalBaseline>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     use bsl_search::{
         fingerprint_documents, fingerprint_indexed_documents, BaselinePublisher, CorpusId,
         Embedder, EmbeddingProgress, SemanticPublishPhase, SemanticPublishProgress, Snapshot,
         SnapshotPublishMetadata,
     };
 
-    let project = project_model::Project::new(&args.source_dir)?;
-    project.warn_about_external_discovery_rejections();
+    let project = postgres::load_project(&args.source_dir, external)?;
     let embedder = postgres::embedder_config(&project)?.map(Embedder::new);
     let branch = publish_policy::resolve_publish_branch(args.branch.as_deref(), &project.root);
     let commit = publish_policy::resolve_publish_commit(args.commit.as_deref(), &project.root);
@@ -368,15 +370,18 @@ mod tests {
             ["0".to_owned(), "private-invalid-value".to_owned(), format!("{}0", usize::MAX)]
         {
             std::env::set_var("EMBEDDING_MAX_REQUEST_BYTES", invalid);
-            let error = run(SearchBaselinePublishArgs {
-                corpus: SearchBaselineCorpusCli::WorkspaceCode,
-                source_dir: dir.path().to_path_buf(),
-                snapshot_id: None,
-                branch: None,
-                commit: None,
-                parent_snapshot_id: None,
-                allow_non_policy_branch: false,
-            })
+            let error = run(
+                SearchBaselinePublishArgs {
+                    corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                    source_dir: dir.path().to_path_buf(),
+                    snapshot_id: None,
+                    branch: None,
+                    commit: None,
+                    parent_snapshot_id: None,
+                    allow_non_policy_branch: false,
+                },
+                None,
+            )
             .unwrap_err();
             assert_eq!(error.to_string(), "embedding_invalid_config");
             let error = error.downcast_ref::<bsl_search::SearchError>().unwrap();
@@ -565,15 +570,18 @@ mod tests {
         )
         .unwrap();
 
-        let error = run(SearchBaselinePublishArgs {
-            corpus: SearchBaselineCorpusCli::WorkspaceCode,
-            source_dir: root.clone(),
-            snapshot_id: Some("probe:incomplete".to_owned()),
-            branch: None,
-            commit: None,
-            parent_snapshot_id: None,
-            allow_non_policy_branch: true,
-        })
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                source_dir: root.clone(),
+                snapshot_id: Some("probe:incomplete".to_owned()),
+                branch: None,
+                commit: None,
+                parent_snapshot_id: None,
+                allow_non_policy_branch: true,
+            },
+            None,
+        )
         .expect_err("an incomplete walk must stop the publish");
 
         let message = error.to_string();
@@ -620,15 +628,18 @@ mod tests {
              args = [\"-c\", \"cat > /dev/null;              printf '{\\\"protocol\\\":\\\"bsl-analyzer.postgres-helper.v1\\\",\\\"ok\\\":true,\\\"url\\\":\\\"postgres://u:p@127.0.0.1:1/unreachable\\\"}'\"]\n",
         );
 
-        let error = run(SearchBaselinePublishArgs {
-            corpus: SearchBaselineCorpusCli::WorkspaceCode,
-            source_dir: root.clone(),
-            snapshot_id: Some("probe:rooted".to_owned()),
-            branch: None,
-            commit: None,
-            parent_snapshot_id: Some("probe:parent".to_owned()),
-            allow_non_policy_branch: true,
-        })
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                source_dir: root.clone(),
+                snapshot_id: Some("probe:rooted".to_owned()),
+                branch: None,
+                commit: None,
+                parent_snapshot_id: Some("probe:parent".to_owned()),
+                allow_non_policy_branch: true,
+            },
+            None,
+        )
         .expect_err("an unreachable database must stop the publish");
 
         let message = error.to_string();
@@ -789,15 +800,18 @@ mod tests {
         let adapter = postgres::build_adapter(&url, Some(&schema)).unwrap();
         adapter.migrate_storage().unwrap();
 
-        run(SearchBaselinePublishArgs {
-            corpus: SearchBaselineCorpusCli::WorkspaceCode,
-            source_dir: root.clone(),
-            snapshot_id: Some("cli:rooted".to_owned()),
-            branch: None,
-            commit: None,
-            parent_snapshot_id: None,
-            allow_non_policy_branch: true,
-        })
+        run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                source_dir: root.clone(),
+                snapshot_id: Some("cli:rooted".to_owned()),
+                branch: None,
+                commit: None,
+                parent_snapshot_id: None,
+                allow_non_policy_branch: true,
+            },
+            None,
+        )
         .expect("a rooted corpus publishes lexically AND semantically");
 
         let details = adapter

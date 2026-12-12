@@ -2621,3 +2621,120 @@ async fn auto_lsp_falls_back_before_initialize_forwarding_without_replaying_publ
         "the pre-session fallback is explicit in stderr: {stderr}"
     );
 }
+
+async fn close_broker_client(client: Client, mut child: Child) {
+    let _ = client.cancel().await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// How long a broker start/attach marker may take to reach the log.
+const BROKER_MARKER_WAIT: Duration = Duration::from_secs(15);
+
+fn attached_sessions(markers: &[String]) -> usize {
+    markers.iter().filter(|line| line.contains("session_attached")).count()
+}
+
+/// Read the marker log until `ready` holds, failing with the current markers at the deadline.
+///
+/// The proxy answers `initialize` before the daemon's log line is necessarily readable
+/// (Windows buffers and schedules differently), so one read after the handshake is a race.
+/// A bounded wait keeps the test honest: the condition is still required, and a missing
+/// marker is a loud failure instead of a hang.
+async fn wait_for_broker_markers(
+    runtime: &Path,
+    phase: &str,
+    ready: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    let deadline = tokio::time::Instant::now() + BROKER_MARKER_WAIT;
+    loop {
+        let markers = backend_markers(runtime);
+        if ready(&markers) {
+            return markers;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "{phase}: broker markers did not reach the expected state within {BROKER_MARKER_WAIT:?}: {markers:#?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The external patch participates in the broker identity end to end: a different file
+/// starts another daemon, the same file attaches to the warm one, and the CLI flag wins
+/// over the environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_baseline_broker_identity_reuses_only_matching_daemons() {
+    let _environment = PROTOCOL_ENV_LOCK.lock().await;
+    let root = fixture();
+    let cache = tempfile::tempdir().expect("disposable workspace cache");
+    let runtime = tempfile::tempdir().expect("disposable broker runtime");
+    let externals = tempfile::tempdir().expect("disposable external configs");
+    let mut env = isolated_backend_env(cache.path(), runtime.path());
+    for key in [
+        "EMBEDDING_API_KEY",
+        "EMBEDDING_URL",
+        "EMBEDDING_MODEL",
+        "EMBEDDING_PROVIDER",
+        "EMBEDDING_QUERY_PREFIX",
+        "EMBEDDING_DOCUMENT_PREFIX",
+        "BSL_ONEC_PASSWORD",
+        "BSL_ONEC_CONNECTIONS_FILE",
+        "BSL_SEARCH_BASELINE_CONFIG",
+        "BSL_SEARCH_BASELINE_PG_SCHEMA",
+        "BSL_SEARCH_REFERENCE_PG_SCHEMA",
+        "BSL_SEARCH_PG_POOL_MAX",
+    ] {
+        env.remove(key);
+    }
+    let write_external = |name: &str, model: &str| -> PathBuf {
+        let path = externals.path().join(name);
+        std::fs::write(&path, format!("[search.baseline.embedding]\nmodel = \"{model}\"\n"))
+            .expect("write disposable external baseline config");
+        path
+    };
+    let first = write_external("first.toml", "fixture-model-a");
+    let second = write_external("second.toml", "fixture-model-b");
+
+    env.set("BSL_SEARCH_BASELINE_CONFIG", first.as_os_str());
+    let (client, child) = mcp_client_with_args(root.path(), "broker", &[]).await;
+    let markers = wait_for_broker_markers(runtime.path(), "the first external config", |markers| {
+        owner_starts(markers) == 1
+    })
+    .await;
+    assert_eq!(owner_starts(&markers), 1, "the first file starts one daemon: {markers:#?}");
+    close_broker_client(client, child).await;
+
+    // The flag selects the second file even though the environment still names the first.
+    let (client, child) = mcp_client_with_args(
+        root.path(),
+        "broker",
+        &["--baseline-config", second.to_str().unwrap()],
+    )
+    .await;
+    let markers =
+        wait_for_broker_markers(runtime.path(), "the second external config", |markers| {
+            owner_starts(markers) >= 2
+        })
+        .await;
+    assert!(
+        owner_starts(&markers) >= 2,
+        "a different target must not reuse the first daemon: {markers:#?}"
+    );
+    close_broker_client(client, child).await;
+
+    // Back to the first file: the warm daemon is attached, not started again.
+    env.set("BSL_SEARCH_BASELINE_CONFIG", first.as_os_str());
+    let (client, child) = mcp_client_with_args(root.path(), "broker", &[]).await;
+    let markers = wait_for_broker_markers(runtime.path(), "the warm daemon attach", |markers| {
+        attached_sessions(markers) >= 3 && owner_starts(markers) == 2
+    })
+    .await;
+    assert_eq!(
+        owner_starts(&markers),
+        2,
+        "the same external config must attach to the warm daemon: {markers:#?}"
+    );
+    close_broker_client(client, child).await;
+}

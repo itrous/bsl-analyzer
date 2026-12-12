@@ -13,6 +13,9 @@ use std::time::Duration;
 
 mod postgres;
 pub use postgres::{ensure_root_ids_portable, ensure_the_roots_mean_the_same_elsewhere};
+pub use postgres::{
+    parse_postgres_pool_max, postgres_pool_max, PostgresPoolMaxError, POSTGRES_POOL_MAX_ENV,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineSnapshotRecord {
