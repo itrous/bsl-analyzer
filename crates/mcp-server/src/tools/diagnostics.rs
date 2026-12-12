@@ -1386,7 +1386,7 @@ impl Counts {
 
 fn schema_json() -> Value {
     json!({
-        "schema_version": "20",
+        "schema_version": "21",
         "actions": ["catalog", "schema", "status", "file", "snippet", "workspace"],
         "severities": ["error", "warning", "info", "hint"],
         "status_result": {
@@ -1520,7 +1520,11 @@ fn schema_json() -> Value {
             "reload": "none | running | failed — background reload state",
             "freshness": format!(
                 "the location contract's envelope: {{ source, revision, topology_fingerprint, \
-                 stale, completeness }}. `source` is always `{}` here — this tool answers from \
+                 stale, completeness, build }}. `build` is {{ commit, committed }}, the build of \
+                 the process that answered — a long-lived resident keeps the code it started \
+                 with, so compare it with the binary on disk when an answer looks out of date; \
+                 absent when the build could not determine its commit. \
+                 `source` is always `{}` here — this tool answers from \
                  the resident database and from nothing else; the contract's full vocabulary of \
                  sources ({}) is in docs/mcp/LOCATION_CONTRACT.md. `completeness` is \
                  {{ status: complete | partial, reasons: [{{ code, detail }}] }} with code one \
@@ -1563,7 +1567,7 @@ mod tests {
         let result = schema();
         assert_structured_mirrors_text(&result);
         let body = body_of(&result);
-        assert_eq!(body["schema_version"], "20");
+        assert_eq!(body["schema_version"], "21");
         let actions = body["actions"].as_array().unwrap();
         assert!(actions.iter().any(|a| a == "catalog"));
         assert!(actions.iter().any(|a| a == "status"));
@@ -1642,6 +1646,27 @@ mod tests {
         );
     }
 
+    /// The build key reaches a real tool response, not only the envelope type: the `snippet`
+    /// action's answer dates itself to the code that produced it. Both branches are expressed
+    /// because the stamp is a compile-time property of the test binary.
+    #[test]
+    fn a_snippet_answer_names_the_build_that_produced_it() {
+        let answer = snippet_envelope(
+            Freshness { revision: 1, topology: 2, stale: false, reload: "none" },
+            loc::Completeness::complete(),
+            json!({}),
+        )
+        .structured_content
+        .expect("structuredContent");
+
+        match build_info::commit() {
+            Some(commit) => {
+                assert_eq!(answer["freshness"]["build"]["commit"], commit, "{answer}");
+            }
+            None => assert!(answer["freshness"].get("build").is_none(), "{answer}"),
+        }
+    }
+
     /// The `schema` action exists so a consumer can write one branch per value it may see.
     /// Two halves to that, and they pull in opposite directions:
     ///
@@ -1683,7 +1708,7 @@ mod tests {
     #[test]
     fn diagnostics_selective_baseline_response_advertises_schema_15() {
         let body = schema_json();
-        assert_eq!(body["schema_version"], "20");
+        assert_eq!(body["schema_version"], "21");
         for field in ["selection", "partitions_enabled", "partitions_unsuppressed", "unsuppressed"]
         {
             assert!(body["baseline_result"][field].is_string());
@@ -1693,7 +1718,7 @@ mod tests {
     #[test]
     fn diagnostics_schema_json() {
         let body = schema_json();
-        assert_eq!(body["schema_version"], "20");
+        assert_eq!(body["schema_version"], "21");
         assert!(body["baseline_result"]["selection"].is_string());
         assert!(body["baseline_result"]["unsuppressed"].is_string());
     }

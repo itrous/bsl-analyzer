@@ -3939,7 +3939,7 @@ mod surface_guards {
         assert_eq!(version_of_hits(&workspace, code), "#/$defs/SearchCodeSchemaVersion");
         assert_eq!(version_of_hits(&workspace, docs), "#/$defs/SearchSchemaVersion");
         assert_eq!(version_of_hits(&reference, code), "#/$defs/SearchSchemaVersion");
-        assert_eq!(workspace["$defs"]["SearchCodeSchemaVersion"]["enum"], serde_json::json!(["8"]));
+        assert_eq!(workspace["$defs"]["SearchCodeSchemaVersion"]["enum"], serde_json::json!(["9"]));
         assert_eq!(reference["$defs"]["SearchSchemaVersion"]["enum"], serde_json::json!(["6"]));
     }
 
