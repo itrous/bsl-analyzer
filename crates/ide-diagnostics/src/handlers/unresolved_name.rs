@@ -739,10 +739,10 @@ mod tests {
     }
 
     /// A method of the implicit object, as the call channel already recognises
-    /// it, must not be `UnresolvedName` when read as a bare callee. The CFE test
-    /// fixture does not attest a complete member surface, so its unlisted calls
-    /// are deliberately not treated as absent. A separate common-module control
-    /// below has no implicit receiver and still diagnoses a truly absent call.
+    /// it, must not be `UnresolvedName` when read as a bare callee. The kinds'
+    /// method surface is attested, so a call of a name the kind has no method for
+    /// is a proven miss. A separate common-module control below has no implicit
+    /// receiver and still diagnoses a truly absent call.
     struct ObjectKind {
         collection: &'static str,
         element: &'static str,
@@ -994,10 +994,17 @@ mod tests {
                     kind.collection
                 );
             }
+            // The kinds' method surface is attested, so a call of a name no method of the
+            // kind owns - and the object module does not export - is a proven miss. This
+            // holds for the data processor and the report too: their method surface is the
+            // platform's own even though their properties are the configuration's. A name
+            // that is a conditional standard ATTRIBUTE of the kind (`ЭтоГруппа`) is
+            // reported here as well: a call asks the method surface, which no attribute
+            // answers in any presence state.
             for call in kind.absent_calls {
                 assert!(
-                    !is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
-                    "{}: an unattested implicit receiver surface cannot prove {call}() absent: {unresolved:?}",
+                    is_call_callee(&source, &diagnostics, DiagnosticCode::UnresolvedName, call),
+                    "{}: the attested implicit receiver surface proves {call}() absent: {unresolved:?}",
                     kind.collection
                 );
             }
@@ -1056,14 +1063,16 @@ mod tests {
             !unresolved.iter().any(|name| name == "ЭтоНовый"),
             "the parameter owns the value read: {diagnostics:?}"
         );
+        // The parameter owns the value read above, but it does not own a call of a name no
+        // method of the kind has: the attested method surface decides that one.
         assert!(
-            !is_call_callee(
+            is_call_callee(
                 source,
                 &diagnostics,
                 DiagnosticCode::UnresolvedName,
                 "СовсемНеизвестныйВызов"
             ),
-            "an incomplete implicit receiver cannot prove the call absent: {diagnostics:?}"
+            "the attested implicit receiver proves a call nothing owns absent: {diagnostics:?}"
         );
         assert!(diagnostics.iter().all(|diag| diag.code != DiagnosticCode::UnresolvedBareCall));
     }
@@ -1179,9 +1188,9 @@ mod tests {
         diagnostics
     }
 
-    /// With `UnresolvedName` off, the call channel still owns the token. A
-    /// known method stays silent; an arbitrary call stays indeterminate while
-    /// the implicit receiver surface is incomplete.
+    /// With `UnresolvedName` off, the call channel still owns the token. A known method
+    /// stays silent; a call of a name the attested implicit receiver surface does not own
+    /// is reported by the call channel.
     #[test]
     fn default_profile_keeps_the_call_channel_for_an_object_module() {
         let source = "\
@@ -1216,13 +1225,13 @@ mod tests {
             "the call channel already recognises ЭтоНовый(): {diagnostics:?}"
         );
         assert!(
-            !is_call_callee(
+            is_call_callee(
                 source,
                 &diagnostics,
                 DiagnosticCode::UnresolvedBareCall,
                 "СовсемНеизвестныйВызов",
             ),
-            "the call channel also defers when the implicit receiver surface is incomplete: {diagnostics:?}"
+            "the call channel reports a call the attested receiver surface does not own: {diagnostics:?}"
         );
         assert!(diagnostics.iter().all(|diag| diag.code != DiagnosticCode::UnresolvedName));
     }
@@ -1292,9 +1301,9 @@ mod tests {
     /// this object's own properties refute (a flat catalog's `ЭтоГруппа`/`Родитель`, a
     /// zero-length code's `Код`), is a proven miss: the configuration metadata decides
     /// it without any platform member-surface attestation. The attestation gate must
-    /// keep covering everything else: a present conditional attribute stays resolved,
-    /// an unknown name stays indeterminate, and a bare call keeps the call channel's
-    /// silence.
+    /// keep covering everything else: a present conditional attribute stays resolved, and
+    /// an unknown name is reported, as is a bare call of the refuted attribute - a call
+    /// asks the kind's attested method surface, and no attribute of it carries the name.
     #[test]
     fn conditional_standard_attribute_absent_by_local_metadata_is_a_proven_miss() {
         let source = "\
@@ -1340,8 +1349,8 @@ mod tests {
             "an unknown bare read is reported once the catalog Fields surface is attested: {unresolved:?}"
         );
         assert!(
-            !is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedName, "ЭтоГруппа"),
-            "a bare call keeps the call channel's silence: {unresolved:?}"
+            is_call_callee(source, &diagnostics, DiagnosticCode::UnresolvedName, "ЭтоГруппа"),
+            "a bare call of a refuted attribute is a name no method of the kind owns: {unresolved:?}"
         );
     }
 
