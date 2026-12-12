@@ -1329,7 +1329,14 @@ pub(crate) fn build_pg_graph_overlay(
 /// baseline publishing (`bsl-analyzer graph baseline publish`). Returns the number of `.bsl`
 /// modules indexed.
 pub fn build_sqlite_graph_for_cli(workspace_root: &Path, out_path: &Path) -> anyhow::Result<usize> {
-    let project = crate::graph::ProjectSnapshot::load_excluding(workspace_root, &[]);
+    let exclusions = crate::project::at(workspace_root)
+        .ok()
+        .and_then(|proj| {
+            crate::cache::WorkspaceCacheLayout::for_project(&proj, None, workspace_root, None).ok()
+        })
+        .map(|layout| layout.exclusions(workspace_root))
+        .unwrap_or_default();
+    let project = crate::graph::ProjectSnapshot::load_excluding(workspace_root, &exclusions);
     let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
     let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project)
         .ok_or_else(|| anyhow::anyhow!("incomplete portable workspace fingerprint"))?;
@@ -1355,6 +1362,71 @@ pub fn build_sqlite_graph_for_cli(workspace_root: &Path, out_path: &Path) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_graph_topology_fp_matches_mcp_cache_exclusions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("publisher-checkout");
+        let root_b = tmp.path().join("container-workspace");
+        for root in [&root_a, &root_b] {
+            std::fs::create_dir_all(root.join("CommonModules/МодульА/Ext")).unwrap();
+            std::fs::write(
+                root.join("Configuration.xml"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+  <Configuration uuid="11111111-1111-1111-1111-111111111111">
+    <Properties>
+      <Name>TestCfg</Name>
+      <CompatibilityMode>Version8_3_27</CompatibilityMode>
+      <DefaultRunMode>ManagedApplication</DefaultRunMode>
+    </Properties>
+    <ChildObjects>
+      <CommonModule>МодульА</CommonModule>
+    </ChildObjects>
+  </Configuration>
+</MetaDataObject>"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("CommonModules/МодульА.xml"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+  <CommonModule uuid="22222222-2222-2222-2222-222222222222">
+    <Properties>
+      <Name>МодульА</Name>
+      <Server>true</Server>
+      <Global>false</Global>
+    </Properties>
+  </CommonModule>
+</MetaDataObject>"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("CommonModules/МодульА/Ext/Module.bsl"),
+                "Процедура Привет() Экспорт\nКонецПроцедуры\n",
+            )
+            .unwrap();
+        }
+
+        let db_path = tmp.path().join("cli-baseline.db");
+        build_sqlite_graph_for_cli(&root_a, &db_path).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let published_topology_fp: u64 = conn
+            .query_row("SELECT value FROM meta WHERE key = 'topology_fp'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let mcp_exclusions =
+            crate::cache::WorkspaceCacheLayout::for_workspace(&root_b).exclusions(&root_b);
+        let mcp_project = crate::graph::ProjectSnapshot::load_excluding(&root_b, &mcp_exclusions);
+        assert_eq!(
+            published_topology_fp, mcp_project.portable_topology,
+            "graph baseline publish topology_fp must match mcp serve WorkspaceCacheLayout::exclusions across checkout paths"
+        );
+    }
 
     #[test]
     fn pg_graph_overlay_computes_exact_deltas_and_masks() {
@@ -1658,7 +1730,9 @@ mod tests {
 
         // Helper to compute overlay + fresh cold SQLite for current disk state.
         let build_both = |tag: &str| {
-            let project = crate::graph::ProjectSnapshot::load_excluding(root, &[]);
+            let exclusions =
+                crate::cache::WorkspaceCacheLayout::for_workspace(root).exclusions(root);
+            let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
             let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
             let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
             let outcome = build_pg_graph_overlay(
@@ -1800,7 +1874,9 @@ mod tests {
         )
         .unwrap();
         {
-            let project = crate::graph::ProjectSnapshot::load_excluding(root, &[]);
+            let exclusions =
+                crate::cache::WorkspaceCacheLayout::for_workspace(root).exclusions(root);
+            let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
             let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
             let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
             let outcome = build_pg_graph_overlay(
