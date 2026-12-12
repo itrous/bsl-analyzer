@@ -615,7 +615,7 @@ fn an_attested_name_that_is_no_corpus_type_is_still_rejected() {
 }
 
 #[test]
-fn the_object_kinds_are_attested_for_their_properties_only() {
+fn the_object_kinds_are_attested_for_both_surfaces() {
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let data = PlatformData::from_help(help);
     for kind in [
@@ -628,21 +628,55 @@ fn the_object_kinds_are_attested_for_their_properties_only() {
         "БизнесПроцессОбъект",
         "ЗадачаОбъект",
     ] {
-        // The extract's method records for these types are all the literal `<Имя`, so the
-        // method surface must stay unattested: attesting it would make a real bare call fail.
-        assert_eq!(surfaces_of(&data, kind), (false, true), "{kind}");
+        // The extract's method records carry the truncated placeholder in `name`, but the
+        // loader restores the real name from the documentation syntax before indexing, so
+        // the method surface is a complete list and is attested with the properties.
+        assert_eq!(surfaces_of(&data, kind), BOTH, "{kind}");
     }
     // The checker's receiver gate asks for the English kind name, not the Russian one.
     for kind in ["CatalogObject", "DocumentObject", "BusinessProcessObject", "TaskObject"] {
-        assert_eq!(surfaces_of(&data, kind), (false, true), "{kind}");
+        assert_eq!(surfaces_of(&data, kind), BOTH, "{kind}");
     }
     for kind in ["ОбработкаОбъект", "ОтчетОбъект"] {
+        // A data processor's and a report's properties ARE the configuration's attributes,
+        // so only their method surface is the platform's own.
         assert_eq!(
             surfaces_of(&data, kind),
-            NEITHER,
+            METHODS_ONLY,
             "{kind}: its property list is not a standard set"
         );
     }
+}
+
+/// The control the attestation above rests on: the method names it claims really resolve.
+/// Before the loader restored them, every method record of these types carried the
+/// truncated placeholder `<Имя`, and a lookup by a real name found nothing - which is why
+/// the method surface was once left unattested.
+#[test]
+fn the_attested_object_kind_methods_resolve_under_their_real_names() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    let _ = &data;
+    for (prefix, method) in [
+        ("CatalogObject", "Записать"),
+        ("DocumentObject", "УстановитьНовыйНомер"),
+        ("ChartOfCharacteristicTypesObject", "ПроверитьЗаполнение"),
+        ("ChartOfAccountsObject", "ПолучитьПорядокКода"),
+        ("ChartOfCalculationTypesObject", "Прочитать"),
+        ("ExchangePlanObject", "УстановитьНовыйКод"),
+        ("BusinessProcessObject", "Старт"),
+        ("TaskObject", "ВыполнитьЗадачу"),
+        ("DataProcessorObject", "ПолучитьМакет"),
+        ("ReportObject", "СкомпоноватьРезультат"),
+    ] {
+        assert!(
+            !bsl_platform::find_prefixed_methods(prefix, method).is_empty(),
+            "{prefix}.{method} must resolve by its real name"
+        );
+    }
+    // The negative half: a name no documented method of the kind carries stays unresolved,
+    // so the lookup above is not answering yes to everything.
+    assert!(bsl_platform::find_prefixed_methods("DataProcessorObject", "Записать").is_empty());
 }
 
 /// The curating rule of an attestation, held by a test rather than by prose in
