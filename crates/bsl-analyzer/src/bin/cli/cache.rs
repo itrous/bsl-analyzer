@@ -86,8 +86,16 @@ fn family(cache_dir: Option<&Path>) -> std::io::Result<PathBuf> {
     let base = match cache_dir {
         Some(path) => std::path::absolute(path)?,
         None => match std::env::var_os(mcp_server::WORKSPACE_CACHE_BASE_ENV) {
-            Some(value) if !value.is_empty() => std::path::absolute(PathBuf::from(value))?,
-            _ => mcp_server::default_persistent_base()?,
+            // An empty override is refused here as `mcp serve` refuses it, so both read the
+            // variable the same way instead of the command silently listing another family.
+            Some(value) if value.is_empty() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "selected cache base is empty",
+                ))
+            }
+            Some(value) => std::path::absolute(PathBuf::from(value))?,
+            None => mcp_server::default_persistent_base()?,
         },
     };
     Ok(mcp_server::family_in_base(&base))
@@ -124,7 +132,12 @@ fn list(args: CacheListArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
             CacheOutputFormat::Json => println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "family": family, "exists": false, "entries": [],
+                    "family": family.display().to_string(),
+                    "exists": false,
+                    "truncated": false,
+                    "total_size_bytes": 0,
+                    "reclaimable_bytes": 0,
+                    "entries": [],
                 }))?
             ),
         }
@@ -148,7 +161,15 @@ fn prune(args: CachePruneArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
             CacheOutputFormat::Json => println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "family": family, "exists": false, "executed": false, "removed": [],
+                    "family": family.display().to_string(),
+                    "exists": false,
+                    "executed": false,
+                    "truncated": false,
+                    "unknown_names": args.dirs,
+                    "reclaimable_bytes": 0,
+                    "removed": [],
+                    "failed": [],
+                    "entries": [],
                 }))?
             ),
         }
@@ -285,18 +306,39 @@ fn render_prune(
     now: SystemTime,
 ) -> String {
     let mut out = format!("Workspace cache family {}\n", inventory.family.display());
+    if inventory.truncated {
+        out.push_str(
+            "  The family holds more entries than the sweep's own limit; only the first were read.\n",
+        );
+    }
     for name in &inventory.unknown_names {
-        out.push_str(&format!("  No directory named {name}; nothing was done about it.\n"));
+        if inventory.truncated {
+            out.push_str(&format!(
+                "  No directory named {name} among those read; the listing stopped at the \
+                 sweep's entry limit.\n"
+            ));
+        } else {
+            out.push_str(&format!("  No directory named {name}; nothing was done about it.\n"));
+        }
     }
     let selected: Vec<&CacheEntry> = inventory.selected().map(|(entry, _)| entry).collect();
     if selected.is_empty() {
         out.push_str("  Nothing selected for removal.\n");
     } else {
+        // Only a successful rename-and-delete reclaimed anything: a directory that failed is
+        // reported below and must not be counted in this line as removed.
+        let (count, bytes) = if executed {
+            let reclaimed: Vec<&CacheEntry> =
+                selected.iter().copied().filter(|entry| removed.contains(&entry.name)).collect();
+            (removed.len(), reclaimed.iter().map(|entry| entry.size_bytes).sum())
+        } else {
+            (selected.len(), inventory.reclaimable())
+        };
         out.push_str(&format!(
             "  {} {}, {} in all:\n",
-            directories(selected.len()),
+            directories(count),
             if executed { "removed" } else { "selected for removal" },
-            mib(inventory.reclaimable()),
+            mib(bytes),
         ));
         for entry in &selected {
             let outcome = if !executed {
@@ -340,7 +382,7 @@ fn render_prune(
 fn entry_json(entry: &CacheEntry, now: SystemTime) -> serde_json::Value {
     serde_json::json!({
         "name": entry.name,
-        "path": entry.path,
+        "path": entry.path.display().to_string(),
         "size_bytes": entry.size_bytes,
         "files": entry.files,
         "last_write_seconds_ago": entry
@@ -366,7 +408,8 @@ fn entry_json(entry: &CacheEntry, now: SystemTime) -> serde_json::Value {
 
 fn list_json(inventory: &FamilyInventory, now: SystemTime) -> serde_json::Value {
     serde_json::json!({
-        "family": inventory.family,
+        "family": inventory.family.display().to_string(),
+        "exists": true,
         "truncated": inventory.truncated,
         "total_size_bytes": inventory.total_size(),
         "reclaimable_bytes": inventory.reclaimable(),
@@ -386,7 +429,8 @@ fn prune_json(
     now: SystemTime,
 ) -> serde_json::Value {
     serde_json::json!({
-        "family": inventory.family,
+        "family": inventory.family.display().to_string(),
+        "exists": true,
         "executed": executed,
         "truncated": inventory.truncated,
         "unknown_names": inventory.unknown_names,
@@ -578,6 +622,32 @@ mod tests {
     }
 
     #[test]
+    fn the_removed_line_counts_only_what_was_removed() {
+        let fixture = Fixture::new();
+        fixture.entry("aa", 1024);
+        fixture.entry("bb", 2048);
+        let failed = vec![("bb".to_owned(), "access denied".to_owned())];
+        let rendered = render_prune(&fixture.read(&[]), true, &["aa".to_owned()], &failed, later());
+        assert!(rendered.contains("1 directory removed, 0.0 MB in all"), "{rendered}");
+        assert!(rendered.contains("FAILED bb"), "{rendered}");
+    }
+
+    #[test]
+    fn a_truncated_read_is_named_instead_of_a_missing_directory() {
+        let fixture = Fixture::new();
+        let inventory = FamilyInventory {
+            family: fixture.path().to_path_buf(),
+            entries: Vec::new(),
+            truncated: true,
+            unknown_names: vec!["aa".to_owned()],
+        };
+        let rendered = render_prune(&inventory, false, &[], &[], later());
+        assert!(rendered.contains("only the first were read"), "{rendered}");
+        assert!(rendered.contains("No directory named aa among those read"), "{rendered}");
+        assert!(!rendered.contains("nothing was done about it"), "{rendered}");
+    }
+
+    #[test]
     fn naming_a_directory_the_family_lacks_is_said_out_loud() {
         let fixture = Fixture::new();
         fixture.entry("aa", 1024);
@@ -638,6 +708,23 @@ mod tests {
             "{}",
             value["total_size_bytes"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_of_a_family_under_a_non_utf8_base_is_still_written() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let family = root
+            .path()
+            .join(std::ffi::OsString::from_vec(b"nonutf\xff".to_vec()))
+            .join("workspaces")
+            .join("v1");
+        fs::create_dir_all(family.join("aa")).unwrap();
+        fs::write(family.join("aa").join("bsl-graph.db"), b"x").unwrap();
+        let inventory = read_family(&family, &[], later()).unwrap();
+        let json = serde_json::to_string(&list_json(&inventory, later())).unwrap();
+        assert!(json.contains("nonutf"), "{json}");
     }
 
     #[test]
