@@ -87,19 +87,19 @@
 `parent_byte_start`, `parent_byte_end`, `part_index`, `part_count`. Байтовые диапазоны
 относятся к полному исходному файлу, начинаются с нуля и не включают конец;
 номер части начинается с единицы. Части одного метода остаются отдельными hits.
-Без token policy `source_span` отсутствует. Версия `8` описывает эту форму code hit;
+Без token policy `source_span` отсутствует. Версия `9` описывает эту форму code hit;
 веса и порядок fusion не меняются.
 
-`search` публикует tool-wide `outputSchema` версии `9` в workspace и `7` в reference: `search_code` (включая `not_ready`) — версии `8`,
+`search` публикует tool-wide `outputSchema` версии `10` в workspace и `7` в reference: `search_code` (включая `not_ready`) — версии `9`,
 `find_docs` и `search_docs` (включая `not_ready`) — версии `6`; варианты различаются по
 `action` и `schema_version`. Номера действий независимы: `search_code` ранее получил версию `5` из-за
-`freshness.drift_watch`. Контракт `3.0` добавил indexing и повысил версии
+`freshness.drift_watch`, а версию `9` — из-за `freshness.build`. Контракт `3.0` добавил indexing и повысил версии
 `search_code` до `6`, справочных действий до `5`; контракт `3.1` добавляет необязательную
 диагностику `semantic_failure` и повышает их до `7` и `6`;
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.3`. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.7`. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -228,6 +228,14 @@ MCP error с `reasonCode`; `list_platform` и `syntax_help` читают вст�
  "freshness":{"source":"resident","revision":1,"topology_fingerprint":"ffb47e6394bb435d",
               "stale":false,"completeness":{"status":"complete","reasons":[]}}}
 ```
+
+Конверт `freshness` любого инструмента контракта несёт ещё и `build` —
+`{"commit":"<короткий хеш>","committed":"<дата коммита>"}`: сборку процесса, который
+ответил. Резидент живёт дольше бинарника на диске, и без этого ключа ответ устаревшего
+процесса неотличим от свежего: `complete`, `stale:false` и непустой отпечаток топологии
+у него те же. В примерах этого документа ключ опущен для краткости; в живом ответе он есть,
+пока сборка знает свой коммит (тот же объект отдаёт действие `status`). Описание —
+`docs/mcp/LOCATION_CONTRACT.md`.
 
 Имени отвечает несколько объявлений — ссылки не считаются вовсе, а `resolution_hint`
 называет ось, которая разделяет именно эти кандидаты. Ответ словаря имён живёт под своим
@@ -926,7 +934,7 @@ waiting и terminal состояниях устаревшие числа не п
 `structuredContent`. Машинный потребитель читает поля, а не разбирает колонки:
 
 ```json tool=search
-{"action":"search_code","schema_version":"8",
+{"action":"search_code","schema_version":"9",
  "hits":[{"rank":1,"modality":"L","root_id":"","path":"CommonModules/Утилиты/Ext/Module.bsl",
           "line_start":181,"line_end":201,"symbol":"ПроверитьИНН","kind":"procedure",
           "graph_id":"method/common/Утилиты/ПроверитьИНН",
@@ -1074,7 +1082,7 @@ overlay; состояние другого владельца не сбрасы�
 этот отказ не меняет состояние уже построенного индекса:
 
 ```json tool=search
-{"action":"search_code","schema_version":"8","hits":[],"shown":0,"total":0,
+{"action":"search_code","schema_version":"9","hits":[],"shown":0,"total":0,
  "degraded":"semantic skipped: embedding failed",
  "indexing":{"schema_version":"1","targets":[
   {"kind":"lexical","state":"ready","phase":null,"progress":null,"pass_id":null,"reason_code":null},
@@ -1508,10 +1516,10 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.3` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.7` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
-`8` для `search_code` и `6` для docs-действий, search status `4`, graph schema
-descriptor `35`, indexing `1`;
+`9` для `search_code` и `6` для docs-действий, search status `4`, graph schema
+descriptor `37`, indexing `1`;
 `list_platform` остаётся `1`. У legacy graph status/loading нет нового корневого
 `schema_version`.
 
@@ -1552,7 +1560,7 @@ descriptor `35`, indexing `1`;
 используют тот же sample; counter equality сама по себе не доказывает ready.
 
 ```json tool=search
-{"action":"search_code","schema_version":"8","status":"not_ready",
+{"action":"search_code","schema_version":"9","status":"not_ready",
  "detail":"semantic indexing","retry_after_ms":1500,
  "progress":{"active":true,"chunks":{"done":12,"total":48},"batches":{"done":1,"total":4},"pct":25},
  "indexing":{"schema_version":"1","targets":[
@@ -1581,6 +1589,6 @@ fingerprint, подходящий model/dimension и свежий cache (TTL 60 
 coverage/identity — соответствующий unknown. Graph stale — waiting/stale_generation,
 reload — running; ошибки и terminal outcomes сохраняются до нового запуска.
 
-Strict consumers квалифицируют `3.3` перед своим развёртыванием. Rollback — предыдущий
+Strict consumers квалифицируют `3.7` перед своим развёртыванием. Rollback — предыдущий
 квалифицированный binary и соответствующий contract, без конвертации индекса.
 Отсутствие `indexing` у старого контракта означает недоступную telemetry, не готовность.
