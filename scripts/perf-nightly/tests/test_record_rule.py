@@ -444,13 +444,13 @@ class Incomparable(Judged):
     def test_any_field_of_the_profile_that_differs_names_itself(self):
         self.assertEqual(set(self.baseline_doc()["profile"]), PROFILE_KEYS)
         self.assertEqual(set(self.fingerprint()), PROFILE_KEYS)
-        for key in sorted(PROFILE_KEYS - {"kernel"}):
+        for key in sorted(PROFILE_KEYS - {"kernel", "rustc"}):
             with self.subTest(field=key):
                 self.write_baseline()
                 self.edit_baseline(lambda doc: doc["profile"].update({key: changed(doc["profile"][key])}))
                 self.assert_not_compared(self.section(), f"record_profile_mismatch:{key}")
         self.write_baseline()
-        self.edit_baseline(lambda doc: doc["profile"].update(nproc=64, kernel="other"))
+        self.edit_baseline(lambda doc: doc["profile"].update(nproc=64, kernel="other", rustc="rustc other"))
         self.assert_not_compared(self.section(), "record_profile_mismatch:nproc")
 
     def test_any_field_of_the_protocol_that_differs_names_itself(self):
@@ -461,9 +461,9 @@ class Incomparable(Judged):
                 self.edit_baseline(lambda doc: doc["protocol"].update({key: changed(doc["protocol"][key])}))
                 self.assert_not_compared(self.section(), f"record_protocol_mismatch:{key}")
         self.write_baseline()
-        self.edit_baseline(lambda doc: (doc["profile"].update(rustc="rustc other"), doc["protocol"].update(runs=5)))
+        self.edit_baseline(lambda doc: (doc["profile"].update(mem_total="63 GiB"), doc["protocol"].update(runs=5)))
         section = self.section()
-        self.assertIn("record_profile_mismatch:rustc", section["reasons"])
+        self.assertIn("record_profile_mismatch:mem_total", section["reasons"])
         self.assertIn("record_protocol_mismatch:runs", section["reasons"])
         self.assertEqual(section["verdict"], "incomplete")
 
@@ -497,6 +497,21 @@ class Incomparable(Judged):
         self.assertEqual((code, summary["verdict"], summary["record"]["verdict"]), (1, "block", "pass"))
         self.assertFalse(any(reason.startswith("record_profile_mismatch:") for reason in summary["reasons"]))
         self.assertEqual(self.baseline_bytes(), before)
+
+    def test_a_rustc_change_does_not_prevent_record_comparison_or_hide_a_regression(self):
+        before = self.baseline_bytes()
+        self.edit_baseline(lambda doc: doc["profile"].update(rustc="rustc 1.100.0 (0ef1bc386 2026-11-09)"))
+        self.machine.print["rustc"] = "rustc 1.101.0 (20ddd0171 2026-12-20)"
+        self.script.values["elapsed"] = timed("graph_resolve", lambda run: 40.0 if run.role == "c" else 20.0)
+        code, summary, _ = self.gate()
+        self.assertEqual(summary["noise"]["status"], "current", "rustc is not what stales the calibration")
+        self.assertEqual(summary["record"]["profile"]["rustc"], "rustc 1.101.0 (20ddd0171 2026-12-20)")
+        self.assertEqual(summary["record"]["baseline_profile"]["rustc"], "rustc 1.100.0 (0ef1bc386 2026-11-09)")
+        self.assertTrue(all(r["delta"] is not None for r in summary["record"]["rows"]))
+        self.assertEqual(self.row(summary, "graph_resolve_s")["outcome"], "block")
+        self.assertEqual((code, summary["verdict"], summary["record"]["verdict"]), (1, "block", "pass"))
+        self.assertFalse(any(reason.startswith("record_profile_mismatch:") for reason in summary["reasons"]))
+        self.assertEqual(len(self.baseline_bytes()), len(before) + len("rustc 1.100.0 (0ef1bc386 2026-11-09)") - len("rustc test"))
 
     def test_a_memory_profile_mismatch_still_prevents_record_comparison(self):
         self.machine.print["mem_total"] = "63 GiB"
