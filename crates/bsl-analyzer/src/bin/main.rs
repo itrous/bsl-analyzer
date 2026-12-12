@@ -54,6 +54,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use cli::{
     analyze::{analyze, OutputFormat},
     bench::{run_bench, BenchCommands},
+    cache::{self, CacheCommand},
     check_config::check_config,
     contract::cli_surface,
     dap::run_dap_server,
@@ -270,6 +271,14 @@ enum Commands {
         #[command(subcommand)]
         command: BenchCommands,
     },
+
+    /// Inspect and prune the per-workspace derived caches. The automatic sweep removes only
+    /// what it can prove dead, so a superseded scope digest of a tree that still exists
+    /// accumulates with nothing to evict it; `prune` is the explicit way to reclaim it.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
 }
 
 /// Analysis is recursive: lowering and inference walk an expression tree whose depth
@@ -456,6 +465,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             run_smoke(source_dir, scenarios, budgets, json)
         }
         Some(Commands::Bench { command }) => run_bench(command),
+        Some(Commands::Cache { command }) => cache::run(command),
         Some(Commands::Lsp(args)) => run_lsp_server(args),
         None => run_lsp_server(cli::lsp::LspArgs::default()),
     };
@@ -837,6 +847,15 @@ mod contract_surface {
                   baseline
                   candidate
                   policy
+              cache
+                list
+                  cache-dir
+                  format = text | json
+                prune
+                  cache-dir
+                  dir
+                  execute
+                  format = text | json
         "#]]
         .assert_eq(&render(&surface(), 0));
     }

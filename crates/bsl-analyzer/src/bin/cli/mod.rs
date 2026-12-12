@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod baseline_config;
 pub mod bench;
+pub mod cache;
 pub mod check_config;
 pub mod contract;
 pub mod dap;

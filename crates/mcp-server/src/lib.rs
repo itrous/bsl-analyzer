@@ -1,6 +1,7 @@
 mod baseline;
 pub mod broker;
 mod cache;
+pub mod cache_inventory;
 #[cfg(windows)]
 pub mod cache_windows;
 mod cancel;
@@ -250,8 +251,9 @@ pub use baseline::{
     BaselineResolutionSummary,
 };
 pub use cache::{
-    expected_scope_from_env, rotated_log_path, CacheOrigin, WorkspaceCacheLayout,
-    ROTATED_LOG_RETENTION, WORKSPACE_CACHE_BASE_ENV, WORKSPACE_CACHE_SCOPE_ENV,
+    default_persistent_base, expected_scope_from_env, family_in_base, rotated_log_path,
+    CacheOrigin, WorkspaceCacheLayout, ROTATED_LOG_RETENTION, WORKSPACE_CACHE_BASE_ENV,
+    WORKSPACE_CACHE_SCOPE_ENV,
 };
 pub use graph_db::{
     read_source_root_scoped_sqlite_method_call_digest, read_sqlite_method_call_digest,
