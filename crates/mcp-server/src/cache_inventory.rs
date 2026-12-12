@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{
-    is_abandoned, tree_is_gone, SWEEP_ENTRY_LIMIT, SWEPT_DIR_PREFIX, WORKSPACE_MARKER_FILE,
+    is_abandoned, tree_is_gone, LEASE_FILE, SWEEP_ENTRY_LIMIT, SWEPT_DIR_PREFIX,
+    WORKSPACE_MARKER_FILE,
 };
 use crate::workspace_lease::{inspect_lease_dir, LeaseSnapshot};
 
@@ -130,6 +131,10 @@ pub enum KeepReason {
     /// No readable timestamp, or one in the future: the age cannot be established, which is
     /// not evidence that nothing is using the directory.
     AgeUnknown,
+    /// The directory records an identity that could not be read or decoded. That is not the
+    /// same as recording none: the automatic sweep keeps such a directory because it cannot
+    /// prove the tree gone, so removal needs a person to name it.
+    IdentityUnreadable,
     /// `--dir` was given and this entry was not among the names.
     NotNamed,
 }
@@ -151,6 +156,10 @@ impl KeepReason {
                 "its last write could not be established (no readable timestamp, or one in \
                  the future); name it with --dir to remove it anyway"
             }
+            Self::IdentityUnreadable => {
+                "it records a workspace that could not be read or decoded; name it with \
+                 --dir to remove it anyway"
+            }
             Self::NotNamed => "not among the directories named with --dir",
         }
     }
@@ -162,6 +171,7 @@ impl KeepReason {
             Self::WorkspaceUnknown => "workspace-unknown",
             Self::WrittenRecently => "written-recently",
             Self::AgeUnknown => "age-unknown",
+            Self::IdentityUnreadable => "identity-unreadable",
             Self::NotNamed => "not-named",
         }
     }
@@ -308,25 +318,20 @@ fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
     let claimed = name.starts_with(SWEPT_DIR_PREFIX);
     let (size_bytes, files, modified) = measure(path);
     let marker = read_marker(path);
-    let lease = match inspect_lease_dir(path) {
-        LeaseSnapshot::Fresh => LeaseState::Live,
-        LeaseSnapshot::Stale { workspace } => LeaseState::Stale { workspace },
-        LeaseSnapshot::Unreadable => LeaseState::Absent,
-    };
+    let lease = lease_state(path);
     let named_tree = marker.clone().or_else(|| match &lease {
         LeaseState::Stale { workspace } => workspace.clone(),
         _ => None,
     });
     let tree = named_tree.as_deref().map(TreeExistence::of);
-    // An age that cannot be established is refused like a fresh one: a missing timestamp, or
-    // one in the future, says nothing about whether a run is using the directory. `--dir`
-    // remains the way through.
-    let age = match modified.map(|modified| now.duration_since(modified)) {
-        Some(Ok(age)) if age >= MIN_AGE_BEFORE_REMOVAL => Age::Old,
-        Some(Ok(_)) => Age::Young,
-        _ => Age::Unknown,
-    };
-    let selection = select(claimed, &lease, tree, age, &name, named);
+    // An identity the program can name but not read is treated as unknown, not as absent: the
+    // automatic sweep keeps such a directory (`marked_tree_is_gone` proves nothing on a read
+    // error or a non-UTF-8 marker), and removal therefore needs a person to name it.
+    let identity_unreadable = named_tree.is_none()
+        && (path.join(WORKSPACE_MARKER_FILE).exists()
+            || (path.join(LEASE_FILE).exists() && matches!(&lease, LeaseState::Absent)));
+    let age = age_at(modified, now);
+    let selection = select(claimed, &lease, tree, age, identity_unreadable, &name, named);
     CacheEntry {
         path: path.to_path_buf(),
         name,
@@ -341,16 +346,25 @@ fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
     }
 }
 
-/// The selection rule, in the order its refusals have to apply.
-///
-/// A live writer and a too-young directory are refused before anything else is weighed, and
-/// `--dir` does not override either: both mean something may be using the directory right now,
-/// and neither is a judgement about which digest is current. Past them, a tree that is provably
-/// gone and a directory that names no tree at all are both removable - the second is exactly
-/// what the automatic sweep cannot decide, and what this command exists for. A tree that still
-/// exists, one whose existence cannot be checked, and a directory whose age cannot be measured
-/// are kept unless named by hand: each is an ambiguity a person can resolve and the tool
-/// cannot.
+fn lease_state(path: &Path) -> LeaseState {
+    match inspect_lease_dir(path) {
+        LeaseSnapshot::Fresh => LeaseState::Live,
+        LeaseSnapshot::Stale { workspace } => LeaseState::Stale { workspace },
+        LeaseSnapshot::Unreadable => LeaseState::Absent,
+    }
+}
+
+/// An age that cannot be established is refused like a fresh one: a missing timestamp, or one
+/// in the future, says nothing about whether a run is using the directory. `--dir` remains the
+/// way through.
+fn age_at(modified: Option<SystemTime>, now: SystemTime) -> Age {
+    match modified.map(|modified| now.duration_since(modified)) {
+        Some(Ok(age)) if age >= MIN_AGE_BEFORE_REMOVAL => Age::Old,
+        Some(Ok(_)) => Age::Young,
+        _ => Age::Unknown,
+    }
+}
+
 /// How old a directory is, as far as its timestamps can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Age {
@@ -359,11 +373,22 @@ enum Age {
     Unknown,
 }
 
+/// The selection rule, in the order its refusals have to apply.
+///
+/// A live writer and a too-young directory are refused before anything else is weighed, and
+/// `--dir` does not override either: both mean something may be using the directory right now,
+/// and neither is a judgement about which digest is current. Past them, a tree that is provably
+/// gone and a directory that names no tree at all are both removable - the second is exactly
+/// what the automatic sweep cannot decide, and what this command exists for. A tree that still
+/// exists, one whose existence cannot be checked, an identity that cannot be read, and a
+/// directory whose age cannot be measured are kept unless named by hand: each is an ambiguity a
+/// person can resolve and the tool cannot.
 fn select(
     claimed: bool,
     lease: &LeaseState,
     tree: Option<TreeExistence>,
     age: Age,
+    identity_unreadable: bool,
     name: &str,
     named: &[String],
 ) -> Selection {
@@ -388,6 +413,9 @@ fn select(
     }
     if claimed {
         return Selection::Prune(PruneReason::SweepLeftover);
+    }
+    if identity_unreadable && !was_named {
+        return Selection::Keep(KeepReason::IdentityUnreadable);
     }
     match tree {
         None => Selection::Prune(PruneReason::Unidentified),
@@ -433,6 +461,12 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>) {
 ///
 /// Refuses an entry the read did not select, and anything that is not a direct child of
 /// `family`, so neither a crafted name nor a stale plan can reach outside the family.
+///
+/// A plan comes from one walk of up to [`SWEEP_ENTRY_LIMIT`] directories, and a run may claim a
+/// stale-looking directory or begin writing in it while that walk is still going. The two
+/// refusals `--dir` never lifts are therefore re-read from the directory itself right before it
+/// is claimed: a live lease or a fresh write means a run is using it now, and taking it would
+/// break that run rather than reclaim anything.
 pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
     if entry.selection.prune_reason().is_none() {
         return Err(io::Error::new(
@@ -450,6 +484,7 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             ),
         ));
     }
+    refuse_if_in_use(entry)?;
     let claimed = if entry.name.starts_with(SWEPT_DIR_PREFIX) {
         entry.path.clone()
     } else {
@@ -458,6 +493,29 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
         claimed
     };
     std::fs::remove_dir_all(&claimed)
+}
+
+/// Re-read the two conditions the plan cannot be trusted for: a directory that was stale when
+/// the family was read can be claimed by a starting run, or written into, before its turn to be
+/// removed comes. The newest write is compared with the one the plan recorded, so the check
+/// needs no second clock reading and cannot disagree with the age the plan itself used.
+fn refuse_if_in_use(entry: &CacheEntry) -> io::Result<()> {
+    if lease_state(&entry.path) == LeaseState::Live {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} now holds a live writer lease", entry.name),
+        ));
+    }
+    if matches!(
+        (measure(&entry.path).2, entry.modified),
+        (Some(now), Some(when_read)) if now > when_read
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} was written to while the plan was being made", entry.name),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -736,6 +794,68 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("a live writer holds its lease"), "{error}");
         assert_eq!(family.names(), ["a"], "the refused directory must still be there");
+    }
+
+    #[test]
+    fn a_directory_claimed_after_the_read_is_not_removed() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        let inventory = family.read();
+        assert_eq!(only(&inventory).selection, Selection::Prune(PruneReason::Unidentified));
+        // A run starts up in the directory after the plan was made.
+        write_lease(&dir, now_secs(), None);
+        let (entry, _) = inventory.selected().next().unwrap();
+        let error = remove_entry(family.path(), entry).unwrap_err();
+        assert!(error.to_string().contains("live writer lease"), "{error}");
+        assert_eq!(family.names(), ["a"], "the claimed directory must still be there");
+    }
+
+    #[test]
+    fn a_directory_written_after_the_read_is_not_removed() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        let inventory = family.read();
+        let (entry, _) = inventory.selected().next().unwrap();
+        let later_than_plan = entry.modified.unwrap() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("bsl-graph.db"))
+            .unwrap()
+            .set_modified(later_than_plan)
+            .unwrap();
+        let error = remove_entry(family.path(), entry).unwrap_err();
+        assert!(error.to_string().contains("while the plan was being made"), "{error}");
+        assert_eq!(family.names(), ["a"]);
+    }
+
+    #[test]
+    fn an_identity_that_cannot_be_decoded_is_kept_unless_named() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        // The marker is written as raw OS bytes, so a non-UTF-8 workspace path lands here.
+        std::fs::write(dir.join("workspace.path"), b"\xff\xfe").unwrap();
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.selection, Selection::Keep(KeepReason::IdentityUnreadable));
+        assert_eq!(entry.tree, None);
+        assert!(!entry.sweep_would_remove, "the automatic sweep keeps this one too");
+        assert_eq!(
+            only(&family.read_named(&["a"])).selection,
+            Selection::Prune(PruneReason::Unidentified)
+        );
+    }
+
+    #[test]
+    fn a_lease_that_will_not_parse_is_kept_unless_named() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        std::fs::write(dir.join("writer.lease"), b"not a record").unwrap();
+        let inventory = family.read();
+        assert_eq!(only(&inventory).selection, Selection::Keep(KeepReason::IdentityUnreadable));
+        assert_eq!(
+            only(&family.read_named(&["a"])).selection,
+            Selection::Prune(PruneReason::Unidentified)
+        );
     }
 
     #[test]
