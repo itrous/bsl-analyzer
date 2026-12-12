@@ -13,10 +13,10 @@ const DAEMON_LOG_FILE: &str = "bsl-analyzer-daemon.log";
 /// still starting up; past this age no live run can still be reading the superseded copy.
 pub const ROTATED_LOG_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bound on the work of one sweep: the family can hold thousands of directories.
-const SWEEP_ENTRY_LIMIT: usize = 10_000;
+pub(crate) const SWEEP_ENTRY_LIMIT: usize = 10_000;
 /// Prefix of a family entry a sweep has claimed for removal. Cache directories are named by a
 /// hex digest, so no live one starts with a dot.
-const SWEPT_DIR_PREFIX: &str = ".swept-";
+pub(crate) const SWEPT_DIR_PREFIX: &str = ".swept-";
 
 /// Lease record file name, next to the caches it governs. The lease writes it through
 /// `lease_path` and the sweep reads it in sibling directories, so both take the name from here.
@@ -467,7 +467,7 @@ impl WorkspaceCacheLayout {
 
 /// Liveness comes from the lease (a fresh one always wins); identity comes from the lease's
 /// workspace and, failing that, from the marker `ensure` leaves in every directory.
-fn is_abandoned(dir: &Path) -> bool {
+pub(crate) fn is_abandoned(dir: &Path) -> bool {
     match inspect_lease_dir(dir) {
         LeaseSnapshot::Fresh => false,
         LeaseSnapshot::Stale { workspace: Some(tree) } => tree_is_gone(&tree),
@@ -495,7 +495,7 @@ fn marked_tree_is_gone(dir: &Path) -> bool {
 /// `/`, which always exists, so a tree on an unmounted volume (`/mnt`, `/media`, `/Volumes`)
 /// reads as gone, and its cache directory goes once its lease is stale or it has none. Only the
 /// derived cache is lost: the next run on that tree rebuilds it.
-fn tree_is_gone(tree: &Path) -> bool {
+pub(crate) fn tree_is_gone(tree: &Path) -> bool {
     volume_root(tree).is_some_and(|volume| matches!(volume.try_exists(), Ok(true)))
         && matches!(tree.try_exists(), Ok(false))
 }
@@ -746,6 +746,26 @@ struct FamilyFallback {
     reason: FamilyFallbackReason,
 }
 
+/// Base of the family that persists across runs. A workspace that lives under the system temp
+/// dir is served by a throwaway family instead (see `default_base`), so this is the base of the
+/// persistent family only - and the one a command that names no workspace has to mean.
+pub fn default_persistent_base() -> std::io::Result<PathBuf> {
+    dirs::cache_dir()
+        .ok_or_else(|| {
+            invalid("OS cache directory is unavailable; set --cache-dir or BSL_CACHE_DIR")
+        })
+        .map(|dir| dir.join("bsl-analyzer"))
+}
+
+/// The family directory under a base: every per-workspace cache of that base is a child of it.
+///
+/// Joined component by component rather than as one `workspaces/v1`, which the layout spells
+/// internally: the result is printed to a person, and a forward slash inside a Windows path
+/// reads as a mistake in the tool.
+pub fn family_in_base(base: &Path) -> PathBuf {
+    base.join("workspaces").join("v1")
+}
+
 /// Pick the default cache base for a workspace nobody named a cache directory for.
 ///
 /// A workspace under the OS temp dir dies with the run that made it, so its derived cache is
@@ -773,13 +793,7 @@ fn choose_default_base(
     temp_dir: &Path,
     workspace_root: &Path,
 ) -> std::io::Result<(PathBuf, Option<FamilyFallback>)> {
-    let os_cache = || {
-        dirs::cache_dir()
-            .ok_or_else(|| {
-                invalid("OS cache directory is unavailable; set --cache-dir or BSL_CACHE_DIR")
-            })
-            .map(|dir| dir.join("bsl-analyzer"))
-    };
+    let os_cache = default_persistent_base;
     let declined = |candidate: PathBuf, reason: FamilyFallbackReason| {
         os_cache().map(|base| (base, Some(FamilyFallback { candidate, reason })))
     };
