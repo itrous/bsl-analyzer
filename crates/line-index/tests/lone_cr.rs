@@ -64,3 +64,38 @@ fn offsets_round_trip_through_lone_cr_lines() {
         assert_eq!(index.offset(index.line_col(offset)), Some(offset), "offset {offset:?}");
     }
 }
+
+#[test]
+fn platform_line_subtracts_only_cr_crlf_sequences() {
+    // Line breaks for an LSP client: `\r`, `\r\n`, `\r`, `\r`, `\r\n` - five, so `В;` is on
+    // line 5. For the platform each `\r\r\n` is one break, so it counts three and puts `В;`
+    // on line 3.
+    let text = "А;\r\r\nБ;\r\r\r\nВ;";
+    let index = LineIndex::new(text);
+
+    assert_eq!(index.len_lines(), 6);
+    assert_eq!(index.platform_line(2), 1);
+    assert_eq!(index.platform_line(5), 3);
+}
+
+#[test]
+fn platform_line_keeps_lone_crs_the_platform_also_breaks_on() {
+    // No `\r\r\n` anywhere: every break is one for both counts.
+    let text = "А;\rБ;\r\rВ;\r\nГ;";
+    let index = LineIndex::new(text);
+
+    assert_eq!(index.len_lines(), 5);
+    for line in 0..index.len_lines() {
+        assert_eq!(index.platform_line(line), line, "line {line}");
+    }
+}
+
+#[test]
+fn platform_line_of_a_cr_crlf_tail_is_the_line_below_it() {
+    let text = "А;\r\r\nБ;";
+    let index = LineIndex::new(text);
+
+    // Line 1 is the `\r\n` half of the `\r\r\n`: no module line of its own.
+    assert_eq!(index.platform_line(1), 1);
+    assert_eq!(index.platform_line(2), 1);
+}

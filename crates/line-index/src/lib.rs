@@ -34,6 +34,10 @@ pub struct LineIndex {
     /// Lines whose terminator is a lone `\r`, ascending: git and every other `\n`-only
     /// line counter see each of them joined with the line below.
     lone_cr_lines: Box<[u32]>,
+    /// Lines that are the `\r\n` half of a `\r\r\n`, ascending: an empty line for an LSP
+    /// client, but no line of the module for the platform, which reads the whole sequence
+    /// as one line break.
+    cr_crlf_tail_lines: Box<[u32]>,
     len: TextSize,
 }
 
@@ -41,6 +45,7 @@ impl LineIndex {
     pub fn new(text: &str) -> Self {
         let mut newlines = Vec::new();
         let mut lone_cr_lines = Vec::new();
+        let mut cr_crlf_tail_lines = Vec::new();
         let bytes = text.as_bytes();
 
         for (idx, &byte) in bytes.iter().enumerate() {
@@ -53,6 +58,10 @@ impl LineIndex {
             if breaks {
                 if byte == b'\r' {
                     lone_cr_lines.push(newlines.len() as u32);
+                } else if idx >= 2 && bytes[idx - 1] == b'\r' && bytes[idx - 2] == b'\r' {
+                    // `\r\r\n`: the platform reads the whole sequence as one line break, so
+                    // the line this `\r\n` ends is no line of the module for it.
+                    cr_crlf_tail_lines.push(newlines.len() as u32);
                 }
                 newlines.push(TextSize::from((idx + 1) as u32));
             }
@@ -61,6 +70,7 @@ impl LineIndex {
         Self {
             newlines: newlines.into_boxed_slice(),
             lone_cr_lines: lone_cr_lines.into_boxed_slice(),
+            cr_crlf_tail_lines: cr_crlf_tail_lines.into_boxed_slice(),
             len: TextSize::of(text),
         }
     }
@@ -85,12 +95,25 @@ impl LineIndex {
         start > 0 && text.as_bytes()[start - 1] == b'\r' && text[start..].starts_with("\r\n")
     }
 
+    /// The number `line` has in the platform compiler's count of module lines. A lone `\r`
+    /// breaks a line for the platform as well, and `\r\r` breaks two; the one sequence the
+    /// platform and an LSP client read differently is `\r\r\n`, one break for the platform
+    /// and two for the client, so every such sequence above `line` lowers the number by
+    /// one. 0-based, like `line`; the platform's own logs print it 1-based. A line that is
+    /// itself the `\r\n` half of a `\r\r\n` holds no module text and gets the number of the
+    /// line below it.
+    pub fn platform_line(&self, line: u32) -> u32 {
+        line - self.cr_crlf_tail_lines.partition_point(|&tail| tail < line) as u32
+    }
+
     /// Approximate live heap bytes for Salsa's `memory_usage` report: the boxed
     /// `newlines` slice (one `TextSize` per line break in the file) and the boxed
-    /// `lone_cr_lines` slice. The `len` field is inline and owns no heap.
+    /// `lone_cr_lines` and `cr_crlf_tail_lines` slices. The `len` field is inline and owns
+    /// no heap.
     pub fn estimated_heap(&self) -> usize {
         self.newlines.len() * std::mem::size_of::<TextSize>()
             + self.lone_cr_lines.len() * std::mem::size_of::<u32>()
+            + self.cr_crlf_tail_lines.len() * std::mem::size_of::<u32>()
     }
 
     pub fn line_col(&self, offset: TextSize) -> LineCol {

@@ -42,6 +42,16 @@ pub struct DiagnosticOutput {
     /// JUnit, Code Quality) add 1 themselves; `--format jsonl` emits this value as is.
     pub start_line: usize,
 
+    /// Zero-based line of the range start as the 1C platform compiler numbers module lines:
+    /// it reads `\r\r\n` as ONE line break where an LSP client reads two, so with such a
+    /// sequence above the finding this is lower than `start_line`. A lone `\r` and `\r\r`
+    /// are line breaks for both counts. Same base as `start_line`; the platform's own logs
+    /// print it 1-based. Absent when it equals `start_line`, i.e. when no `\r\r\n` lies
+    /// above the finding. The number of `\r\r\n` sequences above it is
+    /// `start_line - start_line_platform`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line_platform: Option<usize>,
+
     /// Zero-based column of the range start, counted in Unicode code points (not bytes,
     /// not UTF-16 units).
     pub start_column: usize,
@@ -98,6 +108,8 @@ impl Diagnostic {
             message: self.message.clone(),
             severity: self.severity.as_str().to_string(),
             start_line: start.line as usize,
+            start_line_platform: Some(line_index.platform_line(start.line) as usize)
+                .filter(|platform| *platform != start.line as usize),
             start_column: start_char_col as usize,
             end_line: end.line as usize,
             end_column: end_char_col as usize,
