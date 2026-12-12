@@ -212,13 +212,22 @@ fn canonicalise_union(db: &dyn TypeKernelDb, members: Arc<[TypeId]>) -> TypeKind
 
     join_divergent_descriptions(db, &mut flat);
 
+    // Equal sort keys do not imply equal types (e.g. at the depth limit).
+    // A stable sort can leave A, B, A interleaved. A recursive join would then
+    // keep multiplying duplicate arms instead of reaching a fixed point.
+    if flat.len() > 2 {
+        let mut seen = rustc_hash::FxHashSet::default();
+        flat.retain(|&id| seen.insert(id));
+    } else {
+        flat.dedup();
+    }
+
     // Order members by a deterministic structural key, NOT the raw `TypeId`
     // (whose value follows interning order, which is scheduler-dependent under
     // parallel analysis). This keeps a union's canonical member order — and thus
     // its display text and the arm picked by union method/overload resolution —
     // stable across runs. Stable sort preserves construction order on key ties.
     flat.sort_by_cached_key(|&id| union_order_key(db, id));
-    flat.dedup();
 
     if flat.len() == 1 {
         return db.lookup_type(flat[0]).clone();
@@ -404,6 +413,11 @@ fn write_projection_order_key(
             write_type_order_key(db, fld.ty, depth, out);
             out.push(';');
         }
+        // Two projections can lower to identical field types while retaining
+        // different SDBL precisions. Order these arms independently of input.
+        if let Some(raw) = &p.raw_sdbl_types {
+            let _ = write!(out, "#{raw:?}");
+        }
     }
     out.push(']');
 }
@@ -577,6 +591,57 @@ mod tests {
             panic!("a map expected")
         };
         assert!(facet.entries.is_none());
+    }
+
+    #[test]
+    fn recursive_join_preserves_distinct_sdbl_shadows_exactly_once() {
+        use crate::facet::{SdblTypeShadowFacet, TableSource};
+        use crate::kind::{Projection, ProjectionField, ProjectionFieldSource, ProjectionOrigin};
+
+        let db = InMemoryDb::new();
+        let table = |display: &str| {
+            let field = ProjectionField::new(
+                "field".to_owned(),
+                db.number(None, None),
+                ProjectionFieldSource::Unknown,
+            );
+            let raw = SdblTypeShadowFacet::new(display.to_owned());
+            let projection = Projection::new(
+                vec![field].into(),
+                ProjectionOrigin::SdblQuery,
+                Some(vec![raw].into()),
+            );
+            db.value_table(Some(projection.into()), TableSource::SdblUnload)
+        };
+        let a = table("Number(10,2)");
+        let b = table("Number(15,2)");
+        assert_ne!(a, b);
+        let pair = db.union(vec![a, b]);
+        let TypeKind::Union(arms) = db.lookup_type(pair) else { panic!("expected union") };
+        assert_eq!(arms.len(), 2);
+        assert!(arms.contains(&a) && arms.contains(&b));
+        let before = db.len();
+        for _ in 0..32 {
+            assert_eq!(db.union(vec![a, b, pair, pair]), pair);
+        }
+        assert_eq!(db.union(vec![b, a]), pair);
+        assert_eq!(db.len(), before);
+    }
+
+    #[test]
+    fn repeated_members_collapse_even_when_depth_limited_sort_keys_tie() {
+        let db = InMemoryDb::new();
+        let mut a = db.boolean();
+        let mut b = db.string(None, false);
+        for _ in 0..25 {
+            a = db.array(Some(a));
+            b = db.array(Some(b));
+        }
+        assert_ne!(a, b);
+        assert_eq!(super::union_order_key(&db, a), super::union_order_key(&db, b));
+        let pair = db.union(vec![a, b]);
+        assert_eq!(db.union(vec![pair, pair]), pair);
+        assert_eq!(db.union(vec![a, b, a]), pair);
     }
 
     #[test]
