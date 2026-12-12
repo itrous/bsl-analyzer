@@ -110,7 +110,13 @@ pub fn session_log(dir: &Path) -> String {
         })
         .collect();
     logs.sort();
-    logs.iter().map(|path| read_live_log(path).unwrap()).collect::<Vec<_>>().join("\n")
+    logs.iter()
+        .map(|path| {
+            read_live_log(path)
+                .unwrap_or_else(|error| panic!("reading {} kept failing: {error}", path.display()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn selected(code: &str) -> bool {
