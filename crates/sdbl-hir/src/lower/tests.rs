@@ -1443,6 +1443,43 @@ fn test_ref_overuse_with_metadata_simple_ref_no_error() {
     );
 }
 
+#[test]
+fn test_ref_overuse_full_name_path_reaches_a_shadowed_source() {
+    use bsl_metadata::{Attribute, AttributeType, MdoType, MetadataObject};
+
+    let mut config = bsl_metadata::Configuration::new("TestConfig");
+    let mut catalog = MetadataObject::new(MdoType::Catalog, "Элемент1");
+    catalog.add_attribute(Attribute {
+        name: "Объект".to_string(),
+        name_en: None,
+        attr_type: AttributeType::Ref {
+            mdo_type: MdoType::Catalog, name: "Элемент1".to_string()
+        },
+    });
+    config.add_metadata_object(catalog);
+
+    // The subquery alias `Элемент1` shadows the short name of the unaliased catalog, which
+    // keeps only its full name; the select list names the catalog in full and then
+    // dereferences its reference attribute, which is exactly what the rule reports.
+    let code = "ВЫБРАТЬ Справочник.Элемент1.Объект.Ссылка КАК Ссылка \
+                ИЗ (ВЫБРАТЬ Справочник.Элемент1.Объект КАК Объект ИЗ Справочник.Элемент1) КАК Элемент1 \
+                ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Элемент1 \
+                ПО Элемент1.Объект = Справочник.Элемент1.Объект";
+    let ast = parser::parse_sdbl(code);
+    let package = lower_sdbl_to_hir(&ast, Some(std::sync::Arc::new(config)));
+
+    let ref_overuse_diags: Vec<_> = package
+        .all_diagnostics()
+        .filter(|d| matches!(d, crate::diagnostics::SdblDiagnostic::RefOveruse { .. }))
+        .collect();
+
+    assert_eq!(
+        ref_overuse_diags.len(),
+        1,
+        "Expected 1 RefOveruse diagnostic: Объект is Ref, so .Ссылка after it is redundant"
+    );
+}
+
 fn create_config_with_enum() -> bsl_metadata::Configuration {
     use bsl_metadata::{metadata_object::EnumValue, MdoType, MetadataObject};
 
