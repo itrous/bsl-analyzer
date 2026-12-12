@@ -70,6 +70,11 @@ impl TreeExistence {
     }
 
     fn of(tree: &Path) -> Self {
+        // A relative recorded path is resolved against whatever directory the command runs in,
+        // which proves nothing about the tree the cache serves.
+        if tree.is_relative() {
+            return Self::Unknown;
+        }
         if tree_is_gone(tree) {
             Self::Gone
         } else if matches!(tree.try_exists(), Ok(true)) {
@@ -94,6 +99,9 @@ pub enum PruneReason {
     /// Named on the command line, which is the only thing that overrides a tree that still
     /// exists.
     NamedExplicitly,
+    /// Named on the command line, but its recorded identity cannot be read or decoded: the
+    /// reason says so rather than claiming nothing is recorded.
+    NamedIdentityUnreadable,
 }
 
 impl PruneReason {
@@ -103,6 +111,10 @@ impl PruneReason {
             Self::Unidentified => "nothing in it records which workspace it serves",
             Self::SweepLeftover => "leftover of an interrupted automatic sweep",
             Self::NamedExplicitly => "named on the command line with --dir",
+            Self::NamedIdentityUnreadable => {
+                "it records a workspace that could not be read or decoded, and was named with \
+                 --dir"
+            }
         }
     }
 
@@ -112,6 +124,7 @@ impl PruneReason {
             Self::Unidentified => "unidentified",
             Self::SweepLeftover => "sweep-leftover",
             Self::NamedExplicitly => "named",
+            Self::NamedIdentityUnreadable => "named-identity-unreadable",
         }
     }
 }
@@ -414,8 +427,12 @@ fn select(
     if claimed {
         return Selection::Prune(PruneReason::SweepLeftover);
     }
-    if identity_unreadable && !was_named {
-        return Selection::Keep(KeepReason::IdentityUnreadable);
+    if identity_unreadable {
+        return if was_named {
+            Selection::Prune(PruneReason::NamedIdentityUnreadable)
+        } else {
+            Selection::Keep(KeepReason::IdentityUnreadable)
+        };
     }
     match tree {
         None => Selection::Prune(PruneReason::Unidentified),
@@ -489,6 +506,12 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
         entry.path.clone()
     } else {
         let claimed = family.join(format!("{SWEPT_DIR_PREFIX}{}", entry.name));
+        // A previously interrupted removal of the same name can have left its claim behind;
+        // the claim is that same directory by construction, so finishing it is the way through
+        // the name collision instead of failing the rename for good.
+        if claimed.exists() {
+            std::fs::remove_dir_all(&claimed)?;
+        }
         std::fs::rename(&entry.path, &claimed)?;
         claimed
     };
@@ -841,7 +864,7 @@ mod tests {
         assert!(!entry.sweep_would_remove, "the automatic sweep keeps this one too");
         assert_eq!(
             only(&family.read_named(&["a"])).selection,
-            Selection::Prune(PruneReason::Unidentified)
+            Selection::Prune(PruneReason::NamedIdentityUnreadable)
         );
     }
 
@@ -854,8 +877,30 @@ mod tests {
         assert_eq!(only(&inventory).selection, Selection::Keep(KeepReason::IdentityUnreadable));
         assert_eq!(
             only(&family.read_named(&["a"])).selection,
-            Selection::Prune(PruneReason::Unidentified)
+            Selection::Prune(PruneReason::NamedIdentityUnreadable)
         );
+    }
+
+    #[test]
+    fn a_relative_marker_is_unknown_not_a_cwd_dependent_tree() {
+        let family = Family::new();
+        let dir = family.entry("a");
+        std::fs::write(dir.join("workspace.path"), b"target").unwrap();
+        let inventory = family.read();
+        let entry = only(&inventory);
+        assert_eq!(entry.tree, Some(TreeExistence::Unknown));
+        assert_eq!(entry.selection, Selection::Keep(KeepReason::WorkspaceUnknown));
+    }
+
+    #[test]
+    fn a_leftover_claim_does_not_block_removal_of_the_recreated_directory() {
+        let family = Family::new();
+        family.entry("a");
+        family.entry(".swept-a");
+        let inventory = family.read_named(&["a"]);
+        let entry = inventory.entries.iter().find(|entry| entry.name == "a").unwrap();
+        remove_entry(family.path(), entry).unwrap();
+        assert!(family.names().is_empty(), "both the directory and its staked claim are gone");
     }
 
     #[test]
