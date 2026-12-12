@@ -338,6 +338,8 @@ fn external_baseline_cli_routes() {
         ("show-embedding-coverage", &["inspect", "show-embedding-coverage"]),
         ("retention", &["inspect", "retention"]),
         ("migrate", &["admin", "migrate"]),
+        ("migrate-hnsw-on", &["admin", "migrate", "--semantic-hnsw", "on"]),
+        ("migrate-hnsw-off", &["admin", "migrate", "--semantic-hnsw", "off"]),
         ("gc", &["admin", "gc"]),
         ("prune", &["admin", "prune"]),
     ];
@@ -354,6 +356,37 @@ fn external_baseline_cli_routes() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn admin_migrate_rejects_an_unknown_semantic_hnsw_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project(dir.path());
+    repo_config(&project);
+    let external = external(dir.path(), "hnswbad", "");
+
+    let output = run(
+        &project,
+        &[
+            "search",
+            "baseline",
+            "--baseline-config",
+            external.to_str().unwrap(),
+            "admin",
+            "migrate",
+            "--semantic-hnsw",
+            "maybe",
+        ],
+        &[],
+    );
+
+    assert!(!output.status.success(), "an unknown mode must stop at clap");
+    assert!(stderr(&output).contains("--semantic-hnsw"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("possible values"), "{}", stderr(&output));
+    assert!(
+        helper_log(dir.path(), "hnswbad").is_none(),
+        "the value is validated before any credential lookup"
+    );
 }
 
 #[test]

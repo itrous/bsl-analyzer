@@ -9,7 +9,8 @@ use crate::external_baseline::{
     BaselineFileObjectRecord, BaselineFileObjectReference, BaselineGcReport, BaselineHeadRecord,
     BaselineSemanticPublication, BaselineServingFootprint, BaselineSnapshotCatalog,
     BaselineSnapshotDetails, BaselineSnapshotRecord, BaselineTableFootprint, DeleteOutcome,
-    FlattenOutcome, SemanticPublishPhase, SemanticPublishProgress,
+    FlattenOutcome, SemanticHnswMode, SemanticHnswOptions, SemanticHnswOutcome, SemanticHnswReport,
+    SemanticPublishPhase, SemanticPublishProgress,
 };
 use crate::ports::{
     BaselineLexicalSearch, BaselineSemanticSearch, SnapshotCatalog, SnapshotContentStore,
@@ -89,6 +90,15 @@ const SNAPSHOT_DELETION_BATCH_SIZE: usize = 5_000;
 const SERVING_LEXICAL_BATCH_SIZE: usize = 2_000;
 const SERVING_SEMANTIC_BATCH_SIZE: usize = 256;
 const SEMANTIC_PUBLICATION_COMPLETE_PREFIX: &str = "semantic_publication_complete:";
+
+/// The largest dimension pgvector 0.8.7 can build an HNSW index for.
+///
+/// Not the target dimension of any deployment: it is the extension's own limit, above which
+/// exact search stays the only supported plan.
+const SEMANTIC_HNSW_MAX_DIMENSION: i32 = 2000;
+
+/// PostgreSQL's `NAMEDATALEN - 1`: identifiers are cut here, in the declaration and the lookup.
+const POSTGRES_IDENTIFIER_LIMIT: usize = 63;
 
 /// Readiness re-verification period. A successful check is trusted for this long, then
 /// re-run, so the typed `StorageNotInitialized` / `SchemaVersionMismatch` errors still
@@ -548,7 +558,7 @@ impl PostgresBaselineAdapter {
             row.map(|r| r.get::<_, i32>(0))
         };
         if let Some(version) = version {
-            if version != crate::error::SCHEMA_VERSION_CURRENT {
+            if !crate::error::accepts_schema_version(version) {
                 return Err(SearchError::SchemaVersionMismatch {
                     expected: crate::error::SCHEMA_VERSION_CURRENT,
                     actual: Some(version),
@@ -683,6 +693,19 @@ impl PostgresBaselineAdapter {
         self.check_embedding_claim_model(model_id)?;
         self.check_storage_readiness()?;
         let mut client = self.connect()?;
+        self.ensure_embedding_identity_in(&mut client, model_id, dimension)
+    }
+
+    /// The claim itself, on a caller-owned session.
+    ///
+    /// Admin migration must claim through its own connection: a second pooled connection would
+    /// wait on the session advisory lock the admin path already holds.
+    fn ensure_embedding_identity_in(
+        &self,
+        client: &mut postgres::Client,
+        model_id: &str,
+        dimension: usize,
+    ) -> Result<(), SearchError> {
         let mut tx = client.transaction()?;
         // Claim the identity if unset, atomically. `DO NOTHING` (not `DO UPDATE`) means
         // the first writer wins; a concurrent first publish blocks on the row lock and,
@@ -2549,6 +2572,79 @@ impl BaselineLexicalSearch for PostgresBaselineAdapter {
     }
 }
 
+impl PostgresBaselineAdapter {
+    /// The ANN candidate query.
+    ///
+    /// Every filter sits inside the CTE, before `LIMIT`; the outer sort re-orders what relaxed
+    /// iterative scan returned. Only the verified dimension and limit are literals — without
+    /// them a generic plan cannot match the partial expression index.
+    fn semantic_search_sql(&self, dimension: i32, limit: i64, has_collection: bool) -> String {
+        let collection = if has_collection { " AND collection = $4" } else { "" };
+        format!(
+            "WITH candidates AS MATERIALIZED (
+                SELECT collection, root_id, path, ordinal, symbol_name, kind, line_start, line_end,
+                       embedding::vector({dimension}) <=> $1::text::vector({dimension}) AS distance
+                  FROM {table}
+                 WHERE snapshot_id = $2 AND model_id = $3 AND dimension = {dimension}{collection}
+                 ORDER BY embedding::vector({dimension}) <=> $1::text::vector({dimension})
+                 LIMIT {limit}
+             )
+             SELECT collection, root_id, path, ordinal, symbol_name, kind, line_start, line_end,
+                    1.0 - distance AS score
+               FROM candidates
+              ORDER BY distance + 0",
+            table = self.table("serving_semantic"),
+        )
+    }
+
+    /// The pre-existing exact query: uncast vector comparison, bind-parameter dimension and
+    /// limit. Serves as the fallback below `K` and as the only plan above the HNSW limit.
+    fn semantic_search_exact_sql(&self, has_collection: bool) -> String {
+        let mut sql = format!(
+            "SELECT collection, root_id, path, ordinal, symbol_name, kind, line_start, line_end,
+                    1.0 - (embedding <=> $1::text::vector) AS score
+               FROM {}
+              WHERE snapshot_id = $2 AND model_id = $3 AND dimension = $4",
+            self.table("serving_semantic")
+        );
+        if has_collection {
+            sql.push_str(" AND collection = $5");
+        }
+        let limit_position = if has_collection { 6 } else { 5 };
+        sql.push_str(&format!(" ORDER BY embedding <=> $1::text::vector LIMIT ${limit_position}"));
+        sql
+    }
+}
+
+/// Whether pgvector 0.8.7 can serve this dimension through an HNSW index.
+fn hnsw_supported_dimension(dimension: i32) -> bool {
+    (1..=SEMANTIC_HNSW_MAX_DIMENSION).contains(&dimension)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Text of the last serving SQL this thread sent, for tests that need to see the real
+    /// statement rather than a reconstruction of it.
+    static SEMANTIC_SEARCH_SQL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_semantic_search_sql(sql: &str) {
+    #[cfg(test)]
+    SEMANTIC_SEARCH_SQL.with(|recorded| *recorded.borrow_mut() = Some(sql.to_owned()));
+    #[cfg(not(test))]
+    let _ = sql;
+}
+
+fn run_semantic_search_sql(
+    client: &mut impl GenericClient,
+    sql: &str,
+    params: &[&(dyn postgres::types::ToSql + Sync)],
+) -> Result<Vec<Row>, SearchError> {
+    record_semantic_search_sql(sql);
+    Ok(client.query(sql, params)?)
+}
+
 impl BaselineSemanticSearch for PostgresBaselineAdapter {
     fn semantic_search_baseline(
         &self,
@@ -2561,6 +2657,21 @@ impl BaselineSemanticSearch for PostgresBaselineAdapter {
     ) -> Result<Vec<SemanticHit>, SearchError> {
         if query_embedding.is_empty() {
             return Ok(Vec::new());
+        }
+        if dimension < 1 || dimension > i32::MAX as usize {
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_search_invalid_dimension: query dimension {dimension} is not in 1..={}",
+                i32::MAX
+            )));
+        }
+        if query_embedding.len() != dimension {
+            // A shorter or longer query vector is an input error, never something to truncate
+            // or pad: a padded vector is a different question with a plausible-looking answer.
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_search_embedding_dimension_mismatch: query embedding has {} values but \
+                 the declared dimension is {dimension}",
+                query_embedding.len()
+            )));
         }
 
         self.check_embedding_claim_model(model_id)?;
@@ -2576,33 +2687,6 @@ impl BaselineSemanticSearch for PostgresBaselineAdapter {
             query_embedding.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
         );
 
-        let mut sql = format!(
-            "SELECT collection,
-                    root_id,
-                    path,
-                    ordinal,
-                    symbol_name,
-                    kind,
-                    line_start,
-                    line_end,
-                    1.0 - (embedding <=> $1::text::vector) AS score
-             FROM {}
-             WHERE snapshot_id = $2 AND model_id = $3 AND dimension = $4",
-            self.table("serving_semantic")
-        );
-
-        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> =
-            vec![&vector_text, &snapshot_id, &model_id, &dimension];
-        if let Some(collection) = collection.as_ref() {
-            sql.push_str(&format!(" AND collection = ${}", params.len() + 1));
-            params.push(collection);
-        }
-        sql.push_str(&format!(
-            " ORDER BY embedding <=> $1::text::vector LIMIT ${}",
-            params.len() + 1
-        ));
-        params.push(&limit);
-
         let mut client = self.connect()?;
         if !self.storage_table_exists(&mut *client, "serving_semantic")? {
             return Err(SearchError::ExternalBaseline(
@@ -2611,7 +2695,51 @@ impl BaselineSemanticSearch for PostgresBaselineAdapter {
             ));
         }
 
-        let rows = client.query(&sql, &params)?;
+        let has_collection = collection.is_some();
+        let rows = if hnsw_supported_dimension(dimension) {
+            // The verified dimension and limit are literals, so a generic plan still matches
+            // the partial index; everything else stays a bind parameter.
+            let candidates_sql = self.semantic_search_sql(dimension, limit, has_collection);
+            let mut candidates_params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                vec![&vector_text, &snapshot_id, &model_id];
+            if let Some(collection) = collection.as_ref() {
+                candidates_params.push(collection);
+            }
+
+            // `SET LOCAL` lives exactly as long as this transaction, so the next request from
+            // the pool sees the server defaults again.
+            let mut tx = client.transaction()?;
+            tx.batch_execute("SET LOCAL hnsw.ef_search = 100")?;
+            tx.batch_execute("SET LOCAL hnsw.iterative_scan = relaxed_order")?;
+            let candidates = run_semantic_search_sql(&mut tx, &candidates_sql, &candidates_params)?;
+            let rows = if (candidates.len() as i64) < limit {
+                // Iterative scan is still bounded by `hnsw.max_scan_tuples`; when it comes up
+                // short the whole previous exact query answers instead of a partial list.
+                let exact_sql = self.semantic_search_exact_sql(has_collection);
+                let mut exact_params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                    vec![&vector_text, &snapshot_id, &model_id, &dimension];
+                if let Some(collection) = collection.as_ref() {
+                    exact_params.push(collection);
+                }
+                exact_params.push(&limit);
+                run_semantic_search_sql(&mut tx, &exact_sql, &exact_params)?
+            } else {
+                candidates
+            };
+            tx.commit()?;
+            rows
+        } else {
+            // Above pgvector's HNSW limit there is no index to match: the legacy exact query.
+            let exact_sql = self.semantic_search_exact_sql(has_collection);
+            let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                vec![&vector_text, &snapshot_id, &model_id, &dimension];
+            if let Some(collection) = collection.as_ref() {
+                params.push(collection);
+            }
+            params.push(&limit);
+            run_semantic_search_sql(&mut *client, &exact_sql, &params)?
+        };
+
         if rows.is_empty()
             && !self.semantic_serving_rows_exist(
                 &mut *client,
@@ -2687,17 +2815,415 @@ impl WorkspaceBaselineManifestStore for PostgresBaselineAdapter {
     }
 }
 
+/// The two identity rows exactly as the metadata table currently holds them.
+///
+/// `None` on a field means the row is absent. Distinguishing "absent" from "present but
+/// unparsable" is the whole point: the general-purpose reader collapses both into `None`, and
+/// admin must refuse an incomplete pair instead of treating it as an unset identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MetadataIdentity {
+    model: Option<String>,
+    dimension: Option<String>,
+}
+
+/// The embedding identity `admin migrate` may build an index for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminIdentity {
+    /// Metadata holds a complete, consistent pair (config, if given, matched it).
+    Known { dimension: i32 },
+    /// No identity anywhere; documented config alone decides whether a claim is made.
+    Absent,
+}
+
+/// What the catalog says about the object carrying the managed index name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HnswIndexState {
+    /// No object with the managed name.
+    Absent,
+    /// An index of this table with exactly the managed definition, valid and ready.
+    Matching,
+    /// An index of this table whose definition is not the managed one.
+    WrongDefinition,
+    /// An index of this table left invalid or not ready by an interrupted build.
+    InvalidResidue,
+    /// The name belongs to another table, another object kind, or another schema's object.
+    NameTakenByForeignObject,
+}
+
+/// Strictly reads the identity out of metadata + explicitly documented config.
+///
+/// Metadata is the source of truth and the config only has to agree with it. Nothing is
+/// guessed: an incomplete pair, an empty model or a dimension that is not a positive integer is
+/// a refusal, not an invitation to infer the missing half.
+fn resolve_admin_identity(
+    metadata: MetadataIdentity,
+    configured_model: Option<&str>,
+    configured_dimension: Option<usize>,
+) -> Result<AdminIdentity, SearchError> {
+    if let Some(model) = configured_model {
+        if model.trim().is_empty() {
+            return Err(SearchError::ExternalBaseline(
+                "embedding_identity_invalid: configured embedding model is empty".to_owned(),
+            ));
+        }
+    }
+    if let Some(dimension) = configured_dimension {
+        if dimension < 1 || dimension > i32::MAX as usize {
+            return Err(SearchError::ExternalBaseline(format!(
+                "embedding_identity_invalid: configured embedding dimension {dimension} is not in \
+                 1..={}",
+                i32::MAX
+            )));
+        }
+    }
+
+    let (model, dimension) = match (metadata.model, metadata.dimension) {
+        (None, None) => return Ok(AdminIdentity::Absent),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(SearchError::ExternalBaseline(
+                "embedding_identity_incomplete: metadata holds only one half of the embedding \
+                 identity"
+                    .to_owned(),
+            ))
+        }
+        (Some(model), Some(dimension)) => (model, dimension),
+    };
+    let model = model.trim().to_owned();
+    if model.is_empty() {
+        return Err(SearchError::ExternalBaseline(
+            "embedding_identity_invalid: recorded embedding model is empty".to_owned(),
+        ));
+    }
+    let dimension_text = dimension.trim();
+    let dimension = dimension_text.parse::<i64>().map_err(|_| {
+        SearchError::ExternalBaseline(format!(
+            "embedding_identity_invalid: recorded embedding dimension '{dimension_text}' is not an \
+             integer"
+        ))
+    })?;
+    if dimension < 1 || dimension > i32::MAX as i64 {
+        return Err(SearchError::ExternalBaseline(format!(
+            "embedding_identity_invalid: recorded embedding dimension {dimension} is not in \
+             1..={}",
+            i32::MAX
+        )));
+    }
+    if let Some(configured) = configured_model {
+        if configured.trim() != model {
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_hnsw_identity_mismatch: schema records model '{model}' but the config \
+                 asks for '{}'",
+                configured.trim()
+            )));
+        }
+    }
+    if let Some(configured) = configured_dimension {
+        if configured as i64 != dimension {
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_hnsw_identity_mismatch: schema records dimension {dimension} but the \
+                 config asks for {configured}"
+            )));
+        }
+    }
+    Ok(AdminIdentity::Known { dimension: dimension as i32 })
+}
+
+/// A SQL expression normalised for comparison with another spelling of the same thing.
+///
+/// The catalog's pretty-printer is free to add or drop parentheses and whitespace between the
+/// text we sent and the text it shows back. Comparing either literally would report a correct
+/// index as wrong; comparing the meaning is what the definition check actually asks.
+fn normalize_sql_expression(expression: &str) -> String {
+    expression
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '(' && *ch != ')')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// An ANN-DDL failure with the phase and the SQLSTATE the server reported.
+///
+/// Not handed to the tolerant optional-DDL loop: a requested index that could not be built is an
+/// admin failure, and the phase is what tells the operator which statement to look at.
+fn semantic_hnsw_build_error(phase: &str, error: postgres::Error) -> SearchError {
+    let state = error.as_db_error().map(|db| db.code().code()).unwrap_or("unknown");
+    SearchError::ExternalBaseline(format!("semantic_hnsw_build_failed: {phase}: {state}: {error}"))
+}
+
 impl PostgresBaselineAdapter {
+    /// Structure only, ANN according to the default mode.
+    ///
+    /// Kept for the many existing callers that just need a ready schema. Before the first
+    /// semantic publish there is no embedding identity, so this stays the cheap idempotent
+    /// migration: no index is built until an identity exists.
     pub fn migrate_storage(&self) -> Result<(), SearchError> {
+        self.migrate_storage_with(SemanticHnswOptions::default()).map(|_| ())
+    }
+
+    /// Brings the schema to the current version and applies the requested ANN mode.
+    pub fn migrate_storage_with(
+        &self,
+        options: SemanticHnswOptions<'_>,
+    ) -> Result<SemanticHnswReport, SearchError> {
         self.ensure_index_names_survive_the_identifier_limit()?;
 
-        let mut client = self.connect()?;
+        // One dedicated, unpinned session for every admin phase. `CREATE INDEX CONCURRENTLY`
+        // cannot run inside a transaction block, and the session lock must not be handed back to
+        // the pool together with any GUC the phases set.
+        let mut client = self.admin_client()?;
+        // Bounded wait, not a cancellation: the DDL gives up and the operator retries; a foreign
+        // transaction holding the table is never terminated on our behalf.
+        client.batch_execute("SET lock_timeout = '2s'")?;
+        // The same key the structural transaction takes. Held for the whole admin phase.
+        client.execute("SELECT pg_advisory_lock(hashtext($1))", &[&self.schema])?;
 
-        let statements = self.ensure_schema_statements();
-        self.migrate_structure(&mut client, &statements)?;
+        let identity = self.resolve_admin_identity_before_migrating(&mut client, options)?;
+        // The mandatory transaction runs on this very session: the advisory key it takes again
+        // belongs to this session, so it does not wait on itself.
+        self.migrate_structure(&mut client, &self.ensure_schema_statements())?;
 
-        // The optional half stays outside and stays tolerant: a database without the `vector`
-        // extension is fully usable for everything but semantic serving, which refuses by name.
+        match options.mode {
+            SemanticHnswMode::Off => self.drop_semantic_hnsw(&mut client),
+            SemanticHnswMode::On => self.apply_semantic_hnsw(&mut client, options, identity),
+        }
+    }
+
+    /// The admin connection configuration, bounded like the pool's.
+    ///
+    /// Without this timeout a blackholed host would leave `admin migrate` waiting on the
+    /// kernel's TCP budget, while every pooled caller already had a bound.
+    fn admin_pg_config(&self) -> Result<postgres::Config, SearchError> {
+        let mut pg_config: postgres::Config =
+            self.config.connection.parse().map_err(|err: postgres::Error| {
+                SearchError::ExternalBaseline(format!("invalid connection string: {err}"))
+            })?;
+        pg_config.connect_timeout(connection_timeout(&pg_config));
+        Ok(pg_config)
+    }
+
+    /// An admin connection that never goes back to the pool.
+    fn admin_client(&self) -> Result<postgres::Client, SearchError> {
+        self.admin_pg_config()?.connect(NoTls).map_err(|err| {
+            SearchError::named(
+                pool_connection_reason_code(&err.to_string()),
+                format!("failed to open an admin connection: {err}"),
+            )
+        })
+    }
+
+    /// Identity is only needed by `on`: `off` must work even with a config that conflicts with
+    /// metadata, or the rollback could be locked out by the very state it is meant to undo.
+    fn resolve_admin_identity_before_migrating(
+        &self,
+        client: &mut postgres::Client,
+        options: SemanticHnswOptions<'_>,
+    ) -> Result<Option<AdminIdentity>, SearchError> {
+        if options.mode == SemanticHnswMode::Off {
+            return Ok(None);
+        }
+        let metadata = if self.storage_table_exists(client, SCHEMA_METADATA_TABLE)? {
+            // Preliminary refusal only: the authoritative forward-only decision is the guard
+            // inside the migration transaction. Reading the identity first keeps "a newer
+            // schema" from being reported as an identity conflict.
+            self.refuse_a_newer_schema_before_migrating(client)?;
+            self.read_metadata_identity(client)?
+        } else {
+            MetadataIdentity::default()
+        };
+        Ok(Some(resolve_admin_identity(
+            metadata,
+            options.configured_model,
+            options.configured_dimension,
+        )?))
+    }
+
+    fn refuse_a_newer_schema_before_migrating(
+        &self,
+        client: &mut postgres::Client,
+    ) -> Result<(), SearchError> {
+        let row = client.query_opt(
+            &format!(
+                "SELECT value::INTEGER FROM {} WHERE setting = 'schema_version'",
+                self.table(SCHEMA_METADATA_TABLE)
+            ),
+            &[],
+        )?;
+        let Some(version) = row.map(|row| row.get::<_, i32>(0)) else {
+            return Ok(());
+        };
+        if version <= crate::error::SCHEMA_VERSION_CURRENT {
+            return Ok(());
+        }
+        Err(SearchError::SchemaVersionMismatch {
+            expected: crate::error::SCHEMA_VERSION_CURRENT,
+            actual: Some(version),
+            schema: self.schema.clone(),
+        })
+    }
+
+    fn read_metadata_identity(
+        &self,
+        client: &mut postgres::Client,
+    ) -> Result<MetadataIdentity, SearchError> {
+        let rows = client.query(
+            &format!(
+                "SELECT setting, value FROM {} WHERE setting = ANY($1)",
+                self.table(SCHEMA_METADATA_TABLE)
+            ),
+            &[&&[EMBEDDING_MODEL_SETTING, EMBEDDING_DIMENSION_SETTING][..]],
+        )?;
+        let mut identity = MetadataIdentity::default();
+        for row in rows {
+            let setting: String = row.get(0);
+            let value: String = row.get(1);
+            match setting.as_str() {
+                EMBEDDING_MODEL_SETTING => identity.model = Some(value),
+                EMBEDDING_DIMENSION_SETTING => identity.dimension = Some(value),
+                _ => {}
+            }
+        }
+        Ok(identity)
+    }
+
+    /// The `on` half: claim identity if needed, then build or keep the managed index.
+    fn apply_semantic_hnsw(
+        &self,
+        client: &mut postgres::Client,
+        options: SemanticHnswOptions<'_>,
+        identity: Option<AdminIdentity>,
+    ) -> Result<SemanticHnswReport, SearchError> {
+        let mut identity = identity.unwrap_or(AdminIdentity::Absent);
+        if identity == AdminIdentity::Absent {
+            // A complete documented pair is a claim, made only after the metadata table exists
+            // and before any index work. An incomplete pair is not extended by guessing.
+            if let (Some(model), Some(dimension)) =
+                (options.configured_model, options.configured_dimension)
+            {
+                // The same trim the resolver compared with: writing the raw config would record
+                // a name the publisher's exact comparison then refuses.
+                self.ensure_embedding_identity_in(client, model.trim(), dimension)?;
+                identity = AdminIdentity::Known { dimension: dimension as i32 };
+            }
+        }
+
+        if !self.apply_pgvector_schema(client)?
+            || !self.storage_table_exists(client, "serving_semantic")?
+        {
+            return self.semantic_hnsw_report(client, SemanticHnswOutcome::SkippedNoVector);
+        }
+
+        let AdminIdentity::Known { dimension } = identity else {
+            return self.semantic_hnsw_report(client, SemanticHnswOutcome::ExactOnlyNoIdentity);
+        };
+
+        if dimension > SEMANTIC_HNSW_MAX_DIMENSION {
+            self.drop_a_managed_semantic_index(client)?;
+            return self.semantic_hnsw_report(
+                client,
+                SemanticHnswOutcome::ExactOnlyDimension { dimension },
+            );
+        }
+
+        // One refusal before the build, rather than an invalid index afterwards: a row whose
+        // stored width disagrees with its own `dimension` column cannot be indexed under that
+        // partial predicate, and repairing data is not this command's job.
+        let mismatched: i64 = client
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM {} WHERE dimension = $1 AND vector_dims(embedding) <> $1",
+                    self.table("serving_semantic")
+                ),
+                &[&dimension],
+            )?
+            .get(0);
+        if mismatched > 0 {
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_hnsw_data_mismatch: {mismatched} rows claim dimension {dimension} but \
+                 hold a different vector width; fix the rows before building the index"
+            )));
+        }
+
+        let state = self.semantic_hnsw_index_state(client, Some(dimension))?;
+        let mut build_elapsed = Duration::ZERO;
+        match state {
+            HnswIndexState::Matching => {}
+            HnswIndexState::NameTakenByForeignObject => {
+                return Err(self.semantic_hnsw_index_conflict("build requested"))
+            }
+            HnswIndexState::Absent
+            | HnswIndexState::WrongDefinition
+            | HnswIndexState::InvalidResidue => {
+                if state != HnswIndexState::Absent {
+                    self.drop_semantic_hnsw_index(client, "drop stale index")?;
+                }
+                build_elapsed = self.create_semantic_hnsw_index(client, dimension)?;
+            }
+        }
+
+        // `IF NOT EXISTS` alone would call an invalid or foreign index a success; the catalog
+        // check after the build is what actually proves the index serves this table.
+        let verified = self.semantic_hnsw_index_state(client, Some(dimension))?;
+        if verified != HnswIndexState::Matching {
+            return Err(SearchError::ExternalBaseline(format!(
+                "semantic_hnsw_build_failed: catalog after create reports {verified:?} instead of a \
+                 valid managed index"
+            )));
+        }
+        client
+            .batch_execute(&format!("ANALYZE {}", self.table("serving_semantic")))
+            .map_err(|error| semantic_hnsw_build_error("analyze", error))?;
+        self.semantic_hnsw_report(
+            client,
+            SemanticHnswOutcome::IndexReady {
+                index: self.semantic_hnsw_index_name(),
+                dimension,
+                build_elapsed,
+            },
+        )
+    }
+
+    /// Removes the managed index when the identity names a dimension HNSW cannot serve.
+    fn drop_a_managed_semantic_index(
+        &self,
+        client: &mut postgres::Client,
+    ) -> Result<(), SearchError> {
+        match self.semantic_hnsw_index_state(client, None)? {
+            HnswIndexState::Absent => Ok(()),
+            HnswIndexState::NameTakenByForeignObject => {
+                Err(self.semantic_hnsw_index_conflict("dimension above the HNSW limit"))
+            }
+            _ => self.drop_semantic_hnsw_index(client, "drop managed index"),
+        }
+    }
+
+    /// The `off` half: identity-independent, drops only the index this build manages.
+    fn drop_semantic_hnsw(
+        &self,
+        client: &mut postgres::Client,
+    ) -> Result<SemanticHnswReport, SearchError> {
+        let dropped = match self.semantic_hnsw_index_state(client, None)? {
+            HnswIndexState::Absent => false,
+            HnswIndexState::NameTakenByForeignObject => {
+                return Err(self.semantic_hnsw_index_conflict("off requested"))
+            }
+            _ => {
+                self.drop_semantic_hnsw_index(client, "drop index")?;
+                true
+            }
+        };
+        Ok(SemanticHnswReport {
+            outcome: SemanticHnswOutcome::Off { dropped, index: self.semantic_hnsw_index_name() },
+            maintenance_work_mem: None,
+            max_parallel_maintenance_workers: None,
+        })
+    }
+
+    /// The optional half stays outside and stays tolerant: a database without the `vector`
+    /// extension is fully usable for everything but semantic serving, which refuses by name.
+    ///
+    /// Returns whether semantic serving is available at all — the caller turns `false` into an
+    /// explicit `SkippedNoVector` instead of pretending an index was applied.
+    fn apply_pgvector_schema(&self, client: &mut postgres::Client) -> Result<bool, SearchError> {
         for statement in self.pgvector_schema_statements() {
             if let Err(e) = client.batch_execute(&statement) {
                 let concurrent_extension_install = statement
@@ -2714,11 +3240,156 @@ impl PostgresBaselineAdapter {
                     continue;
                 }
                 tracing::warn!("pgvector DDL skipped (semantic serving will be unavailable): {e}");
-                break;
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
 
-        Ok(())
+    fn semantic_hnsw_report(
+        &self,
+        client: &mut postgres::Client,
+        outcome: SemanticHnswOutcome,
+    ) -> Result<SemanticHnswReport, SearchError> {
+        let show = |client: &mut postgres::Client, setting: &str| -> Option<String> {
+            client
+                .query_opt(&format!("SHOW {setting}"), &[])
+                .ok()
+                .flatten()
+                .map(|row| row.get::<_, String>(0))
+        };
+        Ok(SemanticHnswReport {
+            outcome,
+            maintenance_work_mem: show(client, "maintenance_work_mem"),
+            max_parallel_maintenance_workers: show(client, "max_parallel_maintenance_workers"),
+        })
+    }
+
+    fn semantic_hnsw_index_name(&self) -> String {
+        // `CREATE INDEX` writes the name unquoted, so the server stores it folded to lower case
+        // and cut at 63 bytes. A catalog lookup has to ask for exactly that stored name: a
+        // longer or differently-cased literal matches nothing, and then `on` builds the same
+        // index twice (42P07) while `off` reports a missing index and leaves it in place.
+        truncate_identifier(
+            &format!("idx_{}_serving_semantic_hnsw", self.schema).to_ascii_lowercase(),
+            POSTGRES_IDENTIFIER_LIMIT,
+        )
+    }
+
+    /// The one managed index, with the dimension as a literal.
+    ///
+    /// A bind parameter would be unknown at plan time, so the partial predicate could not match
+    /// this index for a generic plan; `vector(<D>)` has to name the same width on both sides.
+    fn semantic_hnsw_ddl(&self, dimension: i32) -> String {
+        format!(
+            "CREATE INDEX CONCURRENTLY {} ON {} USING hnsw \
+             ((embedding::vector({dimension})) vector_cosine_ops) WHERE dimension = {dimension}",
+            self.semantic_hnsw_index_name(),
+            self.table("serving_semantic"),
+        )
+    }
+
+    /// Answers from the catalog what the object with the managed name is.
+    ///
+    /// `expected_dimension = None` answers only affiliation — used by `off`, which must drop the
+    /// index of this table whatever its definition. `Some(D)` additionally compares the
+    /// definition with the one this build writes.
+    fn semantic_hnsw_index_state(
+        &self,
+        client: &mut postgres::Client,
+        expected_dimension: Option<i32>,
+    ) -> Result<HnswIndexState, SearchError> {
+        let row = client.query_opt(
+            "SELECT c.relkind::TEXT,
+                    i.indrelid = to_regclass($3) AS on_target,
+                    am.amname::TEXT,
+                    opc.opcname::TEXT,
+                    i.indisvalid,
+                    i.indisready,
+                    i.indnkeyatts,
+                    pg_get_expr(i.indexprs, i.indrelid),
+                    pg_get_expr(i.indpred, i.indrelid)
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+               LEFT JOIN pg_index i ON i.indexrelid = c.oid
+               LEFT JOIN pg_am am ON am.oid = c.relam
+               LEFT JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+              WHERE n.nspname = $1 AND c.relname = $2",
+            &[&self.schema, &self.semantic_hnsw_index_name(), &self.table("serving_semantic")],
+        )?;
+        let Some(row) = row else {
+            return Ok(HnswIndexState::Absent);
+        };
+        let relkind: String = row.get(0);
+        if relkind != "i" || row.get::<_, Option<bool>>(1) != Some(true) {
+            return Ok(HnswIndexState::NameTakenByForeignObject);
+        }
+
+        let Some(dimension) = expected_dimension else {
+            return Ok(HnswIndexState::Matching);
+        };
+
+        let am: Option<String> = row.get(2);
+        let opclass: Option<String> = row.get(3);
+        let key_count: Option<i16> = row.get(6);
+        let expression: Option<String> = row.get(7);
+        let predicate: Option<String> = row.get(8);
+        if am.as_deref() != Some("hnsw")
+            || opclass.as_deref() != Some("vector_cosine_ops")
+            || key_count != Some(1)
+        {
+            return Ok(HnswIndexState::WrongDefinition);
+        }
+        let expected_expression =
+            normalize_sql_expression(&format!("embedding::vector({dimension})"));
+        let expected_predicate = normalize_sql_expression(&format!("dimension = {dimension}"));
+        if expression.as_deref().map(normalize_sql_expression).as_deref()
+            != Some(expected_expression.as_str())
+            || predicate.as_deref().map(normalize_sql_expression).as_deref()
+                != Some(expected_predicate.as_str())
+        {
+            return Ok(HnswIndexState::WrongDefinition);
+        }
+        if !row.get::<_, bool>(4) || !row.get::<_, bool>(5) {
+            return Ok(HnswIndexState::InvalidResidue);
+        }
+        Ok(HnswIndexState::Matching)
+    }
+
+    fn create_semantic_hnsw_index(
+        &self,
+        client: &mut postgres::Client,
+        dimension: i32,
+    ) -> Result<Duration, SearchError> {
+        let started = Instant::now();
+        client
+            .batch_execute(&self.semantic_hnsw_ddl(dimension))
+            .map_err(|error| semantic_hnsw_build_error("create index", error))?;
+        Ok(started.elapsed())
+    }
+
+    fn drop_semantic_hnsw_index(
+        &self,
+        client: &mut postgres::Client,
+        phase: &str,
+    ) -> Result<(), SearchError> {
+        client
+            .batch_execute(&format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {}.{}",
+                self.schema,
+                self.semantic_hnsw_index_name()
+            ))
+            .map_err(|error| semantic_hnsw_build_error(phase, error))
+    }
+
+    fn semantic_hnsw_index_conflict(&self, phase: &str) -> SearchError {
+        SearchError::ExternalBaseline(format!(
+            "semantic_hnsw_index_conflict: '{}.{}' is taken by an object that is not the managed \
+             index of {}.serving_semantic ({phase}); refusing to drop it",
+            self.schema,
+            self.semantic_hnsw_index_name(),
+            self.schema
+        ))
     }
 
     /// Forward-only, enforced inside the migration's own transaction and under the row lock.
@@ -2774,15 +3445,14 @@ impl PostgresBaselineAdapter {
     /// collide" when none did. That refusal stood first in `migrate_storage`, so a deployment
     /// with a merely long schema name could neither migrate nor pass the version check.
     fn ensure_index_names_survive_the_identifier_limit(&self) -> Result<(), SearchError> {
-        const IDENTIFIER_LIMIT: usize = 63;
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for name in self.generated_index_names() {
-            let truncated = truncate_identifier(&name, IDENTIFIER_LIMIT);
+            let truncated = truncate_identifier(&name, POSTGRES_IDENTIFIER_LIMIT);
             if let Some(other) = seen.insert(truncated.clone(), name.clone()) {
                 if other != name {
                     return Err(SearchError::ExternalBaseline(format!(
                         "schema_name_too_long: index names '{other}' and '{name}' both truncate \
-                         to '{truncated}' at PostgreSQL's {IDENTIFIER_LIMIT}-byte identifier \
+                         to '{truncated}' at PostgreSQL's {POSTGRES_IDENTIFIER_LIMIT}-byte identifier \
                          limit, so one of the two indexes would silently replace the other. Use \
                          a shorter schema name."
                     )));
@@ -2800,8 +3470,14 @@ impl PostgresBaselineAdapter {
     fn generated_index_names(&self) -> Vec<String> {
         let prefix = format!("idx_{}_", self.schema);
         let mut names = Vec::new();
-        for statement in
-            self.ensure_schema_statements().iter().chain(self.pgvector_schema_statements().iter())
+        // The managed ANN index is rendered with a placeholder dimension: only its NAME is
+        // collected here, nothing is created from this text.
+        let managed_hnsw = self.semantic_hnsw_ddl(1);
+        for statement in self
+            .ensure_schema_statements()
+            .iter()
+            .chain(self.pgvector_schema_statements().iter())
+            .chain(std::iter::once(&managed_hnsw))
         {
             let mut rest = statement.as_str();
             while let Some(at) = rest.find(&prefix) {
@@ -2831,7 +3507,7 @@ impl PostgresBaselineAdapter {
     /// ready, and a baseline switched off for every consumer.
     fn migrate_structure(
         &self,
-        client: &mut PgPooledConnection,
+        client: &mut postgres::Client,
         statements: &[String],
     ) -> Result<(), SearchError> {
         let mut tx = client.transaction()?;
@@ -4901,10 +5577,12 @@ mod tests {
         group_documents_by_file, load_snapshot_catalog, materialize_visible_snapshot_file_map,
         materialize_visible_snapshot_files, parse_postgres_pool_max, postgres_pool_max,
         semantic_publication_complete, semantic_publish_phase_count, semantic_publish_plan,
-        semantic_publish_strategy, unique_content_object_rows, CarrierObligation, ContentObjectRow,
-        EffectiveSnapshotSummary, PgPooledConnection, PostgresBaselineAdapter,
-        PostgresPoolMaxError, SemanticPublishPlan, SemanticPublishStrategy, VisibleFileKey,
-        VisibleSnapshotFile, MAP_READ_STATEMENTS, POSTGRES_POOL_MAX_ENV, ROOTED_CARRIER_KEYS,
+        semantic_publish_strategy, unique_content_object_rows, AdminIdentity, CarrierObligation,
+        ContentObjectRow, EffectiveSnapshotSummary, MetadataIdentity, PgPooledConnection,
+        PostgresBaselineAdapter, PostgresPoolMaxError, SemanticHnswMode, SemanticHnswOptions,
+        SemanticHnswOutcome, SemanticHnswReport, SemanticPublishPlan, SemanticPublishStrategy,
+        VisibleFileKey, VisibleSnapshotFile, MAP_READ_STATEMENTS, POSTGRES_IDENTIFIER_LIMIT,
+        POSTGRES_POOL_MAX_ENV, ROOTED_CARRIER_KEYS, SEMANTIC_HNSW_MAX_DIMENSION,
         TOKEN_LAYOUT_PARTS_TABLE,
     };
     use crate::domain::{
@@ -4919,6 +5597,20 @@ mod tests {
     use crate::{BaselineRef, IndexedDocument};
     use std::collections::HashMap;
     use std::time::Duration;
+
+    /// A rolling upgrade serves version 3 until `admin migrate` writes 4, and nothing else.
+    ///
+    /// The boundary is deliberate in both directions: 2 needs the structural migration, 5 came
+    /// from a build that knows more than this one does.
+    #[test]
+    fn accepted_schema_versions_are_three_and_four() {
+        assert!(!crate::error::accepts_schema_version(2));
+        assert!(crate::error::accepts_schema_version(3));
+        assert!(crate::error::accepts_schema_version(4));
+        assert!(!crate::error::accepts_schema_version(5));
+        assert_eq!(crate::error::SCHEMA_VERSION_MIN_SUPPORTED, 3);
+        assert_eq!(crate::error::SCHEMA_VERSION_CURRENT, 4);
+    }
 
     #[test]
     fn foreign_absolute_root_ids_are_refused_without_a_connection() {
@@ -6790,6 +7482,8 @@ mod tests {
         let adapter = PostgresBaselineAdapter::new(config.clone()).unwrap();
         let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
         adapter.migrate_storage().unwrap();
+        // The races must still hold while the semantic HNSW index exists.
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
 
         const PATH: &str = "CommonModules/Общий/Ext/Module.bsl";
         let configuration = indexed_document("code", PATH, "Общий", 1, "hash-один", "текст");
@@ -6902,6 +7596,8 @@ mod tests {
         let adapter = PostgresBaselineAdapter::new(config.clone()).unwrap();
         let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
         adapter.migrate_storage().unwrap();
+        // The races must still hold while the semantic HNSW index exists.
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
 
         let configuration = indexed_document("code", PATH, "Общий", 1, "hash-cfg", "текст");
         let extension = IndexedDocument { root_id: "Расш".to_owned(), ..configuration.clone() };
@@ -6992,6 +7688,8 @@ mod tests {
         .unwrap();
         let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
         adapter.migrate_storage().unwrap();
+        // The races must still hold while the semantic HNSW index exists.
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
 
         let parent_file = indexed_document("code", "src/A.bsl", "А", 1, "hash-а", "текст-а");
         let child_file = indexed_document("code", "src/B.bsl", "Б", 1, "hash-б", "текст-б");
@@ -7088,6 +7786,8 @@ mod tests {
         let adapter = PostgresBaselineAdapter::new(config.clone()).unwrap();
         let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
         adapter.migrate_storage().unwrap();
+        // The races must still hold while the semantic HNSW index exists.
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
 
         let configuration = indexed_document("code", PATH, "Общий", 1, "hash-cfg", "текст");
         let child_file = indexed_document("code", "src/B.bsl", "Б", 1, "hash-б", "текст-б");
@@ -7194,6 +7894,8 @@ mod tests {
         let adapter = PostgresBaselineAdapter::new(config.clone()).unwrap();
         let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
         adapter.migrate_storage().unwrap();
+        // The races must still hold while the semantic HNSW index exists.
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
 
         const PATH: &str = "CommonModules/Общий/Ext/Module.bsl";
         let configuration = indexed_document("code", PATH, "Общий", 1, "hash-один", "текст");
@@ -7808,7 +8510,7 @@ mod tests {
             .connect()
             .unwrap()
             .batch_execute(&format!(
-                "UPDATE {schema}._schema_metadata_ SET value = '4' WHERE setting = 'schema_version'"
+                "UPDATE {schema}._schema_metadata_ SET value = '5' WHERE setting = 'schema_version'"
             ))
             .unwrap();
 
@@ -7817,14 +8519,67 @@ mod tests {
         assert!(
             matches!(
                 error,
-                crate::SearchError::SchemaVersionMismatch { actual: Some(4), expected: 3, .. }
+                crate::SearchError::SchemaVersionMismatch { actual: Some(5), expected: 4, .. }
             ),
             "a newer schema must be named, not quietly downgraded: {error}"
         );
         assert_eq!(
             adapter.get_schema_version().unwrap(),
-            Some(4),
+            Some(5),
             "the refusal must leave the newer version in place"
+        );
+    }
+
+    /// A schema at version 3 is served by this build without a migration, and search stays exact.
+    ///
+    /// This is the rolling-upgrade half of the compatibility window: binaries are replaced before
+    /// `admin migrate` stamps 4, so a version three schema must be readable by the code that also
+    /// knows how to build the index.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn a_version_three_schema_is_ready_and_search_stays_exact() {
+        let (adapter, _guard, schema) = live_adapter("vthree");
+        let document = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        embed_all(&adapter, &[&document]);
+        publish_plain(
+            &adapter,
+            Snapshot::new("v3", CorpusId::WorkspaceCode),
+            std::slice::from_ref(&document),
+        );
+        adapter.populate_serving_semantic("v3", "model", 4).unwrap();
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE {schema}._schema_metadata_ SET value = '3' WHERE setting = 'schema_version'"
+            ))
+            .unwrap();
+
+        let url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
+        let reader = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres(url).with_schema(&schema),
+        )
+        .unwrap();
+        reader.check_storage_readiness().expect("a version three schema is still served");
+
+        let hits = reader
+            .semantic_search_baseline("v3", &[1.0, 0.0, 0.5, 0.0], "model", 4, None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "exact search must keep working on a version three schema");
+        let ann = query_strings(
+            &reader,
+            &format!(
+                "SELECT indexname FROM pg_indexes
+                  WHERE schemaname = '{schema}' AND indexdef ILIKE '%USING hnsw%'"
+            ),
+        );
+        assert!(ann.is_empty(), "no ANN index exists on a schema at version three: {ann:?}");
+
+        reader.migrate_storage().expect("the migration brings three to four");
+        assert_eq!(
+            reader.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT)
         );
     }
 
@@ -7916,6 +8671,10 @@ mod tests {
         assert!(
             names.iter().any(|name| name.ends_with("_serving_semantic_snapshot_model")),
             "the optional half of the schema declares indexes too: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.ends_with("_serving_semantic_hnsw")),
+            "the managed ANN index must be under the collision guard as well: {names:?}"
         );
         assert!(
             names.len() >= 10,
@@ -8505,7 +9264,10 @@ mod tests {
             .expect_err("the parent of a live child must not be deletable");
         assert_eq!(sql_state(&parent_delete).as_deref(), Some("23503"), "{parent_delete}");
 
-        assert_eq!(adapter.get_schema_version().unwrap(), Some(3));
+        assert_eq!(
+            adapter.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT)
+        );
         assert!(adapter.parent_link_enforced().unwrap());
         client
             .batch_execute(&format!(
@@ -9584,6 +10346,1272 @@ mod tests {
             adapter.pool.max_size(),
             2,
             "the production constructor must take the limit from the environment"
+        );
+    }
+    // --- Semantic HNSW: admin lifecycle, query path and DML-only publishing ---
+
+    fn managed_hnsw_relation(schema: &str) -> String {
+        format!("{schema}.idx_{schema}_serving_semantic_hnsw")
+    }
+
+    fn hnsw_index_definition(
+        adapter: &PostgresBaselineAdapter,
+        schema: &str,
+    ) -> Option<(String, bool, bool, String, String)> {
+        adapter
+            .connect()
+            .unwrap()
+            .query_opt(
+                "SELECT am.amname::TEXT, i.indisvalid, i.indisready,
+                        pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid)
+                   FROM pg_index i
+                   JOIN pg_class c ON c.oid = i.indexrelid
+                   JOIN pg_am am ON am.oid = c.relam
+                  WHERE i.indexrelid = to_regclass($1)",
+                &[&managed_hnsw_relation(schema)],
+            )
+            .unwrap()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+    }
+
+    fn manage_hnsw(
+        adapter: &PostgresBaselineAdapter,
+        mode: SemanticHnswMode,
+        model: Option<&str>,
+        dimension: Option<usize>,
+    ) -> Result<SemanticHnswReport, crate::SearchError> {
+        adapter.migrate_storage_with(SemanticHnswOptions {
+            mode,
+            configured_model: model,
+            configured_dimension: dimension,
+        })
+    }
+
+    fn live_adapter_with_hnsw(prefix: &str) -> (PostgresBaselineAdapter, TestSchemaGuard, String) {
+        let (adapter, guard, schema) = live_adapter(prefix);
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("a fresh schema with a documented identity must build the index");
+        (adapter, guard, schema)
+    }
+
+    /// The SQLSTATE behind either an unwrapped Postgres error or a named admin refusal.
+    fn sql_state_of(error: &crate::SearchError) -> Option<String> {
+        match error {
+            crate::SearchError::Postgres(error) => {
+                error.as_db_error().map(|db| db.code().code().to_owned())
+            }
+            crate::SearchError::ExternalBaseline(message) => message
+                .split(|ch: char| ch == ':' || ch.is_whitespace())
+                .find(|part| {
+                    part.len() == 5
+                        && part
+                            .get(..2)
+                            .is_some_and(|head| head.chars().all(|c| c.is_ascii_digit()))
+                })
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    fn insert_snapshot_row(adapter: &PostgresBaselineAdapter, schema: &str, snapshot_id: &str) {
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.snapshots (id, corpus) VALUES ('{snapshot_id}', 'workspace-code')
+                 ON CONFLICT (id) DO NOTHING"
+            ))
+            .unwrap();
+    }
+
+    fn insert_serving_rows(
+        adapter: &PostgresBaselineAdapter,
+        schema: &str,
+        snapshot_id: &str,
+        model_id: &str,
+        dimension: i32,
+        rows: usize,
+    ) {
+        insert_snapshot_row(adapter, schema, snapshot_id);
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT '{snapshot_id}', 'code', '', 'src/F' || g || '.bsl', 0, 'S' || g,
+                        'function', 1, 2, '{model_id}', {dimension},
+                        ARRAY(SELECT random()::real FROM generate_series(1, {dimension}))::vector
+                   FROM generate_series(1, {rows}) AS g;
+                 ANALYZE {schema}.serving_semantic"
+            ))
+            .unwrap();
+    }
+
+    fn serving_semantic_rows(adapter: &PostgresBaselineAdapter, schema: &str) -> i64 {
+        adapter
+            .connect()
+            .unwrap()
+            .query_one(&format!("SELECT count(*) FROM {schema}.serving_semantic"), &[])
+            .unwrap()
+            .get(0)
+    }
+
+    fn url_with_options(url: &str, options: &str) -> String {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let encoded = options.replace(' ', "%20").replace('=', "%3D");
+        format!("{url}{separator}options={encoded}")
+    }
+
+    fn take_recorded_semantic_search_sql() -> Option<String> {
+        super::SEMANTIC_SEARCH_SQL.with(|recorded| recorded.borrow_mut().take())
+    }
+
+    #[test]
+    fn semantic_hnsw_index_is_named_after_the_schema() {
+        let adapter = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres("postgres://example").with_schema("bsl_search"),
+        )
+        .unwrap();
+
+        assert_eq!(adapter.semantic_hnsw_index_name(), "idx_bsl_search_serving_semantic_hnsw");
+    }
+
+    /// The lookup name is the one the server stores, not the literal written in the DDL.
+    ///
+    /// Unquoted identifiers are folded to lower case and cut at 63 bytes; asking the catalog
+    /// for the untruncated literal is how `on` ends up building the same index twice.
+    #[test]
+    fn the_admin_session_gets_the_pool_connect_timeout() {
+        let adapter = PostgresBaselineAdapter::new(ExternalBaselineConfig::postgres(
+            "postgres://127.0.0.1:1/bsl",
+        ))
+        .unwrap();
+
+        let config = adapter.admin_pg_config().unwrap();
+
+        assert_eq!(
+            config.get_connect_timeout(),
+            Some(&Duration::from_millis(50)),
+            "a blackholed admin host must fail in bounded time, as a pooled caller does"
+        );
+    }
+
+    #[test]
+    fn semantic_hnsw_index_name_matches_what_the_server_stores() {
+        let name_for = |schema: &str| {
+            PostgresBaselineAdapter::new(
+                ExternalBaselineConfig::postgres("postgres://example").with_schema(schema),
+            )
+            .unwrap()
+            .semantic_hnsw_index_name()
+        };
+
+        assert_eq!(name_for("BSL_Search"), "idx_bsl_search_serving_semantic_hnsw");
+
+        let long = name_for(&"a".repeat(38));
+        assert_eq!(long.len(), POSTGRES_IDENTIFIER_LIMIT, "{long}");
+        assert_eq!(long, format!("idx_{}_serving_semantic_hns", "a".repeat(38)));
+    }
+
+    #[test]
+    fn semantic_hnsw_ddl_has_a_literal_dimension_and_a_partial_predicate() {
+        let adapter = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres("postgres://example").with_schema("bsl_search"),
+        )
+        .unwrap();
+
+        let ddl = adapter.semantic_hnsw_ddl(1024);
+
+        assert!(
+            ddl.contains(
+                "CREATE INDEX CONCURRENTLY idx_bsl_search_serving_semantic_hnsw \
+                 ON bsl_search.serving_semantic USING hnsw \
+                 ((embedding::vector(1024)) vector_cosine_ops) WHERE dimension = 1024"
+            ),
+            "{ddl}"
+        );
+        assert!(!ddl.contains('$'), "the dimension must be a literal, not a bind parameter: {ddl}");
+    }
+
+    #[test]
+    fn embedding_identity_pair_is_parsed_strictly() {
+        let metadata = |model: Option<&str>, dimension: Option<&str>| MetadataIdentity {
+            model: model.map(str::to_owned),
+            dimension: dimension.map(str::to_owned),
+        };
+        let resolve =
+            |metadata: MetadataIdentity, model: Option<&str>, dimension: Option<usize>| {
+                super::resolve_admin_identity(metadata, model, dimension)
+            };
+
+        assert_eq!(
+            resolve(MetadataIdentity::default(), None, None).unwrap(),
+            AdminIdentity::Absent,
+            "no identity anywhere is absent, not an error"
+        );
+        assert_eq!(
+            resolve(MetadataIdentity::default(), Some("model"), None).unwrap(),
+            AdminIdentity::Absent,
+            "half of a documented pair is not extended by guessing"
+        );
+        assert_eq!(
+            resolve(metadata(Some("model"), Some("1024")), Some("model"), Some(1024)).unwrap(),
+            AdminIdentity::Known { dimension: 1024 }
+        );
+
+        let refusal =
+            |metadata: MetadataIdentity, model: Option<&str>, dimension: Option<usize>| {
+                resolve(metadata, model, dimension).unwrap_err().reason_code()
+            };
+        assert_eq!(
+            refusal(metadata(Some("model"), Some("1024")), Some("other"), Some(1024)),
+            Some("semantic_hnsw_identity_mismatch")
+        );
+        assert_eq!(
+            refusal(metadata(Some("model"), Some("1024")), Some("model"), Some(8)),
+            Some("semantic_hnsw_identity_mismatch")
+        );
+        assert_eq!(
+            refusal(metadata(Some("model"), None), None, None),
+            Some("embedding_identity_incomplete"),
+            "half a pair must be named as incomplete"
+        );
+        assert_eq!(
+            refusal(metadata(None, Some("1024")), None, None),
+            Some("embedding_identity_incomplete")
+        );
+        assert_eq!(
+            refusal(metadata(Some("   "), Some("1024")), None, None),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(metadata(Some("model"), Some("1024.5")), None, None),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(metadata(Some("model"), Some("0")), None, None),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(metadata(Some("model"), Some("-8")), None, None),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(MetadataIdentity::default(), Some(""), Some(8)),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(MetadataIdentity::default(), Some("model"), Some(0)),
+            Some("embedding_identity_invalid")
+        );
+        assert_eq!(
+            refusal(MetadataIdentity::default(), Some("model"), Some(i32::MAX as usize + 1)),
+            Some("embedding_identity_invalid")
+        );
+    }
+
+    #[test]
+    fn semantic_search_sql_binds_everything_but_the_verified_dimension_and_limit() {
+        let adapter = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres("postgres://example").with_schema("bsl_search"),
+        )
+        .unwrap();
+
+        let sql = adapter.semantic_search_sql(128, 10, false);
+        assert!(sql.contains("WITH candidates AS MATERIALIZED"), "{sql}");
+        assert!(sql.contains("embedding::vector(128) <=> $1::text::vector(128)"), "{sql}");
+        assert!(sql.contains("snapshot_id = $2 AND model_id = $3 AND dimension = 128"), "{sql}");
+        assert!(sql.contains("LIMIT 10"), "{sql}");
+        assert!(sql.contains("1.0 - distance AS score"), "{sql}");
+        assert!(sql.contains("ORDER BY distance + 0"), "{sql}");
+        assert!(!sql.contains("LIMIT $"), "{sql}");
+        assert!(!sql.contains("collection = $"), "no collection filter unless asked: {sql}");
+
+        let with_collection = adapter.semantic_search_sql(128, 25, true);
+        assert!(with_collection.contains("AND collection = $4"), "{with_collection}");
+        assert!(with_collection.contains("LIMIT 25"), "{with_collection}");
+        // Every filter has to narrow the candidate set BEFORE the approximate limit; a filter
+        // moved after it would make the CTE return unrelated rows and lean on the exact
+        // fallback for every collection query.
+        let limit_at = with_collection.find("LIMIT 25").unwrap();
+        for filter in ["snapshot_id = $2", "model_id = $3", "dimension = 128", "collection = $4"] {
+            let at = with_collection
+                .find(filter)
+                .unwrap_or_else(|| panic!("{filter}: {with_collection}"));
+            assert!(at < limit_at, "{filter} must precede the limit: {with_collection}");
+        }
+    }
+
+    #[test]
+    fn semantic_search_sql_keeps_the_legacy_exact_shape_above_the_hnsw_limit() {
+        let adapter = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres("postgres://example").with_schema("bsl_search"),
+        )
+        .unwrap();
+
+        assert!(super::hnsw_supported_dimension(1));
+        assert!(super::hnsw_supported_dimension(SEMANTIC_HNSW_MAX_DIMENSION));
+        assert!(!super::hnsw_supported_dimension(SEMANTIC_HNSW_MAX_DIMENSION + 1));
+        assert!(!super::hnsw_supported_dimension(0));
+
+        let sql = adapter.semantic_search_exact_sql(false);
+        assert!(sql.contains("1.0 - (embedding <=> $1::text::vector) AS score"), "{sql}");
+        assert!(sql.contains("dimension = $4"), "{sql}");
+        assert!(sql.contains("LIMIT $5"), "{sql}");
+        assert!(!sql.contains("MATERIALIZED"), "{sql}");
+        assert!(!sql.contains("::vector("), "the legacy exact query casts nothing: {sql}");
+
+        let with_collection = adapter.semantic_search_exact_sql(true);
+        assert!(with_collection.contains("collection = $5"), "{with_collection}");
+        assert!(with_collection.contains("LIMIT $6"), "{with_collection}");
+        let limit_at = with_collection.find("LIMIT $6").unwrap();
+        for filter in ["snapshot_id = $2", "model_id = $3", "dimension = $4", "collection = $5"] {
+            let at = with_collection
+                .find(filter)
+                .unwrap_or_else(|| panic!("{filter}: {with_collection}"));
+            assert!(at < limit_at, "{filter} must precede the limit: {with_collection}");
+        }
+    }
+
+    #[test]
+    fn semantic_search_rejects_a_wrong_query_vector_length() {
+        let adapter = PostgresBaselineAdapter::new(ExternalBaselineConfig::postgres(
+            "postgres://127.0.0.1:1",
+        ))
+        .unwrap();
+
+        let mismatch = adapter
+            .semantic_search_baseline("s", &[0.1, 0.2, 0.3], "model", 4, None, 10)
+            .unwrap_err();
+        assert_eq!(
+            mismatch.reason_code(),
+            Some("semantic_search_embedding_dimension_mismatch"),
+            "{mismatch}"
+        );
+
+        let invalid =
+            adapter.semantic_search_baseline("s", &[0.1], "model", 0, None, 10).unwrap_err();
+        assert_eq!(invalid.reason_code(), Some("semantic_search_invalid_dimension"), "{invalid}");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn migrating_with_semantic_hnsw_builds_a_valid_partial_index() {
+        let (adapter, _guard, schema) = live_adapter("hnswbuild");
+
+        let report = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
+
+        match report.outcome {
+            SemanticHnswOutcome::IndexReady { index, dimension, .. } => {
+                assert_eq!(index, format!("idx_{schema}_serving_semantic_hnsw"));
+                assert_eq!(dimension, 4);
+            }
+            other => panic!("a known identity must build the index: {other:?}"),
+        }
+        assert!(report.maintenance_work_mem.is_some(), "the GUC is reported, not changed");
+        assert!(report.max_parallel_maintenance_workers.is_some());
+
+        let (am, valid, ready, expression, predicate) =
+            hnsw_index_definition(&adapter, &schema).expect("the managed index must exist");
+        assert_eq!(am, "hnsw");
+        assert!(valid, "the built index must be valid");
+        assert!(ready, "the built index must be ready");
+        assert!(expression.contains("vector(4)"), "{expression}");
+        assert!(predicate.replace(' ', "").contains("dimension=4"), "{predicate}");
+    }
+
+    /// A schema long enough for the managed name to be cut still addresses the same object.
+    ///
+    /// 38 bytes: `idx_<schema>_serving_semantic_hnsw` is 64 bytes and the server stores 63, while
+    /// no two declared names collide at this length (the collision guard stays quiet). A lookup
+    /// by the untruncated literal would miss the index the very same `on` just created.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn a_truncated_managed_index_name_is_still_addressable() {
+        let url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
+        let schema: String =
+            format!("{:_<38}", unique_schema("hnswtrunc")).chars().take(38).collect();
+        let adapter = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres(url).with_schema(&schema),
+        )
+        .unwrap();
+        let _schema_guard = TestSchemaGuard { adapter: adapter.clone(), schema: schema.clone() };
+        adapter.migrate_storage().unwrap();
+
+        let first = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("the truncated name must be found after the build");
+        assert!(matches!(first.outcome, SemanticHnswOutcome::IndexReady { .. }));
+        let stored_name = adapter.semantic_hnsw_index_name();
+        assert_eq!(stored_name.len(), POSTGRES_IDENTIFIER_LIMIT, "the catalog stores 63 bytes");
+        let relation = format!("{schema}.{stored_name}");
+        assert!(relation_oid(&adapter, &relation) > 0, "the index must be in the catalog");
+        let oid = relation_oid(&adapter, &relation);
+
+        let second = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("a repeated on must find the same index, not create it again");
+        assert!(matches!(second.outcome, SemanticHnswOutcome::IndexReady { .. }));
+        assert_eq!(relation_oid(&adapter, &relation), oid, "the index must not be rebuilt");
+
+        let off = manage_hnsw(&adapter, SemanticHnswMode::Off, None, None).unwrap();
+        assert_eq!(
+            off.outcome,
+            SemanticHnswOutcome::Off { dropped: true, index: stored_name.clone() },
+            "the report names the object the server actually stores"
+        );
+        assert!(!relation_exists(&adapter, &relation));
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn a_second_admin_migrate_keeps_the_index_oid() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswnoopnoop");
+        let relation = managed_hnsw_relation(&schema);
+        let before = relation_oid(&adapter, &relation);
+
+        let report = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
+
+        assert!(matches!(report.outcome, SemanticHnswOutcome::IndexReady { .. }));
+        assert_eq!(
+            relation_oid(&adapter, &relation),
+            before,
+            "a matching index must not be rebuilt on a repeated migration"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_rebuilds_a_wrong_or_invalid_semantic_index() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswrepair");
+        let relation = managed_hnsw_relation(&schema);
+        let valid_before = relation_oid(&adapter, &relation);
+
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "DROP INDEX {relation};
+                 CREATE INDEX idx_{schema}_serving_semantic_hnsw
+                     ON {schema}.serving_semantic (dimension)"
+            ))
+            .unwrap();
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("a wrong definition under the managed name is repaired");
+        let (am, valid, ready, ..) =
+            hnsw_index_definition(&adapter, &schema).expect("the index must exist");
+        assert_eq!(am, "hnsw", "the wrong index must have been replaced");
+        assert!(valid && ready);
+        assert_ne!(relation_oid(&adapter, &relation), valid_before);
+
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass('{relation}')"
+            ))
+            .expect("the live test role must be able to mark the catalog entry invalid");
+        assert!(
+            !hnsw_index_definition(&adapter, &schema).unwrap().1,
+            "control: the index must be invalid before the repair"
+        );
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("invalid residue is rebuilt");
+        let (_, valid, ready, ..) =
+            hnsw_index_definition(&adapter, &schema).expect("the rebuilt index must exist");
+        assert!(valid && ready, "the rebuilt index must be valid and ready");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_off_drops_only_the_managed_semantic_index_and_keeps_rows() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswdropped");
+        let document = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        embed_all(&adapter, &[&document]);
+        publish_plain(
+            &adapter,
+            Snapshot::new("off", CorpusId::WorkspaceCode),
+            std::slice::from_ref(&document),
+        );
+        adapter.populate_serving_semantic("off", "model", 4).unwrap();
+        let rows_before = serving_semantic_rows(&adapter, &schema);
+        assert!(rows_before > 0, "control: there must be rows to preserve");
+        let btree = format!("{schema}.idx_{schema}_serving_semantic_snapshot_model");
+        assert!(relation_exists(&adapter, &btree));
+
+        let report = manage_hnsw(&adapter, SemanticHnswMode::Off, None, None).unwrap();
+
+        assert_eq!(
+            report.outcome,
+            SemanticHnswOutcome::Off { dropped: true, index: adapter.semantic_hnsw_index_name() }
+        );
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+        assert!(relation_exists(&adapter, &btree), "the snapshot/model btree must survive");
+        assert_eq!(serving_semantic_rows(&adapter, &schema), rows_before);
+        assert_eq!(
+            adapter.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT),
+            "off is an accelerator rollback, not a version downgrade"
+        );
+
+        let again = manage_hnsw(&adapter, SemanticHnswMode::Off, None, None).unwrap();
+        assert!(matches!(again.outcome, SemanticHnswOutcome::Off { dropped: false, .. }));
+    }
+
+    fn take_the_managed_name_with_a_foreign_index(adapter: &PostgresBaselineAdapter, schema: &str) {
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "CREATE INDEX idx_{schema}_serving_semantic_hnsw ON {schema}.snapshots (id)"
+            ))
+            .unwrap();
+    }
+
+    fn assert_the_foreign_index_survives(adapter: &PostgresBaselineAdapter, schema: &str) {
+        let owner: String = adapter
+            .connect()
+            .unwrap()
+            .query_one(
+                "SELECT c.relname::TEXT
+                   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                  WHERE i.indexrelid = to_regclass($1) AND i.indrelid = to_regclass($2)",
+                &[&managed_hnsw_relation(schema), &format!("{schema}.snapshots")],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!owner.is_empty(), "the foreign object under the managed name must not be dropped");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_refuses_a_foreign_object_with_the_managed_name() {
+        let (adapter, _guard, schema) = live_adapter("hnswforeign");
+        take_the_managed_name_with_a_foreign_index(&adapter, &schema);
+
+        let error =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap_err();
+
+        assert_eq!(error.reason_code(), Some("semantic_hnsw_index_conflict"), "{error}");
+        assert_the_foreign_index_survives(&adapter, &schema);
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_off_refuses_a_foreign_object_with_the_managed_name() {
+        let (adapter, _guard, schema) = live_adapter("hnswforeignoff");
+        take_the_managed_name_with_a_foreign_index(&adapter, &schema);
+        let document = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        publish_plain(
+            &adapter,
+            Snapshot::new("keep", CorpusId::WorkspaceCode),
+            std::slice::from_ref(&document),
+        );
+
+        let error = manage_hnsw(&adapter, SemanticHnswMode::Off, None, None).unwrap_err();
+
+        assert_eq!(error.reason_code(), Some("semantic_hnsw_index_conflict"), "{error}");
+        assert_the_foreign_index_survives(&adapter, &schema);
+        assert_eq!(
+            adapter.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_stops_at_lock_timeout_and_leaves_the_holder_running() {
+        let (adapter, _guard, schema) = live_adapter("hnswlock");
+        let mut holder = adapter.admin_client().unwrap();
+        holder
+            .batch_execute(&format!(
+                "BEGIN;
+                 LOCK TABLE {schema}.serving_semantic IN ACCESS EXCLUSIVE MODE"
+            ))
+            .unwrap();
+
+        let error =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap_err();
+
+        assert_eq!(
+            sql_state_of(&error).as_deref(),
+            Some("55P03"),
+            "the bounded wait must surface as a lock timeout, not as a silent skip: {error}"
+        );
+        let alive: i32 = holder.query_one("SELECT 1", &[]).unwrap().get(0);
+        assert_eq!(alive, 1, "the holder must not be cancelled");
+        holder.batch_execute("ROLLBACK").unwrap();
+
+        let report = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("the retry after the holder releases succeeds");
+        assert!(matches!(report.outcome, SemanticHnswOutcome::IndexReady { .. }));
+    }
+
+    /// The claimed model is the trimmed one the resolver compared, so publishing still matches.
+    ///
+    /// Recording the raw config would store `"  model  "` and the publisher's exact comparison
+    /// would then refuse the very model `admin migrate` just accepted.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_claims_the_configured_model_without_surrounding_spaces() {
+        let (adapter, _guard, _schema) = live_adapter("hnswtrim");
+
+        let report =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("  model  "), Some(4)).unwrap();
+
+        assert!(matches!(report.outcome, SemanticHnswOutcome::IndexReady { .. }));
+        assert_eq!(
+            adapter.read_embedding_identity().unwrap(),
+            Some(("model".to_owned(), 4)),
+            "the recorded identity must be the trimmed model"
+        );
+        adapter
+            .ensure_embedding_identity("model", 4)
+            .expect("the publisher's exact identity comparison must accept the same model");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_refuses_a_conflicting_embedding_identity() {
+        let (adapter, _guard, _schema) = live_adapter_with_hnsw("hnswident");
+        let before = adapter.read_embedding_identity().unwrap();
+
+        let other_model =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("other-model"), Some(4)).unwrap_err();
+        assert_eq!(
+            other_model.reason_code(),
+            Some("semantic_hnsw_identity_mismatch"),
+            "{other_model}"
+        );
+        let other_dimension =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(8)).unwrap_err();
+        assert_eq!(
+            other_dimension.reason_code(),
+            Some("semantic_hnsw_identity_mismatch"),
+            "{other_dimension}"
+        );
+
+        assert_eq!(adapter.read_embedding_identity().unwrap(), before, "identity must not move");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_off_ignores_a_conflicting_identity() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswidentoff");
+        let before = adapter.read_embedding_identity().unwrap();
+
+        let report =
+            manage_hnsw(&adapter, SemanticHnswMode::Off, Some("other-model"), Some(8)).unwrap();
+
+        assert_eq!(
+            report.outcome,
+            SemanticHnswOutcome::Off { dropped: true, index: adapter.semantic_hnsw_index_name() }
+        );
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+        assert_eq!(
+            adapter.read_embedding_identity().unwrap(),
+            before,
+            "the rollback must not depend on, or change, the identity"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_reports_exact_only_without_identity() {
+        let (adapter, _guard, schema) = live_adapter("hnswnoidentity");
+
+        let report = manage_hnsw(&adapter, SemanticHnswMode::On, None, None).unwrap();
+        assert_eq!(report.outcome, SemanticHnswOutcome::ExactOnlyNoIdentity);
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+
+        let partial = manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), None).unwrap();
+        assert_eq!(partial.outcome, SemanticHnswOutcome::ExactOnlyNoIdentity);
+        assert_eq!(adapter.read_embedding_identity().unwrap(), None, "half a pair is not claimed");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_refuses_rows_whose_vector_dims_differ_from_their_dimension() {
+        let (adapter, _guard, schema) = live_adapter("hnswbaddims");
+        insert_snapshot_row(&adapter, &schema, "bad");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, path, ordinal, symbol_name, kind, line_start,
+                     line_end, model_id, dimension, embedding)
+                 VALUES ('bad', 'code', 'src/A.bsl', 0, 'A', 'function', 1, 2, 'model', 4,
+                         '[1,0,0]'::vector)"
+            ))
+            .unwrap();
+
+        let error =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap_err();
+
+        assert_eq!(error.reason_code(), Some("semantic_hnsw_data_mismatch"), "{error}");
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+        assert_eq!(serving_semantic_rows(&adapter, &schema), 1, "the offending row is untouched");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_leaves_exact_search_for_a_dimension_above_the_hnsw_limit() {
+        let (adapter, _guard, schema) = live_adapter("hnswbigdim");
+        let dimension = (SEMANTIC_HNSW_MAX_DIMENSION + 1) as usize;
+
+        let report =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(dimension)).unwrap();
+
+        assert_eq!(
+            report.outcome,
+            SemanticHnswOutcome::ExactOnlyDimension { dimension: dimension as i32 }
+        );
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+        assert!(!super::hnsw_supported_dimension(dimension as i32));
+        assert_eq!(
+            adapter.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_uses_the_hnsw_index_without_forcing_the_planner() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswplan");
+        insert_serving_rows(&adapter, &schema, "plan", "model", 4, 12_000);
+
+        let vector_text = "[0.1,0.2,0.3,0.4]".to_owned();
+        let snapshot_id = "plan".to_owned();
+        let model_id = "model".to_owned();
+        let params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+            vec![&vector_text, &snapshot_id, &model_id];
+        let sql = format!("EXPLAIN (COSTS OFF) {}", adapter.semantic_search_sql(4, 10, false));
+        let plan = adapter
+            .connect()
+            .unwrap()
+            .query(&sql, &params)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(plan.contains("Index Scan"), "the planner must reach the index: {plan}");
+        assert!(plan.to_ascii_lowercase().contains("hnsw"), "{plan}");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_falls_back_to_the_full_exact_result_below_k() {
+        let (adapter, _guard, schema) = live_adapter("hnswfallback");
+        // 1% of the table is the target snapshot, so an unforced plan really uses HNSW. Its
+        // graph walk is bounded by `hnsw.max_scan_tuples`: the three reachable rows of the
+        // snapshot are far from the query and the rest are zero vectors, which cosine HNSW does
+        // not index — so a tiny budget cannot fill `K`.
+        insert_snapshot_row(&adapter, &schema, "other");
+        insert_snapshot_row(&adapter, &schema, "fallback");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'other', 'code', '', 'src/O' || g || '.bsl', 0, 'O' || g, 'function',
+                        1, 2, 'model', 4,
+                        ARRAY[0.1 + g * 1e-7, 0.2, 0.3, 0.4]::vector
+                   FROM generate_series(1, 100000) AS g;
+                 INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'fallback', 'code', '', 'src/F' || g || '.bsl', 0, 'F' || g, 'function',
+                        1, 2, 'model', 4,
+                        ARRAY[-1.0 + g * 1e-6, -0.9, -0.8, -0.7]::vector
+                   FROM generate_series(1, 3) AS g;
+                 INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'fallback', 'code', '', 'src/Z' || g || '.bsl', 0, 'Z' || g, 'function',
+                        1, 2, 'model', 4, '[0,0,0,0]'::vector
+                   FROM generate_series(1, 997) AS g;
+                 ANALYZE {schema}.serving_semantic"
+            ))
+            .unwrap();
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4))
+            .expect("the index is built over the fixture");
+
+        let url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
+        // A role-level setting would not reach this session: the `role` GUC supplied at startup
+        // does not apply that role's per-role settings (verified), so the GUC goes in directly.
+        let budgeted = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres(url_with_options(&url, "-c hnsw.max_scan_tuples=1"))
+                .with_schema(&schema),
+        )
+        .unwrap();
+
+        let embedding = [0.1f32, 0.2, 0.3, 0.4];
+        let vector_text = "[0.1,0.2,0.3,0.4]".to_owned();
+        let snapshot_id = "fallback".to_owned();
+        let model_id = "model".to_owned();
+        let params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+            vec![&vector_text, &snapshot_id, &model_id];
+        let mut control = budgeted.connect().unwrap();
+        control
+            .batch_execute("SET hnsw.ef_search = 100; SET hnsw.iterative_scan = relaxed_order")
+            .unwrap();
+        let candidates =
+            control.query(&adapter.semantic_search_sql(4, 10, false), &params).unwrap();
+        // The library registers its GUCs lazily, so the value can only be read after a query
+        // that used them — which makes this the control that the tiny budget is really active.
+        let budget: String = control.query_one("SHOW hnsw.max_scan_tuples", &[]).unwrap().get(0);
+        assert_eq!(budget, "1", "control: the session must carry the tiny scan budget");
+        assert!(
+            candidates.len() < 10,
+            "control: the tiny scan budget must underfill, got {}",
+            candidates.len()
+        );
+
+        let hits = budgeted
+            .semantic_search_baseline("fallback", &embedding, "model", 4, None, 10)
+            .unwrap();
+
+        assert_eq!(
+            hits.len(),
+            10,
+            "the adapter must return the whole exact result, not the ANN subset"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_keeps_other_dimensions_out_and_refuses_a_wrong_vector_length() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswdims");
+        insert_snapshot_row(&adapter, &schema, "dims");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, path, ordinal, symbol_name, kind, line_start,
+                     line_end, model_id, dimension, embedding)
+                 VALUES ('dims', 'code', 'src/A.bsl', 0, 'A', 'function', 1, 2, 'model', 4,
+                         '[1,0,0,0]'::vector),
+                        ('dims', 'code', 'src/B.bsl', 0, 'B', 'function', 1, 2, 'model', 3,
+                         '[1,0,0]'::vector)"
+            ))
+            .unwrap();
+
+        let hits = adapter
+            .semantic_search_baseline("dims", &[1.0, 0.0, 0.0, 0.0], "model", 4, None, 10)
+            .unwrap();
+        let paths: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(paths, ["src/A.bsl"], "a row of another dimension must never be a hit");
+
+        let error = adapter
+            .semantic_search_baseline("dims", &[1.0, 0.0, 0.0], "model", 4, None, 10)
+            .unwrap_err();
+        assert_eq!(
+            error.reason_code(),
+            Some("semantic_search_embedding_dimension_mismatch"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_executes_the_ann_sql_when_the_index_exists() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswseam");
+        insert_serving_rows(&adapter, &schema, "seam", "model", 4, 40);
+        let _ = take_recorded_semantic_search_sql();
+
+        let hits = adapter
+            .semantic_search_baseline("seam", &[0.1, 0.2, 0.3, 0.4], "model", 4, None, 10)
+            .unwrap();
+
+        assert_eq!(hits.len(), 10);
+        let sql = take_recorded_semantic_search_sql().expect("the search must send SQL");
+        assert!(sql.contains("WITH candidates AS MATERIALIZED"), "{sql}");
+        assert!(sql.contains("embedding::vector(4)"), "{sql}");
+        assert!(sql.contains("ORDER BY distance + 0"), "{sql}");
+        assert!(sql.contains("LIMIT 10"), "the limit must be a literal: {sql}");
+        assert!(!sql.contains("LIMIT $"), "{sql}");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_returns_the_same_scores_and_spans_with_and_without_the_index() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswparity");
+        insert_snapshot_row(&adapter, &schema, "parity");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'parity', 'code', '', 'src/F' || g || '.bsl', 0, 'S' || g, 'function',
+                        g, g + 3, 'model', 4,
+                        ARRAY[(g % 5)::real * 0.2, (g % 3)::real * 0.3, 0.5,
+                              (g % 7)::real * 0.1]::vector
+                   FROM generate_series(1, 20) AS g;
+                 ANALYZE {schema}.serving_semantic"
+            ))
+            .unwrap();
+
+        let summary = |hits: &[crate::SemanticHit]| {
+            let mut rows: Vec<_> = hits
+                .iter()
+                .map(|hit| {
+                    (
+                        hit.path.clone(),
+                        hit.symbol_name.clone(),
+                        hit.line_start,
+                        hit.line_end,
+                        hit.source_span.clone(),
+                        hit.score,
+                    )
+                })
+                .collect();
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            rows
+        };
+
+        let with_index = adapter
+            .semantic_search_baseline("parity", &[0.1, 0.2, 0.3, 0.4], "model", 4, None, 10)
+            .unwrap();
+        assert_eq!(with_index.len(), 10);
+        let before = summary(&with_index);
+
+        // The search above takes the ANN statement even without an index (the choice is by
+        // dimension, not by catalog), so "off" alone compares that statement with itself. The
+        // exact statement is executed directly here: this is the scan the score has to match.
+        let exact = {
+            let vector_text = "[0.1,0.2,0.3,0.4]".to_owned();
+            let snapshot_id = "parity".to_owned();
+            let model_id = "model".to_owned();
+            let dimension = 4i32;
+            let limit = 10i64;
+            let sql = adapter.semantic_search_exact_sql(false);
+            let rows = adapter
+                .connect()
+                .unwrap()
+                .query(&sql, &[&vector_text, &snapshot_id, &model_id, &dimension, &limit])
+                .unwrap();
+            let mut rows: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>("path"),
+                        row.get::<_, String>("symbol_name"),
+                        row.get::<_, i32>("line_start") as u32,
+                        row.get::<_, i32>("line_end") as u32,
+                        None::<crate::SourceSpan>,
+                        row.get::<_, f64>("score") as f32,
+                    )
+                })
+                .collect();
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            rows
+        };
+        assert_eq!(
+            exact, before,
+            "score and spans must match the exact scan, not just a second ANN run"
+        );
+
+        manage_hnsw(&adapter, SemanticHnswMode::Off, None, None).unwrap();
+        let without_index = adapter
+            .semantic_search_baseline("parity", &[0.1, 0.2, 0.3, 0.4], "model", 4, None, 10)
+            .unwrap();
+
+        assert_eq!(summary(&without_index), before, "score and spans must not depend on the index");
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_settings_do_not_leak_into_the_next_pooled_request() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswguc");
+        insert_serving_rows(&adapter, &schema, "guc", "model", 4, 40);
+
+        adapter
+            .semantic_search_baseline("guc", &[0.1, 0.2, 0.3, 0.4], "model", 4, None, 10)
+            .unwrap();
+
+        let mut client = adapter.connect().unwrap();
+        let ef_search: String = client.query_one("SHOW hnsw.ef_search", &[]).unwrap().get(0);
+        let iterative: String = client.query_one("SHOW hnsw.iterative_scan", &[]).unwrap().get(0);
+        assert_eq!(ef_search, "40", "the search's SET LOCAL must not survive its transaction");
+        assert_eq!(iterative, "off", "the search's SET LOCAL must not survive its transaction");
+    }
+
+    /// Publishes under a role that cannot run DDL, proving the write path stays DML-only.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn publishing_stays_dml_only_under_a_role_without_ddl() {
+        let (adapter, _guard, schema) = live_adapter("dmlonlyrole");
+        let role = unique_schema("dmlonly");
+        let mut admin = adapter.admin_client().unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} NOLOGIN;
+                 GRANT USAGE ON SCHEMA {schema} TO {role};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role}"
+            ))
+            .unwrap();
+        let url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
+        let writer = PostgresBaselineAdapter::new(
+            ExternalBaselineConfig::postgres(url_with_options(&url, &format!("-c role={role}")))
+                .with_schema(&schema),
+        )
+        .unwrap();
+
+        let document = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        writer
+            .publish_snapshot(
+                &Snapshot::new("dml", CorpusId::WorkspaceCode),
+                &SnapshotPublishMetadata::default(),
+                std::slice::from_ref(&document),
+            )
+            .expect("publishing must not need DDL rights");
+
+        let error = manage_hnsw(&writer, SemanticHnswMode::On, Some("model"), Some(4)).unwrap_err();
+        assert_eq!(
+            sql_state_of(&error).as_deref(),
+            Some("42501"),
+            "control: the role really cannot run the admin DDL: {error}"
+        );
+
+        admin.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE IF EXISTS {role}")).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn publishing_does_not_create_the_hnsw_index() {
+        let (adapter, _guard, schema) = live_adapter("publishernoann");
+        let document = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        embed_all(&adapter, &[&document]);
+        publish_plain(
+            &adapter,
+            Snapshot::new("pub", CorpusId::WorkspaceCode),
+            std::slice::from_ref(&document),
+        );
+        adapter.populate_serving_semantic("pub", "model", 4).unwrap();
+
+        assert!(
+            !relation_exists(&adapter, &managed_hnsw_relation(&schema)),
+            "the writer must not create an index, not even when it occupies the identity first"
+        );
+
+        adapter.ensure_embedding_identity("model", 4).unwrap();
+        let report = manage_hnsw(&adapter, SemanticHnswMode::On, None, None).unwrap();
+        assert!(matches!(report.outcome, SemanticHnswOutcome::IndexReady { .. }));
+    }
+
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn publishing_indexes_new_rows_through_the_partial_hnsw() {
+        let (adapter, _guard, _schema) = live_adapter_with_hnsw("publisherhnsw");
+        let a = indexed_document("code", "src/A.bsl", "A", 1, "hash-a", "text-a");
+        let b = indexed_document("code", "src/B.bsl", "B", 1, "hash-b", "text-b");
+        embed_all(&adapter, &[&a, &b]);
+
+        publish_plain(
+            &adapter,
+            Snapshot::new("p1", CorpusId::WorkspaceCode),
+            std::slice::from_ref(&a),
+        );
+        adapter.populate_serving_semantic("p1", "model", 4).unwrap();
+        let first = adapter
+            .semantic_search_baseline("p1", &[1.0, 0.0, 0.5, 0.0], "model", 4, None, 10)
+            .unwrap();
+        assert_eq!(first[0].path, "src/A.bsl", "the published row must be its own nearest hit");
+
+        publish_plain(
+            &adapter,
+            Snapshot::new("p2", CorpusId::WorkspaceCode).with_parent("p1"),
+            std::slice::from_ref(&b),
+        );
+        adapter.populate_serving_semantic("p2", "model", 4).unwrap();
+
+        let second = adapter
+            .semantic_search_baseline("p2", &[1.0, 1.0, 0.5, -1.0], "model", 4, None, 10)
+            .unwrap();
+        assert_eq!(second[0].path, "src/B.bsl", "the new row must be indexed without a rebuild");
+        let gone = adapter
+            .semantic_search_baseline("p2", &[1.0, 0.0, 0.5, 0.0], "model", 4, None, 10)
+            .unwrap();
+        assert_eq!(
+            gone.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+            ["src/B.bsl"],
+            "the row the child no longer carries must not be visible through the index"
+        );
+    }
+
+    /// A collection filter narrows the ANN candidate set itself, not the result after `LIMIT`.
+    ///
+    /// The nearer rows belong to another collection: had the filter been applied outside the
+    /// CTE, the approximate top-10 would have held only those rows, the filtered list would
+    /// underfill, and the exact fallback would answer instead. The recorded SQL is therefore
+    /// part of the assertion, not just the returned rows.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_filters_by_collection_before_the_ann_limit() {
+        let (adapter, _guard, schema) = live_adapter_with_hnsw("hnswcollection");
+        insert_snapshot_row(&adapter, &schema, "coll");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'coll', 'code', '', 'src/C' || g || '.bsl', 0, 'C' || g, 'function',
+                        1, 2, 'model', 4, '[1,0,0,0]'::vector
+                   FROM generate_series(1, 40) AS g;
+                 INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 SELECT 'coll', 'other', '', 'src/O' || g || '.bsl', 0, 'O' || g, 'function',
+                        1, 2, 'model', 4, '[0.1,0.2,0.3,0.4]'::vector
+                   FROM generate_series(1, 40) AS g;
+                 ANALYZE {schema}.serving_semantic"
+            ))
+            .unwrap();
+        let _ = take_recorded_semantic_search_sql();
+
+        let hits = adapter
+            .semantic_search_baseline("coll", &[0.1, 0.2, 0.3, 0.4], "model", 4, Some("code"), 10)
+            .unwrap();
+
+        assert_eq!(hits.len(), 10);
+        assert!(hits.iter().all(|hit| hit.collection == "code"), "{hits:?}");
+        let sql = take_recorded_semantic_search_sql().expect("the search must send SQL");
+        assert!(
+            sql.contains("WITH candidates AS MATERIALIZED"),
+            "the fallback must not answer: {sql}"
+        );
+        let filter_at = sql.find("collection = $4").expect("the collection must be bound: {sql}");
+        let limit_at = sql.find("LIMIT 10").expect("{sql}");
+        assert!(filter_at < limit_at, "the filter must precede the ANN limit: {sql}");
+    }
+
+    /// Above pgvector's HNSW limit the adapter sends the pre-existing exact statement.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn semantic_search_uses_the_legacy_exact_query_above_the_hnsw_limit() {
+        let (adapter, _guard, schema) = live_adapter("hnswoverlimit");
+        let dimension = SEMANTIC_HNSW_MAX_DIMENSION + 1;
+        insert_snapshot_row(&adapter, &schema, "over");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO {schema}.serving_semantic
+                    (snapshot_id, collection, root_id, path, ordinal, symbol_name, kind,
+                     line_start, line_end, model_id, dimension, embedding)
+                 VALUES ('over', 'code', '', 'src/Big.bsl', 0, 'Big', 'function', 1, 2,
+                         'model', {dimension},
+                         ARRAY(SELECT 0.25::real FROM generate_series(1, {dimension}))::vector);
+                 ANALYZE {schema}.serving_semantic"
+            ))
+            .unwrap();
+        let _ = take_recorded_semantic_search_sql();
+
+        let hits = adapter
+            .semantic_search_baseline(
+                "over",
+                &vec![0.25f32; dimension as usize],
+                "model",
+                dimension as usize,
+                None,
+                10,
+            )
+            .unwrap();
+
+        assert_eq!(hits.len(), 1);
+        let sql = take_recorded_semantic_search_sql().expect("the search must send SQL");
+        assert!(!sql.contains("MATERIALIZED"), "{sql}");
+        assert!(!sql.contains("::vector("), "the legacy exact query casts nothing: {sql}");
+        assert!(sql.contains("dimension = $4"), "{sql}");
+        assert!(sql.contains("LIMIT $5"), "{sql}");
+    }
+
+    /// The admin session releases its advisory lock and leaves no GUC in the pool.
+    ///
+    /// `CREATE INDEX CONCURRENTLY` needs a session lock rather than a transaction one, so a
+    /// leaked client would keep every later migration waiting. Acquiring the same key from a
+    /// fresh session after the command proves the lock is gone; a pooled connection proves the
+    /// session-scoped `lock_timeout` stayed on the admin session.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_releases_its_session_lock_and_settings() {
+        let (adapter, _guard, schema) = live_adapter("hnswunlock");
+        let pool_lock_timeout: String =
+            adapter.connect().unwrap().query_one("SHOW lock_timeout", &[]).unwrap().get(0);
+
+        manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap();
+
+        let mut probe = adapter.admin_client().unwrap();
+        let acquired: bool = probe
+            .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&schema])
+            .unwrap()
+            .get(0);
+        assert!(acquired, "the admin session lock must be released when its client closes");
+        probe.execute("SELECT pg_advisory_unlock(hashtext($1))", &[&schema]).unwrap();
+
+        let after: String =
+            adapter.connect().unwrap().query_one("SHOW lock_timeout", &[]).unwrap().get(0);
+        assert_eq!(
+            after, pool_lock_timeout,
+            "the admin's session-scoped lock_timeout must not reach a pooled connection"
+        );
+    }
+
+    /// A failed `CREATE INDEX` is an admin failure that names its phase and SQLSTATE.
+    ///
+    /// A partitioned table deterministically refuses `CONCURRENTLY` with `0A000`, so the test
+    /// reaches the real build statement without a lock race or a fault-injection hook. The
+    /// partitioned shape is a fixture for that refusal, not a proposed storage layout.
+    #[test]
+    #[ignore = "requires a live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn admin_migrate_reports_a_failed_ann_build_with_its_phase() {
+        let (adapter, _guard, schema) = live_adapter("hnswannfail");
+        adapter
+            .connect()
+            .unwrap()
+            .batch_execute(&format!(
+                "DROP TABLE {schema}.serving_semantic;
+                 CREATE TABLE {schema}.serving_semantic (
+                    snapshot_id TEXT NOT NULL,
+                    collection TEXT NOT NULL,
+                    root_id TEXT NOT NULL DEFAULT '',
+                    path TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    model_id TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    embedding vector NOT NULL,
+                    PRIMARY KEY (snapshot_id, model_id, collection, root_id, path, ordinal)
+                 ) PARTITION BY LIST (collection);
+                 CREATE TABLE {schema}.serving_semantic_default
+                    PARTITION OF {schema}.serving_semantic DEFAULT"
+            ))
+            .unwrap();
+
+        let error =
+            manage_hnsw(&adapter, SemanticHnswMode::On, Some("model"), Some(4)).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("semantic_hnsw_build_failed"), "{message}");
+        assert!(message.contains("create index"), "the failure must name its phase: {message}");
+        assert!(message.contains("0A000"), "the failure must carry the SQLSTATE: {message}");
+        assert!(!relation_exists(&adapter, &managed_hnsw_relation(&schema)));
+        assert_eq!(
+            adapter.get_schema_version().unwrap(),
+            Some(crate::error::SCHEMA_VERSION_CURRENT),
+            "the structural migration before the failed build is kept"
         );
     }
 }

@@ -764,6 +764,7 @@ mod contract_surface {
                     baseline-config
                     migrate
                       baseline-config
+                      semantic-hnsw = on | off
                       source-dir (-s)
                     gc
                       baseline-config
