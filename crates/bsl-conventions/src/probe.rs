@@ -21,7 +21,7 @@
 //! back; on a case-sensitive one a wrong-case construction misses and the
 //! listing supplies the real spelling.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::tree::{DirTree, RealFs};
@@ -54,6 +54,17 @@ pub fn find_stored_child_ci_in(
     conventional: &str,
 ) -> Option<PathBuf> {
     let names = tree.child_names(dir);
+    find_stored_child_ci_with_names(tree, dir, conventional, &names)
+}
+
+/// Resolve a stored child using a listing the caller already holds.
+/// Missing listed names retain the exact probe for traversable, unreadable directories.
+pub fn find_stored_child_ci_with_names(
+    tree: &dyn DirTree,
+    dir: &Path,
+    conventional: &str,
+    names: &[OsString],
+) -> Option<PathBuf> {
     let listed = names
         .iter()
         .find(|name| name.as_os_str() == conventional)
@@ -169,6 +180,44 @@ mod tests {
             self.typed_listings.set(self.typed_listings.get() + 1);
             RealFs.entries(dir)
         }
+    }
+
+    #[test]
+    fn stored_sibling_lookups_reuse_names_and_keep_exact_fallback() {
+        struct Listed {
+            probes: Cell<usize>,
+        }
+        impl DirTree for Listed {
+            fn kind_of(&self, path: &Path) -> Option<crate::EntryKind> {
+                self.probes.set(self.probes.get() + 1);
+                (path.file_name() == Some(OsStr::new("Template.xml")))
+                    .then_some(crate::EntryKind::File)
+            }
+            fn entries(&self, _: &Path) -> Vec<crate::TreeEntry> {
+                panic!("borrowed listing must not enumerate siblings")
+            }
+            fn child_names(&self, _: &Path) -> Vec<OsString> {
+                panic!("borrowed listing must not be read again")
+            }
+        }
+        let tree = Listed { probes: Cell::new(0) };
+        let root = Path::new("/workspace/Ext");
+        let names = [OsString::from("FORM.XML"), OsString::from("Form.xml")];
+        assert_eq!(
+            find_stored_child_ci_with_names(&tree, root, "Form.xml", &names),
+            Some(root.join("Form.xml"))
+        );
+        assert_eq!(
+            find_stored_child_ci_with_names(&tree, root, "form.xml", &names),
+            Some(root.join("FORM.XML"))
+        );
+        assert_eq!(tree.probes.get(), 0);
+        assert_eq!(find_stored_child_ci_with_names(&tree, root, "Form.bin", &names), None);
+        assert_eq!(
+            find_stored_child_ci_with_names(&tree, root, "Template.xml", &names),
+            Some(root.join("Template.xml"))
+        );
+        assert_eq!(tree.probes.get(), 2);
     }
 
     #[test]

@@ -258,7 +258,6 @@ fn call_hierarchy_index_batch_revision_registration_is_linear() {
             &mut open_batch,
         )
         .expect("bounded index build");
-        drop(open_batch);
 
         let started_batches: Vec<_> = built
             .batch_events

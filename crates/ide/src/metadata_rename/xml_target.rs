@@ -19,10 +19,10 @@ pub(super) fn metadata_target_in_xml(
     file_id: FileId,
     offset: TextSize,
 ) -> Result<MetadataUse, MetadataPreviewError> {
-    let (candidates, incomplete) = metadata_uses_in_xml(db, file_id, Some(offset))?;
-    let mut targets = candidates.into_iter();
+    let resolved = metadata_uses_in_xml(db, file_id, Some(offset))?;
+    let mut targets = resolved.uses.into_iter();
     let Some(target) = targets.next() else {
-        return if incomplete {
+        return if resolved.incomplete {
             Err(MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource))
         } else {
             Err(MetadataPreviewError::NotMetadata)
@@ -34,11 +34,18 @@ pub(super) fn metadata_target_in_xml(
     Ok(target)
 }
 
+/// Resolved occurrences and declaration ranges from the same XML inspection.
+pub(crate) struct MetadataXmlUses {
+    pub uses: Vec<MetadataUse>,
+    pub declarations: Vec<std::ops::Range<usize>>,
+    pub incomplete: bool,
+}
+
 pub(crate) fn metadata_uses_in_xml(
     db: &RootDatabaseImpl,
     file_id: FileId,
     offset: Option<TextSize>,
-) -> Result<(Vec<MetadataUse>, bool), MetadataPreviewError> {
+) -> Result<MetadataXmlUses, MetadataPreviewError> {
     if db.file_is_unread(file_id) {
         return Err(MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource));
     }
@@ -46,6 +53,8 @@ pub(crate) fn metadata_uses_in_xml(
     let source = MetadataXmlSource::decode(text.as_bytes())
         .map_err(|_| MetadataPreviewError::Identity(MetadataIdentityError::UnreadSource))?;
     let mut facts = source.inspect(None);
+    let declarations =
+        facts.declarations.iter().map(|declaration| declaration.name.range.clone()).collect();
     if facts.form_bindings_required {
         let attributes =
             db.metadata_rename_form_attributes(file_id).map_err(MetadataPreviewError::Identity)?;
@@ -194,7 +203,7 @@ pub(crate) fn metadata_uses_in_xml(
             Err(_) => incomplete = true,
         }
     }
-    Ok((uses, incomplete))
+    Ok(MetadataXmlUses { uses, declarations, incomplete })
 }
 
 fn contains(token: &XmlNameToken, offset: Option<TextSize>) -> bool {

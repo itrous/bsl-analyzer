@@ -52,17 +52,14 @@ impl FileSet {
     }
 
     /// Approximate live heap bytes owned by this file set: both lookup tables
-    /// (`files`, `paths`) plus each entry's own [`VfsPath`] buffer. Each path is
-    /// stored — and counted — once per table, since `files` and `paths` hold
-    /// independent `VfsPath` clones rather than sharing one allocation.
+    /// (`files`, `paths`) plus the path payloads shared by the two tables.
     ///
     /// The two `Arc`s may be shared across `SourceRoot` clones (see the struct
     /// doc comment above), so summing this per Salsa memo over-counts a `FileSet`
     /// shared by many inputs — an accepted over-count, not a bug, per the
     /// workspace `heap_size` convention (count owned payloads, ignore sharing).
     pub fn estimated_heap_size(&self) -> usize {
-        let files_bytes = stdx::heap::map_table_bytes::<VfsPath, FileId>(self.files.len())
-            + self.files.keys().map(VfsPath::estimated_heap_size).sum::<usize>();
+        let files_bytes = stdx::heap::map_table_bytes::<VfsPath, FileId>(self.files.len());
         let paths_bytes = stdx::heap::map_table_bytes::<FileId, VfsPath>(self.paths.len())
             + self.paths.values().map(VfsPath::estimated_heap_size).sum::<usize>();
         files_bytes + paths_bytes
@@ -171,9 +168,15 @@ mod tests {
         let path_bytes: usize =
             set.iter().map(|id| set.path_for_file(&id).unwrap().estimated_heap_size()).sum();
         let bytes = set.estimated_heap_size();
-        // At least the three paths' own bytes counted in both tables; well under
-        // a few kilobytes for three short paths.
-        assert!(bytes > path_bytes * 2);
+        assert_eq!(
+            bytes,
+            path_bytes
+                + stdx::heap::map_table_bytes::<VfsPath, FileId>(3)
+                + stdx::heap::map_table_bytes::<FileId, VfsPath>(3)
+        );
+        for (path, id) in set.files.iter() {
+            assert!(Arc::ptr_eq(&path.0, &set.path_for_file(id).unwrap().0));
+        }
         assert!(bytes < 4096);
     }
 

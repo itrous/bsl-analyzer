@@ -74,6 +74,11 @@ pub enum MetadataPathResolution {
     Ambiguous,
 }
 
+/// Whether a constructor name denotes the query type in either language.
+pub fn is_query_constructor_name(name: &str) -> bool {
+    crate::method_lookup::is_platform_name_str(name, "Запрос", "Query")
+}
+
 pub fn is_query_receiver_type(db: &dyn TypeKernelDb, receiver: TypeId) -> bool {
     match db.lookup_type(receiver) {
         TypeKind::Query { .. } => true,

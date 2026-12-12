@@ -37,6 +37,8 @@ pub enum MetadataPreviewIssueKind {
     FileLimit,
     UnreadFile,
     ParseErrors,
+    /// Excluded texts were not parsed; syntax and indirect-consumer issues remain unchecked.
+    UnverifiedSources,
     DynamicReference,
     IncompleteQuery,
     UnresolvedReference(MetadataIdentityError),
@@ -87,27 +89,6 @@ pub fn metadata_rename_preview_at(
 ) -> Result<MetadataRenamePreview, MetadataPreviewError> {
     let target = metadata_target_at(db, file_id, offset)?;
     metadata_rename_preview(db, file_id, &target.path, new_name, max_files)
-}
-
-pub(crate) fn metadata_reference_search_at(
-    db: &RootDatabaseImpl,
-    file_id: FileId,
-    offset: TextSize,
-    max_files: usize,
-) -> Result<MetadataRenamePreview, MetadataPreviewError> {
-    let target = metadata_target_at(db, file_id, offset)?;
-    metadata_reference_search(db, file_id, &target.path, max_files)
-}
-
-pub(crate) fn metadata_reference_search(
-    db: &RootDatabaseImpl,
-    file_id: FileId,
-    path: &MetadataSymbolPath,
-    max_files: usize,
-) -> Result<MetadataRenamePreview, MetadataPreviewError> {
-    let spelling =
-        path.members.last().map(|member| member.name.as_str()).unwrap_or(path.owner_name.as_str());
-    collect_metadata_uses(db, file_id, path, spelling, max_files)
 }
 
 /// Resolve one BSL, query, or supported XML occurrence without walking its references.
@@ -242,49 +223,7 @@ fn collect_metadata_uses(
     }
     for file_id in files {
         db.unwind_if_revision_cancelled();
-        result.files_read.push(file_id);
-        if db.file_is_unread(file_id) {
-            issue(&mut result, file_id, None, MetadataPreviewIssueKind::UnreadFile);
-            continue;
-        }
-        let text = db.file_text(file_id);
-        let parse = db.parse(file_id);
-        let root = parse.syntax_node();
-        if parse.has_errors() {
-            issue(&mut result, file_id, None, MetadataPreviewIssueKind::ParseErrors);
-            continue;
-        }
-        {
-            let offsets = db.file_name_offsets_ref(file_id);
-            let mut candidates = FxHashSet::default();
-            for name in &names {
-                candidates
-                    .extend(offsets.offsets(&hir::normalize_match_name(name)).iter().copied());
-            }
-            let mut candidates = candidates.into_iter().collect::<Vec<_>>();
-            candidates.sort_unstable();
-            for offset in candidates {
-                match hir::metadata_symbol::metadata_use_at(db, file_id, offset.into()) {
-                    Ok(Some(reference)) if reference.identity == result.target => push_edit(
-                        &mut result,
-                        file_id,
-                        reference.range,
-                        &text,
-                        new_name,
-                        MetadataReferenceLanguage::Bsl,
-                    ),
-                    Err(error) => issue(
-                        &mut result,
-                        file_id,
-                        Some(TextRange::empty(offset.into())),
-                        MetadataPreviewIssueKind::UnresolvedReference(error),
-                    ),
-                    _ => {}
-                }
-            }
-        }
-        index_references(db, file_id, &root, &text, &names, new_name, &mut result);
-        query_references(db, file_id, &root, &text, new_name, &mut result);
+        collect_metadata_file(db, file_id, &names, new_name, &mut result);
     }
     result.files_read.push(result.target.declaration_file);
     result.files_read.sort_by_key(|id| id.0);
@@ -294,45 +233,173 @@ fn collect_metadata_uses(
     Ok(result)
 }
 
+/// Apply the same semantic checks to one file in previews and read-only batches.
+pub(crate) fn collect_metadata_file(
+    db: &RootDatabaseImpl,
+    file_id: FileId,
+    names: &[Name],
+    new_name: &str,
+    result: &mut MetadataRenamePreview,
+) {
+    collect_metadata_file_impl(db, file_id, names, new_name, false, result);
+}
+
+pub(crate) fn collect_metadata_references_file(
+    db: &RootDatabaseImpl,
+    file_id: FileId,
+    names: &[Name],
+    spelling: &str,
+    result: &mut MetadataRenamePreview,
+) {
+    collect_metadata_file_impl(
+        db,
+        file_id,
+        names,
+        spelling,
+        result.path.members.is_empty(),
+        result,
+    );
+}
+
+struct MetadataFileSearch<'a> {
+    names: &'a [Name],
+    new_name: &'a str,
+    object_references: bool,
+}
+
+fn collect_metadata_file_impl(
+    db: &RootDatabaseImpl,
+    file_id: FileId,
+    names: &[Name],
+    new_name: &str,
+    object_references: bool,
+    result: &mut MetadataRenamePreview,
+) {
+    result.files_read.push(file_id);
+    if db.file_is_unread(file_id) {
+        issue(result, file_id, None, MetadataPreviewIssueKind::UnreadFile);
+        return;
+    }
+    let text = db.file_text(file_id);
+    let parse = db.parse(file_id);
+    let root = parse.syntax_node();
+    if parse.has_errors() {
+        issue(result, file_id, None, MetadataPreviewIssueKind::ParseErrors);
+        return;
+    }
+    {
+        let mut skipped_free_names = false;
+        let symbols = std::cell::OnceCell::new();
+        let offsets = db.file_name_offsets_ref(file_id);
+        let mut candidates = FxHashSet::default();
+        for name in names {
+            candidates.extend(offsets.offsets(&hir::normalize_match_name(name)).iter().copied());
+        }
+        let mut candidates = candidates.into_iter().collect::<Vec<_>>();
+        candidates.sort_unstable();
+        for offset in candidates {
+            let Some(token) = root
+                .token_at_offset(offset.into())
+                .right_biased()
+                .filter(|token| token.kind().is_name_token())
+            else {
+                continue;
+            };
+            // An implicit free metadata name denotes a member, never its owning object.
+            if object_references
+                && matches!(hir::classify_token(&token), hir::NameClass::FreeName { .. })
+            {
+                skipped_free_names = true;
+                continue;
+            }
+            if !matches!(
+                hir::classify_token(&token),
+                hir::NameClass::FieldName { is_call: false, .. }
+                    | hir::NameClass::FreeName { is_call: false, .. }
+            ) {
+                continue;
+            }
+            let symbols = symbols
+                .get_or_init(|| hir::FileSymbolCtx::new(db, file_id).without_binding_types());
+            match symbols.metadata_use_at(offset.into()) {
+                Ok(Some(reference)) if reference.identity == result.target => push_edit(
+                    result,
+                    file_id,
+                    reference.range,
+                    &text,
+                    new_name,
+                    MetadataReferenceLanguage::Bsl,
+                ),
+                Err(error) => issue(
+                    result,
+                    file_id,
+                    Some(TextRange::empty(offset.into())),
+                    MetadataPreviewIssueKind::UnresolvedReference(error),
+                ),
+                _ => {}
+            }
+        }
+        if skipped_free_names {
+            issue(result, file_id, None, MetadataPreviewIssueKind::UnverifiedSources);
+        }
+    }
+    let search = MetadataFileSearch { names, new_name, object_references };
+    index_references(db, file_id, &root, &text, &search, result);
+    query_references(db, file_id, &root, &text, &search, result);
+}
+
 fn index_references(
     db: &RootDatabaseImpl,
     file_id: FileId,
     root: &syntax::SyntaxNode,
     text: &str,
-    names: &[Name],
-    new_name: &str,
+    search: &MetadataFileSearch<'_>,
     result: &mut MetadataRenamePreview,
 ) {
+    let MetadataFileSearch { names, new_name, object_references } = *search;
     for index in root.descendants().filter(|node| node.kind() == SyntaxKind::INDEX_EXPR) {
         let mut children = index.children();
         let Some(receiver) = children.next() else {
             continue;
         };
         let Some(key) = children.next() else { continue };
-        if !hir::metadata_symbol::metadata_receiver_has_members(db, file_id, &receiver) {
-            continue;
-        }
         let strings = key
             .descendants_with_tokens()
             .filter_map(|item| item.into_token())
             .filter(|token| !token.kind().is_trivia())
             .collect::<Vec<_>>();
-        let [token] = strings.as_slice() else {
+        if object_references
+            && !matches!(strings.as_slice(), [token] if token.kind() == SyntaxKind::STRING)
+        {
+            // Dynamic keys have no proven range; retain uncertainty without typing the body.
             issue(
                 result,
                 file_id,
                 Some(key.text_range()),
-                MetadataPreviewIssueKind::DynamicReference,
+                MetadataPreviewIssueKind::UnverifiedSources,
             );
+            continue;
+        }
+        let [token] = strings.as_slice() else {
+            if hir::metadata_symbol::metadata_receiver_has_members(db, file_id, &receiver) {
+                issue(
+                    result,
+                    file_id,
+                    Some(key.text_range()),
+                    MetadataPreviewIssueKind::DynamicReference,
+                );
+            }
             continue;
         };
         if token.kind() != SyntaxKind::STRING {
-            issue(
-                result,
-                file_id,
-                Some(key.text_range()),
-                MetadataPreviewIssueKind::DynamicReference,
-            );
+            if hir::metadata_symbol::metadata_receiver_has_members(db, file_id, &receiver) {
+                issue(
+                    result,
+                    file_id,
+                    Some(key.text_range()),
+                    MetadataPreviewIssueKind::DynamicReference,
+                );
+            }
             continue;
         }
         let raw = token.text();
@@ -342,6 +409,9 @@ fn index_references(
         if content.contains('"')
             || !names.iter().any(|name| stdx::case::eq_ignore_case(content, name.as_str()))
         {
+            continue;
+        }
+        if !hir::metadata_symbol::metadata_receiver_has_members(db, file_id, &receiver) {
             continue;
         }
         let range = TextRange::new(
@@ -374,12 +444,37 @@ fn query_references(
     file_id: FileId,
     root: &syntax::SyntaxNode,
     text: &str,
-    new_name: &str,
+    search: &MetadataFileSearch<'_>,
     result: &mut MetadataRenamePreview,
 ) {
+    let MetadataFileSearch { names, new_name, object_references } = *search;
     let queries = db.all_sdbl_in_file(file_id);
     let packages = db.sdbl_hir_in_file(file_id);
-    let sources = query_source_ranges(db, file_id, root);
+    let relevant = object_references.then(|| {
+        queries
+            .iter()
+            .filter(|(id, _)| {
+                packages.iter().find(|(package_id, _)| package_id == id).is_none_or(
+                    |(_, package)| {
+                        package.source_map.metadata_references().iter().any(|reference| {
+                            reference.owner_kind == result.path.owner_kind
+                                && names.iter().any(|name| {
+                                    stdx::case::eq_ignore_case(&reference.owner_name, name.as_str())
+                                })
+                        })
+                    },
+                )
+            })
+            .map(|(_, query)| query.bsl_literal_range)
+            .collect::<Vec<_>>()
+    });
+    let (sources, skipped_sources) =
+        query_source_ranges_for(db, file_id, root, relevant.as_deref());
+    if skipped_sources || relevant.as_ref().is_some_and(|ranges| ranges.len() < queries.len()) {
+        // Skipped sources may still hide unsupported uses, so absence is not a complete proof.
+        issue(result, file_id, None, MetadataPreviewIssueKind::UnverifiedSources);
+    }
+
     for source in sources.iter().filter(|source| source.requires_text) {
         if !queries.iter().any(|(_, query)| {
             source.range.contains_range(query.bsl_literal_range)
@@ -390,6 +485,9 @@ fn query_references(
         }
     }
     for (id, query) in queries.iter() {
+        if relevant.as_ref().is_some_and(|ranges| !ranges.contains(&query.bsl_literal_range)) {
+            continue;
+        }
         if !sources.iter().any(|source| source.range.contains_range(query.bsl_literal_range)) {
             issue(
                 result,
@@ -594,12 +692,35 @@ fn query_source_ranges(
     file_id: FileId,
     root: &syntax::SyntaxNode,
 ) -> Vec<QuerySource> {
+    query_source_ranges_for(db, file_id, root, None).0
+}
+
+fn query_source_ranges_for(
+    db: &RootDatabaseImpl,
+    file_id: FileId,
+    root: &syntax::SyntaxNode,
+    relevant: Option<&[TextRange]>,
+) -> (Vec<QuerySource>, bool) {
     let mut result = Vec::new();
+    let mut skipped = false;
     for node in root.descendants() {
+        let selected = || {
+            relevant.is_none_or(|ranges| {
+                ranges.iter().any(|range| node.text_range().contains_range(*range))
+            })
+        };
         match node.kind() {
-            SyntaxKind::NEW_EXPR
-                if hir::metadata_symbol::is_query_receiver_at(db, file_id, &node) =>
-            {
+            SyntaxKind::NEW_EXPR => {
+                if !selected() {
+                    skipped |=
+                        syntax::ast_utils::new_expr_type_name_token(&node).is_none_or(|_| {
+                            hir::metadata_symbol::is_query_receiver_at(db, file_id, &node)
+                        });
+                    continue;
+                }
+                if !hir::metadata_symbol::is_query_receiver_at(db, file_id, &node) {
+                    continue;
+                }
                 let requires_text = node
                     .children()
                     .find(|child| child.kind() == SyntaxKind::ARG_LIST)
@@ -621,6 +742,10 @@ fn query_source_ranges(
                 if !matches!(token.text().to_lowercase().as_str(), "текст" | "text") {
                     continue;
                 }
+                if !selected() {
+                    skipped = true;
+                    continue;
+                }
                 let hir::NameClass::FieldName { receiver, .. } = hir::classify_token(&token) else {
                     continue;
                 };
@@ -631,7 +756,7 @@ fn query_source_ranges(
             _ => {}
         }
     }
-    result
+    (result, skipped)
 }
 
 #[cfg(test)]
@@ -1023,6 +1148,512 @@ mod tests {
             "{anchored:#?}"
         );
         assert_eq!(anchored.hits, result.hits);
+    }
+
+    fn add_reference_module(db: &mut RootDatabaseImpl, file: FileId, text: &str) {
+        let mut files = db.source_root_input(BSL_SOURCE_ROOT).root(db).file_set().clone();
+        files.insert(
+            file,
+            VfsPath::new(format!("/rename/base/CommonModules/Late{}/Ext/Module.bsl", file.0)),
+        );
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+        db.set_file_source_root(file, BSL_SOURCE_ROOT);
+        db.set_file_text(file, text);
+    }
+
+    #[test]
+    fn metadata_references_prefilter_finds_late_bsl_string_and_query_without_root_parse() {
+        let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n X = P.Caption;\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut files = db.source_root_input(BSL_SOURCE_ROOT).root(&db).file_set().clone();
+        for id in 200..10_210 {
+            let file = FileId(id);
+            files.insert(
+                file,
+                VfsPath::new(format!("/rename/base/CommonModules/Unused{id}/Ext/Module.bsl")),
+            );
+            db.set_file_source_root(file, BSL_SOURCE_ROOT);
+            db.set_file_text(file, "Процедура Посторонняя()\n X = 1;\nКонецПроцедуры\n");
+        }
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+        let late = FileId(20_000);
+        add_reference_module(&mut db, late, "Процедура Поздняя()\n P = Справочники.pArTnErS.ПустаяСсылка();\n X = P.cAPTION;\n Y = P[\"Caption\"];\n Q = Новый Запрос(\"SELECT P.Caption AS Alias FROM Catalog.Partners AS P\");\nКонецПроцедуры\n");
+        let offset = TextSize::from(source.find("P.Caption").unwrap() as u32 + 2);
+        let result = salsa::attach(&db, || {
+            crate::references::find_references_at_rich(&db, BASE, offset, true, 5)
+        });
+        assert_eq!(
+            db.parse_stats().full,
+            1,
+            "the shared database must retain only the anchor's parse"
+        );
+        assert_eq!(
+            result.files_scanned, 5,
+            "only the anchor, late module and three XML candidates consume budget"
+        );
+        assert!(
+            !result.files_capped,
+            "exactly reaching the last candidate is complete with respect to the file budget"
+        );
+        assert_eq!(result.hits.iter().filter(|hit| hit.file_id == late).count(), 3, "{result:#?}");
+        assert_eq!(result.resolved.len(), result.hits.len());
+        let exhaustive = metadata_rename_preview(&db, BASE, &target(), "Caption2", 20_000).unwrap();
+        let known_bsl = result
+            .hits
+            .iter()
+            .filter(|hit| hit.file_id != DECLARATION)
+            .map(|hit| (hit.file_id, hit.range))
+            .collect::<FxHashSet<_>>();
+        let exhaustive_bsl =
+            exhaustive.edits.iter().map(|edit| (edit.file_id, edit.range)).collect();
+        assert_eq!(known_bsl, exhaustive_bsl);
+        let limited = crate::references::find_references_at_rich(&db, BASE, offset, true, 2);
+        assert!(limited.files_capped);
+        assert_eq!(limited.files_scanned, 2);
+    }
+
+    #[test]
+    fn metadata_reference_batches_use_current_overlay_and_leave_sibling_query_usable() {
+        let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n X = P.Caption;\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let late = FileId(200);
+        add_reference_module(&mut db, late, "Процедура П() КонецПроцедуры");
+        let offset = TextSize::from(source.find("P.Caption").unwrap() as u32 + 2);
+        let before = crate::references::find_references_at_rich(&db, BASE, offset, false, 32);
+        assert!(before.hits.iter().all(|hit| hit.file_id != late));
+        db.set_frozen_file_content(std::sync::Arc::new(
+            ide_db::base_db::FrozenFileContentSnapshot::new(
+                std::sync::Arc::default(),
+                std::sync::Arc::new(
+                    [(late, std::sync::Arc::from("Процедура П() КонецПроцедуры"))]
+                        .into_iter()
+                        .collect(),
+                ),
+            ),
+        ));
+        db.set_file_text(late, source);
+        let after = crate::references::find_references_at_rich(&db, BASE, offset, false, 32);
+        assert_eq!(after.hits.iter().filter(|hit| hit.file_id == late).count(), 1);
+        assert!(after.hits.iter().all(|hit| hit.kind != crate::ReferenceKind::Declaration));
+        db.set_file_text(late, "Процедура П() КонецПроцедуры");
+        let changed = crate::references::find_references_at_rich(&db, BASE, offset, false, 32);
+        assert_eq!(before.hits, changed.hits);
+        let cancelled = db.clone();
+        let snapshot = cancelled.reference_snapshot();
+        let batch = snapshot.open_batch();
+        cancelled.cancellation_token().cancel();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                salsa::attach_allow_change(&batch, || batch.parse(BASE))
+            }))
+            .is_err(),
+            "cancellation of the request must reach its independent semantic batch"
+        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::references::find_references_at_rich(&cancelled, BASE, offset, false, 32)
+        }))
+        .is_err());
+        assert_eq!(
+            crate::references::find_references_at_rich(&db, BASE, offset, false, 32).hits,
+            before.hits
+        );
+    }
+
+    #[test]
+    fn metadata_references_by_name_does_not_assert_uniqueness_after_anchor_budget() {
+        let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n X = P.Caption;\nКонецПроцедуры\n";
+        let db = database(source, source, "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut request = crate::ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Name("Catalog.Partners.Caption".into()),
+            anchor_files: None,
+            area: crate::ReferenceArea::default(),
+            kinds: None,
+            include_declaration: true,
+            max_files: 1,
+        };
+        let partial = crate::find_references_by_name(&db, &request, &[]);
+        assert!(
+            matches!(partial.outcome, crate::ReferencesOutcome::Partial { .. }),
+            "{partial:#?}"
+        );
+        assert!(partial.hits.is_empty());
+        assert_eq!(partial.files_scanned, 1);
+        request.max_files = 32;
+        assert_eq!(
+            crate::find_references_by_name(&db, &request, &[]).outcome,
+            crate::ReferencesOutcome::Ambiguous
+        );
+        request.anchor_files = Some([BASE].into_iter().collect());
+        let anchored = crate::find_references_by_name(&db, &request, &[]);
+        assert!(anchored.hits.iter().all(|hit| hit.file_id != EXTENSION));
+    }
+
+    #[test]
+    fn metadata_name_budget_does_not_reclassify_bare_names_and_reuses_unresolved_answer() {
+        let db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut request = crate::ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Name("NoSuchBareName".into()),
+            anchor_files: None,
+            area: crate::ReferenceArea::default(),
+            kinds: None,
+            include_declaration: true,
+            max_files: 1,
+        };
+        let bare = crate::find_references_by_name(&db, &request, &[]);
+        assert_eq!(bare.outcome, crate::ReferencesOutcome::NotFound, "{bare:#?}");
+        request.anchor = crate::ReferenceAnchor::Name("Сообщить".into());
+        let platform = crate::find_references_by_name(&db, &request, &[]);
+        assert!(
+            matches!(platform.outcome, crate::ReferencesOutcome::UnsupportedSymbol { .. }),
+            "{platform:#?}"
+        );
+        request.anchor = crate::ReferenceAnchor::Name("Catalog.NoSuchObject.Caption".into());
+        request.max_files = 2;
+        let unresolved = crate::find_references_by_name(&db, &request, &[]);
+        assert!(
+            matches!(unresolved.outcome, crate::ReferencesOutcome::Partial { .. }),
+            "{unresolved:#?}"
+        );
+        assert_eq!(unresolved.files_scanned, 2);
+        assert!(!unresolved.files_capped);
+        assert!(unresolved.hits.is_empty());
+    }
+
+    #[test]
+    fn metadata_references_keep_the_existing_field_and_common_method_name_priorities() {
+        let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n X = P.Caption;\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut files = db.source_root_input(BSL_SOURCE_ROOT).root(&db).file_set().clone();
+        for (file, path, text) in [
+            (
+                FileId(200),
+                "/rename/base/Catalogs/Partners/Ext/ObjectModule.bsl",
+                "Процедура Caption() Экспорт\nКонецПроцедуры",
+            ),
+            (
+                FileId(201),
+                "/rename/base/CommonModules/Catalog/Ext/Module.bsl",
+                "Процедура Partners() Экспорт\nКонецПроцедуры",
+            ),
+        ] {
+            files.insert(file, VfsPath::new(path));
+            db.set_file_source_root(file, BSL_SOURCE_ROOT);
+            db.set_file_text(file, text);
+        }
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+        assert!(
+            crate::resolve_declarations(&db, "Catalog.Partners.Caption").is_empty(),
+            "the metadata field already wins over an object method"
+        );
+        let method = crate::resolve_declarations(&db, "Catalog.Partners");
+        assert_eq!(method.len(), 1);
+        assert_eq!(method[0].file_id, FileId(201));
+        let request = crate::ReferencesRequest {
+            anchor: crate::ReferenceAnchor::Name("Catalog.Partners".into()),
+            anchor_files: Some([BASE, FileId(201)].into_iter().collect()),
+            area: crate::ReferenceArea::default(),
+            kinds: None,
+            include_declaration: true,
+            max_files: 32,
+        };
+        let result = crate::find_references_by_name(&db, &request, &[]);
+        assert_eq!(result.declarations.len(), 1, "{result:#?}");
+        assert_eq!(result.declarations[0].file_id, FileId(201));
+    }
+
+    #[test]
+    fn query_constructor_sources_do_not_infer_the_containing_method() {
+        let source = "Процедура Тест()\n Q = Новый Запрос(\"SELECT 1\");\n Q2 = New qUeRy(\"SELECT 2\");\n S = Новый Структура(\"Other\", НеизвестныйМетод());\nКонецПроцедуры\n";
+        let mut db = RootDatabaseImpl::new_with_salsa_events();
+        let mut files = FileSet::new();
+        files.insert(BASE, VfsPath::new("/query-constructor.bsl"));
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+        db.set_file_source_root(BASE, BSL_SOURCE_ROOT);
+        db.set_file_text(BASE, source);
+        let parse = db.parse(BASE);
+        let sources = query_source_ranges(&db, BASE, &parse.syntax_node());
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|source| source.requires_text));
+        assert!(db.salsa_event_report().unwrap().iter().all(|row| !row.name.contains("infer")));
+    }
+
+    #[test]
+    fn metadata_explicit_binding_does_not_infer_the_containing_method() {
+        let source = "Процедура Тест(Partners)\n X = Partners;\nКонецПроцедуры\n";
+        let mut db = RootDatabaseImpl::new_with_salsa_events();
+        let mut files = FileSet::new();
+        files.insert(BASE, VfsPath::new("/metadata-binding.bsl"));
+        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(files));
+        db.set_file_source_root(BASE, BSL_SOURCE_ROOT);
+        db.set_file_text(BASE, source);
+        let at = TextSize::from(source.rfind("Partners").unwrap() as u32);
+        assert!(hir::metadata_symbol::metadata_use_at(&db, BASE, at).unwrap().is_none());
+        assert!(db.salsa_event_report().unwrap().iter().all(|row| !row.name.contains("infer")));
+    }
+
+    #[test]
+    fn shared_metadata_context_keeps_module_code_method_and_shadowed_receivers() {
+        let source = "X = Справочники.Partners;\nПроцедура Локальная(Справочники)\n X = Справочники.Partners;\nКонецПроцедуры\nПроцедура Глобальная()\n X = Справочники.Partners;\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let context = hir::FileSymbolCtx::new(&db, BASE).without_binding_types();
+        let positions = source
+            .match_indices(".Partners")
+            .map(|(offset, _)| TextSize::from(offset as u32 + 1))
+            .collect::<Vec<_>>();
+        for &position in &positions {
+            assert_eq!(
+                context.metadata_use_at(position),
+                hir::metadata_symbol::metadata_use_at(&db, BASE, position)
+            );
+        }
+        let module = context.metadata_use_at(positions[0]).unwrap().unwrap();
+        let local = context.metadata_use_at(positions[1]);
+        let global = context.metadata_use_at(positions[2]).unwrap().unwrap();
+        assert_eq!(module.identity.declaration_file, DECLARATION);
+        assert_eq!(module.identity, global.identity);
+        assert_eq!(local, Err(MetadataIdentityError::MissingDeclaration));
+        assert!(global.path.members.is_empty());
+    }
+
+    #[test]
+    fn direct_collection_owner_projection_matches_inference() {
+        let source = "X = Перечисления.Kinds.Partners;\nПроцедура Локальная(Перечисления)\n X = Перечисления.Kinds.Partners;\nКонецПроцедуры\nПроцедура Глобальная()\n X = Enums.Kinds.Partners;\n M = Перечисления;\n Y = M.Kinds.Partners;\n Z = Перечисления.Unknown.Partners;\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let declaration = FileId(110);
+        let mut metadata = db.source_root_input(METADATA_SOURCE_ROOT).root(&db).file_set().clone();
+        metadata.insert(declaration, VfsPath::new(fixture_path("/rename/base/Enums/Kinds.xml")));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(metadata));
+        db.set_file_source_root(declaration, METADATA_SOURCE_ROOT);
+        db.set_file_text(declaration, "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Enum uuid='00000000-0000-0000-0000-000000000010'><Properties><Name>Kinds</Name></Properties><ChildObjects><EnumValue uuid='00000000-0000-0000-0000-000000000011'><Properties><Name>Partners</Name></Properties></EnumValue></ChildObjects></Enum></MetaDataObject>");
+        db.set_metadata_listing(
+            fixture_path("/rename/base").to_str().unwrap(),
+            MetadataListingData {
+                entries: vec![
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Partners".into(),
+                        main: DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Catalog,
+                        name: "Customers".into(),
+                        main: OTHER_DECLARATION,
+                        predefined: None,
+                    },
+                    MdoEntry {
+                        kind: MdoType::Enum,
+                        name: "Kinds".into(),
+                        main: declaration,
+                        predefined: None,
+                    },
+                ],
+                ..MetadataListingData::default()
+            },
+        );
+        let context = hir::FileSymbolCtx::new(&db, BASE).without_binding_types();
+        let parse = db.parse(BASE);
+        let root = parse.syntax_node();
+        use hir::TypeKernelDb;
+        let mut known = Vec::new();
+        for (offset, _) in source.match_indices(".Partners") {
+            let position = TextSize::from(offset as u32 + 1);
+            let token = root.token_at_offset(position).right_biased().unwrap();
+            let hir::NameClass::FieldName { receiver, .. } = hir::classify_token(&token) else {
+                panic!("expected member")
+            };
+            let ordinary = hir::Semantics::new(&db).type_of_expr(BASE, &receiver);
+            let fast = context.metadata_use_at(position);
+            match db.lookup_type(ordinary) {
+                hir::TypeKind::ObjectManager(facet) => {
+                    assert_eq!(facet.mdo, MdoType::Enum);
+                    assert_eq!(facet.name, "Kinds");
+                    let resolved = fast.unwrap().unwrap();
+                    assert_eq!(resolved.path.owner_kind, facet.mdo);
+                    assert_eq!(resolved.path.owner_name, Name::new(&facet.name));
+                    assert_eq!(
+                        resolved.path.members,
+                        vec![DeclarationSegment {
+                            kind: "EnumValue".into(),
+                            name: "Partners".into()
+                        }]
+                    );
+                    assert_eq!(resolved.identity.declaration_file, declaration);
+                    assert_eq!(
+                        resolved.identity.declaration_uuid,
+                        bsl_metadata::Uuid::from_u128(17)
+                    );
+                    known.push(position);
+                }
+                hir::TypeKind::Unknown => {
+                    assert_eq!(fast, Err(MetadataIdentityError::MissingDeclaration))
+                }
+                other => panic!("unexpected baseline {other:?}"),
+            }
+        }
+        assert_eq!(known.len(), 3, "module code, global collection and manager alias");
+    }
+
+    #[test]
+    fn metadata_reference_parallel_batches_keep_budget_and_order() {
+        let source = "Процедура Тест()\n X = Справочники.Partners;\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        for id in 200..400 {
+            add_reference_module(&mut db, FileId(id), source);
+        }
+        let at = TextSize::from(source.find(".Partners").unwrap() as u32 + 1);
+        for max_files in [9, 100, 500] {
+            let run = |threads| {
+                let db = db.clone();
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(
+                    move || {
+                        crate::references::find_references_at_rich(&db, BASE, at, true, max_files)
+                    },
+                )
+            };
+            let one = run(1);
+            let four = run(4);
+            assert_eq!(one.hits, four.hits);
+            assert_eq!(one.resolved.len(), four.resolved.len());
+            for (key, coordinates) in &one.resolved {
+                let parallel = four.resolved.get(key).unwrap();
+                assert_eq!(coordinates.place, parallel.place);
+                assert_eq!(coordinates.utf8_range, parallel.utf8_range);
+            }
+            assert_eq!(one.outcome, four.outcome);
+            assert_eq!(one.files_scanned, four.files_scanned);
+            assert_eq!(one.files_capped, four.files_capped);
+            assert_eq!(one.files_capped, max_files < 500);
+            assert!(one.files_scanned <= max_files);
+            if max_files == 500 {
+                assert!(one.files_scanned > 200);
+            }
+        }
+    }
+
+    #[test]
+    fn readonly_object_search_does_not_invent_unverified_sources() {
+        let source = "Процедура Тест()\n X = Справочники.Partners;\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut path = target();
+        path.members.clear();
+        let mut result = MetadataRenamePreview {
+            target: db.metadata_identity(BASE, &path).unwrap(),
+            path,
+            edits: Vec::new(),
+            files_read: Vec::new(),
+            issues: Vec::new(),
+        };
+        collect_metadata_references_file(
+            &db,
+            BASE,
+            &[Name::new("Partners")],
+            "Partners",
+            &mut result,
+        );
+        assert_eq!(result.edits.len(), 1);
+        assert!(result.issues.is_empty(), "{result:#?}");
+    }
+
+    #[test]
+    fn readonly_object_search_keeps_manager_alias_query_and_index_ranges() {
+        let source = "Процедура Тест(Partners, Key)\n X = Partners;\n Manager = Справочники;\n A = Manager.Partners;\n B = Manager[\"Partners\"];\n C = Manager[Key];\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P\");\nКонецПроцедуры\nПроцедура Посторонняя(Key)\n Q = Новый Запрос;\n Q.Текст = \"SELECT C.Caption FROM Catalog.Customers AS C\";\n X = Q[Key];\nКонецПроцедуры\n";
+        let db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let mut path = target();
+        path.members.clear();
+        let identity = db.metadata_identity(BASE, &path).unwrap();
+        let mut strict = MetadataRenamePreview {
+            target: identity,
+            path,
+            edits: Vec::new(),
+            files_read: Vec::new(),
+            issues: Vec::new(),
+        };
+        let mut readonly = strict.clone();
+        let names = [Name::new("Partners")];
+        collect_metadata_file(&db, BASE, &names, "Partners", &mut strict);
+        collect_metadata_references_file(&db, BASE, &names, "Partners", &mut readonly);
+        let ranges = |preview: &MetadataRenamePreview| {
+            preview.edits.iter().map(|edit| (edit.range, edit.language)).collect::<Vec<_>>()
+        };
+        assert_eq!(ranges(&strict), ranges(&readonly));
+        assert_eq!(readonly.edits.len(), 3, "{readonly:#?}");
+        assert!(strict
+            .issues
+            .iter()
+            .any(|issue| issue.kind == MetadataPreviewIssueKind::DynamicReference));
+        assert!(readonly
+            .issues
+            .iter()
+            .any(|issue| issue.kind == MetadataPreviewIssueKind::UnverifiedSources));
+    }
+
+    #[test]
+    fn metadata_object_references_skip_other_queries_and_match_exhaustive_known_ranges() {
+        let source = "Процедура Тест()\n P = Справочники.Partners.ПустаяСсылка();\n Q = Новый Запрос(\"SELECT P.Caption FROM Catalog.Partners AS P\");\nКонецПроцедуры\n";
+        let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let unrelated = FileId(200);
+        add_reference_module(&mut db, unrelated, "Процедура П()\n Q = Новый Запрос(\"SELECT C.Caption FROM Catalog.Customers AS C\");\n X = Справочники.Customers[\"Caption\"];\nКонецПроцедуры");
+        let commands = include_str!("../../bsl-metadata/fixtures/rename/commands.xml")
+            .replace("Partners", "Partn&#101;rs");
+        add_xml(&mut db, FileId(201), "/rename/base/Ext/CommandInterface.xml", &commands);
+        let other_composition = include_str!("../../bsl-metadata/fixtures/rename/composition.xml")
+            .replace("Partners", "Customers")
+            .replace("Cap&#116;ion", "Caption");
+        add_xml(
+            &mut db,
+            FileId(202),
+            "/rename/base/CommonTemplates/Other/Ext/Template.xml",
+            &other_composition,
+        );
+        add_xml(&mut db, FileId(203), "/rename/base/CommonForms/Other/Ext/Form.xml",
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Field' id='1'><DataPath>Partner.Caption</DataPath><Title>A &amp; B</Title></InputField></ChildItems></Form>");
+        let offset = TextSize::from(source.find("Partners").unwrap() as u32);
+        let result = crate::references::find_references_at_rich(&db, BASE, offset, true, 32);
+        assert_eq!(
+            result.files_scanned, 4,
+            "the anchor, two XML declarations and the numeric-entity XML reference"
+        );
+        let mut object = target();
+        object.members.clear();
+        let exhaustive =
+            metadata_rename_preview(&db, BASE, &object, "RenamedPartners", 32).unwrap();
+        let known_bsl = result
+            .hits
+            .iter()
+            .filter(|hit| hit.file_id == BASE || hit.file_id == unrelated)
+            .map(|hit| (hit.file_id, hit.range))
+            .collect::<FxHashSet<_>>();
+        assert_eq!(
+            known_bsl,
+            exhaustive.edits.iter().map(|edit| (edit.file_id, edit.range)).collect()
+        );
+        let target_identity = db.metadata_identity(BASE, &object).unwrap();
+        let xml_files = db.source_root_input(METADATA_SOURCE_ROOT).root(&db);
+        let exhaustive_xml = xml_files
+            .iter()
+            .flat_map(|file| {
+                xml_target::metadata_uses_in_xml(&db, file, None)
+                    .map(|resolved| resolved.uses)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|reference| reference.identity == target_identity)
+                    .map(move |reference| (file, reference.range))
+            })
+            .collect::<FxHashSet<_>>();
+        let known_xml = result
+            .hits
+            .iter()
+            .filter(|hit| hit.file_id != BASE && hit.file_id != unrelated)
+            .map(|hit| (hit.file_id, hit.range))
+            .collect::<FxHashSet<_>>();
+        assert_eq!(known_xml, exhaustive_xml);
+        assert!(
+            known_xml.iter().any(|(file, _)| *file == FileId(201)),
+            "numeric entities must not hide an owner reference"
+        );
+        assert!(matches!(result.outcome, crate::ReferencesOutcome::Partial { ref reasons }
+            if reasons.iter().any(|issue| issue.kind == MetadataPreviewIssueKind::UnverifiedSources)));
     }
 
     fn add_xml(db: &mut RootDatabaseImpl, id: FileId, path: &str, text: &str) {

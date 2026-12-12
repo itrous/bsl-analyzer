@@ -51,19 +51,20 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def workspace_manifest(workspace):
+def workspace_manifest(workspace, *, corpus=False):
+    """Hash inputs in directory-first order; corpus mode excludes only Git data."""
     entries = []
     for dirpath, dirnames, filenames in os.walk(workspace):
         dirnames[:] = sorted(
             name for name in dirnames
-            if name not in (".git", ".bsl-analyzer", "target")
+            if name not in ((".git",) if corpus else (".git", ".bsl-analyzer", "target"))
             and not os.path.islink(os.path.join(dirpath, name))
         )
         for name in sorted(filenames):
-            if name == "input-manifest.json":
+            if not corpus and name == "input-manifest.json":
                 continue
             path = os.path.join(dirpath, name)
-            if os.path.islink(path):
+            if os.path.islink(path) and not corpus:
                 continue
             relative = os.path.relpath(path, workspace).replace(os.sep, "/")
             entries.append({"path": relative, "sha256": sha256_file(path), "bytes": os.path.getsize(path)})

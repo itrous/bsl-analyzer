@@ -21,7 +21,8 @@ pub use input::{
 pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, file_text_query, file_text_unmemoized, method_regions_query, parse_query,
-    read_disk_text, resolve_vfs_path_ci_query, resolve_vfs_path_query, set_parse_lru_sweep_mode,
+    read_disk_revision, read_disk_text, resolve_vfs_path_ci_query, resolve_vfs_path_query,
+    set_parse_lru_sweep_mode,
 };
 pub use scope::AnalysisScope;
 
@@ -88,6 +89,11 @@ impl FrozenFileContentSnapshot {
             .get(&file_id)
             .map(AsRef::as_ref)
             .or_else(|| self.is_unreadable(file_id).then_some(""))
+    }
+
+    /// Share a captured overlay with another input-only view without copying its bytes.
+    pub fn overlay_text(&self, file_id: FileId) -> Option<Arc<str>> {
+        self.open_texts.get(&file_id).cloned()
     }
 }
 
@@ -237,6 +243,7 @@ pub struct Files {
     source_roots: Arc<DashMap<SourceRootId, SourceRootInput, BuildHasherDefault<FxHasher>>>,
     file_source_roots: Arc<DashMap<FileId, FileSourceRootInput, BuildHasherDefault<FxHasher>>>,
     file_source_root_fallback: Arc<OnceLock<FileSourceRootInput>>,
+    frozen_root_mappings: Arc<OnceLock<Vec<(vfs::file_set::FileSet, FileSourceRootInput)>>>,
     parse_snapshots: Arc<DashMap<FileId, ParseSnapshot, BuildHasherDefault<FxHasher>>>,
     parse_counters: Arc<ParseCounters>,
     disk_drifts: Arc<AtomicU64>,
@@ -541,13 +548,39 @@ impl Files {
         })
     }
 
-    /// The explicit mapping, or the single-source-root fallback configured for an
-    /// immutable batch database.
+    /// Explicit registration, immutable root membership, then a single-root fallback.
     pub fn try_file_source_root(&self, file_id: FileId) -> Option<FileSourceRootInput> {
         self.file_source_roots
             .get(&file_id)
             .map(|entry| *entry.value())
+            .or_else(|| {
+                self.frozen_root_mappings.get().and_then(|roots| {
+                    roots
+                        .iter()
+                        .find_map(|(files, input)| files.path_for_file(&file_id).map(|_| *input))
+                })
+            })
             .or_else(|| self.file_source_root_fallback.get().copied())
+    }
+
+    /// Freeze root membership with one Salsa mapping input per root, sharing FileSets.
+    /// Explicit registrations still take precedence over this immutable batch view.
+    pub fn set_frozen_root_mappings(
+        &self,
+        db: &mut dyn SourceDatabase,
+        roots: &[(SourceRootId, SourceRoot)],
+    ) {
+        let mappings = roots
+            .iter()
+            .map(|(id, root)| {
+                let input = FileSourceRootInput::builder(*id).durability(root.durability()).new(db);
+                (root.file_set().clone(), input)
+            })
+            .collect();
+        assert!(
+            self.frozen_root_mappings.set(mappings).is_ok(),
+            "frozen root mappings can only be installed once"
+        );
     }
 
     /// Configure a fallback mapping for files in a single frozen source root.
@@ -624,6 +657,46 @@ mod tests {
     use super::*;
     use vfs::file_set::FileSet;
     use vfs::VfsPath;
+
+    #[test]
+    fn frozen_root_mappings_use_two_inputs_for_growing_bsl_and_xml_roots() {
+        for count in [100, 10_000] {
+            let mut bsl = FileSet::new();
+            let mut xml = FileSet::new();
+            for id in 0..count {
+                bsl.insert(FileId(id), VfsPath::new(format!("/root/M{id}.bsl")));
+                xml.insert(FileId(count + id), VfsPath::new(format!("/root/M{id}.xml")));
+            }
+            let roots = [
+                (BSL_SOURCE_ROOT, SourceRoot::new_local(bsl)),
+                (METADATA_SOURCE_ROOT, SourceRoot::new_metadata(xml)),
+            ];
+            let mut db = TestDatabase::default();
+            let files = db.files.clone();
+            for (id, root) in &roots {
+                db.set_source_root(*id, root.clone());
+            }
+            files.set_frozen_root_mappings(&mut db, &roots);
+            assert_eq!(files.file_source_roots.len(), 0, "no per-file Salsa mapping inputs");
+            assert_eq!(files.frozen_root_mappings.get().unwrap().len(), 2);
+            assert_eq!(
+                files.file_source_root(FileId(0)),
+                files.file_source_root(FileId(count - 1))
+            );
+            assert_eq!(
+                files.file_source_root(FileId(count)),
+                files.file_source_root(FileId(count * 2 - 1))
+            );
+            assert_eq!(files.file_source_root(FileId(0)).source_root_id(&db), BSL_SOURCE_ROOT);
+            assert_eq!(
+                files.file_source_root(FileId(count)).source_root_id(&db),
+                METADATA_SOURCE_ROOT
+            );
+            assert!(files.try_file_source_root(FileId(count * 2)).is_none());
+            files.set_file_source_root(&mut db, FileId(0), METADATA_SOURCE_ROOT);
+            assert_eq!(files.file_source_root(FileId(0)).source_root_id(&db), METADATA_SOURCE_ROOT);
+        }
+    }
 
     #[salsa::db]
     #[derive(Clone)]
@@ -1114,6 +1187,24 @@ mod tests {
         let decoded = queries::decode_disk_bytes(raw.as_bytes()).unwrap();
         assert_eq!(decoded, raw);
         assert_eq!(input::content_revision(&decoded), input::content_revision(raw));
+    }
+
+    #[test]
+    fn streamed_revision_checks_utf8_and_matches_editor_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Template.xml");
+        for prefix in [0, input::REVISION_CHUNK_BYTES - 1, input::REVISION_CHUNK_BYTES * 2 - 2] {
+            let text = format!("{}💬Ж", "x".repeat(prefix));
+            std::fs::write(&path, &text).unwrap();
+            assert_eq!(read_disk_revision(&path).unwrap(), (content_revision(&text), text.len()));
+            let mut bytes = text.into_bytes();
+            bytes.pop();
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                read_disk_revision(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

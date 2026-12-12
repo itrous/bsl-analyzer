@@ -167,6 +167,83 @@ mod tests {
     }
 
     #[test]
+    fn catch_returns_require_proven_exception_or_observable_state() {
+        for (caught, expected) in [
+            ("Return;", 1),
+            ("Return Undefined;", 1),
+            ("Return False;", 1),
+            ("Return 0;", 1),
+            ("Return \"failed\";", 1),
+            ("Return Other;", 1),
+            ("Failure = Undefined;\nReturn Failure;", 1),
+            ("Failure = False;\nReturn Failure;", 1),
+            ("Failure = Other;\nReturn Failure;", 1),
+            ("Return ErrorDescription();", 0),
+            ("Возврат ОписаниеОшибки();", 0),
+            ("Return ErrorInfo();", 0),
+            ("Возврат ИнформацияОбОшибке();", 0),
+            ("Return ErrorInfo().Description;", 0),
+            ("Failure = ErrorDescription();\nReturn Failure;", 0),
+            ("Result.Failure = ErrorDescription();\nReturn Result;", 0),
+            ("Result.Failure = ErrorDescription();\nResult.Other = 1;\nReturn Result;", 0),
+            ("Result.Failure = ErrorDescription();\nReturn Other;", 0),
+            ("Result.Failure = ErrorDescription();\nResult.Failure = False;\nReturn Result;", 1),
+            ("Failure = ErrorDescription();\nFailure = Undefined;\nReturn Failure;", 1),
+            ("Count = Count + 1;\nReturn Undefined;", 0),
+            ("Count = Count + 1;\nReturn Other;", 0),
+            ("Count = 1;\nReturn Undefined;", 1),
+            ("Count = Count + 0;\nReturn Count;", 1),
+            ("Count = Count + 1;\nCount = 0;\nReturn Count;", 1),
+        ] {
+            let code = format!(
+                "Function Test(Val Other, Result, Count)\nTry\nWork();\nExcept\n{caught}\nEndTry;\nEndFunction"
+            );
+            let diagnostics = configured_diagnostics(&code);
+            assert_eq!(diagnostics.len(), expected, "{code}\n{diagnostics:#?}");
+        }
+    }
+
+    #[test]
+    fn exception_sources_are_bound_to_the_current_handler() {
+        let code = include_str!("fixtures/catch_return_provenance.bsl");
+        let diagnostics = configured_diagnostics(code);
+        let lines: Vec<_> = diagnostics
+            .iter()
+            .map(|diagnostic| code[..u32::from(diagnostic.range.start()) as usize].lines().count())
+            .collect();
+        assert_eq!(lines, [4, 20], "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn wrapping_an_inner_exception_does_not_expose_the_outer_exception() {
+        let code = r#"Function Test()
+    Try
+        Work();
+    Except
+        Try
+            Work();
+        Except
+            Return New Structure("Failure", ErrorDescription());
+        EndTry;
+    EndTry;
+EndFunction"#;
+        let diagnostics = configured_diagnostics(code);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn shadowed_exception_sources_do_not_prove_a_return() {
+        for source in ["ErrorDescription", "ОписаниеОшибки", "ErrorInfo", "ИнформацияОбОшибке"]
+        {
+            let code = format!(
+                "Function {source}()\nReturn Undefined;\nEndFunction\nFunction Test()\nTry\nWork();\nExcept\nReturn {source}();\nEndTry;\nEndFunction"
+            );
+            let diagnostics = configured_diagnostics(&code);
+            assert_eq!(diagnostics.len(), 1, "{code}\n{diagnostics:#?}");
+        }
+    }
+
+    #[test]
     fn observable_exception_results_do_not_emit() {
         let code = include_str!("fixtures/observable_catch_results.bsl");
         let diagnostics = configured_diagnostics(code);
@@ -198,6 +275,81 @@ mod tests {
         let code = include_str!("fixtures/shadowed_catch_formatters.bsl");
         let diagnostics = configured_diagnostics(code);
         assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn platform_error_formatters_preserve_exception_sources() {
+        for (manager, method, source) in [
+            ("ОбработкаОшибок.", "КраткоеПредставлениеОшибки", "ИнформацияОбОшибке"),
+            ("ОбработкаОшибок.", "ПодробноеПредставлениеОшибки", "ИнформацияОбОшибке"),
+            ("ErrorProcessing.", "BriefErrorDescription", "ErrorInfo"),
+            ("ErrorProcessing.", "DetailErrorDescription", "ErrorInfo"),
+            ("", "КраткоеПредставлениеОшибки", "ИнформацияОбОшибке"),
+            ("", "ПодробноеПредставлениеОшибки", "ИнформацияОбОшибке"),
+            ("", "BriefErrorDescription", "ErrorInfo"),
+            ("", "DetailErrorDescription", "ErrorInfo"),
+        ] {
+            for caught in [
+                format!("Return {manager}{method}({source}());"),
+                format!("Failure = {source}();\nReturn {manager}{method}(Failure);"),
+                format!("Failure = {manager}{method}({source}());\nReturn Failure;"),
+            ] {
+                let code = format!(
+                    "Function Test()\nTry\nWork();\nExcept\n{caught}\nEndTry;\nEndFunction"
+                );
+                let diagnostics = configured_diagnostics(&code);
+                assert!(diagnostics.is_empty(), "{code}\n{diagnostics:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn platform_error_formatters_require_unshadowed_globals() {
+        for name in [
+            "КраткоеПредставлениеОшибки",
+            "ПодробноеПредставлениеОшибки",
+            "BriefErrorDescription",
+            "DetailErrorDescription",
+        ] {
+            let code = format!(
+                "Function {name}(Info)\nReturn Undefined;\nEndFunction\nFunction Test()\nTry\nWork();\nExcept\nReturn {name}(ErrorInfo());\nEndTry;\nEndFunction"
+            );
+            let diagnostics = configured_diagnostics(&code);
+            assert_eq!(diagnostics.len(), 1, "{code}\n{diagnostics:#?}");
+        }
+    }
+
+    #[test]
+    fn platform_error_formatters_require_a_proven_receiver() {
+        for (manager, method) in [
+            ("ОбработкаОшибок", "КраткоеПредставлениеОшибки"),
+            ("ErrorProcessing", "BriefErrorDescription"),
+        ] {
+            for (parameter, setup) in
+                [(manager, "".to_owned()), ("", format!("{manager} = New Structure;"))]
+            {
+                let code = format!(
+                    "Function Test({parameter})\n{setup}\nTry\nWork();\nExcept\nReturn {manager}.{method}(ErrorInfo());\nEndTry;\nEndFunction"
+                );
+                let diagnostics = configured_diagnostics(&code);
+                assert_eq!(diagnostics.len(), 1, "{code}\n{diagnostics:#?}");
+            }
+
+            let code = format!(
+                "Function Test()\nTry\nWork();\nExcept\nReturn {manager}.{method}(ErrorInfo());\nEndTry;\nEndFunction"
+            );
+            let mut fixture = test_fixture::CfeFixtureBuilder::new("");
+            fixture.add_base_module(
+                manager,
+                &format!("Function {method}(Info) Export\nReturn Undefined;\nEndFunction"),
+            );
+            let diagnostics = crate::test_utils::check_with_cfe(&code, fixture.build());
+            let count = diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == DiagnosticCode::MissingCodeTryCatchEx)
+                .count();
+            assert_eq!(count, 1, "{code}\n{diagnostics:#?}");
+        }
     }
 
     #[test]
@@ -250,11 +402,28 @@ mod tests {
     }
 
     #[test]
+    fn a_counter_transferred_through_an_array_remains_observable() {
+        let code = r#"Function Test()
+    Values = New Array;
+    Count = 0;
+    Try
+        Work();
+    Except
+        Count = Count + 1;
+    EndTry;
+    Values.Add(Count);
+    Return Values.Count();
+EndFunction"#;
+        let diagnostics = configured_diagnostics(code);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+
+    #[test]
     fn array_calls_preserve_the_failure_variable() {
         for (call, result, expected) in [
             ("Values.Add(Failure)", "Failure", 0),
             ("Values.Insert(Index, Failure)", "Failure", 0),
-            ("Values.Insert(Index, Failure)", "Index", 0),
+            ("Values.Insert(Index, Failure)", "Index", 1),
             ("UnknownValues.Add(Failure)", "Failure", 1),
             ("Add(Failure)", "Failure", 1),
         ] {

@@ -201,8 +201,12 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         self
     }
 
-    fn db(&self) -> &'db DB {
+    pub(crate) fn db(&self) -> &'db DB {
         self.sema.db
+    }
+
+    pub(crate) fn file_id(&self) -> FileId {
+        self.file_id
     }
 
     pub fn symbol_for_token(&self, token: &syntax::SyntaxToken) -> Option<SemanticSymbol> {
@@ -690,7 +694,12 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         map
     }
 
-    fn type_of_expr(&self, node: &syntax::SyntaxNode) -> TypeId {
+    pub(crate) fn contains_expression(&self, node: &syntax::SyntaxNode) -> bool {
+        self.body_for_node(node.clone())
+            .is_some_and(|(_, _, source_map)| source_map.expr_at_range(node.text_range()).is_some())
+    }
+
+    pub(crate) fn type_of_expr(&self, node: &syntax::SyntaxNode) -> TypeId {
         let range = node.text_range();
         if let Some((owner, body, source_map)) = self.body_for_node(node.clone()) {
             if let Some(expr_id) = source_map.expr_at_range(range) {

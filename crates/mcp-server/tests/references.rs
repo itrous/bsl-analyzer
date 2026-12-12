@@ -239,7 +239,7 @@ async fn metadata_keeps_incomplete_source_hits_while_a_whole_module_stays_unsupp
     assert!(object["metadata_issues_total"].as_u64().unwrap() > 0);
     assert_eq!(
         object["metadata_incomplete_reasons"],
-        json!(["unresolved_metadata_identity", "xml_coverage_incomplete"])
+        json!(["unverified_sources", "xml_coverage_incomplete"])
     );
     assert!(object["references"].as_array().unwrap().iter().any(|hit| {
         hit["location"]["path"]
@@ -266,6 +266,32 @@ async fn metadata_keeps_incomplete_source_hits_while_a_whole_module_stays_unsupp
     assert_eq!(unused["outcome"], "resolved", "{unused}");
     assert_eq!(unused["total"], 0, "nobody writes to a procedure: {unused}");
     assert_eq!(unused["references"].as_array().map(Vec::len), Some(0), "{unused}");
+
+    client.cancel().await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_candidate_identity_errors_survive_the_prefilter() {
+    let ws = stage_workspace();
+    write_module(
+        ws.path(),
+        "НеразрешённыйПолучатель",
+        "Процедура Проверить(Неизвестный)\n X = Неизвестный.Справочник1;\nКонецПроцедуры\n",
+    );
+    let client = client_with_references(ws.path()).await;
+
+    let object = references(&client, &[("symbol", Value::from("Справочник.Справочник1"))]).await;
+    assert_eq!(object["outcome"], "partial", "{object}");
+    assert_eq!(object["total_is_lower_bound"], true);
+    assert_eq!(
+        object["metadata_incomplete_reasons"],
+        json!(["unresolved_metadata_identity", "unverified_sources", "xml_coverage_incomplete"])
+    );
+    assert!(object["references"].as_array().unwrap().iter().any(|hit| {
+        hit["location"]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("Catalogs/Справочник1.xml"))
+    }));
 
     client.cancel().await.ok();
 }
