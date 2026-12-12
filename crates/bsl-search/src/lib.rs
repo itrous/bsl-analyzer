@@ -101,7 +101,8 @@ pub use resolver::{InMemoryResolvedViewResolver, ResolvedView, ResolvedViewCount
 pub use store::{BaselineManifestRecord, ChunkInfo, Store, TextSearchResult};
 pub use token_policy::{TokenPolicy, SEGMENTATION_VERSION};
 pub use workspace_overlay::{
-    BaselineHashMode, PublicationBaseline, PublishOutcome, RefreshPlan, WorkspaceOverlayStats,
+    BaselineHashMode, OverlayPlan, PublicationBaseline, PublishOutcome, RefreshPlan,
+    WorkspaceOverlayStats,
 };
 pub use workspace_roots::{
     spell_as_key, FileKey, RejectedRoot, Rejection, WorkspaceRoots, CONFIGURATION_ROOT_ID,

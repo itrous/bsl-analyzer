@@ -268,6 +268,10 @@ pub(super) enum SemanticUnavailable {
     IdentityMismatch(String),
     /// A safe build/query failure; query diagnostics remain response-local.
     EmbeddingFailed(bsl_search::EmbeddingFailure),
+    /// The local overlay's semantic half is not ready yet (the warmup pass is running, owed, or
+    /// its debt has not been repaid). Refused BEFORE the query embed: a remote embed would only
+    /// delay a lexical answer that is already complete for the local edits.
+    OverlayPending,
 }
 
 impl SemanticUnavailable {
@@ -285,6 +289,9 @@ impl SemanticUnavailable {
             }
             Self::IdentityMismatch(message) => message.clone(),
             Self::EmbeddingFailed(_) => "semantic skipped: embedding failed".to_owned(),
+            Self::OverlayPending => {
+                "semantic skipped: workspace overlay warmup is pending".to_owned()
+            }
         }
     }
 

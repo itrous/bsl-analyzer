@@ -678,11 +678,18 @@ impl SharedState {
             Err(error) => Err(error.to_string()),
         }
     }
-    /// The outcome of one warmup pass, from what its plan proved. A pass whose scan left
-    /// something unseen (`unreadable`, `canonical_fallbacks`) or whose reads failed may not
-    /// speak for the whole tree: reporting `NoLocalDiffs`/`Synced` then would claim a
-    /// completeness nobody verified, so those are reserved for a fully-verified pass.
-    fn warmup_outcome(
+    /// The outcome of one lexical pass, from what it proved and what it still owes.
+    ///
+    /// The order is the contract: an unclean scan may not speak for the whole tree, a per-file
+    /// semantic refusal is reported as such (it never withholds the lexical publication), and
+    /// "no embedder" is its own verdict rather than a terminal skip. `Pending` is reserved for a
+    /// clean, complete plan whose vectors are still owed — the only case where a later pass has
+    /// real work left.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the pass's own evidence is a flat list of counters; a one-use struct would only rename them"
+    )]
+    pub(super) fn lexical_warmup_outcome(
         plan_empty: bool,
         overlay_files: usize,
         embedded: usize,
@@ -690,19 +697,54 @@ impl SharedState {
         canonical_fallbacks: usize,
         read_failures: usize,
         persist_failed: bool,
+        semantic_failure: Option<bsl_search::EmbeddingFailure>,
+        embedder_available: bool,
+        unembedded: usize,
     ) -> OverlayWarmupState {
         if unreadable > 0 || canonical_fallbacks > 0 || read_failures > 0 || persist_failed {
-            OverlayWarmupState::Incomplete {
+            return OverlayWarmupState::Incomplete {
                 unreadable,
                 canonical_fallbacks,
                 read_failures,
                 persist_failed,
-            }
-        } else if plan_empty {
+            };
+        }
+        if let Some(failure) = semantic_failure {
+            return OverlayWarmupState::EmbeddingFailed(failure);
+        }
+        if !embedder_available {
+            return OverlayWarmupState::LexicalOnly;
+        }
+        if unembedded > 0 {
+            return OverlayWarmupState::Pending;
+        }
+        if plan_empty {
             OverlayWarmupState::NoLocalDiffs
         } else {
             OverlayWarmupState::Synced { overlay_files, embedded }
         }
+    }
+
+    /// One overlay pass: Phase A (network-free scan/diff/plan) and its lexical publication, then
+    /// Phase B (missing vectors in batches) with Phase C attaching each persisted batch.
+    ///
+    /// The lexical half is published before any embedding request, so a missing, failing or slow
+    /// embedder never hides a local edit; the pass publishes nothing at all once ownership is gone.
+    /// One overlay pass without a driver behind it: a test that asserts an ordering between
+    /// the pass and a request runs it on its own thread and joins it as the completion event.
+    #[cfg(test)]
+    pub(crate) fn run_overlay_warmup_for_test(
+        search_engine: &SharedSearchEngine,
+        overlay_warmup: &Arc<Mutex<OverlayWarmupState>>,
+    ) -> super::WorkspaceSearchApply<OverlayWarmupState, String> {
+        Self::run_overlay_warmup(
+            search_engine,
+            &super::OwnerStop::default(),
+            overlay_warmup,
+            &crate::workspace_lease::WorkspaceLease::unmanaged(),
+            &|| true,
+            &mut || false,
+        )
     }
 
     pub(super) fn run_overlay_warmup(
@@ -719,28 +761,12 @@ impl SharedState {
         let cloned = match search_engine.acquire_for_owner(stop) {
             Ok(guard) => match guard.as_ref() {
                 Some(engine) => {
-                    let Some(embedder_config) = engine.embedder_config() else {
-                        tracing::debug!("overlay warmup: no embedder configured; skipping");
-                        Self::set_overlay_warmup_state(
-                            overlay_warmup,
-                            OverlayWarmupState::Skipped("no embedder configured".to_owned()),
-                        );
-                        return super::WorkspaceSearchApply::Applied(OverlayWarmupState::Skipped(
-                            "no embedder configured".to_owned(),
-                        ));
-                    };
                     let Some(roots) = engine.workspace_roots().cloned() else {
                         tracing::debug!("overlay warmup: no workspace root; skipping");
-                        Self::set_overlay_warmup_state(
-                            overlay_warmup,
-                            OverlayWarmupState::Skipped("no workspace root".to_owned()),
-                        );
-                        return super::WorkspaceSearchApply::Applied(OverlayWarmupState::Skipped(
-                            "no workspace root".to_owned(),
-                        ));
+                        let state = OverlayWarmupState::Skipped("no workspace root".to_owned());
+                        Self::set_overlay_warmup_state(overlay_warmup, state.clone());
+                        return super::WorkspaceSearchApply::Applied(state);
                     };
-                    let serves_external_baseline = engine.serves_external_baseline();
-                    let baseline_hash_mode = engine.workspace_baseline_hash_mode();
                     let warm_cache = match engine.workspace_overlay_embedding_cache_snapshot() {
                         Ok(cache) => cache,
                         Err(error) => {
@@ -755,9 +781,9 @@ impl SharedState {
                         }
                     };
                     // Captured here, under the same lock as the warm cache and before the lock-free
-                    // embed: the publish judges itself against this baseline — marks it may
-                    // consume, and the freshness fence point settlements must out-date to
-                    // survive it.
+                    // scan: the publication judges itself against this baseline — marks it may
+                    // consume, and the freshness fence point settlements must out-date to survive
+                    // it. Phase B is fenced by the same value.
                     let dirty_before = match engine.workspace_overlay_publication_baseline() {
                         Ok(dirty) => dirty,
                         Err(error) => {
@@ -773,10 +799,10 @@ impl SharedState {
                     };
                     Some((
                         engine.db_path().to_path_buf(),
-                        embedder_config,
+                        engine.embedder_config(),
                         roots,
-                        serves_external_baseline,
-                        baseline_hash_mode,
+                        engine.serves_external_baseline(),
+                        engine.workspace_baseline_hash_mode(),
                         warm_cache,
                         engine.graph_context_provider(),
                         dirty_before,
@@ -812,55 +838,27 @@ impl SharedState {
             dirty_before,
         )) = cloned
         else {
-            // Engine was published earlier but is gone now (e.g. shutdown raced the warmup).
-            Self::set_overlay_warmup_state(
-                overlay_warmup,
-                OverlayWarmupState::Skipped("engine unavailable".to_owned()),
-            );
-            return super::WorkspaceSearchApply::OperationError("engine unavailable".to_owned());
+            // Not published yet: the boot's init thread owns the startup Phase A, and an early
+            // pass must neither write a verdict nor latch a failure over it.
+            tracing::debug!("overlay warmup: engine not published yet; waiting");
+            return super::WorkspaceSearchApply::TransientRefusal;
         };
 
-        // Lock-free: plan against a reopened standalone store and embed the missing chunks. The
-        // engine mutex is NOT held here, so search/status stay responsive during the remote embed.
-        // Ownership is re-checked between embed batches (the uncached read — the cached
-        // verdict would let a superseded daemon write for up to its TTL after a takeover),
-        // and the caller's own stop signal rides along: a shutdown mid-batch must not keep
-        // writing the shared table while the lease is being handed over.
-        let should_continue = || keep_going();
-        let planning_distrusted = dirty_before.retry_distrusted();
-        let primed = SearchEngine::prime_workspace_overlay_standalone_retrying(
+        // Phase A: local scan, diff and document preparation with no network at all. The scan may
+        // report a per-file semantic refusal; that never withholds the lexical plan.
+        let planned = match bsl_search::SearchEngine::plan_workspace_overlay_standalone(
             &db_path,
-            embedder_config,
+            embedder_config.clone(),
             &roots,
             serves_external_baseline,
             baseline_hash_mode,
             warm_cache,
             graph_provider,
-            &should_continue,
-            |operation| Self::search_fence_outcome(lease.publish_short(&mut (), |_| operation())),
-            &planning_distrusted,
-            &mut *retry_transient,
-        );
-        let (plan, new_embeddings) = match primed {
-            Ok(bsl_search::FenceOutcome::Applied(result)) => result,
-            Ok(bsl_search::FenceOutcome::TransientRefusal) => {
-                tracing::warn!("workspace overlay semantic warmup temporarily refused");
-                return super::WorkspaceSearchApply::TransientRefusal;
-            }
-            Ok(bsl_search::FenceOutcome::Superseded) => {
-                tracing::warn!("workspace overlay semantic warmup stopped");
-                Self::set_overlay_warmup_state(
-                    overlay_warmup,
-                    OverlayWarmupState::Failed("workspace ownership lost at publish".to_owned()),
-                );
-                return super::WorkspaceSearchApply::Superseded;
-            }
-            Ok(bsl_search::FenceOutcome::Released) => {
-                tracing::warn!("workspace overlay semantic warmup released");
-                return super::WorkspaceSearchApply::Released;
-            }
+            &dirty_before.retry_distrusted(),
+        ) {
+            Ok(planned) => planned,
             Err(error) => {
-                tracing::warn!("workspace overlay semantic warmup failed: {error}");
+                tracing::warn!("workspace overlay planning failed: {error}");
                 Self::set_overlay_warmup_state(
                     overlay_warmup,
                     OverlayWarmupState::from_search_error(&error),
@@ -868,36 +866,34 @@ impl SharedState {
                 return super::WorkspaceSearchApply::OperationError(error.to_string());
             }
         };
-
-        // Capture plan stats BEFORE `plan`/`new_embeddings` are consumed by the publish below, so
-        // the warmup outcome can report how many local files were embedded (and how many chunks)
-        // — and, for an incomplete pass, exactly how much the pass could not vouch for.
-        let embedded = new_embeddings.len();
+        let (plan, cached_vectors, semantic_failure) = planned.into_parts();
+        let plan_empty = plan.is_empty();
         let scan_unreadable = plan.scan_unreadable();
         let scan_canonical_fallbacks = plan.scan_canonical_fallbacks();
+        let planned_missing = plan.missing_embeddings().clone();
+        let embedded_paid = cached_vectors.len();
 
-        // The stop/ownership signal is honoured even when the embed set was EMPTY (the
-        // in-batch checks never ran): a stopped driver must not publish anything.
+        // The stop/ownership signal is honoured even when the plan is empty: a stopped driver
+        // must not publish anything.
         if !keep_going() {
-            // Which of the two it was decides what the caller does with it. A stop is
-            // answered by leaving, with nothing written and no obligation touched; only a
-            // lease that is really gone is the terminal "ownership lost" that disarms the
-            // driver for good.
             if stop.is_stopped() {
                 return super::WorkspaceSearchApply::Stopping;
             }
-            tracing::warn!("overlay warmup: stopped before publish");
+            tracing::warn!("overlay warmup: stopped before lexical publish");
             Self::set_overlay_warmup_state(
                 overlay_warmup,
                 OverlayWarmupState::Failed("workspace ownership lost at publish".to_owned()),
             );
             return super::WorkspaceSearchApply::Released;
         }
+
+        // Phase A publication: the lexical cache, hidden paths and fingerprint rows, with the
+        // already-paid vectors and nothing else. No semantic claim and no vector write.
         let mut prepared = match search_engine.acquire_for_owner(stop) {
             Ok(guard) => match guard.as_ref() {
-                Some(engine) => match engine.stage_workspace_overlay_publication(
+                Some(engine) => match engine.stage_workspace_overlay_lexical_publication(
                     plan,
-                    new_embeddings,
+                    cached_vectors,
                     &dirty_before,
                 ) {
                     Ok(prepared) => prepared,
@@ -949,7 +945,10 @@ impl SharedState {
                 stop,
                 lease,
                 |engine, checkpoint| {
-                    engine.apply_staged_workspace_overlay_publication(&mut prepared, checkpoint)
+                    engine.apply_staged_workspace_overlay_lexical_publication(
+                        &mut prepared,
+                        checkpoint,
+                    )
                 },
             ) {
                 super::WorkspaceSearchApply::Applied(published) => break Ok(published),
@@ -977,41 +976,191 @@ impl SharedState {
                 super::WorkspaceSearchApply::OperationError(error) => break Err(error),
             }
         };
-        match published {
+        let (overlay_files, deleted_files, gate_deferred, unread_keys, persist_ok) = match published
+        {
             Ok(bsl_search::PublishOutcome::Applied {
                 gate_deferred,
                 persist_ok,
-                overlay_files: applied_overlay_files,
+                overlay_files,
                 deleted_files,
                 unread_keys,
-            }) => {
-                tracing::info!("workspace overlay semantic warmup complete");
-                let outcome = Self::warmup_outcome(
-                    applied_overlay_files == 0 && deleted_files == 0,
-                    applied_overlay_files,
-                    embedded,
-                    scan_unreadable,
-                    scan_canonical_fallbacks,
-                    unread_keys + gate_deferred,
-                    !persist_ok,
-                );
-                Self::set_overlay_warmup_state(overlay_warmup, outcome.clone());
-                super::WorkspaceSearchApply::Applied(outcome)
-            }
+            }) => (overlay_files, deleted_files, gate_deferred, unread_keys, persist_ok),
+            // A wholesale invalidation replaced the state this plan was built against: the
+            // lexical half did not publish, and a fresh pass is owed immediately.
             Ok(bsl_search::PublishOutcome::Superseded) => {
                 Self::set_overlay_warmup_state(overlay_warmup, OverlayWarmupState::Superseded);
-                super::WorkspaceSearchApply::Applied(OverlayWarmupState::Superseded)
+                return super::WorkspaceSearchApply::Applied(OverlayWarmupState::Superseded);
             }
             Err(error) => {
                 Self::set_overlay_warmup_state(
                     overlay_warmup,
                     OverlayWarmupState::from_search_error(&error),
                 );
-                super::WorkspaceSearchApply::OperationError(error.to_string())
+                return super::WorkspaceSearchApply::OperationError(error.to_string());
             }
+        };
+        tracing::info!(
+            overlay_files,
+            deleted_files,
+            "workspace overlay lexical publication complete"
+        );
+
+        let incomplete = Self::lexical_warmup_outcome(
+            plan_empty,
+            overlay_files,
+            embedded_paid,
+            scan_unreadable,
+            scan_canonical_fallbacks,
+            unread_keys + gate_deferred,
+            !persist_ok,
+            semantic_failure,
+            embedder_config.is_some(),
+            0,
+        );
+        // Phase B runs whenever an embedder exists and Phase A did not refuse a file's
+        // semantics. An unclean scan is a reason to repeat the pass, never a reason to withhold
+        // vectors for the files that WERE read: vectors are value-stable and attach only to the
+        // exact current inputs, and the base always embedded them regardless of local read
+        // problems. A refused file is the opposite case: its fallback documents were split
+        // WITHOUT the token profile, so their inputs stay in the plan and would be rejected by
+        // `batch_ranges` before any request — the pass would end in `OperationError` instead of
+        // the `Incomplete`/`EmbeddingFailed` verdict the plan promises. That file is re-planned
+        // by the next Phase A with the active profile.
+        if embedder_config.is_some() && semantic_failure.is_none() {
+            // Semantic work is possible: Phase B fills the debt. Its batches attach through
+            // Phase C as they land.
+            let Some(config) = embedder_config else {
+                unreachable!("a pass without an embedder ends LexicalOnly above")
+            };
+            let embedder = bsl_search::Embedder::new(config.clone());
+            let (model_id, dim) = (embedder.model_id().to_owned(), embedder.dim());
+            let missing = match Self::workspace_overlay_missing_embedding_inputs(
+                search_engine,
+                stop,
+                &planned_missing,
+                dirty_before.fence(),
+            ) {
+                Ok(missing) => missing,
+                Err(error) => {
+                    Self::set_overlay_warmup_state(
+                        overlay_warmup,
+                        OverlayWarmupState::from_search_error(&error),
+                    );
+                    return super::WorkspaceSearchApply::OperationError(error.to_string());
+                }
+            };
+            let mut attach_failure = None;
+            let embedded = bsl_search::SearchEngine::embed_workspace_overlay_standalone(
+                &db_path,
+                config,
+                &missing,
+                &|| keep_going(),
+                |operation| {
+                    Self::search_fence_outcome(lease.publish_short(&mut (), |_| operation()))
+                },
+                &mut *retry_transient,
+                |batch| {
+                    let guard = match search_engine.acquire_for_owner(stop) {
+                        Ok(guard) => guard,
+                        Err(_) => return Ok(()),
+                    };
+                    let Some(engine) = guard.as_ref() else { return Ok(()) };
+                    match engine.attach_workspace_overlay_embeddings(&model_id, dim, batch) {
+                        Ok(_) => Ok(()),
+                        Err(error) => {
+                            attach_failure = Some(error.to_string());
+                            Ok(())
+                        }
+                    }
+                },
+            );
+            let embedded = match embedded {
+                Ok(bsl_search::FenceOutcome::Applied(count)) => count,
+                Ok(bsl_search::FenceOutcome::TransientRefusal) => {
+                    tracing::warn!("workspace overlay semantic warmup temporarily refused");
+                    return super::WorkspaceSearchApply::TransientRefusal;
+                }
+                Ok(bsl_search::FenceOutcome::Superseded) => {
+                    tracing::warn!("workspace overlay semantic warmup stopped");
+                    Self::set_overlay_warmup_state(
+                        overlay_warmup,
+                        OverlayWarmupState::Failed(
+                            "workspace ownership lost at publish".to_owned(),
+                        ),
+                    );
+                    return super::WorkspaceSearchApply::Superseded;
+                }
+                Ok(bsl_search::FenceOutcome::Released) => {
+                    tracing::warn!("workspace overlay semantic warmup released");
+                    return super::WorkspaceSearchApply::Released;
+                }
+                Err(error) => {
+                    tracing::warn!("workspace overlay semantic warmup failed: {error}");
+                    Self::set_overlay_warmup_state(
+                        overlay_warmup,
+                        OverlayWarmupState::from_search_error(&error),
+                    );
+                    return super::WorkspaceSearchApply::OperationError(error.to_string());
+                }
+            };
+            if let Some(error) = attach_failure {
+                tracing::warn!("overlay batch was saved but not attached: {error}");
+            }
+            // Read the debt rather than assume it paid: an unreadable overlay is not a clean one.
+            let unembedded = match search_engine.acquire_for_owner(stop) {
+                Ok(guard) => guard
+                    .as_ref()
+                    .and_then(|engine| engine.workspace_overlay_retry_signals().ok())
+                    .map(|signals| signals.unembedded_entries),
+                Err(_) => None,
+            };
+            let completed = Self::lexical_warmup_outcome(
+                plan_empty,
+                overlay_files,
+                embedded_paid + embedded,
+                scan_unreadable,
+                scan_canonical_fallbacks,
+                unread_keys + gate_deferred,
+                !persist_ok,
+                None,
+                true,
+                0,
+            );
+            // Residual debt after a completed B is an internal supersession (the next Phase A
+            // prepares those entries again immediately). An unclean scan keeps its own verdict
+            // and its paced retry policy — B did what it could, the rest was never read.
+            let outcome = if unembedded != Some(0)
+                && !matches!(completed, OverlayWarmupState::Incomplete { .. })
+            {
+                OverlayWarmupState::Superseded
+            } else {
+                completed
+            };
+            tracing::info!("workspace overlay semantic warmup complete");
+            Self::set_overlay_warmup_state(overlay_warmup, outcome.clone());
+            return super::WorkspaceSearchApply::Applied(outcome);
         }
+
+        Self::set_overlay_warmup_state(overlay_warmup, incomplete.clone());
+        super::WorkspaceSearchApply::Applied(incomplete)
     }
 
+    /// Phase-B inputs read through the engine slot, so the caller never holds the engine across
+    /// the scan.
+    fn workspace_overlay_missing_embedding_inputs(
+        search_engine: &SharedSearchEngine,
+        stop: &super::OwnerStop,
+        planned: &std::collections::HashMap<String, String>,
+        fence: u64,
+    ) -> Result<std::collections::HashMap<String, String>, bsl_search::SearchError> {
+        let guard = search_engine.acquire_for_owner(stop).map_err(|error| {
+            bsl_search::SearchError::Index(format!("engine lock error: {error}"))
+        })?;
+        let Some(engine) = guard.as_ref() else {
+            return Ok(std::collections::HashMap::new());
+        };
+        engine.workspace_overlay_missing_embedding_inputs(planned, fence)
+    }
     pub(super) fn set_overlay_warmup_state(
         overlay_warmup: &Arc<Mutex<OverlayWarmupState>>,
         state: OverlayWarmupState,
@@ -2823,13 +2972,36 @@ mod tests {
         assert_eq!(roots.entries().count(), 1, "the stale plan must not publish");
     }
 
-    /// Field-by-field transfer into the outcome: the enum-variant check alone cannot tell
-    /// correctly-carried numbers from zeros, and `NoLocalDiffs`/`Synced` stay reserved for a
-    /// fully-verified pass.
+    /// Field-by-field transfer into the outcome, and the precedence between the verdicts: an
+    /// unclean pass may not speak for the tree, a per-file semantic refusal is reported as such,
+    /// and a missing embedder is `LexicalOnly` rather than a terminal skip. `NoLocalDiffs` and
+    /// `Synced` stay reserved for a fully-verified, debt-free pass.
     #[test]
-    fn warmup_outcome_carries_the_exact_numbers() {
+    fn lexical_warmup_outcome_carries_the_exact_numbers() {
         use crate::state::OverlayWarmupState;
-        match SharedState::warmup_outcome(true, 0, 0, 2, 1, 2, false) {
+        let outcome = |plan_empty,
+                       overlay_files,
+                       embedded,
+                       unreadable,
+                       canonical_fallbacks,
+                       read_failures,
+                       semantic_failure,
+                       embedder_available,
+                       unembedded| {
+            SharedState::lexical_warmup_outcome(
+                plan_empty,
+                overlay_files,
+                embedded,
+                unreadable,
+                canonical_fallbacks,
+                read_failures,
+                false,
+                semantic_failure,
+                embedder_available,
+                unembedded,
+            )
+        };
+        match outcome(true, 0, 0, 2, 1, 2, None, true, 0) {
             OverlayWarmupState::Incomplete {
                 unreadable,
                 canonical_fallbacks,
@@ -2841,16 +3013,31 @@ mod tests {
             other => panic!("expected Incomplete, got {other:?}"),
         }
         assert!(matches!(
-            SharedState::warmup_outcome(true, 0, 0, 0, 0, 1, false),
+            outcome(true, 0, 0, 0, 0, 1, None, true, 0),
             OverlayWarmupState::Incomplete { read_failures: 1, .. }
         ));
+        let failure = bsl_search::EmbeddingFailure::new(
+            bsl_search::EmbeddingFailureCode::EmbeddingInputTooLarge,
+        );
         assert!(matches!(
-            SharedState::warmup_outcome(true, 0, 0, 0, 0, 0, false),
+            outcome(true, 0, 0, 0, 0, 0, Some(failure), true, 3),
+            OverlayWarmupState::EmbeddingFailed(reported) if reported == failure
+        ));
+        assert!(matches!(
+            outcome(true, 0, 0, 0, 0, 0, None, false, 3),
+            OverlayWarmupState::LexicalOnly
+        ));
+        assert!(matches!(
+            outcome(false, 2, 5, 0, 0, 0, None, true, 0),
+            OverlayWarmupState::Synced { overlay_files: 2, embedded: 5 }
+        ));
+        assert!(matches!(
+            outcome(true, 0, 0, 0, 0, 0, None, true, 0),
             OverlayWarmupState::NoLocalDiffs
         ));
         assert!(matches!(
-            SharedState::warmup_outcome(false, 2, 5, 0, 0, 0, false),
-            OverlayWarmupState::Synced { overlay_files: 2, embedded: 5 }
+            outcome(false, 2, 5, 0, 0, 0, None, true, 3),
+            OverlayWarmupState::Pending
         ));
     }
 
@@ -5458,5 +5645,78 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!embed_flight.is_in_flight(), "the flight claim is released after the panic");
+    }
+}
+
+#[cfg(test)]
+mod lexical_first_pass_tests {
+    use super::*;
+    use crate::state::test_support::{
+        env_lock, mock_semantic_config, spawn_latched_embedding_server,
+    };
+    use bsl_search::SearchEngine;
+    use tempfile::tempdir;
+
+    fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
+        bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    /// The local edit is served lexically while the first embedding answer is still held by the
+    /// endpoint: Phase A publishes before Phase B asks for a vector, and the pass finishes
+    /// normally once the answer lands.
+    #[test]
+    fn a_local_edit_serves_lexically_before_a_slow_embedder_answers() {
+        let _lock = env_lock();
+        let (url, latch) = spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(
+            workspace.join("Changed.bsl"),
+            "Процедура ЛокальнаяПравка()\nКонецПроцедуры",
+        )
+        .unwrap();
+        let mut engine =
+            SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&url)).unwrap();
+        engine.set_workspace_roots(roots(workspace));
+        let engine_arc: super::SharedSearchEngine = crate::state::shared_engine(Some(engine));
+        let overlay_warmup = Arc::new(Mutex::new(crate::state::OverlayWarmupState::Pending));
+
+        let pass_engine = Arc::clone(&engine_arc);
+        let pass_warmup = Arc::clone(&overlay_warmup);
+        let attempt = std::thread::spawn(move || {
+            SharedState::run_overlay_warmup(
+                &pass_engine,
+                &crate::state::OwnerStop::default(),
+                &pass_warmup,
+                &crate::workspace_lease::WorkspaceLease::unmanaged(),
+                &|| true,
+                &mut || false,
+            )
+        });
+
+        latch.wait_for_request();
+        // `try_lock`, not `lock`: holding the engine across Phase B is exactly the regression
+        // this test is about, and a blocking acquire would turn it into a hung runner instead
+        // of a failure. At this point the pass is inside the HTTP call and owns no engine lock.
+        let guard = engine_arc.try_lock().unwrap_or_else(|_| {
+            panic!("Phase B holds the engine lock while its embedding answer is still in flight")
+        });
+        let served = guard.as_ref().expect("the engine is never unpublished here");
+        let (hits, _hidden) =
+            served.workspace_overlay_lexical_hits_read_only("ЛокальнаяПравка", 10).unwrap();
+        assert_eq!(hits.len(), 1, "the edit is searchable while the embed is in flight");
+        let signals = served.workspace_overlay_retry_signals().unwrap();
+        assert!(signals.initialized, "Phase A published before Phase B asked for a vector");
+        assert!(signals.unembedded_entries > 0, "the semantic half is still owed");
+        drop(guard);
+
+        latch.release();
+        let outcome = attempt.join().unwrap();
+        assert!(matches!(outcome, super::super::WorkspaceSearchApply::Applied(_)));
+        let recorded = overlay_warmup.lock().unwrap().clone();
+        assert!(
+            matches!(recorded, OverlayWarmupState::Synced { overlay_files: 1, .. }),
+            "a finished pass reports the vectors it attached: {recorded:?}"
+        );
     }
 }

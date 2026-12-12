@@ -463,3 +463,595 @@ mod tests {
         assert!(hits[0].score > hits[1].score);
     }
 }
+
+#[cfg(test)]
+mod postgres_lexical_first_tests {
+    use super::super::types::CodeHits;
+    use super::lexical_code_hits;
+    use crate::baseline::{BaselineRequestKind, ExternalBaselineService};
+    use crate::state::test_support::{env_lock, EnvVarGuard};
+    use crate::state::{SharedState, WorkspaceSearchMode};
+    use bsl_search::{
+        BaselineManifestFile, BaselineRef, CorpusId, Snapshot, WorkspaceBaselineManifest,
+        CONFIGURATION_ROOT_ID,
+    };
+    use std::fs;
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    pub(super) fn workspace_cache(
+        workspace: &std::path::Path,
+    ) -> crate::cache::WorkspaceCacheLayout {
+        let project = crate::project::at(workspace).expect("the fixture project parses");
+        let scope = crate::cache::expected_scope_from_env().expect("the fixture scope is valid");
+        crate::cache::WorkspaceCacheLayout::for_project_in_current_dir(
+            &project,
+            None,
+            scope.as_deref(),
+        )
+        .expect("the fixture cache namespace resolves")
+    }
+
+    /// The rendered `search_code` lines for one query: what a caller actually sees.
+    fn served_lines(
+        shared: &crate::state::SharedSearchEngine,
+        service: &std::sync::Arc<ExternalBaselineService>,
+        query: &str,
+    ) -> Vec<String> {
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+        let outcome = lexical_code_hits(
+            shared,
+            &CancellationToken::new(),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            Some(std::sync::Arc::clone(service)),
+            query,
+            20,
+        )
+        .expect("the lexical dispatch answers");
+        let CodeHits::Ready { hits, .. } = outcome else {
+            panic!("the lexical dispatch must answer");
+        };
+        hits.iter().map(|hit| format!("{} {}", hit.symbol_name, hit.text)).collect()
+    }
+
+    /// Publish one incremental batch the way the overlay backlog does: mark, capture, prepare
+    /// against a reader, then commit under the engine lock.
+    fn publish_point_batch(
+        shared: &crate::state::SharedSearchEngine,
+        paths: &[std::path::PathBuf],
+    ) {
+        let mut batch = {
+            let guard = shared.lock().unwrap();
+            let engine = guard.as_ref().expect("the engine is published");
+            for path in paths {
+                assert!(
+                    engine.mark_workspace_path_dirty(path).unwrap(),
+                    "the drift mark landed for {}",
+                    path.display()
+                );
+            }
+            let capture = engine
+                .capture_point_refresh(bsl_search::POINT_BATCH_KEYS)
+                .unwrap()
+                .expect("the backlog holds the marked keys");
+            let reader = bsl_search::Store::open_reader(capture.db_path()).unwrap();
+            capture.prepare(&reader, &|| false).unwrap()
+        };
+        let guard = shared.lock().unwrap();
+        let published = guard.as_ref().unwrap().publish_point_refresh(&mut batch).unwrap();
+        assert!(
+            matches!(published, bsl_search::PointPublish::Applied { .. }),
+            "the incremental batch settled: {published:?}"
+        );
+    }
+
+    /// A baseline actor with a manifest naming `Changed.bsl` and `Deleted.bsl`, and a lexical
+    /// search that always answers with the OLD changed text, the DELETED text and an unchanged
+    /// module. Without the local overlay those stale rows are exactly what a caller would see.
+    pub(super) fn stale_baseline() -> std::sync::Arc<ExternalBaselineService> {
+        ExternalBaselineService::with_worker_for_test(move |kind| {
+            match kind {
+                BaselineRequestKind::ResolveSnapshot { reply } => {
+                    let _ = reply.send(Ok(Some((
+                        BaselineRef::for_snapshot(CorpusId::WorkspaceCode, "snap-1"),
+                        Snapshot::new("snap-1", CorpusId::WorkspaceCode),
+                    ))));
+                }
+                BaselineRequestKind::LoadBaselineManifest { reply, .. } => {
+                    let manifest_file = |path: &str, object: &str| BaselineManifestFile {
+                        collection: "code".to_owned(),
+                        root_id: CONFIGURATION_ROOT_ID.to_owned(),
+                        path: path.to_owned(),
+                        file_fingerprint: format!("old-{path}"),
+                        document_count: 1,
+                        file_object_id: object.to_owned(),
+                    };
+                    let _ = reply.send(Ok(WorkspaceBaselineManifest {
+                        snapshot_id: "snap-1".to_owned(),
+                        snapshot_fingerprint: None,
+                        files: vec![
+                            manifest_file("Changed.bsl", "object-changed"),
+                            manifest_file("Deleted.bsl", "object-deleted"),
+                        ],
+                    }));
+                }
+                BaselineRequestKind::LexicalSearch { reply, .. } => {
+                    let hit = |path: &str, symbol: &str, rank: f32| bsl_search::LexicalHit {
+                        source_span: None,
+                        collection: "code".to_owned(),
+                        root_id: CONFIGURATION_ROOT_ID.to_owned(),
+                        path: path.to_owned(),
+                        symbol_name: symbol.to_owned(),
+                        kind: "procedure".to_owned(),
+                        line_start: 1,
+                        line_end: 10,
+                        text: format!("Процедура {symbol}()\nКонецПроцедуры"),
+                        rank,
+                    };
+                    let _ = reply.send(Ok(vec![
+                        hit("Changed.bsl", "СтараяВерсия", 90.0),
+                        hit("Deleted.bsl", "Удалённая", 89.0),
+                        hit("Unchanged.bsl", "Неизменная", 88.0),
+                    ]));
+                }
+                BaselineRequestKind::SemanticSearch { reply, .. } => {
+                    let _ = reply.send(Ok(vec![]));
+                }
+                BaselineRequestKind::LoadReferenceSnapshotDocuments { reply, .. } => {
+                    let _ = reply.send(Ok(None));
+                }
+                BaselineRequestKind::EmbeddingIdentity { reply } => {
+                    let _ = reply.send(Ok(None));
+                }
+                BaselineRequestKind::Shutdown { reply } => {
+                    let _ = reply.send(());
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+    }
+
+    /// The card's acceptance fixture, through the production init and the real lexical dispatch:
+    /// with no embedder at all, an added, a changed and a deleted local `.bsl` are visible in
+    /// `search_code` after the startup Phase A, the stale baseline rows are hidden, and an
+    /// unchanged baseline module still comes through from PostgreSQL.
+    #[test]
+    fn postgres_boot_without_an_embedder_serves_local_edits_lexically() {
+        let _lock = env_lock();
+        let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
+        let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
+        let _embedding_dim = EnvVarGuard::unset("EMBEDDING_DIM");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(
+            workspace.join("Configuration.xml"),
+            "<Configuration><Name>Конфа</Name></Configuration>",
+        )
+        .unwrap();
+        fs::write(workspace.join("Changed.bsl"), "Процедура НоваяВерсия()\nКонецПроцедуры")
+            .unwrap();
+        fs::write(workspace.join("New.bsl"), "Процедура Добавлена()\nКонецПроцедуры").unwrap();
+        fs::write(workspace.join("Unchanged.bsl"), "Процедура Неизменная()\nКонецПроцедуры")
+            .unwrap();
+        let cache = workspace_cache(workspace);
+        cache.ensure().unwrap();
+
+        let service = stale_baseline();
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(service.clone()),
+        )
+        .expect("the PostgreSQL overlay boot publishes an engine without an embedder");
+        assert!(
+            matches!(startup_overlay, Some(crate::state::OverlayWarmupState::LexicalOnly)),
+            "no embedder means a lexical-only startup outcome, got {startup_overlay:?}"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+
+        let outcome = lexical_code_hits(
+            &shared,
+            &CancellationToken::new(),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            Some(service),
+            "Процедура",
+            20,
+        )
+        .unwrap();
+        let CodeHits::Ready { hits, .. } = outcome else {
+            panic!("the lexical dispatch must answer");
+        };
+        let served: Vec<String> =
+            hits.iter().map(|hit| format!("{} {}", hit.symbol_name, hit.text)).collect();
+        let has = |needle: &str| served.iter().any(|text| text.contains(needle));
+        assert!(has("НоваяВерсия"), "the edited text is served: {served:?}");
+        assert!(has("Добавлена"), "the added file is served: {served:?}");
+        assert!(!has("СтараяВерсия"), "the baseline copy of the edit is hidden: {served:?}");
+        assert!(!has("Удалённая"), "the deleted baseline file is hidden: {served:?}");
+        assert!(has("Неизменная"), "an untouched baseline module still comes through: {served:?}");
+    }
+
+    /// The same fixture with a configured embedder whose endpoint refuses connections: the
+    /// startup Phase A still publishes the lexical overlay, so the local edits are served while
+    /// the semantic half is owed, and the failure is not allowed to hide them.
+    #[test]
+    fn postgres_boot_with_a_failing_embedder_still_serves_local_edits() {
+        let _lock = env_lock();
+        let _enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:1");
+        let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(
+            workspace.join("Configuration.xml"),
+            "<Configuration><Name>Конфа</Name></Configuration>",
+        )
+        .unwrap();
+        fs::write(workspace.join("Changed.bsl"), "Процедура НоваяВерсия()\nКонецПроцедуры")
+            .unwrap();
+        fs::write(workspace.join("New.bsl"), "Процедура Добавлена()\nКонецПроцедуры").unwrap();
+        fs::write(workspace.join("Unchanged.bsl"), "Процедура Неизменная()\nКонецПроцедуры")
+            .unwrap();
+        workspace_cache(workspace).ensure().unwrap();
+
+        let service = stale_baseline();
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(service.clone()),
+        )
+        .expect("the PostgreSQL overlay boot publishes an engine over a failing embedder");
+        assert!(
+            matches!(startup_overlay, Some(crate::state::OverlayWarmupState::Pending)),
+            "a clean overlay with owed vectors is pending, got {startup_overlay:?}"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+
+        let outcome = lexical_code_hits(
+            &shared,
+            &CancellationToken::new(),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            Some(service),
+            "Процедура",
+            20,
+        )
+        .unwrap();
+        let CodeHits::Ready { hits, .. } = outcome else {
+            panic!("the lexical dispatch must answer");
+        };
+        let served: Vec<String> =
+            hits.iter().map(|hit| format!("{} {}", hit.symbol_name, hit.text)).collect();
+        let has = |needle: &str| served.iter().any(|text| text.contains(needle));
+        assert!(has("НоваяВерсия") && has("Добавлена"), "{served:?}");
+        assert!(!has("СтараяВерсия") && !has("Удалённая"), "{served:?}");
+        assert!(has("Неизменная"), "{served:?}");
+    }
+
+    /// The card's third embedder mode through the production boot and the real hybrid dispatch:
+    /// the endpoint HOLDS the first Phase-B batch, yet `search_code` answers with the local
+    /// lexical merge, the stale baseline rows hidden, and the honest degradation note — and no
+    /// query embedding is paid for the wait. Releasing the batch finishes the semantic half.
+    #[test]
+    fn postgres_boot_with_a_held_embedder_answers_before_phase_b_finishes() {
+        use crate::state::test_support::spawn_latched_embedding_server;
+        use crate::state::{OverlayWarmupState, SemanticRuntimeStatus, WorkspaceSearchApply};
+        use crate::tools::search::hybrid::hybrid_code_cancellable;
+        use crate::tools::search::render::WorkspaceFacts;
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        let _lock = env_lock();
+        let (url, latch) = spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
+        let _enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", &url);
+        let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(
+            workspace.join("Configuration.xml"),
+            "<Configuration><Name>Конфа</Name></Configuration>",
+        )
+        .unwrap();
+        fs::write(workspace.join("Changed.bsl"), "Процедура НоваяВерсия()\nКонецПроцедуры")
+            .unwrap();
+        fs::write(workspace.join("New.bsl"), "Процедура Добавлена()\nКонецПроцедуры").unwrap();
+        fs::write(workspace.join("Unchanged.bsl"), "Процедура Неизменная()\nКонецПроцедуры")
+            .unwrap();
+        workspace_cache(workspace).ensure().unwrap();
+
+        let service = stale_baseline();
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(service.clone()),
+        )
+        .expect("the boot publishes the lexical overlay while the embedder is unanswered");
+        assert!(
+            matches!(startup_overlay, Some(OverlayWarmupState::Pending)),
+            "a clean overlay with owed vectors is pending, got {startup_overlay:?}"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+        let warmup = Arc::new(Mutex::new(OverlayWarmupState::Pending));
+        // What the retry driver writes before it starts a pass over a semantic engine.
+        let runtime = Arc::new(Mutex::new(SemanticRuntimeStatus::OverlaySyncing));
+
+        let pass_engine = Arc::clone(&shared);
+        let pass_warmup = Arc::clone(&warmup);
+        let pass = std::thread::spawn(move || {
+            SharedState::run_overlay_warmup_for_test(&pass_engine, &pass_warmup)
+        });
+        latch.wait_for_request();
+        let requests_before_query = latch.request_count();
+
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let query_engine = Arc::clone(&shared);
+        let query_runtime = Arc::clone(&runtime);
+        let query_service = Some(service);
+        std::thread::spawn(move || {
+            let answer = hybrid_code_cancellable(
+                &query_engine,
+                &CancellationToken::new(),
+                &query_runtime,
+                None,
+                WorkspaceSearchMode::PostgresRemoteOverlay,
+                Some(&configured),
+                query_service,
+                &bsl_search::IndexProgress::new(),
+                "Процедура",
+                20,
+                usize::MAX,
+                WorkspaceFacts::default(),
+            );
+            let _ = answer_tx.send(answer);
+        });
+        let answer = match answer_rx
+            .recv_timeout(test_utils::wait::hang_guard(std::time::Duration::from_secs(30)))
+        {
+            Ok(answer) => answer,
+            Err(_) => {
+                // Free the pass before failing, so the failure is the assertion and not a
+                // fixture thread stuck on a temporary directory.
+                latch.release();
+                panic!("the query waited for Phase B instead of answering lexically");
+            }
+        };
+        let answer = answer.expect("the hybrid dispatch answers");
+        let text = &answer.content[0].as_text().expect("text content").text;
+        assert!(text.contains("НоваяВерсия"), "the local edit is served: {text}");
+        assert!(text.contains("Добавлена"), "the added file is served: {text}");
+        assert!(!text.contains("СтараяВерсия"), "the baseline copy is hidden: {text}");
+        assert!(!text.contains("Удалённая"), "the deleted baseline file is hidden: {text}");
+        assert!(text.contains("Неизменная"), "the untouched baseline hit survives: {text}");
+        assert!(
+            text.contains("-- semantic skipped: workspace overlay warmup is pending --"),
+            "the answer states the semantic half is owed: {text}"
+        );
+        assert_eq!(
+            latch.request_count(),
+            requests_before_query,
+            "the query paid no embedding round-trip while Phase B was in flight"
+        );
+
+        latch.release();
+        let outcome = pass.join().expect("the overlay pass thread joins");
+        assert!(
+            matches!(outcome, WorkspaceSearchApply::Applied(OverlayWarmupState::Synced { .. })),
+            "the released pass attaches every vector: {outcome:?}"
+        );
+        assert!(matches!(*warmup.lock().unwrap(), OverlayWarmupState::Synced { .. }));
+        let embedded = latch.recorded_inputs();
+        assert!(
+            embedded.iter().any(|input| input.contains("НоваяВерсия")),
+            "Phase B embedded the local document: {embedded:?}"
+        );
+        assert!(
+            !embedded.iter().any(|input| input.trim() == "Процедура"),
+            "no query text was ever embedded: {embedded:?}"
+        );
+    }
+
+    /// I3: after a lexical-only boot the incremental path serves add/change/delete without any
+    /// Phase B at all, and a deleted baseline file does not come back through PostgreSQL.
+    #[test]
+    fn incremental_edits_after_a_lexical_only_boot_are_served() {
+        let _lock = env_lock();
+        let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
+        let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
+        let _embedding_dim = EnvVarGuard::unset("EMBEDDING_DIM");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(
+            workspace.join("Configuration.xml"),
+            "<Configuration><Name>Конфа</Name></Configuration>",
+        )
+        .unwrap();
+        fs::write(workspace.join("Changed.bsl"), "Процедура НоваяВерсия()\nКонецПроцедуры")
+            .unwrap();
+        fs::write(workspace.join("Unchanged.bsl"), "Процедура Неизменная()\nКонецПроцедуры")
+            .unwrap();
+        workspace_cache(workspace).ensure().unwrap();
+
+        let service = stale_baseline();
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(service.clone()),
+        )
+        .expect("the PostgreSQL overlay boot publishes an engine without an embedder");
+        assert!(
+            matches!(startup_overlay, Some(crate::state::OverlayWarmupState::LexicalOnly)),
+            "no embedder means a lexical-only startup outcome, got {startup_overlay:?}"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+
+        // An edit and an addition land after Phase A: the point path publishes them, and no
+        // semantic half exists to publish anything at all.
+        fs::write(workspace.join("Changed.bsl"), "Процедура ВтораяРедакция()\nКонецПроцедуры")
+            .unwrap();
+        fs::write(workspace.join("Added.bsl"), "Процедура ДобавленаПозже()\nКонецПроцедуры")
+            .unwrap();
+        publish_point_batch(&shared, &[workspace.join("Changed.bsl"), workspace.join("Added.bsl")]);
+        let served = served_lines(&shared, &service, "Процедура");
+        let has = |needle: &str| served.iter().any(|text| text.contains(needle));
+        assert!(has("ВтораяРедакция"), "the edit is served: {served:?}");
+        assert!(has("ДобавленаПозже"), "the addition is served: {served:?}");
+        assert!(!has("НоваяВерсия"), "the superseded local version is gone: {served:?}");
+        assert!(!has("СтараяВерсия"), "the baseline copy stays hidden: {served:?}");
+
+        // Removing the locally edited file must not resurrect its baseline row.
+        fs::remove_file(workspace.join("Changed.bsl")).unwrap();
+        publish_point_batch(&shared, &[workspace.join("Changed.bsl")]);
+        let served = served_lines(&shared, &service, "Процедура");
+        let has = |needle: &str| served.iter().any(|text| text.contains(needle));
+        assert!(!has("ВтораяРедакция"), "the deleted local file is gone: {served:?}");
+        assert!(!has("СтараяВерсия"), "a deleted baseline file does not come back: {served:?}");
+        assert!(has("Неизменная"), "untouched baseline rows still serve: {served:?}");
+    }
+}
+
+#[cfg(test)]
+mod warm_boot_tests {
+    use super::super::types::CodeHits;
+    use super::lexical_code_hits;
+    use super::postgres_lexical_first_tests::{stale_baseline, workspace_cache};
+    use crate::state::test_support::{env_lock, spawn_recording_embedding_server, EnvVarGuard};
+    use crate::state::{
+        OverlayWarmupState, SharedState, WorkspaceSearchApply, WorkspaceSearchMode,
+    };
+    use std::sync::{Arc, Mutex};
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    /// I5: a full warm vector cache reaches `Synced` in the startup Phase A itself — no retry pass
+    /// is due and no input is paid for twice — and the dispatch still serves the local edit. The
+    /// control is the first boot, which had to run Phase B for the same document.
+    #[test]
+    fn a_warm_vector_cache_reaches_a_finished_verdict_at_publication() {
+        let _lock = env_lock();
+        let (url, requests) = spawn_recording_embedding_server();
+        let _enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", &url);
+        let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        std::fs::write(
+            workspace.join("Configuration.xml"),
+            "<Configuration><Name>Конфа</Name></Configuration>",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("Changed.bsl"), "Процедура НоваяВерсия()\nКонецПроцедуры")
+            .unwrap();
+        workspace_cache(workspace).ensure().unwrap();
+
+        // First boot: the vectors are still owed, so the startup verdict is Pending and the pass
+        // pays for them.
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(stale_baseline()),
+        )
+        .expect("the PostgreSQL overlay boot publishes an engine");
+        assert!(
+            matches!(startup_overlay, Some(OverlayWarmupState::Pending)),
+            "the cold vector cache leaves the pass owing vectors, got {startup_overlay:?}"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+        let warmup = Arc::new(Mutex::new(OverlayWarmupState::Pending));
+        let paid = SharedState::run_overlay_warmup_for_test(&shared, &warmup);
+        assert!(
+            matches!(paid, WorkspaceSearchApply::Applied(OverlayWarmupState::Synced { .. })),
+            "the first pass embeds the local document: {paid:?}"
+        );
+        let paid_requests = requests.lock().unwrap().inputs.len();
+        assert_eq!(paid_requests, 1, "one document was paid for on the cold boot");
+        // Drop the engine so the second boot reopens the same cache and SQLite database.
+        shared.lock().unwrap().take();
+
+        // Second boot: the same publication reaches its final verdict without a pass and without
+        // paying for the same input again.
+        let (engine, startup_overlay) = SharedState::init_workspace_search_engine_for_test(
+            workspace,
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(stale_baseline()),
+        )
+        .expect("the warm PostgreSQL overlay boot publishes an engine");
+        assert!(
+            matches!(startup_overlay, Some(OverlayWarmupState::Synced { overlay_files: 1, .. })),
+            "a warm cache is Synced at publication, got {startup_overlay:?}"
+        );
+        let signals = engine.workspace_overlay_retry_signals().unwrap();
+        assert!(signals.initialized);
+        assert_eq!(signals.unembedded_entries, 0, "the warm vectors are attached");
+        assert_eq!(
+            requests.lock().unwrap().inputs.len(),
+            paid_requests,
+            "the warm cache paid for nothing twice"
+        );
+        let shared = crate::state::shared_engine(Some(engine));
+        assert!(
+            !crate::state::overlay_retry::OverlayRetry::unstarted_for_test(Arc::clone(&shared))
+                .should_run_for_test(),
+            "a finished warm verdict needs no retry pass"
+        );
+        let configured = crate::baseline::ConfiguredBaselineStatus {
+            backend: "sqlite",
+            selection: "workspace".to_owned(),
+            issue: None,
+            support: None,
+        };
+        let outcome = lexical_code_hits(
+            &shared,
+            &CancellationToken::new(),
+            WorkspaceSearchMode::PostgresRemoteOverlay,
+            Some(&configured),
+            Some(stale_baseline()),
+            "Процедура",
+            20,
+        )
+        .unwrap();
+        let CodeHits::Ready { hits, .. } = outcome else {
+            panic!("the lexical dispatch must answer");
+        };
+        let served: Vec<String> =
+            hits.iter().map(|hit| format!("{} {}", hit.symbol_name, hit.text)).collect();
+        assert!(
+            served.iter().any(|text| text.contains("НоваяВерсия")),
+            "the warm boot serves the local edit: {served:?}"
+        );
+    }
+}

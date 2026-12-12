@@ -373,11 +373,20 @@ async fn indexing_observation_bounds() {
     let runtime = workspace.server.state.semantic_runtime();
     let held = runtime.lock().unwrap();
     let contended = serde_json::to_value(workspace.server.state.workspace_indexing()).unwrap();
-    assert!(contended["targets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|t| t["state"] == "unknown" && t["progress"].is_null()));
+    let contended_target = |kind: &str| {
+        contended["targets"]
+            .as_array()
+            .expect("indexing targets")
+            .iter()
+            .find(|target| target["kind"] == kind)
+            .expect("required target")
+            .clone()
+    };
+    // Only the SEMANTIC verdict loses its evidence to the contended runtime lock; the lexical
+    // readiness is derived from the engine and the baseline, neither of which needs that lock.
+    assert_eq!(contended_target("lexical")["state"], "ready");
+    assert_eq!(contended_target("semantic")["state"], "unknown");
+    assert!(contended_target("semantic")["progress"].is_null());
     drop(held);
     for _ in 0..5 {
         let body = status(&workspace.server).await;

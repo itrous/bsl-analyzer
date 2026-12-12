@@ -1,6 +1,6 @@
 use crate::domain::{BaselineRef, CorpusId, DocumentPath, IndexedDocument, SearchOverlay};
 use crate::embedder::Embedder;
-use crate::error::SearchError;
+use crate::error::{EmbeddingFailure, SearchError};
 use crate::lexical::lexical_hits_for_documents;
 use crate::ports::{GraphContextProvider, ModuleSnapshot};
 use crate::store::Store;
@@ -128,6 +128,36 @@ impl RefreshPlan {
         self.entries.iter().flat_map(|(_, entry)| {
             entry.embedding_inputs.iter().map(|input| overlay_embedding_key(input))
         })
+    }
+
+    /// The already-paid vectors for this plan's inputs, by embedding key. Phase A publishes the
+    /// lexical half immediately with exactly these; everything else waits for Phase B.
+    pub(crate) fn cached_vectors(
+        &self,
+        warm: &HashMap<String, Vec<f32>>,
+    ) -> HashMap<String, Vec<f32>> {
+        self.planned_embedding_keys()
+            .filter_map(|key| warm.get(&key).map(|vector| (key, vector.clone())))
+            .collect()
+    }
+}
+
+/// The network-free half of the standalone overlay pass: the lexical plan, the vectors already
+/// paid for, and the semantic shortfall the planning hit (which must never withhold the lexical
+/// publication).
+pub struct OverlayPlan {
+    pub(crate) plan: RefreshPlan,
+    pub(crate) cached_vectors: HashMap<String, Vec<f32>>,
+    pub(crate) semantic_failure: Option<EmbeddingFailure>,
+}
+
+impl OverlayPlan {
+    pub fn plan(&self) -> &RefreshPlan {
+        &self.plan
+    }
+
+    pub fn into_parts(self) -> (RefreshPlan, HashMap<String, Vec<f32>>, Option<EmbeddingFailure>) {
+        (self.plan, self.cached_vectors, self.semantic_failure)
     }
 }
 
@@ -277,6 +307,12 @@ pub struct PublicationBaseline {
 }
 
 impl PublicationBaseline {
+    /// The freshness fence this baseline was captured at: a settlement newer than it belongs to
+    /// work the plan did not see, so Phase B may not speak for that key either.
+    pub fn fence(&self) -> u64 {
+        self.fence
+    }
+
     /// The keys whose fingerprint rows Phase A must not trust (see the field doc).
     pub fn distrusted(&self) -> &HashSet<FileKey> {
         &self.unread
@@ -1709,26 +1745,6 @@ impl WorkspaceOverlayCache {
         graph_context: Option<&dyn GraphContextProvider>,
         distrusted: &HashSet<FileKey>,
     ) -> Result<RefreshPlan, SearchError> {
-        Self::plan_full_refresh_from_manifest_with_embedder(
-            manifest_fingerprints,
-            roots,
-            store,
-            warm_embeddings,
-            graph_context,
-            distrusted,
-            None,
-        )
-    }
-
-    pub(crate) fn plan_full_refresh_from_manifest_with_embedder(
-        manifest_fingerprints: &HashMap<FileKey, String>,
-        roots: &WorkspaceRoots,
-        store: &Store,
-        warm_embeddings: &HashMap<String, Vec<f32>>,
-        graph_context: Option<&dyn GraphContextProvider>,
-        distrusted: &HashSet<FileKey>,
-        embedder: Option<&Embedder>,
-    ) -> Result<RefreshPlan, SearchError> {
         let scanned = scan_workspace_files(roots);
         record_scanned_spellings(store, &scanned);
         Self::plan_full_refresh_from_manifest_scanned_with_embedder(
@@ -1738,8 +1754,39 @@ impl WorkspaceOverlayCache {
             warm_embeddings,
             graph_context,
             distrusted,
-            embedder,
+            None,
+            false,
         )
+        .map(|(plan, _)| plan)
+    }
+
+    /// Phase A for the overlay-only (external baseline) path: plan lexically, never let a
+    /// per-file semantic preparation refusal withhold the plan, and report that refusal
+    /// separately so the caller can publish lexical documents for the file and degrade only the
+    /// semantic half.
+    pub(crate) fn plan_full_refresh_from_manifest_lexical_first(
+        manifest_fingerprints: &HashMap<FileKey, String>,
+        roots: &WorkspaceRoots,
+        store: &Store,
+        warm_embeddings: &HashMap<String, Vec<f32>>,
+        graph_context: Option<&dyn GraphContextProvider>,
+        distrusted: &HashSet<FileKey>,
+        embedder: Option<&Embedder>,
+    ) -> Result<OverlayPlan, SearchError> {
+        let scanned = scan_workspace_files(roots);
+        record_scanned_spellings(store, &scanned);
+        let (plan, semantic_failure) = Self::plan_full_refresh_from_manifest_scanned_with_embedder(
+            manifest_fingerprints,
+            scanned,
+            store,
+            warm_embeddings,
+            graph_context,
+            distrusted,
+            embedder,
+            true,
+        )?;
+        let cached_vectors = plan.cached_vectors(warm_embeddings);
+        Ok(OverlayPlan { plan, cached_vectors, semantic_failure })
     }
 
     #[cfg(test)]
@@ -1759,9 +1806,15 @@ impl WorkspaceOverlayCache {
             graph_context,
             distrusted,
             None,
+            false,
         )
+        .map(|(plan, _)| plan)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the scan, baseline, authority and embed inputs are independent; a wrapper would only rename them"
+    )]
     fn plan_full_refresh_from_manifest_scanned_with_embedder(
         manifest_fingerprints: &HashMap<FileKey, String>,
         scanned: ScannedFiles,
@@ -1770,12 +1823,17 @@ impl WorkspaceOverlayCache {
         graph_context: Option<&dyn GraphContextProvider>,
         distrusted: &HashSet<FileKey>,
         embedder: Option<&Embedder>,
-    ) -> Result<RefreshPlan, SearchError> {
+        lexical_fallback: bool,
+    ) -> Result<(RefreshPlan, Option<EmbeddingFailure>), SearchError> {
         let baseline_identity =
             store.load_baseline_manifest().ok().flatten().map(|r| (r.snapshot_id, r.fingerprint));
         let snapshot_id = baseline_identity.as_ref().map(|r| r.0.clone()).unwrap_or_default();
+        // Read-only on purpose: this planning runs off the engine lock and may belong to a daemon
+        // that is about to lose the cache. A side effect here (the old loader cleared foreign
+        // rows) would be a write no ownership fence admitted; the fenced apply replaces stale rows.
         let persisted =
-            store.load_overlay_fingerprint_cache(&snapshot_id).unwrap_or(None).unwrap_or_default();
+            store.load_overlay_fingerprint_cache_read_only(&snapshot_id).unwrap_or_default();
+        let mut semantic_failure: Option<EmbeddingFailure> = None;
 
         let scan_unreadable = scanned.unreadable;
         let scan_canonical_fallbacks = scanned.canonical_fallbacks;
@@ -1851,9 +1909,28 @@ impl WorkspaceOverlayCache {
                 embedder,
             ) {
                 Ok(documents) => documents,
-                // An embedding refusal stops the pass; anything else is a context that could
-                // not be rendered.
-                Err(error) if error.embedding_failure().is_some() => return Err(error),
+                // An embedding refusal is a SEMANTIC shortfall for this file: its lexical
+                // documents are still planned (default chunking) and the file stays visible to
+                // lexical search. Anything else is a context that could not be rendered.
+                Err(error) if error.embedding_failure().is_some() => {
+                    if !lexical_fallback {
+                        return Err(error);
+                    }
+                    semantic_failure.get_or_insert(error.embedding_failure().unwrap());
+                    match build_overlay_documents_prepared(
+                        &file.key,
+                        &content,
+                        graph_context,
+                        None,
+                        None,
+                    ) {
+                        Ok(documents) => documents,
+                        Err(_) => {
+                            read_failures.insert(file.key.clone());
+                            continue;
+                        }
+                    }
+                }
                 Err(_) => {
                     // The file was read but its context was not: an entry without it would read
                     // as complete, so the pass counts it with the failures it cannot vouch for.
@@ -1892,21 +1969,24 @@ impl WorkspaceOverlayCache {
             }
         }
 
-        Ok(RefreshPlan {
-            snapshot_id,
-            baseline_identity,
-            manifest_backed: true,
-            entries,
-            hidden_paths,
-            updated_persisted,
-            missing_embeddings,
-            reused_embeddings,
-            scan_unreadable,
-            scan_canonical_fallbacks,
-            seen_keys,
-            read_failures,
-            gate_skipped,
-        })
+        Ok((
+            RefreshPlan {
+                snapshot_id,
+                baseline_identity,
+                manifest_backed: true,
+                entries,
+                hidden_paths,
+                updated_persisted,
+                missing_embeddings,
+                reused_embeddings,
+                scan_unreadable,
+                scan_canonical_fallbacks,
+                seen_keys,
+                read_failures,
+                gate_skipped,
+            },
+            semantic_failure,
+        ))
     }
 
     #[allow(
@@ -1920,7 +2000,7 @@ impl WorkspaceOverlayCache {
         warm_embeddings: &HashMap<String, Vec<f32>>,
         graph_context: Option<&dyn GraphContextProvider>,
         _distrusted: &HashSet<FileKey>,
-        embedder: &Embedder,
+        embedder: Option<&Embedder>,
         hash_mode: BaselineHashMode,
     ) -> Result<RefreshPlan, SearchError> {
         let scan_unreadable = scanned.unreadable;
@@ -1953,7 +2033,7 @@ impl WorkspaceOverlayCache {
                 &content,
                 graph_context,
                 None,
-                Some(embedder),
+                embedder,
             ) {
                 Ok(documents) => documents,
                 Err(error) if error.embedding_failure().is_some() => return Err(error),
@@ -1966,29 +2046,32 @@ impl WorkspaceOverlayCache {
             // Local baseline vectors are eligible only for planned documents from a changed
             // file. The Store first matches semantic payload/profile metadata, then reads BLOBs
             // for those exact hits; never clone the complete base vector corpus into memory.
-            let reuse_plan = store.plan_reusable_embeddings_for_documents(
-                &file.key.root_id,
-                &file.key.path,
-                "code",
-                &lexical_documents,
-                embedder.model_id(),
-                embedder.dim(),
-                embedder.token_layout_claim(),
-            )?;
-            let hydrated = store.hydrate_reusable_embedding_plan(
-                &file.key.root_id,
-                &file.key.path,
-                "code",
-                &reuse_plan,
-                embedder.model_id(),
-                embedder.dim(),
-                embedder.token_layout_claim(),
-            )?;
-            for candidate in hydrated.candidates.into_iter().flatten() {
-                // Hydration revalidates the exact payload and profile in its own transaction.
-                // This map is scoped to this planned refresh, not persisted as a cache.
-                if !warm_embeddings.contains_key(&candidate.semantic_key) {
-                    reused_embeddings.insert(candidate.semantic_key, candidate.vector);
+            // Without an embedder there is no profile to match, so only the warm cache can attach.
+            if let Some(embedder) = embedder {
+                let reuse_plan = store.plan_reusable_embeddings_for_documents(
+                    &file.key.root_id,
+                    &file.key.path,
+                    "code",
+                    &lexical_documents,
+                    embedder.model_id(),
+                    embedder.dim(),
+                    embedder.token_layout_claim(),
+                )?;
+                let hydrated = store.hydrate_reusable_embedding_plan(
+                    &file.key.root_id,
+                    &file.key.path,
+                    "code",
+                    &reuse_plan,
+                    embedder.model_id(),
+                    embedder.dim(),
+                    embedder.token_layout_claim(),
+                )?;
+                for candidate in hydrated.candidates.into_iter().flatten() {
+                    // Hydration revalidates the exact payload and profile in its own transaction.
+                    // This map is scoped to this planned refresh, not persisted as a cache.
+                    if !warm_embeddings.contains_key(&candidate.semantic_key) {
+                        reused_embeddings.insert(candidate.semantic_key, candidate.vector);
+                    }
                 }
             }
 
@@ -2048,7 +2131,7 @@ impl WorkspaceOverlayCache {
         warm_embeddings: &HashMap<String, Vec<f32>>,
         graph_context: Option<&dyn GraphContextProvider>,
         distrusted: &HashSet<FileKey>,
-        embedder: &Embedder,
+        embedder: Option<&Embedder>,
         hash_mode: BaselineHashMode,
     ) -> Result<RefreshPlan, SearchError> {
         let scanned = scan_workspace_files(roots);
@@ -2299,6 +2382,74 @@ impl WorkspaceOverlayCache {
     /// A read-only clone of the embedding cache for the warmup's lock-free Phase B start.
     pub fn embedding_cache_snapshot(&self) -> HashMap<String, Vec<f32>> {
         self.embedding_cache.clone()
+    }
+
+    /// The Phase-B inputs this overlay still owes, restricted to what is serving NOW: an input the
+    /// planner prepared (with the active token profile) that a current entry still carries and
+    /// that has no vector. Entries a point settlement out-fenced the plan for are skipped — their
+    /// planned input is stale, and a tokenless point entry must never reach the embedding batch.
+    pub(crate) fn missing_embedding_inputs(
+        &self,
+        planned: &HashMap<String, String>,
+        fence: u64,
+    ) -> HashMap<String, String> {
+        let mut missing = HashMap::new();
+        for (key, entry) in &self.entries {
+            if self.settled_seq.get(key).is_some_and(|settled| *settled > fence) {
+                continue;
+            }
+            for input in &entry.embedding_inputs {
+                let hash = overlay_embedding_key(input);
+                if !planned.contains_key(&hash) || self.embedding_cache.contains_key(&hash) {
+                    continue;
+                }
+                missing.entry(hash).or_insert_with(|| input.clone());
+            }
+        }
+        missing
+    }
+
+    /// Attach persisted batch vectors to the entries that are serving now. Nothing else changes:
+    /// lexical documents, hidden paths, marks, fences and fingerprints stay as they are, and only
+    /// an exact current embedding input receives its vector.
+    pub(crate) fn attach_embeddings(
+        &mut self,
+        batch: &HashMap<String, Vec<f32>>,
+    ) -> Result<(), SearchError> {
+        for (key, vector) in batch {
+            self.embedding_cache.insert(key.clone(), vector.clone());
+        }
+        let touched: Vec<FileKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .embedding_inputs
+                    .iter()
+                    .any(|input| batch.contains_key(&overlay_embedding_key(input)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in touched {
+            let Some(entry) = self.remove_entry(&key) else { continue };
+            let vectors = build_overlay_vectors(
+                None,
+                1,
+                &entry.lexical_documents,
+                &entry.embedding_inputs,
+                &mut self.embedding_cache,
+            );
+            match vectors {
+                Ok(vector_documents) => {
+                    self.insert_entry(key, OverlayFileEntry { vector_documents, ..entry });
+                }
+                Err(error) => {
+                    self.insert_entry(key, entry);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The dirty-path set (path -> mark sequence) as of this call. Captured before a lock-free embed
@@ -8732,5 +8883,482 @@ mod tests {
             "a transition of affected roots cannot initialize untouched stable roots"
         );
         assert!(!cold.full_rescan_pending, "an absent obligation stays absent");
+    }
+}
+
+#[cfg(test)]
+mod lexical_first_tests {
+    use super::*;
+    use crate::embedder::EmbedderConfig;
+    use crate::store::Store;
+    use crate::{Embedder, SearchEngine, TokenPolicy};
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn root(workspace: &Path) -> WorkspaceRoots {
+        WorkspaceRoots::build(workspace, workspace, &[]).0
+    }
+
+    fn key(path: &str) -> FileKey {
+        FileKey::configuration(path)
+    }
+
+    fn publish_baseline() -> PublicationBaseline {
+        PublicationBaseline { dirty: HashMap::new(), fence: u64::MAX, unread: HashSet::new() }
+    }
+
+    /// A token profile whose one-word vocabulary refuses every fixture body: preparation returns
+    /// the typed `EmbeddingInputTooLarge` before any HTTP.
+    fn refusing_token_profile(dir: &Path) -> Embedder {
+        use sha2::{Digest, Sha256};
+        let path = dir.join("tokenizer.json");
+        let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#;
+        fs::write(&path, artifact).unwrap();
+        let hash =
+            Sha256::digest(artifact).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let policy = TokenPolicy::load(&path, &hash, 1).unwrap();
+        Embedder::new(EmbedderConfig { token_policy: Some(policy), ..Default::default() })
+    }
+
+    /// A per-file semantic refusal must never withhold the lexical plan: the file is planned with
+    /// default chunking and the typed failure is reported separately.
+    #[test]
+    fn a_semantic_preparation_refusal_keeps_the_lexical_plan() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("Changed.bsl"), "Процедура Изменённая()\nКонецПроцедуры").unwrap();
+        let store = Store::open(&workspace.join("search.db")).unwrap();
+        let manifest = HashMap::from([(key("Changed.bsl"), "different".to_owned())]);
+        let embedder = refusing_token_profile(workspace);
+
+        let planned = WorkspaceOverlayCache::plan_full_refresh_from_manifest_lexical_first(
+            &manifest,
+            &root(workspace),
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+            Some(&embedder),
+        )
+        .unwrap();
+
+        assert_eq!(planned.plan.overlay_file_count(), 1, "the file stays in the overlay");
+        assert!(planned.plan.scan_is_clean());
+        assert!(planned.cached_vectors.is_empty());
+        let failure = planned.semantic_failure.expect("the refusal is reported separately");
+        assert_eq!(failure.code, crate::EmbeddingFailureCode::EmbeddingInputTooLarge);
+    }
+
+    /// The lexical publication writes fingerprints only: a foreign semantic claim and its vectors
+    /// survive untouched, the overlay serves the local edit lexically, and the semantic debt is
+    /// visible as one unembedded entry.
+    #[test]
+    fn a_lexical_publication_leaves_the_semantic_claim_and_vectors_alone() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        // A large existing overlay chunk makes the old combined transaction's token-layout match
+        // fire first, which is exactly what a lexical publication must not depend on.
+        fs::write(
+            workspace.join("Changed.bsl"),
+            "Процедура Новая()\n    Сообщить(\"локальная правка\");\nКонецПроцедуры",
+        )
+        .unwrap();
+        let db = workspace.join("search.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .save_baseline_manifest(&crate::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let foreign: HashMap<String, Vec<f32>> =
+            HashMap::from([("foreign-key".to_owned(), vec![1.0, 0.0, 0.0])]);
+        store.save_overlay_embedding_cache("foreign-model", 3, &foreign).unwrap();
+        let manifest = HashMap::from([(key("Changed.bsl"), "different".to_owned())]);
+
+        let mut engine = SearchEngine::fts_only(&db).unwrap();
+        engine.initialize_workspace_roots(root(workspace)).unwrap();
+        engine.set_serves_external_baseline(true).unwrap();
+        let planned = WorkspaceOverlayCache::plan_full_refresh_from_manifest_lexical_first(
+            &manifest,
+            &root(workspace),
+            engine.store(),
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        let (plan, cached_vectors, semantic_failure) = planned.into_parts();
+        assert!(semantic_failure.is_none());
+        assert!(cached_vectors.is_empty());
+        let baseline = engine.workspace_overlay_publication_baseline().unwrap();
+        let mut staged = engine
+            .stage_workspace_overlay_lexical_publication(plan, cached_vectors, &baseline)
+            .unwrap();
+        let mut permit = || std::ops::ControlFlow::Continue(());
+        let outcome =
+            engine.apply_staged_workspace_overlay_lexical_publication(&mut staged, &mut permit);
+        assert!(matches!(
+            outcome,
+            std::ops::ControlFlow::Continue(Ok(PublishOutcome::Applied { overlay_files: 1, .. }))
+        ));
+
+        let store = engine.store();
+        assert_eq!(
+            store.load_overlay_embedding_cache("foreign-model", 3).unwrap(),
+            foreign,
+            "the lexical publication neither reads nor rewrites vectors"
+        );
+        assert!(store.embedding_profile_matches("foreign-model", 3).unwrap());
+        assert!(!store.embedding_profile_matches("another-model", 3).unwrap());
+        assert_eq!(
+            store.load_overlay_fingerprint_cache("snap").unwrap().unwrap().len(),
+            1,
+            "the planned fingerprint row landed"
+        );
+        let (hits, _hidden) = engine.workspace_overlay_lexical_hits_read_only("Новая", 10).unwrap();
+        assert_eq!(hits.len(), 1, "the local edit serves lexically");
+        let signals = engine.workspace_overlay_retry_signals().unwrap();
+        assert!(signals.initialized);
+        assert_eq!(signals.unembedded_entries, 1, "the semantic half is still owed");
+    }
+
+    /// Ownership lost at the fingerprint checkpoint publishes nothing at all: the rows are not
+    /// committed and the serving cache keeps the plan's predecessor.
+    #[test]
+    fn a_lost_ownership_checkpoint_publishes_no_lexical_plan() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("Changed.bsl"), "Процедура Правка()\nКонецПроцедуры").unwrap();
+        let db = workspace.join("search.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .save_baseline_manifest(&crate::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let manifest = HashMap::from([(key("Changed.bsl"), "different".to_owned())]);
+        let mut engine = SearchEngine::fts_only(&db).unwrap();
+        engine.initialize_workspace_roots(root(workspace)).unwrap();
+        engine.set_serves_external_baseline(true).unwrap();
+        let planned = WorkspaceOverlayCache::plan_full_refresh_from_manifest_lexical_first(
+            &manifest,
+            &root(workspace),
+            engine.store(),
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+            None,
+        )
+        .unwrap();
+        let (plan, cached, _) = planned.into_parts();
+        let baseline = engine.workspace_overlay_publication_baseline().unwrap();
+        let mut staged =
+            engine.stage_workspace_overlay_lexical_publication(plan, cached, &baseline).unwrap();
+
+        let mut checkpoints = 0;
+        let outcome =
+            engine.apply_staged_workspace_overlay_lexical_publication(&mut staged, &mut || {
+                checkpoints += 1;
+                std::ops::ControlFlow::Break(())
+            });
+        assert!(matches!(outcome, std::ops::ControlFlow::Break(())), "{outcome:?}");
+        assert_eq!(checkpoints, 1, "the checkpoint was consulted where the rows are written");
+        let signals = engine.workspace_overlay_retry_signals().unwrap();
+        assert!(!signals.initialized, "a lost owner publishes no overlay: {signals:?}");
+        assert!(
+            engine
+                .store()
+                .load_overlay_fingerprint_cache("snap")
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty(),
+            "a lost owner commits no fingerprint rows"
+        );
+        let (hits, _) = engine.workspace_overlay_lexical_hits_read_only("Правка", 10).unwrap();
+        assert!(hits.is_empty(), "the unowned plan never reaches the serving cache: {hits:?}");
+    }
+
+    /// Phase C attaches a paid batch to the serving entries and changes nothing lexical.
+    #[test]
+    fn attaching_a_batch_changes_only_the_vectors() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("A.bsl"), "Процедура Вложить()\nКонецПроцедуры").unwrap();
+        let store = Store::open(&workspace.join("search.db")).unwrap();
+        let manifest = HashMap::from([(key("A.bsl"), "different".to_owned())]);
+        let planned = WorkspaceOverlayCache::plan_full_refresh_from_manifest(
+            &manifest,
+            &root(workspace),
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let embedding_key = planned.missing_embeddings().keys().next().unwrap().clone();
+
+        let mut cache = WorkspaceOverlayCache::default();
+        cache.publish_plan(planned, HashMap::new(), &publish_baseline(), None, &store).unwrap();
+        assert_eq!(cache.unembedded_entry_count(), 1);
+        let lexical_before: Vec<String> = cache
+            .snapshot()
+            .lexical_documents
+            .iter()
+            .map(|document| document.text.clone())
+            .collect();
+        let hidden_before = cache.snapshot().hidden_paths;
+
+        cache
+            .attach_embeddings(&HashMap::from([(embedding_key.clone(), vec![0.25_f32, 0.5, 0.75])]))
+            .unwrap();
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.vector_documents.len(), 1);
+        assert_eq!(snapshot.vector_documents[0].embedding, vec![0.25, 0.5, 0.75]);
+        assert_eq!(cache.unembedded_entry_count(), 0);
+        let lexical_after: Vec<String> =
+            snapshot.lexical_documents.iter().map(|document| document.text.clone()).collect();
+        assert_eq!(lexical_after, lexical_before, "lexical documents are untouched");
+        assert_eq!(snapshot.hidden_paths, hidden_before);
+
+        // A vector for an input nobody serves is not attached to anything.
+        cache
+            .attach_embeddings(&HashMap::from([("stale".to_owned(), vec![9.0_f32, 9.0, 9.0])]))
+            .unwrap();
+        assert_eq!(cache.snapshot().vector_documents.len(), 1);
+    }
+
+    /// Phase B only asks for inputs the plan prepared and the current entries still carry: a
+    /// point settlement newer than the plan fences its entry out, and a tokenless input the planner
+    /// never prepared never becomes a batch member.
+    #[test]
+    fn phase_b_inputs_exclude_fenced_entries_and_unprepared_inputs() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("A.bsl"), "Процедура Вложить()\nКонецПроцедуры").unwrap();
+        let store = Store::open(&workspace.join("search.db")).unwrap();
+        let manifest = HashMap::from([(key("A.bsl"), "different".to_owned())]);
+        let planned = WorkspaceOverlayCache::plan_full_refresh_from_manifest(
+            &manifest,
+            &root(workspace),
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let prepared = planned.missing_embeddings().clone();
+        let mut cache = WorkspaceOverlayCache::default();
+        cache.publish_plan(planned, HashMap::new(), &publish_baseline(), None, &store).unwrap();
+
+        assert_eq!(cache.missing_embedding_inputs(&prepared, 0).len(), prepared.len());
+        let settled_key = cache.entries.keys().next().unwrap().clone();
+        cache.entries.get_mut(&settled_key).unwrap().embedding_inputs =
+            vec!["не подготовленный планировщиком вход".to_owned()];
+        assert!(
+            cache.missing_embedding_inputs(&prepared, 0).is_empty(),
+            "an input the planner never prepared is not a batch member"
+        );
+        cache.entries.get_mut(&settled_key).unwrap().embedding_inputs =
+            prepared.values().cloned().collect();
+        cache.settled_seq.insert(settled_key, 7);
+        assert!(
+            cache.missing_embedding_inputs(&prepared, 6).is_empty(),
+            "a point settlement newer than the plan fences its entry out"
+        );
+        assert_eq!(cache.missing_embedding_inputs(&prepared, 7).len(), prepared.len());
+    }
+}
+
+#[cfg(test)]
+mod roots_and_profile_tests {
+    use super::*;
+    use crate::embedder::EmbedderConfig;
+    use crate::store::Store;
+    use crate::SearchEngine;
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn baseline_snapshot(store: &Store) {
+        store
+            .save_baseline_manifest(&crate::WorkspaceBaselineManifest {
+                snapshot_id: "snap".to_owned(),
+                snapshot_fingerprint: None,
+                files: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    fn publish_baseline() -> PublicationBaseline {
+        PublicationBaseline { dirty: HashMap::new(), fence: u64::MAX, unread: HashSet::new() }
+    }
+
+    fn config() -> EmbedderConfig {
+        EmbedderConfig {
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "test-model".to_owned(),
+            dim: Some(3),
+            api_key: None,
+            provider: None,
+            ..Default::default()
+        }
+    }
+
+    /// I6: a roots change between Phase A and Phase C is a new publication universe. A batch
+    /// prepared for a file the new roots no longer scan attaches to nothing — it does not
+    /// resurrect the entry, move hidden paths or rewrite the lexical state — while the same batch
+    /// still attaches when the file is planned again by matching roots.
+    #[test]
+    fn a_roots_change_between_phases_keeps_the_new_state_and_attaches_no_old_vector() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let module = workspace.join("Nested").join("Module.bsl");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(&module, "Процедура Вложенная()\nКонецПроцедуры").unwrap();
+        // A root that does not scan the file, for the change between the phases.
+        fs::create_dir_all(workspace.join("Other")).unwrap();
+        let store = Store::open(&workspace.join("search.db")).unwrap();
+        let manifest =
+            HashMap::from([(FileKey::configuration("Nested/Module.bsl"), "different".to_owned())]);
+        let roots_old = WorkspaceRoots::build(workspace, workspace, &[]).0;
+
+        let plan_old = WorkspaceOverlayCache::plan_full_refresh_from_manifest(
+            &manifest,
+            &roots_old,
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let old_input = plan_old.missing_embeddings().values().next().unwrap().clone();
+        let old_key = overlay_embedding_key(&old_input);
+        let mut cache = WorkspaceOverlayCache::default();
+        cache.publish_plan(plan_old, HashMap::new(), &publish_baseline(), None, &store).unwrap();
+        assert_eq!(cache.snapshot().hidden_paths.len(), 1, "the old edit hid its baseline copy");
+
+        // The roots change before Phase C: the file is outside the new universe, so its planned
+        // entry is gone and its baseline key is hidden as a deletion.
+        let roots_new = WorkspaceRoots::build(workspace, &workspace.join("Other"), &[]).0;
+        let plan_new = WorkspaceOverlayCache::plan_full_refresh_from_manifest(
+            &manifest,
+            &roots_new,
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(plan_new.overlay_file_count(), 0, "the new roots no longer scan the file");
+        cache.publish_plan(plan_new, HashMap::new(), &publish_baseline(), None, &store).unwrap();
+        let hidden = cache.snapshot().hidden_paths;
+        assert!(hidden.contains(&FileKey::configuration("Nested/Module.bsl")));
+
+        // Phase C with the batch prepared before the change: nothing attaches, nothing lexical
+        // moves, and no entry is resurrected.
+        cache
+            .attach_embeddings(&HashMap::from([(old_key.clone(), vec![1.0_f32, 0.0, 0.0])]))
+            .unwrap();
+        let after = cache.snapshot();
+        assert!(after.vector_documents.is_empty(), "the stale input attaches no vector");
+        assert_eq!(after.hidden_paths, hidden, "hidden paths survive Phase C");
+        assert!(after.lexical_documents.is_empty(), "no lexical document is resurrected");
+
+        // Control: with the roots that scan the file, the same batch attaches to the entry.
+        let again = WorkspaceOverlayCache::plan_full_refresh_from_manifest(
+            &manifest,
+            &roots_old,
+            &store,
+            &HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        let mut fresh = WorkspaceOverlayCache::default();
+        fresh.publish_plan(again, HashMap::new(), &publish_baseline(), None, &store).unwrap();
+        fresh.attach_embeddings(&HashMap::from([(old_key, vec![0.0_f32, 1.0, 0.0])])).unwrap();
+        assert_eq!(fresh.snapshot().vector_documents.len(), 1);
+    }
+
+    /// I8: a persisted vector from another profile is a MISS (its input stays owed), and a row
+    /// whose blob length disagrees with the dimension is a miss too — never a stale hit. The
+    /// control is the profile's own row, which is a hit.
+    #[test]
+    fn a_disk_vector_of_another_profile_or_length_is_a_miss() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("A.bsl"), "Процедура Цель()\nКонецПроцедуры").unwrap();
+        let roots = WorkspaceRoots::build(workspace, workspace, &[]).0;
+
+        let cold = |db: &Path| {
+            SearchEngine::plan_workspace_overlay_standalone(
+                db,
+                Some(config()),
+                &roots,
+                true,
+                BaselineHashMode::NormalizedChunks,
+                HashMap::new(),
+                None,
+                &HashSet::new(),
+            )
+            .unwrap()
+        };
+
+        // Control: the same profile's own row is a hit.
+        let hit_db = workspace.join("hit.db");
+        let store = Store::open(&hit_db).unwrap();
+        baseline_snapshot(&store);
+        let planned = cold(&hit_db);
+        let owed = planned.plan().missing_embeddings().keys().next().unwrap().clone();
+        store
+            .save_overlay_embedding_cache(
+                "test-model",
+                3,
+                &HashMap::from([(owed.clone(), vec![1.0_f32, 0.0, 0.0])]),
+            )
+            .unwrap();
+        drop(store);
+        let planned = cold(&hit_db);
+        assert_eq!(planned.cached_vectors.get(&owed), Some(&vec![1.0, 0.0, 0.0]));
+
+        // A row of the same model whose decoded vector is shorter than the dimension: no hit.
+        let short_db = workspace.join("short.db");
+        let store = Store::open(&short_db).unwrap();
+        baseline_snapshot(&store);
+        store
+            .save_overlay_embedding_cache(
+                "test-model",
+                3,
+                &HashMap::from([(owed.clone(), vec![0.25_f32, 0.75])]),
+            )
+            .unwrap();
+        drop(store);
+        let planned = cold(&short_db);
+        assert!(planned.cached_vectors.is_empty(), "a wrong-length blob is no paid vector");
+        assert!(planned.plan().missing_embeddings().contains_key(&owed), "the input is owed again");
+
+        // A row of another profile: a miss, not somebody else's vector served as this one.
+        let foreign_db = workspace.join("foreign.db");
+        let store = Store::open(&foreign_db).unwrap();
+        baseline_snapshot(&store);
+        store
+            .save_overlay_embedding_cache(
+                "foreign-model",
+                3,
+                &HashMap::from([(owed.clone(), vec![0.0_f32, 1.0, 0.0])]),
+            )
+            .unwrap();
+        drop(store);
+        let planned = cold(&foreign_db);
+        assert!(planned.cached_vectors.is_empty(), "another profile's row is no hit");
+        assert!(planned.plan().missing_embeddings().contains_key(&owed), "the input is owed again");
     }
 }

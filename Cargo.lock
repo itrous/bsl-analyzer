@@ -3235,6 +3235,7 @@ dependencies = [
  "sdbl-hir",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "stdx",
  "syn 2.0.117",
  "syntax",

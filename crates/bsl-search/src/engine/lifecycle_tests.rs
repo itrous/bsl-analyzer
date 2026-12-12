@@ -1041,21 +1041,23 @@ fn payload_configuration_standalone_rejects_zero_for_empty_or_cached_work() {
             .collect();
         assert_eq!(!warm.is_empty(), cached);
         for limit in [0, 4096] {
-            let result = SearchEngine::prime_workspace_overlay_standalone(
+            let result = SearchEngine::plan_workspace_overlay_standalone(
                 &db,
-                server.config(limit),
+                Some(server.config(limit)),
                 &roots,
+                true,
+                BaselineHashMode::NormalizedChunks,
                 warm.clone(),
                 None,
-                &|| true,
-                |op| FenceOutcome::Applied(op()),
                 &HashSet::new(),
             );
             if limit == 0 {
                 let Err(error) = result else { panic!("invalid configuration must fail") };
                 assert_eq!(error.to_string(), "embedding_invalid_config");
             } else {
-                assert!(matches!(result.unwrap(), FenceOutcome::Applied(_)));
+                let planned = result.unwrap();
+                assert!(planned.plan().missing_embeddings().is_empty());
+                assert_eq!(planned.cached_vectors.len(), warm.len(), "paid vectors are reused");
             }
         }
     }
@@ -1085,6 +1087,7 @@ fn payload_overlay_offlock_preserves_paid_cache_and_checks_between_requests() {
         &|| true,
         &mut |op| FenceOutcome::Applied(op()),
         &mut || false,
+        |_| Ok(()),
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "embedding_request_too_large");
@@ -1106,6 +1109,7 @@ fn payload_overlay_offlock_preserves_paid_cache_and_checks_between_requests() {
         &|| true,
         &mut |op| FenceOutcome::Applied(op()),
         &mut || false,
+        |_| Ok(()),
     )
     .unwrap();
     assert!(matches!(recovered, FenceOutcome::Applied(_)));
@@ -1132,6 +1136,7 @@ fn payload_overlay_offlock_preserves_paid_cache_and_checks_between_requests() {
             FenceOutcome::Applied(result)
         },
         &mut || false,
+        |_| Ok(()),
     )
     .unwrap();
     assert!(matches!(result, FenceOutcome::Released));
@@ -1155,6 +1160,7 @@ fn payload_overlay_offlock_drops_a_response_that_arrives_after_ownership_is_lost
         &|| server.requests().is_empty(),
         &mut |op| FenceOutcome::Applied(op()),
         &mut || false,
+        |_| Ok(()),
     )
     .unwrap();
     assert!(matches!(result, FenceOutcome::Released));

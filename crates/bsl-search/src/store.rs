@@ -5345,6 +5345,102 @@ impl Store {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// The persisted fingerprint rows of one manifest snapshot, read WITHOUT side effects.
+    ///
+    /// [`Self::load_overlay_fingerprint_cache`] clears the whole table when the rows belong to
+    /// another snapshot; that is right for a refresh that owns the store, but this loader is used
+    /// by an off-lock planning phase that may belong to a daemon about to lose the cache. Foreign
+    /// rows simply read as "nothing persisted"; the fenced apply replaces them.
+    pub fn load_overlay_fingerprint_cache_read_only(
+        &self,
+        manifest_snapshot_id: &str,
+    ) -> Result<HashMap<FileKey, PersistedFingerprint>, SearchError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT root_id, path, file_size, file_mtime_secs, file_mtime_nanos,
+                    content_fingerprint, canonical
+             FROM overlay_fingerprint_cache
+             WHERE manifest_snapshot_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![manifest_snapshot_id], |row| {
+            Ok((
+                file_key_row(row)?,
+                PersistedFingerprint {
+                    file_size: row.get::<_, i64>(2)? as u64,
+                    file_mtime_secs: row.get::<_, i64>(3)?,
+                    file_mtime_nanos: row.get::<_, u32>(4)?,
+                    content_fingerprint: row.get::<_, String>(5)?,
+                    canonical: row.get::<_, String>(6)?,
+                },
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (key, entry) = row?;
+            map.insert(key, entry);
+        }
+        Ok(map)
+    }
+
+    /// Persist the fingerprint half of a lexical-only Phase A in one cancellable transaction.
+    ///
+    /// It deliberately does NOT touch the semantic claim or write vectors: the lexical
+    /// publication must work over a store that carries somebody else's token layout, and a
+    /// fingerprint row says nothing about the embedding profile. The combined transaction's
+    /// mandatory token-layout match stays where it belongs — on semantic writes.
+    pub(crate) fn apply_overlay_fingerprint_publication_checkpointed(
+        &self,
+        manifest_snapshot_id: &str,
+        entries: &HashMap<FileKey, PersistedFingerprint>,
+        checkpoint: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, SearchError> {
+        if checkpoint().is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM overlay_fingerprint_cache", [])?;
+        // The checkpoint is an ownership round-trip (flock + lease read + stamp), so it is taken
+        // every `WORKSPACE_APPLY_BATCH_ROWS` rows like every other store transaction — never once
+        // per row, which on a real workspace would turn one publication into tens of thousands of
+        // lease operations under the overlay cache lock.
+        let mut rows = 0usize;
+        let mut tick = || {
+            rows += 1;
+            rows.is_multiple_of(crate::engine::WORKSPACE_APPLY_BATCH_ROWS)
+                && checkpoint().is_break()
+        };
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO overlay_fingerprint_cache
+                 (root_id, path, file_size, file_mtime_secs, file_mtime_nanos, content_fingerprint,
+                  manifest_snapshot_id, canonical)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (key, entry) in entries {
+                stmt.execute(params![
+                    key.root_id,
+                    key.path,
+                    entry.file_size as i64,
+                    entry.file_mtime_secs,
+                    entry.file_mtime_nanos,
+                    entry.content_fingerprint,
+                    manifest_snapshot_id,
+                    entry.canonical,
+                ])?;
+                if tick() {
+                    drop(stmt);
+                    tx.rollback()?;
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        }
+        if checkpoint().is_break() {
+            tx.rollback()?;
+            return Ok(ControlFlow::Break(()));
+        }
+        tx.commit()?;
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Every key the fingerprint cache holds, whatever snapshot it was written for.
     ///
     /// Deliberately not [`Self::load_overlay_fingerprint_cache`]: that one takes a snapshot id
@@ -5650,6 +5746,48 @@ mod tests {
     use super::*;
     use crate::workspace_roots::{FileKey, CONFIGURATION_ROOT_ID};
     use code_chunk::{Chunk, ChunkKind};
+
+    /// The fingerprint half of a lexical publication takes the host's checkpoint at the batch
+    /// step every other store transaction uses — never once per row. The checkpoint is an
+    /// ownership round-trip (flock + lease read + stamp), so a per-row call would multiply the
+    /// boot's lease I/O by the number of files.
+    #[test]
+    fn fingerprint_publication_takes_its_checkpoint_at_the_batch_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("search.db")).unwrap();
+        let rows = crate::engine::WORKSPACE_APPLY_BATCH_ROWS * 10 + 17;
+        let entries: std::collections::HashMap<FileKey, PersistedFingerprint> = (0..rows)
+            .map(|index| {
+                let path = format!("Module{index}.bsl");
+                (
+                    FileKey::configuration(&path),
+                    PersistedFingerprint {
+                        file_size: 1,
+                        file_mtime_secs: 0,
+                        file_mtime_nanos: 0,
+                        content_fingerprint: format!("fp{index}"),
+                        canonical: path,
+                    },
+                )
+            })
+            .collect();
+        let mut calls = 0usize;
+        let mut checkpoint = || {
+            calls += 1;
+            std::ops::ControlFlow::Continue(())
+        };
+        let outcome = store.apply_overlay_fingerprint_publication_checkpointed(
+            "snap",
+            &entries,
+            &mut checkpoint,
+        );
+        assert!(matches!(outcome, Ok(std::ops::ControlFlow::Continue(()))));
+        assert!(
+            calls <= rows / crate::engine::WORKSPACE_APPLY_BATCH_ROWS + 3,
+            "the checkpoint must be taken at the batch step, took {calls} for {rows} rows"
+        );
+        assert_eq!(store.load_overlay_fingerprint_cache("snap").unwrap().unwrap().len(), rows);
+    }
 
     /// The `canonical` column lands via an in-place ALTER, not via the version-bump wipe: rows
     /// written before the column keep living (in the altered table AND in its neighbours), and

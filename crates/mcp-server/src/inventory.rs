@@ -376,6 +376,16 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("state/embed.rs", "refresh_search_roots_after_graph", "acquire_for_owner(", Waiting::Owner),
     ("state/embed.rs", "run_overlay_warmup", "acquire_for_owner(", Waiting::Owner),
     ("state/embed.rs", "run_overlay_warmup", "acquire_for_owner(", Waiting::Owner),
+    // Phase A's publication and Phase C's batch attach each take the engine for one short
+    // attempt; the scan and the embed between them run lock-free.
+    ("state/embed.rs", "run_overlay_warmup", "acquire_for_owner(", Waiting::Owner),
+    ("state/embed.rs", "run_overlay_warmup", "acquire_for_owner(", Waiting::Owner),
+    (
+        "state/embed.rs",
+        "workspace_overlay_missing_embedding_inputs",
+        "acquire_for_owner(",
+        Waiting::Owner,
+    ),
     ("state/embed.rs", "spawn_embed_pass", "acquire_for_owner(", Waiting::Owner),
     ("state/embed.rs", "spawn_embed_pass", "acquire_for_owner(", Waiting::Owner),
     ("state/mod.rs", "apply_workspace_search", "acquire_for_owner(", Waiting::Owner),
@@ -392,6 +402,15 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("state/overlay_retry.rs", "run", ".wait_timeout(", Waiting::Owner),
     ("state/overlay_retry.rs", "run_pass", "acquire_for_owner(", Waiting::Owner),
     ("state/overlay_retry.rs", "should_run", "acquire_for_owner(", Waiting::Owner),
+    // The derived-verdict guard re-reads the published engine's semantic capability and debt.
+    (
+        "state/overlay_retry.rs",
+        "settle_derived_runtime_status",
+        "acquire_for_owner(",
+        Waiting::Owner,
+    ),
+    // The idle-wake re-derivation asks whether this engine owns the overlay verdict at all.
+    ("state/overlay_retry.rs", "resettle_runtime_status", "acquire_for_owner(", Waiting::Owner),
     // The retry resolves saved graph keys against the current search roots under the owner's stop.
     ("state/sync.rs", "apply_prepared_search_drift", "acquire_for_owner(", Waiting::Owner),
     ("state/sync.rs", "apply_prepared_search_drift", "acquire_for_owner(", Waiting::Owner),
