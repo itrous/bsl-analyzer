@@ -65,7 +65,7 @@ pub fn check_block(ctx: &AnalysisContext, block: &Block) -> Vec<Diagnostic<Local
         // `\r\n`-половина `\r\r\n` — не строка модуля: платформа читает всю
         // последовательность как один перенос.
         let next_line = (line_idx + 1..lines.len())
-            .find(|&next| !block.line_index.is_cr_crlf_tail(text, next as u32))
+            .find(|&next| !block.line_index.is_cr_crlf_tail(next as u32))
             .map(|next| lines[next]);
         if let Some(diag) = check_line_end(tokens, next_line, code, ctx) {
             diagnostics.push(diag);
