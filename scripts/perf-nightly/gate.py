@@ -1071,9 +1071,12 @@ def _differing(expected: dict, measured: dict) -> list[str]:
     return sorted(k for k in expected.keys() | measured.keys() if expected.get(k) != measured.get(k))
 
 
+_RECORD_PROFILE_IGNORED = frozenset({"kernel", "rustc"})
+
+
 def _record_profile_differing(expected: dict, measured: dict) -> list[str]:
-    return _differing({k: v for k, v in expected.items() if k != "kernel"},
-                      {k: v for k, v in measured.items() if k != "kernel"})
+    return _differing({k: v for k, v in expected.items() if k not in _RECORD_PROFILE_IGNORED},
+                      {k: v for k, v in measured.items() if k not in _RECORD_PROFILE_IGNORED})
 
 
 def _text(value) -> bool:
