@@ -7940,6 +7940,16 @@ fn extension_metadata_field_names(db: &RootDatabaseImpl, consumer: FileId) -> Ve
         .collect()
 }
 
+/// The Salsa configuration load omits inspection-only read properties to bound memory
+/// (`load_from_directory_semantic`), while a prepared per-object owner parses the whole
+/// object. Comparing the two identities ignores that documented difference.
+fn without_inspection_properties(
+    mut object: bsl_metadata::MetadataObject,
+) -> bsl_metadata::MetadataObject {
+    object.read_properties = Default::default();
+    object
+}
+
 #[test]
 fn source_module_metadata_keeps_complete_raw_owner_without_loading_inventory() {
     use crate::RootDatabase;
@@ -7960,7 +7970,15 @@ fn source_module_metadata_keeps_complete_raw_owner_without_loading_inventory() {
 
     let full = db.get_configuration(fixture.consumer).unwrap();
     let expected = full.find_metadata_object(MdoType::Document, "Заказ").unwrap();
-    assert_eq!(raw.as_ref(), expected, "raw identity and every rich property are preserved");
+    assert!(
+        !raw.read_properties.members.is_empty(),
+        "the prepared owner carries the inspection properties the eager load drops"
+    );
+    assert_eq!(
+        without_inspection_properties(raw.as_ref().clone()),
+        without_inspection_properties(expected.clone()),
+        "raw identity and every non-inspection property are preserved"
+    );
     assert!(
         full.metadata_objects().len() > 1,
         "the explicit getter still includes unrelated objects"
@@ -8068,7 +8086,11 @@ fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
         .iter()
         .all(|row| !row.name.contains("load_configuration")));
     let full = db.get_configuration(FileId(0)).unwrap();
-    assert_eq!(Some(object), full.find_metadata_object(MdoType::ExternalDataProcessor, "АРМ"));
+    assert_eq!(
+        Some(without_inspection_properties(object.clone())),
+        full.find_metadata_object(MdoType::ExternalDataProcessor, "АРМ")
+            .map(|object| without_inspection_properties(object.clone()))
+    );
 }
 
 #[test]
