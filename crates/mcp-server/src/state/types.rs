@@ -84,6 +84,10 @@ pub(crate) enum OverlayWarmupState {
     /// Prime or publish failed. The baseline semantic index still serves; local edits are not
     /// reflected semantically until the next MCP restart retries the warmup.
     Failed(String),
+    /// The lexical overlay was published and a semantic pass is impossible here: no embedder is
+    /// configured (or the embedding configuration cannot serve one). What was built serves
+    /// lexically; nothing about the semantic index is claimed.
+    LexicalOnly,
     /// An embedding failure belongs to this overlay attempt, independently of the main index.
     EmbeddingFailed(EmbeddingFailure),
 }
@@ -162,8 +166,9 @@ pub(super) enum OverlayInit {
     /// yet in the store and empty-init would be false-clean for it. A disk scan is required to build
     /// the overlay diff, so prime rather than empty-init.
     Prime,
-    /// PostgresRemoteOverlay: the async remote warmup owns overlay initialization
-    /// (`needs_overlay_warmup`), so the synchronous boot path does nothing here.
+    /// PostgresRemoteOverlay: the init already published the lexical half of the overlay (Phase
+    /// A) on the unpublished engine, so this publication step has nothing left to prime. The
+    /// semantic half belongs to the background driver.
     RemoteWarmup,
 }
 
@@ -178,6 +183,10 @@ pub(super) struct WorkspaceSearchInit {
     pub(super) pending_embed: Option<PendingEmbed>,
     /// How to bring the workspace overlay online for this boot branch.
     pub(super) overlay_init: OverlayInit,
+    /// The outcome of the startup Phase A already published, for the PostgreSQL overlay branch.
+    /// Recorded together with the engine so no reader ever sees the engine without its lexical
+    /// verdict.
+    pub(super) startup_overlay: Option<OverlayWarmupState>,
 }
 
 /// Inputs for the background embedding pass: its own database path and embedder config

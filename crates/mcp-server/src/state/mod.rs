@@ -880,17 +880,16 @@ impl SharedState {
         use crate::baseline::BaselineIndexingPublication;
         use crate::indexing::{Indexing, Kind, Reason, State, Target};
         let sample = self.index_progress.snapshot();
-        let unknown = || {
-            Indexing::workspace(
-                Target::unknown(Kind::Lexical),
-                Target::unknown(Kind::Semantic).with_attempt(sample.as_ref()),
-                sample.as_ref(),
-            )
-        };
-        let (runtime_disabled, runtime_failed) = {
-            let Ok(runtime) = self.semantic_runtime.try_lock() else { return unknown() };
-            (matches!(*runtime, SemanticRuntimeStatus::Disabled), runtime.is_failed())
-        };
+        // A contended runtime lock may withhold the SEMANTIC verdict; it must never turn
+        // independently proven lexical evidence into `unknown`. The compiler below keeps the two
+        // modalities apart for exactly that reason.
+        let (runtime_disabled, runtime_failed, runtime_known) =
+            match self.semantic_runtime.try_lock() {
+                Ok(runtime) => {
+                    (matches!(*runtime, SemanticRuntimeStatus::Disabled), runtime.is_failed(), true)
+                }
+                Err(_) => (false, false, false),
+            };
         let Some(engine) = self.search_engine.try_snapshot() else {
             let semantic = match &sample {
                 Some(sample)
@@ -923,12 +922,15 @@ impl SharedState {
                 OverlayWarmupState::Synced { .. } | OverlayWarmupState::NoLocalDiffs => {
                     State::Ready
                 }
+                // Lexical-only says nothing about the semantic index: it is not ready and it is
+                // not coming up either.
+                OverlayWarmupState::LexicalOnly => State::Disabled,
                 _ => State::Waiting,
             })
         } else {
             None
         };
-        let semantic = if sample.is_none() {
+        let semantic = if sample.is_none() || !runtime_known {
             Target::unknown(Kind::Semantic)
         } else if runtime_disabled {
             Target::new(Kind::Semantic, State::Disabled, Some(Reason::SemanticDisabled))
@@ -1003,8 +1005,14 @@ impl SharedState {
                                 Some(Reason::OverlayPending),
                             )
                         } else {
+                            // An unavailable baseline actor withholds the SEMANTIC verdict only;
+                            // the lexical evidence computed above is independent of it.
                             let Some(baseline) = self.baseline.try_external() else {
-                                return unknown();
+                                return Indexing::workspace(
+                                    lexical,
+                                    Target::unknown(Kind::Semantic).with_attempt(sample.as_ref()),
+                                    sample.as_ref(),
+                                );
                             };
                             match (
                                 baseline,

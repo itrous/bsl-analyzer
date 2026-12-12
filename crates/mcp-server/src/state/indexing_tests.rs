@@ -724,6 +724,24 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
     *state.overlay_warmup.lock().unwrap() = OverlayWarmupState::Pending;
     assert_eq!(targets(&state)[1]["reason_code"], "overlay_pending");
     *state.overlay_warmup.lock().unwrap() = OverlayWarmupState::NoLocalDiffs;
+    // Lexical readiness is independent of the semantic verdict: Phase A published, the scan is
+    // clean and the baseline identity is qualified, so the lexical target stays ready while the
+    // semantic half runs, fails, is disabled or has not started.
+    for runtime in [
+        SemanticRuntimeStatus::Disabled,
+        SemanticRuntimeStatus::Indexing,
+        SemanticRuntimeStatus::OverlaySyncing,
+        SemanticRuntimeStatus::Failed("overlay sync failed".to_owned()),
+        SemanticRuntimeStatus::Ready,
+    ] {
+        *state.semantic_runtime.lock().unwrap() = runtime.clone();
+        assert_eq!(
+            targets(&state)[0]["state"],
+            "ready",
+            "lexical readiness must not depend on {runtime:?}"
+        );
+    }
+    *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Ready;
     baseline.seed_status_cache_for_test(qualified.clone(), std::time::Duration::from_secs(60));
     assert_eq!(targets(&state)[1]["state"], "unknown");
     assert_eq!(targets(&state)[1]["reason_code"], "stale_generation");

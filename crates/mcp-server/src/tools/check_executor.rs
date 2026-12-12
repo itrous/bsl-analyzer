@@ -864,7 +864,10 @@ mod tests {
         CheckExecutorProfile {
             program: "unused".into(),
             args: Vec::new(),
-            timeout: Duration::from_secs(2),
+            // A completion bound, not a product SLA: a fixed two seconds turns a busy scheduler
+            // into a transport timeout. `hang_guard` keeps the bound only under the timing
+            // contract; the tests that assert a deadline fires set their own small timeout.
+            timeout: test_utils::wait::hang_guard(Duration::from_secs(2)),
             max_code_bytes: 1024,
             max_response_bytes: 16384,
             max_stderr_bytes: 1024,

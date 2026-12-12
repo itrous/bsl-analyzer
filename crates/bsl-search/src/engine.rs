@@ -516,10 +516,17 @@ impl OverlayRetrySignals {
     /// unread. Dirty marks alone do not: they are the point refresh's to answer, and the
     /// entries it settles without vectors are what this pass then catches up.
     pub fn demands_a_pass(&self) -> bool {
+        self.demands_a_pass_with_semantic(true)
+    }
+
+    /// Whether a pass is due given whether this engine can embed at all. Without an embedder,
+    /// entries that lack vectors are a permanent fact rather than work; everything lexical (the
+    /// first pass, withheld removals, unread keys) still demands one.
+    pub fn demands_a_pass_with_semantic(&self, has_semantic: bool) -> bool {
         !self.initialized
             || self.needs_full_rescan
-            || self.unembedded_entries > 0
             || self.unread_keys > 0
+            || (has_semantic && self.unembedded_entries > 0)
     }
 }
 
@@ -5396,9 +5403,12 @@ impl SearchEngine {
     }
 
     /// In-engine overlay prime that may embed inline (holds the engine lock for its duration).
-    /// Reserved for the no-baseline / local paths and tests; the PostgresRemoteOverlay warmup must
+    /// Reserved for the no-baseline / local paths and tests; the PostgreSQL overlay warmup must
     /// NOT use this (it would serialize all search behind a multi-minute embed) and instead drives
-    /// the lock-free [`Self::prime_workspace_overlay_standalone`] + [`Self::publish_workspace_overlay`].
+    /// the lock-free [`Self::plan_workspace_overlay_standalone`] +
+    /// [`Self::stage_workspace_overlay_lexical_publication`] /
+    /// [`Self::apply_staged_workspace_overlay_lexical_publication`] for the lexical half and
+    /// [`Self::embed_workspace_overlay_standalone`] for the vectors.
     pub fn prime_workspace_overlay(&self) -> Result<(), SearchError> {
         self.refresh_workspace_overlay_snapshot(true)?;
         Ok(())
@@ -5511,172 +5521,258 @@ impl SearchEngine {
         Ok(cache.embedding_cache_snapshot())
     }
 
-    /// Phase A + B of the lock-free overlay warmup: plan the manifest-driven refresh against a
-    /// freshly reopened standalone [`Store`] (Phase A, read-only), then embed the missing chunks
-    /// via the remote embedder with no engine/inner lock held (Phase B). Returns the plan and the
-    /// embeddings it produced for [`Self::publish_workspace_overlay`] (Phase C) to merge in.
+    /// Phase A of the lock-free overlay pass: plan the refresh against a freshly reopened
+    /// standalone [`Store`] with NO HTTP, so the lexical half can be published whatever the
+    /// embedder is doing.
     ///
     /// `Store` is `!Sync`, so this opens its own connection from `db_path` rather than borrowing
-    /// the live engine's store. Newly embedded vectors are persisted to that standalone store at
-    /// the end of Phase B so a crash mid-warmup does not throw away embedding work already paid
-    /// for; Phase C persists the merged live cache once more.
+    /// the live engine's store. The returned [`crate::OverlayPlan`] carries the plan, the vectors already
+    /// paid for (live cache wins over the persisted one, and a blob whose length disagrees with the
+    /// profile is no hit) and the per-file semantic shortfall, which never withholds the plan.
     #[allow(
         clippy::too_many_arguments,
-        clippy::type_complexity,
-        reason = "the standalone pass returns its existing plan/vector pair plus the typed fence outcome; one-use aliases or options would only rename them"
+        reason = "the standalone pass's inputs are independent scan/embed inputs; a one-use wrapper would only rename them"
     )]
-    pub fn prime_workspace_overlay_standalone<F>(
+    pub fn plan_workspace_overlay_standalone(
         db_path: &Path,
-        embedder_config: EmbedderConfig,
-        roots: &WorkspaceRoots,
-        warm_embeddings: HashMap<String, Vec<f32>>,
-        graph_provider: Option<Arc<dyn crate::ports::GraphContextProvider>>,
-        should_continue: &dyn Fn() -> bool,
-        apply: F,
-        distrusted: &HashSet<FileKey>,
-    ) -> Result<FenceOutcome<(RefreshPlan, HashMap<String, Vec<f32>>)>, SearchError>
-    where
-        F: FnMut(
-            &mut dyn FnMut() -> Result<(), SearchError>,
-        ) -> FenceOutcome<Result<(), SearchError>>,
-    {
-        Self::prime_workspace_overlay_standalone_retrying(
-            db_path,
-            embedder_config,
-            roots,
-            true,
-            BaselineHashMode::NormalizedChunks,
-            warm_embeddings,
-            graph_provider,
-            should_continue,
-            apply,
-            distrusted,
-            || false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn prime_workspace_overlay_standalone_retrying<F, R>(
-        db_path: &Path,
-        embedder_config: EmbedderConfig,
+        embedder_config: Option<EmbedderConfig>,
         roots: &WorkspaceRoots,
         serves_external_baseline: bool,
         baseline_hash_mode: BaselineHashMode,
         warm_embeddings: HashMap<String, Vec<f32>>,
         graph_provider: Option<Arc<dyn crate::ports::GraphContextProvider>>,
-        should_continue: &dyn Fn() -> bool,
-        mut apply: F,
         distrusted: &HashSet<FileKey>,
-        mut retry_transient: R,
-    ) -> Result<FenceOutcome<(RefreshPlan, HashMap<String, Vec<f32>>)>, SearchError>
-    where
-        F: FnMut(
-            &mut dyn FnMut() -> Result<(), SearchError>,
-        ) -> FenceOutcome<Result<(), SearchError>>,
-        R: FnMut() -> bool,
-    {
-        embedder_config.validate()?;
-        let batch_size = EmbeddingExecutionPolicy::default().batch_size();
+    ) -> Result<crate::workspace_overlay::OverlayPlan, SearchError> {
         // `open_existing`, not `open`: this standalone pass runs while another daemon may own
         // the workspace, and the migrating constructor could wipe and recreate the owner's
         // tables on a schema mismatch. A pass has no business migrating anything.
         let store = Store::open_existing(db_path)?;
-        let embedder = Embedder::new(embedder_config);
-        Self::ensure_store_token_layout_claim(&store, &embedder)?;
+        let embedder = match embedder_config {
+            Some(config) => {
+                config.validate()?;
+                let embedder = Embedder::new(config);
+                Self::ensure_store_token_layout_claim(&store, &embedder)?;
+                Some(embedder)
+            }
+            None => None,
+        };
 
         // Merge the persisted overlay embedding cache into the warm cache on every pass so a
         // restart reuses vectors already paid for instead of re-embedding them. A non-empty
         // live cache may hold only part of the persisted keys, so it cannot stand in for the
         // disk; its values win on a shared key.
         let mut warm_embeddings = warm_embeddings;
-        match store.load_overlay_embedding_cache(embedder.model_id(), embedder.dim()) {
-            Ok(cached) if !cached.is_empty() => {
-                info!(
-                    model_id = embedder.model_id(),
-                    dim = embedder.dim(),
-                    cached_embeddings = cached.len(),
-                    "loaded persisted overlay embedding cache for standalone prime"
-                );
-                // The store filters rows by the profile's dimension column, not by the decoded
-                // length, so a row whose blob disagrees with it must be embedded again.
-                for (key, embedding) in cached {
-                    if embedding.len() == embedder.dim() {
-                        warm_embeddings.entry(key).or_insert(embedding);
+        if let Some(embedder) = &embedder {
+            match store.load_overlay_embedding_cache(embedder.model_id(), embedder.dim()) {
+                Ok(cached) if !cached.is_empty() => {
+                    info!(
+                        model_id = embedder.model_id(),
+                        dim = embedder.dim(),
+                        cached_embeddings = cached.len(),
+                        "loaded persisted overlay embedding cache for standalone prime"
+                    );
+                    // The store filters rows by the profile's dimension column, not by the
+                    // decoded length, so a row whose blob disagrees with it must be embedded
+                    // again.
+                    for (key, embedding) in cached {
+                        if embedding.len() == embedder.dim() {
+                            warm_embeddings.entry(key).or_insert(embedding);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
 
-        let plan = if serves_external_baseline {
-            let manifest_fingerprints =
-                store.load_baseline_manifest_fingerprints("code")?.unwrap_or_default();
-            WorkspaceOverlayCache::plan_full_refresh_from_manifest_with_embedder(
-                &manifest_fingerprints,
-                roots,
-                &store,
-                &warm_embeddings,
-                graph_provider.as_deref(),
-                distrusted,
-                Some(&embedder),
-            )?
-        } else {
-            let baseline_files =
-                store.all_files_in_collection("code")?.into_iter().collect::<HashMap<_, _>>();
-            WorkspaceOverlayCache::plan_full_refresh_from_local_with_embedder(
-                &baseline_files,
-                roots,
-                &store,
-                &warm_embeddings,
-                graph_provider.as_deref(),
-                distrusted,
-                &embedder,
-                baseline_hash_mode,
-            )?
-        };
+        match serves_external_baseline {
+            true => {
+                let manifest_fingerprints =
+                    store.load_baseline_manifest_fingerprints("code")?.unwrap_or_default();
+                WorkspaceOverlayCache::plan_full_refresh_from_manifest_lexical_first(
+                    &manifest_fingerprints,
+                    roots,
+                    &store,
+                    &warm_embeddings,
+                    graph_provider.as_deref(),
+                    distrusted,
+                    embedder.as_ref(),
+                )
+            }
+            false => {
+                let baseline_files =
+                    store.all_files_in_collection("code")?.into_iter().collect::<HashMap<_, _>>();
+                let plan = WorkspaceOverlayCache::plan_full_refresh_from_local_with_embedder(
+                    &baseline_files,
+                    roots,
+                    &store,
+                    &warm_embeddings,
+                    graph_provider.as_deref(),
+                    distrusted,
+                    embedder.as_ref(),
+                    baseline_hash_mode,
+                )?;
+                let mut cached_vectors = plan.cached_vectors(&warm_embeddings);
+                for (embedding_key, embedding) in plan.reused_embeddings() {
+                    cached_vectors
+                        .entry(embedding_key.clone())
+                        .or_insert_with(|| embedding.clone());
+                }
+                Ok(crate::workspace_overlay::OverlayPlan {
+                    plan,
+                    cached_vectors,
+                    semantic_failure: None,
+                })
+            }
+        }
+    }
 
-        let mut new_embeddings = match Self::embed_missing_overlay_chunks(
+    /// Stage the lexical half of a Phase-A plan with the vectors already paid for. The staged
+    /// bundle holds the next cache and the fingerprint rows; no semantic evidence is touched.
+    pub fn stage_workspace_overlay_lexical_publication(
+        &self,
+        plan: RefreshPlan,
+        cached_vectors: HashMap<String, Vec<f32>>,
+        baseline: &PublicationBaseline,
+    ) -> Result<ValidatedWorkspaceOverlayPublication, SearchError> {
+        let cache = self
+            .workspace_overlay_cache
+            .lock()
+            .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?;
+        let staging = cache.stage_plan(plan, cached_vectors, baseline)?;
+        Ok(ValidatedWorkspaceOverlayPublication {
+            staging: Some(staging),
+            expected: cache.publication_baseline(),
+            embedding_identity: None,
+        })
+    }
+
+    /// Commit one staged lexical publication: the overlay cache swaps only after the
+    /// fingerprint rows land, and the semantic claim and vector table are never written. The
+    /// lexical overlay therefore publishes over a store whose token layout belongs to somebody
+    /// else, without adopting or clearing it.
+    pub fn apply_staged_workspace_overlay_lexical_publication(
+        &self,
+        publication: &mut ValidatedWorkspaceOverlayPublication,
+        checkpoint: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> ControlFlow<(), Result<PublishOutcome, SearchError>> {
+        let mut cache = match self.workspace_overlay_cache.lock() {
+            Ok(cache) => cache,
+            Err(error) => {
+                return ControlFlow::Continue(Err(SearchError::Index(format!(
+                    "workspace overlay cache lock error: {error}"
+                ))));
+            }
+        };
+        if cache.publication_baseline() != publication.expected {
+            return ControlFlow::Continue(Ok(PublishOutcome::Superseded));
+        }
+        let Some(staging) = publication.staging.as_ref() else {
+            return ControlFlow::Continue(Err(SearchError::Index(
+                "workspace overlay publication was already consumed".to_owned(),
+            )));
+        };
+        if let Some((snapshot_id, rows)) = staging.fingerprints.as_ref() {
+            match self.store.apply_overlay_fingerprint_publication_checkpointed(
+                snapshot_id,
+                rows,
+                checkpoint,
+            ) {
+                Ok(ControlFlow::Break(())) => return ControlFlow::Break(()),
+                Err(error) => return ControlFlow::Continue(Err(error)),
+                Ok(ControlFlow::Continue(())) => {}
+            }
+        }
+        let staging =
+            publication.staging.take().expect("staging checked immediately before the transaction");
+        *cache = staging.next_cache;
+        ControlFlow::Continue(Ok(staging.outcome))
+    }
+
+    /// The Phase-B inputs the CURRENT overlay still owes: the planner's prepared inputs that a
+    /// serving entry still carries and that lack a vector. Taken under one cache lock, with the
+    /// plan's fence, so a point settlement newer than the plan and a carried tokenless entry stay
+    /// out of the embedding batch (they keep their debt and are re-planned instead).
+    pub fn workspace_overlay_missing_embedding_inputs(
+        &self,
+        planned: &HashMap<String, String>,
+        fence: u64,
+    ) -> Result<HashMap<String, String>, SearchError> {
+        let cache = self
+            .workspace_overlay_cache
+            .lock()
+            .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?;
+        Ok(cache.missing_embedding_inputs(planned, fence))
+    }
+
+    /// Phase C for one persisted batch: attach these vectors to the entries serving NOW, changing
+    /// nothing lexical. Returns how many entries still lack a vector afterwards.
+    pub fn attach_workspace_overlay_embeddings(
+        &self,
+        model_id: &str,
+        dim: usize,
+        batch: &HashMap<String, Vec<f32>>,
+    ) -> Result<usize, SearchError> {
+        let Some(embedder) = &self.embedder else {
+            return Err(SearchError::Index(
+                "overlay vectors cannot be attached without an embedder".to_owned(),
+            ));
+        };
+        if embedder.model_id() != model_id || embedder.dim() != dim {
+            return Err(SearchError::Index(format!(
+                "overlay vectors were embedded by '{model_id}' ({dim}), not '{}' ({})",
+                embedder.model_id(),
+                embedder.dim()
+            )));
+        }
+        let mut cache = self
+            .workspace_overlay_cache
+            .lock()
+            .map_err(|e| SearchError::Index(format!("workspace overlay cache lock error: {e}")))?;
+        cache.attach_embeddings(batch)?;
+        Ok(cache.unembedded_entry_count())
+    }
+
+    /// Phase B over the inputs Phase A planned and the published overlay still owes. Each batch is
+    /// persisted to the standalone store as it lands and handed to `on_batch` immediately, so the
+    /// semantic half fills in progressively instead of waiting for one final publication.
+    pub fn embed_workspace_overlay_standalone<F, C>(
+        db_path: &Path,
+        embedder_config: EmbedderConfig,
+        missing: &HashMap<String, String>,
+        should_continue: &dyn Fn() -> bool,
+        mut apply: F,
+        retry_transient: &mut dyn FnMut() -> bool,
+        on_batch: C,
+    ) -> Result<FenceOutcome<usize>, SearchError>
+    where
+        F: FnMut(
+            &mut dyn FnMut() -> Result<(), SearchError>,
+        ) -> FenceOutcome<Result<(), SearchError>>,
+        C: FnMut(&HashMap<String, Vec<f32>>) -> Result<(), SearchError>,
+    {
+        let store = Store::open_existing(db_path)?;
+        let embedder = Embedder::new(embedder_config);
+        let batch_size = EmbeddingExecutionPolicy::default().batch_size();
+        Self::embed_missing_overlay_chunks(
             &store,
             &embedder,
-            plan.missing_embeddings(),
+            missing,
             batch_size,
             should_continue,
             &mut apply,
-            &mut retry_transient,
-        )? {
-            FenceOutcome::Applied(embeddings) => embeddings,
-            FenceOutcome::TransientRefusal => return Ok(FenceOutcome::TransientRefusal),
-            FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
-            FenceOutcome::Released => return Ok(FenceOutcome::Released),
-        };
-
-        // Exact-key local baseline hits were hydrated only for changed files. Include them in
-        // the staged result so a fresh in-memory overlay can publish without another POST.
-        for (embedding_key, embedding) in plan.reused_embeddings() {
-            new_embeddings.entry(embedding_key.clone()).or_insert_with(|| embedding.clone());
-        }
-
-        // Include the warm-reused vectors for the plan's chunks in the published set so Phase C
-        // builds complete vectors regardless of the live cache's state (it may be empty on a
-        // fresh engine). The embedding key is value stable, so this is a no-op merge for chunks
-        // the live cache already holds.
-        for embedding_key in plan.planned_embedding_keys() {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                new_embeddings.entry(embedding_key)
-            {
-                if let Some(embedding) = warm_embeddings.get(slot.key()) {
-                    slot.insert(embedding.clone());
-                }
-            }
-        }
-
-        Ok(FenceOutcome::Applied((plan, new_embeddings)))
+            retry_transient,
+            on_batch,
+        )
     }
-
     /// Phase B: embed the plan's missing `embedding_key -> input` pairs in batches off any lock,
-    /// persisting each batch's vectors to the standalone `store` as it lands so a mid-pass crash
-    /// keeps the progress already paid for.
-    fn embed_missing_overlay_chunks<F>(
+    /// persisting each batch's vectors to the standalone `store` as it lands — and handing that
+    /// exact batch to `on_batch` (Phase C) immediately — so a mid-pass crash keeps the progress
+    /// already paid for and the semantic half fills in as it arrives rather than all at the end.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the batch pass takes the plan's inputs, the store it persists to, its fences and the Phase-C sink; a one-use struct would only rename them"
+    )]
+    fn embed_missing_overlay_chunks<F, C>(
         store: &Store,
         embedder: &Embedder,
         missing: &HashMap<String, String>,
@@ -5684,20 +5780,22 @@ impl SearchEngine {
         should_continue: &dyn Fn() -> bool,
         apply: &mut F,
         retry_transient: &mut dyn FnMut() -> bool,
-    ) -> Result<FenceOutcome<HashMap<String, Vec<f32>>>, SearchError>
+        mut on_batch: C,
+    ) -> Result<FenceOutcome<usize>, SearchError>
     where
         F: FnMut(
             &mut dyn FnMut() -> Result<(), SearchError>,
         ) -> FenceOutcome<Result<(), SearchError>>,
+        C: FnMut(&HashMap<String, Vec<f32>>) -> Result<(), SearchError>,
     {
         if missing.is_empty() {
-            return Ok(FenceOutcome::Applied(HashMap::new()));
+            return Ok(FenceOutcome::Applied(0));
         }
 
         let pairs: Vec<(&String, &String)> = missing.iter().collect();
         let inputs: Vec<&str> = pairs.iter().map(|(_, input)| input.as_str()).collect();
         let ranges = embedder.batch_ranges(&inputs, batch_size)?;
-        let mut new_embeddings = HashMap::with_capacity(missing.len());
+        let mut embedded = 0usize;
 
         for range in ranges {
             let batch = &pairs[range.clone()];
@@ -5731,8 +5829,7 @@ impl SearchEngine {
 
             let mut batch_persist = HashMap::with_capacity(batch.len());
             for ((embedding_key, _), embedding) in batch.iter().zip(embeddings) {
-                batch_persist.insert((*embedding_key).clone(), embedding.clone());
-                new_embeddings.insert((*embedding_key).clone(), embedding);
+                batch_persist.insert((*embedding_key).clone(), embedding);
             }
             // Re-checked AFTER the embed round-trip too: the stop signal may have changed while
             // the request was in flight. The actual SQLite save is separately fenced below.
@@ -5760,9 +5857,14 @@ impl SearchEngine {
                 FenceOutcome::Superseded => return Ok(FenceOutcome::Superseded),
                 FenceOutcome::Released => return Ok(FenceOutcome::Released),
             }
+            // This batch is the one that just landed on disk; Phase C attaches exactly it to the
+            // entries serving now. A failed attach leaves the paid vectors in the cache for the
+            // next pass, so it is not retried here.
+            embedded += batch_persist.len();
+            on_batch(&batch_persist)?;
         }
 
-        Ok(FenceOutcome::Applied(new_embeddings))
+        Ok(FenceOutcome::Applied(embedded))
     }
 
     /// Phase C: merge the plan and Phase-B embeddings into the live overlay cache under a brief
@@ -8200,39 +8302,35 @@ mod tests {
             .unwrap();
         let roots = crate::WorkspaceRoots::build(&refused_overlay, &refused_overlay, &[]).0;
         let before = network_calls.load(std::sync::atomic::Ordering::SeqCst);
-        let result = SearchEngine::prime_workspace_overlay_standalone(
+        let planned = SearchEngine::plan_workspace_overlay_standalone(
             &overlay_db,
-            config.embedder.clone(),
-            &roots,
-            std::collections::HashMap::new(),
-            None,
-            &|| true,
-            |_| FenceOutcome::TransientRefusal,
-            &std::collections::HashSet::new(),
-        );
-        assert!(matches!(result.unwrap(), FenceOutcome::TransientRefusal));
-        assert_eq!(
-            network_calls.load(std::sync::atomic::Ordering::SeqCst),
-            before,
-            "a refused fresh overlay preflight performs no network call"
-        );
-        assert!(Store::open_existing(&overlay_db)
-            .unwrap()
-            .load_overlay_embedding_cache("test", 3)
-            .unwrap()
-            .is_empty());
-
-        let before = network_calls.load(std::sync::atomic::Ordering::SeqCst);
-        let mut admissions = 0;
-        let mut retries = 0;
-        let primed = SearchEngine::prime_workspace_overlay_standalone_retrying(
-            &overlay_db,
-            config.embedder.clone(),
+            Some(config.embedder.clone()),
             &roots,
             true,
             BaselineHashMode::NormalizedChunks,
             std::collections::HashMap::new(),
             None,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            network_calls.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "Phase A plans the overlay without a single network call"
+        );
+        let (plan, cached_vectors, semantic_failure) = planned.into_parts();
+        assert!(semantic_failure.is_none());
+        assert!(cached_vectors.is_empty(), "nothing is paid for yet");
+        let missing = plan.missing_embeddings().clone();
+        assert!(!missing.is_empty());
+
+        let before = network_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let mut admissions = 0;
+        let mut retries = 0;
+        let embedded = SearchEngine::embed_workspace_overlay_standalone(
+            &overlay_db,
+            config.embedder.clone(),
+            &missing,
             &|| true,
             |operation| {
                 admissions += 1;
@@ -8242,22 +8340,28 @@ mod tests {
                     FenceOutcome::Applied(operation())
                 }
             },
-            &std::collections::HashSet::new(),
-            || {
+            &mut || {
                 retries += 1;
                 true
             },
+            |_| Ok(()),
         )
         .unwrap();
-        let FenceOutcome::Applied((plan, embeddings)) = primed else {
+        let FenceOutcome::Applied(embedded) = embedded else {
             panic!("the retained overlay batch must commit on retry")
         };
         assert_eq!(retries, 1);
+        assert_eq!(embedded, missing.len());
         assert_eq!(
             network_calls.load(std::sync::atomic::Ordering::SeqCst) - before,
             1,
             "retrying the refused overlay cache commit retains its paid batch"
         );
+        let embeddings = Store::open_existing(&overlay_db)
+            .unwrap()
+            .load_overlay_embedding_cache("test", 3)
+            .unwrap();
+        assert_eq!(embeddings.len(), missing.len(), "every paid vector survived the retry");
 
         let mut overlay_engine = SearchEngine::fts_only(&overlay_db).unwrap();
         overlay_engine.initialize_workspace_roots(roots).unwrap();
@@ -8434,23 +8538,43 @@ mod tests {
         let roots = WorkspaceRoots::build(workspace, workspace, &[]).0;
         let before_prime = calls.load(std::sync::atomic::Ordering::SeqCst);
         let inputs_before_prime = submitted_inputs.load(std::sync::atomic::Ordering::SeqCst);
-        let primed = SearchEngine::prime_workspace_overlay_standalone_retrying(
+        let planned = SearchEngine::plan_workspace_overlay_standalone(
             &db_path,
-            config.embedder.clone(),
+            Some(config.embedder.clone()),
             &roots,
             false,
             BaselineHashMode::RawFileBytes,
             HashMap::new(),
             None,
-            &|| true,
-            |operation| FenceOutcome::Applied(operation()),
             &HashSet::new(),
-            || false,
         )
         .unwrap();
-        let FenceOutcome::Applied((plan, embeddings)) = primed else {
-            panic!("local overlay plan should be admitted")
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) - before_prime,
+            0,
+            "Phase A sends nothing"
+        );
+        let (plan, cached_vectors, semantic_failure) = planned.into_parts();
+        assert!(semantic_failure.is_none());
+        let missing = plan.missing_embeddings().clone();
+        assert_eq!(plan.overlay_file_count(), 1);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(plan.reused_embeddings().len(), 1);
+        assert_eq!(cached_vectors.len(), 1, "the hydrated baseline vector is a paid one");
+        let embedded = SearchEngine::embed_workspace_overlay_standalone(
+            &db_path,
+            config.embedder.clone(),
+            &missing,
+            &|| true,
+            |operation| FenceOutcome::Applied(operation()),
+            &mut || false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let FenceOutcome::Applied(embedded) = embedded else {
+            panic!("the local overlay batch should be admitted")
         };
+        assert_eq!(embedded, 1);
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst) - before_prime,
             1,
@@ -8461,15 +8585,10 @@ mod tests {
             1,
             "exactly the changed semantic payload should be sent to the provider"
         );
-        assert_eq!(plan.overlay_file_count(), 1);
-        assert_eq!(plan.missing_embeddings().len(), 1);
-        assert_eq!(plan.reused_embeddings().len(), 1);
-        assert_eq!(embeddings.len(), 2);
     }
 
     #[test]
     fn standalone_overlay_merges_disk_vectors_into_a_partial_live_cache() {
-        use crate::workspace_overlay::WorkspaceOverlayCache;
         use crate::{Embedder, EmbedderConfig, Store};
 
         // A bound-then-dropped listener leaves an address that refuses connections, so any
@@ -8503,21 +8622,22 @@ mod tests {
         let roots = WorkspaceRoots::build(dir.path(), dir.path(), &[]).0;
 
         let embedder = Embedder::new(embedder_config.clone());
-        let mut keys: Vec<String> =
-            WorkspaceOverlayCache::plan_full_refresh_from_manifest_with_embedder(
-                &HashMap::new(),
-                &roots,
-                &store,
-                &HashMap::new(),
-                None,
-                &HashSet::new(),
-                Some(&embedder),
-            )
-            .unwrap()
-            .missing_embeddings()
-            .keys()
-            .cloned()
-            .collect();
+        let mut keys: Vec<String> = SearchEngine::plan_workspace_overlay_standalone(
+            &db_path,
+            Some(embedder_config.clone()),
+            &roots,
+            true,
+            BaselineHashMode::NormalizedChunks,
+            HashMap::new(),
+            None,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .plan()
+        .missing_embeddings()
+        .keys()
+        .cloned()
+        .collect();
         keys.sort();
         assert!(keys.len() >= 2, "the fixture must plan at least two distinct inputs: {keys:?}");
 
@@ -8529,29 +8649,25 @@ mod tests {
         store.save_overlay_embedding_cache(embedder.model_id(), embedder.dim(), &on_disk).unwrap();
         drop(store);
 
-        let try_prime = |live: HashMap<String, Vec<f32>>| {
-            SearchEngine::prime_workspace_overlay_standalone_retrying(
+        // Phase A is network-free: the only thing that differs between these calls is which
+        // paid vectors it finds.
+        let try_plan = |live: HashMap<String, Vec<f32>>| {
+            SearchEngine::plan_workspace_overlay_standalone(
                 &db_path,
-                embedder_config.clone(),
+                Some(embedder_config.clone()),
                 &roots,
                 true,
                 BaselineHashMode::NormalizedChunks,
                 live,
                 None,
-                &|| true,
-                |operation| FenceOutcome::Applied(operation()),
                 &HashSet::new(),
-                || false,
             )
         };
         let prime = |live: HashMap<String, Vec<f32>>| {
-            let primed = try_prime(live)
+            let planned = try_plan(live)
                 .expect("every planned input is on disk, so no embedding request may be sent");
-            let FenceOutcome::Applied((plan, embeddings)) = primed else {
-                panic!("the overlay plan should be admitted")
-            };
-            assert!(plan.missing_embeddings().is_empty());
-            embeddings
+            assert!(planned.plan().missing_embeddings().is_empty());
+            planned.cached_vectors
         };
 
         // An unrelated key in memory must not hide the exact keys saved on disk.
@@ -8571,7 +8687,7 @@ mod tests {
         }
 
         // A disk row whose vector length disagrees with the embedder dimension is no hit: the
-        // input is planned for embedding again, which fails against the unreachable endpoint.
+        // input stays owed to Phase B instead of counting as a paid vector.
         let store = Store::open_existing(&db_path).unwrap();
         store
             .save_overlay_embedding_cache(
@@ -8581,7 +8697,10 @@ mod tests {
             )
             .unwrap();
         drop(store);
-        assert!(try_prime(HashMap::from([(stray, vec![9.0, 9.0, 9.0])])).is_err());
+        let planned =
+            try_plan(HashMap::from([(stray, vec![9.0, 9.0, 9.0])])).expect("Phase A never embeds");
+        assert!(!planned.cached_vectors.contains_key(&keys[1]));
+        assert!(planned.plan().missing_embeddings().contains_key(&keys[1]));
     }
 
     /// Every chunk row of a store, in id order: what a boot ingest writes, including the

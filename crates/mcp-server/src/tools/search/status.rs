@@ -927,8 +927,13 @@ fn write_summary_block(
     // there is the permanent initial value, not an in-progress sync - omit the line entirely.
     if is_overlay_mode {
         // `OverlaySyncing` lives in the runtime status, not the warmup outcome; surface it here so
-        // the line is never stale-`Pending` while the runtime says the sync is in flight.
-        let overlay_line = if matches!(semantic_runtime, SemanticRuntimeStatus::OverlaySyncing) {
+        // the line is never stale-`Pending` while the runtime says the sync is in flight. The
+        // override is limited to an outcome that says nothing yet (`Pending`): a finished verdict
+        // — an incomplete pass, a per-file embedding refusal, an internally superseded plan — must
+        // render as itself even while the runtime still says the semantics are catching up.
+        let overlay_line = if matches!(semantic_runtime, SemanticRuntimeStatus::OverlaySyncing)
+            && matches!(overlay_warmup, OverlayWarmupState::Pending)
+        {
             "building (indexing local diffs against the baseline)...".to_owned()
         } else {
             match overlay_warmup {
@@ -966,6 +971,9 @@ fn write_summary_block(
                 OverlayWarmupState::EmbeddingFailed(failure) => format!(
                     "not built (warmup failed: {failure}); search_code uses lexical fallback. The retry driver repeats the pass after new workspace changes."
                 ),
+                OverlayWarmupState::LexicalOnly => {
+                    "lexical only - local diffs are searchable now; no embedder is available, so there is no semantic overlay to report.".to_owned()
+                }
                 OverlayWarmupState::Skipped(reason) => format!("disabled ({reason})."),
             }
         };
@@ -2045,5 +2053,79 @@ mod tests {
         assert!(text.contains("Local index: busy (overlay syncing)"));
         assert!(text.contains("Lexical search: temporarily unavailable"));
         assert!(!text.contains("Lexical search: reflects the current working tree"));
+    }
+}
+
+#[cfg(test)]
+mod overlay_line_tests {
+    use super::{write_summary_block, SummaryEngineState};
+    use crate::state::{OverlayWarmupState, SemanticRuntimeStatus, WorkspaceSearchMode};
+
+    fn summary(runtime: SemanticRuntimeStatus, warmup: OverlayWarmupState) -> String {
+        let mut out = String::new();
+        write_summary_block(
+            &mut out,
+            &runtime,
+            &WorkspaceSearchMode::PostgresRemoteOverlay,
+            &warmup,
+            None,
+            None,
+            None,
+            SummaryEngineState::Ready,
+            false,
+        );
+        out
+    }
+
+    fn overlay_line(summary: &str) -> &str {
+        summary
+            .lines()
+            .find(|line| line.trim_start().starts_with("Local overlay semantic:"))
+            .expect("the overlay line is rendered in overlay mode")
+    }
+
+    /// A finished warmup verdict is never hidden by the runtime's "still syncing": an incomplete
+    /// pass and a per-file embedding refusal read as themselves, and only an outcome that says
+    /// nothing yet is worded as building.
+    #[test]
+    fn a_finished_warmup_verdict_is_not_masked_by_the_runtime_syncing_state() {
+        let failure = bsl_search::EmbeddingFailure::new(
+            bsl_search::EmbeddingFailureCode::EmbeddingInputTooLarge,
+        );
+        let failed = summary(
+            SemanticRuntimeStatus::OverlaySyncing,
+            OverlayWarmupState::EmbeddingFailed(failure),
+        );
+        let line = overlay_line(&failed);
+        assert!(line.contains("warmup failed"), "{line}");
+        assert!(!line.contains("building"), "{line}");
+
+        let incomplete = summary(
+            SemanticRuntimeStatus::OverlaySyncing,
+            OverlayWarmupState::Incomplete {
+                unreadable: 1,
+                canonical_fallbacks: 0,
+                read_failures: 0,
+                persist_failed: false,
+            },
+        );
+        assert!(overlay_line(&incomplete).contains("INCOMPLETE"), "{}", overlay_line(&incomplete));
+
+        let superseded =
+            summary(SemanticRuntimeStatus::OverlaySyncing, OverlayWarmupState::Superseded);
+        assert!(overlay_line(&superseded).contains("superseded"), "{}", overlay_line(&superseded));
+
+        let building = summary(SemanticRuntimeStatus::OverlaySyncing, OverlayWarmupState::Pending);
+        assert!(overlay_line(&building).contains("building"), "{}", overlay_line(&building));
+    }
+
+    /// Lexical-only is its own line: the local edits serve, and nothing about the semantic index
+    /// is promised.
+    #[test]
+    fn lexical_only_is_rendered_as_such() {
+        let text = summary(SemanticRuntimeStatus::Disabled, OverlayWarmupState::LexicalOnly);
+        let line = overlay_line(&text);
+        assert!(line.contains("lexical only"), "{line}");
+        assert!(!line.contains("semantic index is ready"), "{line}");
     }
 }

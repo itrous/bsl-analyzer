@@ -127,6 +127,9 @@ jsonschema = { version = "0.51.0", default-features = false }
 # The one-implementation gate parses Rust sources: a text scan would count the word
 # inside comments and doc examples, and this gate exists to be believed.
 syn.workspace = true
+# A token-profile fixture has to name the tokenizer's sha256; the same crate and version
+# bsl-search already uses, so no new package enters the graph.
+sha2 = "0.11"
 postgres = "0.19"
 
 [lints]
