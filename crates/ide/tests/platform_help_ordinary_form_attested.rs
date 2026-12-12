@@ -741,10 +741,11 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     );
 
     // 18. `replacement_applicability` judges a bare global target on an ordinary form
-    //     surface. Before OrdinaryForm existed the surface was Unreadable here and the
-    //     function bailed out with Unknown for every target; now it continues, so the
-    //     shadow test is the one that answers. (a) and (b) differ in one detail only:
-    //     what the owner's object module declares.
+    //     surface through `bare_receiver_shadows_global_call`. (a) and (b) differ in
+    //     one detail only: what the owner's object module declares.
+    //     Note: `setup_at_with` sets no `file_compilation_context`, so the
+    //     `file_context.is_some()` surface-gap bailout (`Unknown`) is not exercised
+    //     here; this pair pins the shadow check itself.
     let replacement_body = "Процедура Тест()
     А = 1;
 КонецПроцедуры
@@ -761,8 +762,8 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
             None,
         )
     };
-    // (a) A readable owner module that does not own the name: the verdict is reached,
-    //     not withheld - the Unreadable bail would have answered Unknown.
+    // (a) Baseline: a readable owner module that does not export the target name leaves
+    //     the bare global replacement applicable.
     let (db, file_id) = setup_at_with(
         TYPED_READ_FORM_MODULE,
         replacement_body,
@@ -771,7 +772,7 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
     assert_eq!(
         applicability(&db, file_id, "НачатьТранзакцию"),
         hir::ReplacementApplicability::Applicable,
-        "an ordinary form with a readable owner module must get a real verdict"
+        "an ordinary form whose owner module does not export the name must allow the bare global replacement"
     );
     // (b) The owner module exports the same name, so the replacement would resolve to it
     //     instead of the platform global. Only the OrdinaryForm branch of
