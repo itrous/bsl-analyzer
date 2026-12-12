@@ -20,15 +20,48 @@ pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
 /// the hash are identical to the ones used when Salsa later verifies the full text.
 pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
+    retry_racing_revision(|| read_disk_revision_once(path))
+}
+
+/// A writer can grow or truncate the file between the size probe and the chunk
+/// reads. That race resolves on its own, and reporting it drops the metadata
+/// object from the bootstrap listing for the whole session, so the read is tried
+/// again; an input that cannot be read is reported at once.
+fn retry_racing_revision<T>(
+    mut read: impl FnMut() -> Result<T, RevisionReadError>,
+) -> std::io::Result<T> {
+    use std::io::{Error, ErrorKind};
+
+    const ATTEMPTS: usize = 3;
+    for _ in 0..ATTEMPTS {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(RevisionReadError::Racing) => {}
+            Err(RevisionReadError::Unreadable(error)) => return Err(error),
+        }
+    }
+    Err(Error::new(ErrorKind::InvalidData, "file changed during revision read"))
+}
+
+enum RevisionReadError {
+    /// The file changed size while it was read; another attempt can succeed.
+    Racing,
+    /// The input itself cannot be read, and another attempt cannot help.
+    Unreadable(std::io::Error),
+}
+
+fn read_disk_revision_once(path: &Path) -> Result<(u64, usize), RevisionReadError> {
     use crate::input::REVISION_CHUNK_BYTES;
     use std::hash::Hasher;
     use std::io::{Error, ErrorKind, Read};
 
-    let mut file = std::fs::File::open(path)?;
-    let len = usize::try_from(file.metadata()?.len()).map_err(Error::other)?;
+    let unreadable = Error::other;
+    let mut file = std::fs::File::open(path).map_err(RevisionReadError::Unreadable)?;
+    let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
+        .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
     if len <= REVISION_CHUNK_BYTES {
         let mut text = String::with_capacity(len);
-        file.read_to_string(&mut text)?;
+        file.read_to_string(&mut text).map_err(RevisionReadError::Unreadable)?;
         return Ok((content_revision(&text), text.len()));
     }
 
@@ -41,7 +74,10 @@ pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
     while remaining > 0 {
         let count = remaining.min(REVISION_CHUNK_BYTES);
         let end = carry + count;
-        file.read_exact(&mut buf[carry..end])?;
+        file.read_exact(&mut buf[carry..end]).map_err(|error| match error.kind() {
+            ErrorKind::UnexpectedEof => RevisionReadError::Racing,
+            _ => RevisionReadError::Unreadable(error),
+        })?;
         hasher.write(&buf[carry..end]);
         remaining -= count;
         carry = match std::str::from_utf8(&buf[..end]) {
@@ -51,13 +87,19 @@ pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
                 buf.copy_within(valid..end, 0);
                 end - valid
             }
-            Err(error) => return Err(Error::new(ErrorKind::InvalidData, error)),
+            Err(error) => {
+                return Err(RevisionReadError::Unreadable(Error::new(
+                    ErrorKind::InvalidData,
+                    error,
+                )))
+            }
         };
     }
-    if file.read(&mut buf[..1])? != 0 {
-        return Err(Error::new(ErrorKind::InvalidData, "file grew during revision read"));
+    match file.read(&mut buf[..1]) {
+        Ok(0) => Ok((hasher.finish(), len)),
+        Ok(_) => Err(RevisionReadError::Racing),
+        Err(error) => Err(RevisionReadError::Unreadable(error)),
     }
-    Ok((hasher.finish(), len))
 }
 
 /// Decode in-memory file bytes to source text under the exact same contract as
@@ -642,5 +684,50 @@ mod ci_resolution_tests {
             resolve_vfs_path_ci_query(&db, root, candidate.to_string(), &[M::Ci, M::Exact]);
         assert_eq!(strict, None, "точная маска не получает ответ мягкой из memo");
         assert_eq!(db.scans(), 2, "разные маски одного кандидата — разные ключи");
+    }
+}
+
+#[cfg(test)]
+mod revision_retry_tests {
+    use super::{retry_racing_revision, RevisionReadError};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_size_race_is_retried_and_fails_only_when_it_never_settles() {
+        let attempts = Cell::new(0);
+        let settled = retry_racing_revision(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err(RevisionReadError::Racing)
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(settled.unwrap(), 7);
+        assert_eq!(attempts.get(), 3);
+
+        let attempts = Cell::new(0);
+        let error = retry_racing_revision::<()>(|| {
+            attempts.set(attempts.get() + 1);
+            Err(RevisionReadError::Racing)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn an_unreadable_input_is_not_retried() {
+        let attempts = Cell::new(0);
+        let error = retry_racing_revision::<()>(|| {
+            attempts.set(attempts.get() + 1);
+            Err(RevisionReadError::Unreadable(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "gone",
+            )))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(attempts.get(), 1);
     }
 }
