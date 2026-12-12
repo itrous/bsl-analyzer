@@ -693,7 +693,7 @@ impl GraphState {
         if std::env::var("BSL_GRAPH_PG_BASELINE").ok().as_deref() == Some("0") {
             return PublishAttemptOutcome::FallBack;
         }
-        let Ok(model_project) = project_model::Project::new(workspace_root) else {
+        let Ok(model_project) = crate::project::at(workspace_root) else {
             return PublishAttemptOutcome::FallBack;
         };
         let baseline_cfg = &model_project.config.search.baseline;
@@ -712,11 +712,7 @@ impl GraphState {
                 return PublishAttemptOutcome::FallBack;
             }
         };
-        let pool_max = std::env::var("BSL_SEARCH_PG_POOL_MAX")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(2);
+        let pool_max = bsl_search::postgres_pool_max().unwrap_or(2);
         let adapter = match bsl_search::PostgresGraphBaselineAdapter::new(
             &resolved.url,
             baseline_cfg.postgres.schema.as_deref().unwrap_or("public"),
