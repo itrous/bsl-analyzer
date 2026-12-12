@@ -359,6 +359,7 @@ dependencies = [
  "bsl-metadata",
  "bsl-platform",
  "bsl-search",
+ "build-info",
  "chrono",
  "clap",
  "crossbeam-channel",
