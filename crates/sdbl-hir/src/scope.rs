@@ -134,7 +134,14 @@ impl<'a> Scope<'a> {
         match frame.tables.get(&key) {
             Some(existing) if existing.alias.is_some() && table.alias.is_none() => {
                 let parked = table.full_name.fold_lower();
-                if parked != key {
+                // Parking is a binding, not a hiding place from the duplicate rule: unaliased
+                // sources sharing the fallback name still collide with each other, so a second
+                // one must not overwrite the parked slot silently.
+                let collides = frame.tables.contains_key(&parked)
+                    || frame.tables.values().any(|other| {
+                        other.alias.is_none() && other.binding_name().fold_lower() == key
+                    });
+                if parked != key && !collides {
                     frame.tables.insert(parked, table);
                     return None;
                 }
@@ -478,15 +485,40 @@ impl<'a> Scope<'a> {
 
         tracing::info!(alias = %table_alias, table_name = %table.full_name, "found table");
 
+        self.field_chain_type(table, field_chain)
+    }
+
+    /// Type of `field_chain` read from the source a path spells `Вид.Имя`.
+    ///
+    /// An alias of the same level can take the short name of an unaliased source; that source
+    /// then lives in the frame under its full name only. A path that spells the table in full
+    /// still means that source, so the full name is tried before the short binding.
+    pub fn resolve_source_field_chain(&self, source: &[Name], field_chain: &[String]) -> SdblType {
+        if chain_exceeds_max_depth(field_chain) {
+            return SdblType::Error;
+        }
+
+        let full_name = source.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(".");
+        let table = self
+            .find_table(&full_name)
+            .or_else(|| source.last().and_then(|name| self.find_table(name.as_str())));
+        let Some(table) = table else {
+            return SdblType::Unknown;
+        };
+
+        self.field_chain_type(table, field_chain)
+    }
+
+    fn field_chain_type(&self, table: &TableRef, field_chain: &[String]) -> SdblType {
         let Some(metadata) = &table.metadata else {
-            tracing::warn!(alias = %table_alias, "table has no metadata");
+            tracing::warn!(table_name = %table.full_name, "table has no metadata");
             return SdblType::Unknown;
         };
 
         let fields = metadata.fields().to_vec();
 
         tracing::info!(
-            alias = %table_alias,
+            table_name = %table.full_name,
             initial_fields_count = fields.len(),
             "starting field resolution"
         );
@@ -959,6 +991,29 @@ mod tests {
         let register = make_short_named("РегистрСведений", "Х", vec![]);
 
         assert_eq!(scope.add_table(catalog), None);
+        assert_eq!(scope.add_table(register).as_deref(), Some("Х"));
+    }
+
+    #[test]
+    fn two_unaliased_tables_with_one_short_name_still_collide_behind_an_alias() {
+        let mut scope = Scope::new();
+        let derived = make_table("(subquery)", Some("Х"), vec![]);
+        let catalog = make_short_named("Справочник", "Х", vec![]);
+        let register = make_short_named("РегистрСведений", "Х", vec![]);
+
+        assert_eq!(scope.add_table(derived), None);
+        assert_eq!(scope.add_table(catalog), None, "the alias shadows the catalog");
+        assert_eq!(scope.add_table(register).as_deref(), Some("Х"));
+    }
+
+    #[test]
+    fn a_repeated_unaliased_table_does_not_overwrite_its_parked_slot() {
+        let mut scope = Scope::new();
+        let derived = make_table("(subquery)", Some("Х"), vec![]);
+        let register = make_short_named("РегистрСведений", "Х", vec![]);
+
+        assert_eq!(scope.add_table(derived), None);
+        assert_eq!(scope.add_table(register.clone()), None);
         assert_eq!(scope.add_table(register).as_deref(), Some("Х"));
     }
 

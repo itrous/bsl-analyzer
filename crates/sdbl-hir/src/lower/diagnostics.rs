@@ -691,7 +691,8 @@ impl LoweringContext<'_> {
                 continue;
             }
 
-            let (alias, chain_start) = if crate::is_mdo_type(parts[0].as_str()) {
+            let named_in_full = crate::is_mdo_type(parts[0].as_str());
+            let (alias, chain_start) = if named_in_full {
                 if parts.len() < 3 {
                     continue;
                 }
@@ -707,7 +708,13 @@ impl LoweringContext<'_> {
             let chain: Vec<String> =
                 parts[chain_start..ref_idx].iter().map(|n| n.to_string()).collect();
 
-            let field_type = self.scope.resolve_nested_field_type(alias, &chain);
+            let field_type = if named_in_full {
+                // `Вид.Имя` names the metadata table even where an alias of the same level has
+                // taken the short binding: the source then lives under its full name.
+                self.scope.resolve_source_field_chain(&parts[..2], &chain)
+            } else {
+                self.scope.resolve_nested_field_type(alias, &chain)
+            };
 
             if field_type.is_ref() {
                 self.diagnostics.push(SdblDiagnostic::RefOveruse { range });
