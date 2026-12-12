@@ -934,7 +934,7 @@ waiting и terminal состояниях устаревшие числа не п
 `structuredContent`. Машинный потребитель читает поля, а не разбирает колонки:
 
 ```json tool=search
-{"action":"search_code","schema_version":"8",
+{"action":"search_code","schema_version":"9",
  "hits":[{"rank":1,"modality":"L","root_id":"","path":"CommonModules/Утилиты/Ext/Module.bsl",
           "line_start":181,"line_end":201,"symbol":"ПроверитьИНН","kind":"procedure",
           "graph_id":"method/common/Утилиты/ПроверитьИНН",
@@ -1082,7 +1082,7 @@ overlay; состояние другого владельца не сбрасы�
 этот отказ не меняет состояние уже построенного индекса:
 
 ```json tool=search
-{"action":"search_code","schema_version":"8","hits":[],"shown":0,"total":0,
+{"action":"search_code","schema_version":"9","hits":[],"shown":0,"total":0,
  "degraded":"semantic skipped: embedding failed",
  "indexing":{"schema_version":"1","targets":[
   {"kind":"lexical","state":"ready","phase":null,"progress":null,"pass_id":null,"reason_code":null},
@@ -1516,10 +1516,10 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.3` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.7` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
-`8` для `search_code` и `6` для docs-действий, search status `4`, graph schema
-descriptor `35`, indexing `1`;
+`9` для `search_code` и `6` для docs-действий, search status `4`, graph schema
+descriptor `37`, indexing `1`;
 `list_platform` остаётся `1`. У legacy graph status/loading нет нового корневого
 `schema_version`.
 
@@ -1560,7 +1560,7 @@ descriptor `35`, indexing `1`;
 используют тот же sample; counter equality сама по себе не доказывает ready.
 
 ```json tool=search
-{"action":"search_code","schema_version":"8","status":"not_ready",
+{"action":"search_code","schema_version":"9","status":"not_ready",
  "detail":"semantic indexing","retry_after_ms":1500,
  "progress":{"active":true,"chunks":{"done":12,"total":48},"batches":{"done":1,"total":4},"pct":25},
  "indexing":{"schema_version":"1","targets":[
