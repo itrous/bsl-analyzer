@@ -357,18 +357,9 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     shared::prepare_platform_identity(&root)?;
     let identity = shared::identity(&root, &cache)?;
     let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
-    let mut command = mcp_server::broker::proxy::BrokerCommand::new(std::env::current_exe()?);
-    command
-        .args(["mcp", "serve", "--profile", "workspace", "--mode", "daemon", "--source-dir"])
-        .arg(&root)
-        .arg("--cache-dir")
-        .arg(cache.declared_base())
-        .env(mcp_server::WORKSPACE_CACHE_SCOPE_ENV, cache.scope_stamp())
-        .env(shared::AUTO_DAEMON_ENV, "1")
-        .env_remove("BSL_ONEC_PASSWORD")
-        .env_remove("BSL_ONEC_CONNECTIONS_FILE")
-        .env_remove(mcp_server::WORKSPACE_CACHE_BASE_ENV);
-    let mut stream = mcp_server::broker::proxy::connect_or_launch_stream(key, command).await?;
+    let mut stream =
+        mcp_server::broker::proxy::connect_or_launch_stream(key, backend_command(&root, &cache)?)
+            .await?;
     let bytes = serde_json::to_vec(context)?;
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;
     let channel = LspChannel::new(stream, || {});
@@ -377,6 +368,33 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     }
     let (io, controls, send_control) = channel.into_parts();
     Ok(BackendPipe::new(io, controls, send_control))
+}
+
+/// The daemon command this LSP relay launches.
+///
+/// Kept apart from the async connect so a test can inspect the environment the
+/// daemon would inherit without spawning one.
+fn backend_command(
+    root: &Path,
+    cache: &mcp_server::WorkspaceCacheLayout,
+) -> Result<mcp_server::broker::proxy::BrokerCommand> {
+    let mut command = mcp_server::broker::proxy::BrokerCommand::new(std::env::current_exe()?);
+    command
+        .args(["mcp", "serve", "--profile", "workspace", "--mode", "daemon", "--source-dir"])
+        .arg(root)
+        .arg("--cache-dir")
+        .arg(cache.declared_base())
+        .env(mcp_server::WORKSPACE_CACHE_SCOPE_ENV, cache.scope_stamp())
+        .env(shared::AUTO_DAEMON_ENV, "1")
+        .env_remove("BSL_ONEC_PASSWORD")
+        .env_remove("BSL_ONEC_CONNECTIONS_FILE")
+        // This path deliberately does not read the external baseline patch: its
+        // identity is built from the project file alone. A daemon inheriting the
+        // variable would merge the patch, listen on another socket, and the client
+        // would wait out the launch timeout beside an orphan.
+        .env_remove(super::baseline_config::BASELINE_CONFIG_ENV)
+        .env_remove(mcp_server::WORKSPACE_CACHE_BASE_ENV);
+    Ok(command)
 }
 
 async fn relay_lsp(
@@ -1138,5 +1156,28 @@ mod tests {
             serde_json::json!({"type": 1, "message": "ready? no"}),
         ));
         assert!(!confirms_rebind_publication(&window_message, &documents));
+    }
+
+    #[test]
+    fn daemon_command_clears_the_external_baseline_config_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = project_model::Project::new(root).unwrap();
+        let cache =
+            mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)
+                .unwrap();
+        let command = backend_command(root, &cache).unwrap();
+        let env: Vec<_> = command.get_envs().collect();
+        assert!(
+            env.iter().any(|(key, value)| {
+                *key == std::ffi::OsStr::new(super::super::baseline_config::BASELINE_CONFIG_ENV)
+                    && value.is_none()
+            }),
+            "the daemon must not inherit the patch variable: {env:?}"
+        );
+        let args: Vec<_> = command.get_args().collect();
+        let expected = [std::ffi::OsStr::new("--mode"), std::ffi::OsStr::new("daemon")];
+        assert!(args.windows(2).any(|pair| pair == expected));
+        assert!(!args.iter().any(|arg| *arg == std::ffi::OsStr::new("--baseline-config")));
     }
 }

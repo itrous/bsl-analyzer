@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 pub const SHARED_CONFIGURATIONS_ROOT_ENV: &str = "ONEC_CONFIGURATIONS_ROOT";
 
 mod external_owner;
+mod search_baseline_config;
 pub use external_owner::{
     resolve_external_configuration_owner, ExternalConfigurationOwner, ExternalOwnerError,
     OwnerConfigurationRoot,
 };
+pub use search_baseline_config::ExternalSearchBaseline;
 
 mod diagnostics_baseline_fs;
 pub use diagnostics_baseline_fs::{
@@ -4287,6 +4289,35 @@ pub struct ResolvedPostgresTarget {
 }
 
 impl SearchPostgresConfig {
+    /// The fields a PostgreSQL connection needs before a credential helper is run.
+    ///
+    /// Split from [`resolve_postgres_url`] so a caller that only merges configuration
+    /// (an external baseline patch, for one) can report a missing field without
+    /// spawning a helper or opening a pool.
+    pub fn required_target_and_role(
+        &self,
+    ) -> Result<(ResolvedPostgresTarget, String, String), ResolvePostgresUrlError> {
+        let target = self.resolved_target()?;
+        let vault_role_base = self
+            .vault_role_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ResolvePostgresUrlError::MissingField(
+                "search.baseline.postgres.vault_role_base",
+            ))?
+            .to_owned();
+        let program = self
+            .credential_helper
+            .program
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(ResolvePostgresUrlError::MissingCredentialHelper)?
+            .to_owned();
+        Ok((target, vault_role_base, program))
+    }
+
     pub fn resolved_target(&self) -> Result<ResolvedPostgresTarget, ResolvePostgresUrlError> {
         let host = self
             .host
@@ -4455,22 +4486,7 @@ pub fn resolve_postgres_url(
     postgres: &SearchPostgresConfig,
     mode: PostgresAccessMode,
 ) -> Result<ResolvedPostgresUrl, ResolvePostgresUrlError> {
-    let target = postgres.resolved_target()?;
-    let vault_role_base = postgres
-        .vault_role_base
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(ResolvePostgresUrlError::MissingField("search.baseline.postgres.vault_role_base"))?
-        .to_owned();
-    let program = postgres
-        .credential_helper
-        .program
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(ResolvePostgresUrlError::MissingCredentialHelper)?
-        .to_owned();
+    let (target, vault_role_base, program) = postgres.required_target_and_role()?;
     let request = CredentialHelperRequest {
         protocol: POSTGRES_HELPER_PROTOCOL,
         action: "resolve-url",

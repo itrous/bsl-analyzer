@@ -288,21 +288,21 @@ impl ReferenceSearchState {
         reference_cache: Option<&Path>,
         defer_credentials: bool,
     ) -> Self {
-        let (project_config, mut lifecycle) = match project_root {
-            Some(root) => match project_model::ProjectConfig::load(root) {
-                Ok(config) => (config, ReferenceSearchLifecycle::Uninitialized),
-                Err(error) => {
-                    tracing::error!(%error, "reference search rejects unreadable project config");
-                    (
-                        None,
-                        ReferenceSearchLifecycle::Failed {
-                            message: error.to_string(),
-                            reason_code: "project_config_error".to_owned(),
-                        },
-                    )
-                }
-            },
-            None => (None, ReferenceSearchLifecycle::Uninitialized),
+        // The process accessor, not `ProjectConfig::load`: the reference corpus is
+        // built without a workspace root too, and an external baseline patch has to
+        // reach it in both cases.
+        let (project_config, mut lifecycle) = match crate::project::config(project_root) {
+            Ok(config) => (config, ReferenceSearchLifecycle::Uninitialized),
+            Err(error) => {
+                tracing::error!(%error, "reference search rejects unreadable project config");
+                (
+                    None,
+                    ReferenceSearchLifecycle::Failed {
+                        message: error.to_string(),
+                        reason_code: "project_config_error".to_owned(),
+                    },
+                )
+            }
         };
         if matches!(lifecycle, ReferenceSearchLifecycle::Uninitialized) {
             if let Some(root) = project_root {
@@ -7867,5 +7867,50 @@ mod tests {
             !init.engine.mark_workspace_path_dirty(&extension_module).unwrap(),
             "an undeclared tree stays outside the index",
         );
+    }
+
+    /// The reference loader must read the process patch even with no workspace root.
+    ///
+    /// A child process owns the process-wide override, so other tests never see it.
+    /// With the patch the deferred bootstrap has a credential plan; without it the
+    /// root-less reference falls back to an immediate SQLite runtime.
+    #[test]
+    fn external_baseline_reference_bootstrap_uses_the_process_patch() {
+        const CHILD: &str = "BSL_REFERENCE_PATCH_CHILD";
+        const DIR: &str = "BSL_REFERENCE_PATCH_DIR";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("external.toml"),
+                "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"patch-host\"\ndbname = \"db\"\nschema = \"schema\"\nvault_role_base = \"role\"\n[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\n",
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "state::bootstrap::tests::external_baseline_reference_bootstrap_uses_the_process_patch",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(DIR, dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        let over = project_model::ExternalSearchBaseline::load(&dir.join("external.toml")).unwrap();
+        assert!(crate::project::set_baseline_override(over));
+        let state = super::ReferenceSearchState::new_deferred(None);
+        assert!(
+            state.baseline_resolution.lock().unwrap().is_some(),
+            "the reference loader must resolve the patched PostgreSQL target without a root"
+        );
+        state.shutdown();
     }
 }

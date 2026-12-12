@@ -25,10 +25,18 @@ use serde_json::{json, Map, Value};
 pub fn cli_surface(root: &Command) -> Value {
     let mut built = root.clone();
     built.build();
-    command_surface(&built, true)
+    // Only args declared global on the root are inherited by every command. A group may
+    // declare its own global arg (one flag accepted before and after its subcommands);
+    // that one has no root declaration and must stay visible where it is accepted.
+    let root_globals: BTreeSet<String> = built
+        .get_arguments()
+        .filter(|arg| !is_generated(arg) && arg.is_global_set())
+        .map(|arg| arg_name(arg).to_string())
+        .collect();
+    command_surface(&built, true, &root_globals)
 }
 
-fn command_surface(cmd: &Command, is_root: bool) -> Value {
+fn command_surface(cmd: &Command, is_root: bool, root_globals: &BTreeSet<String>) -> Value {
     let mut entry = Map::new();
     entry.insert("name".into(), json!(cmd.get_name()));
     let aliases: Vec<&str> = cmd.get_all_aliases().collect();
@@ -44,7 +52,10 @@ fn command_surface(cmd: &Command, is_root: bool) -> Value {
     // without repeating three entries under every command.
     let mut args: Vec<&Arg> = cmd
         .get_arguments()
-        .filter(|arg| !is_generated(arg) && (is_root || !arg.is_global_set()))
+        .filter(|arg| {
+            !is_generated(arg)
+                && (is_root || !(arg.is_global_set() && root_globals.contains(arg_name(arg))))
+        })
         .collect();
     args.sort_by_key(|arg| arg_name(arg).to_string());
     let conflicts = conflict_map(cmd, &args);
@@ -60,7 +71,7 @@ fn command_surface(cmd: &Command, is_root: bool) -> Value {
     let subcommands: Vec<Value> = cmd
         .get_subcommands()
         .filter(|sub| sub.get_name() != "help")
-        .map(|sub| command_surface(sub, false))
+        .map(|sub| command_surface(sub, false, root_globals))
         .collect();
     if !subcommands.is_empty() {
         entry.insert("commands".into(), Value::Array(subcommands));

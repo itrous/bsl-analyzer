@@ -1,5 +1,7 @@
 use std::{env, error::Error, io, path::Path};
 
+pub(super) use project_model::ExternalSearchBaseline as ExternalBaseline;
+
 pub(super) fn resolve_project_url(
     postgres: &project_model::SearchPostgresConfig,
     mode: project_model::PostgresAccessMode,
@@ -7,12 +9,25 @@ pub(super) fn resolve_project_url(
     project_model::resolve_postgres_url(postgres, mode)
 }
 
+pub(super) fn load_project(
+    source_dir: &Path,
+    external: Option<&ExternalBaseline>,
+) -> Result<project_model::Project, Box<dyn Error + Send + Sync>> {
+    let mut config = project_model::ProjectConfig::load(source_dir)?.unwrap_or_default();
+    if let Some(external) = external {
+        external.apply_to(&mut config)?;
+    }
+    let project = project_model::Project::with_config(source_dir, config)?;
+    project.warn_about_external_discovery_rejections();
+    Ok(project)
+}
+
 pub(super) fn build_project_adapter(
     source_dir: &Path,
     mode: project_model::PostgresAccessMode,
+    external: Option<&ExternalBaseline>,
 ) -> Result<bsl_search::ExternalBaselineAdapter, Box<dyn Error + Send + Sync>> {
-    let project = project_model::Project::new(source_dir)?;
-    project.warn_about_external_discovery_rejections();
+    let project = load_project(source_dir, external)?;
     build_project_adapter_for_project(&project, mode)
 }
 

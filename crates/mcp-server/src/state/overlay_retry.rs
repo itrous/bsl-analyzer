@@ -2142,7 +2142,10 @@ mod lexical_first_driver_tests {
     }
 }
 
-#[cfg(test)]
+// The module's only input needs `chmod` semantics (`std::os::unix::fs`), so the whole module is
+// unix-only: gating just the test would leave its imports and helpers unused on Windows, which the
+// workspace's `-D warnings` turns into a build failure.
+#[cfg(all(test, unix))]
 mod incomplete_scan_tests {
     use super::*;
     use crate::state::test_support::{
@@ -2158,7 +2161,6 @@ mod incomplete_scan_tests {
     /// An unclean scan is a reason to repeat the pass, not a reason to withhold vectors for the
     /// files it COULD read: Phase B runs anyway, so one unreadable subtree never starves the
     /// semantic half of every readable edit for the whole session.
-    #[cfg(unix)]
     #[test]
     fn an_incomplete_scan_still_embeds_the_files_it_could_read() {
         use std::os::unix::fs::PermissionsExt;
@@ -2310,7 +2312,9 @@ mod settled_debt_tests {
     }
 }
 
-#[cfg(test)]
+// Unix-only for the same reason as `incomplete_scan_tests`: the fixture hides a subtree with
+// permission bits, and a module left compiled without its test would not build under `-D warnings`.
+#[cfg(all(test, unix))]
 mod refused_file_tests {
     use super::*;
     use crate::state::test_support::{
@@ -2328,7 +2332,6 @@ mod refused_file_tests {
     /// before any request, and the pass would end in `OperationError` instead of the paced
     /// `Incomplete` verdict. The refusal is reported (or outranked by `Incomplete`) and the file
     /// waits for the next Phase A with the active token profile.
-    #[cfg(unix)]
     #[test]
     fn a_refused_file_never_reaches_phase_b_even_over_an_incomplete_scan() {
         use std::os::unix::fs::PermissionsExt;
