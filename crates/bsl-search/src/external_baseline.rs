@@ -180,6 +180,65 @@ pub struct BaselineGcReport {
     pub deleted_content_objects: usize,
 }
 
+/// Whether `admin migrate` builds the semantic ANN index or removes it.
+///
+/// `Off` is the operational rollback: it still performs the mandatory structural migration,
+/// then drops only the index this build manages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SemanticHnswMode {
+    #[default]
+    On,
+    Off,
+}
+
+/// What the administrator configured about the embedding identity, if anything.
+///
+/// These are the explicitly written `search.baseline.embedding` leaves, not the environment:
+/// metadata is the source of truth and config only has to agree with it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SemanticHnswOptions<'a> {
+    pub mode: SemanticHnswMode,
+    pub configured_model: Option<&'a str>,
+    pub configured_dimension: Option<usize>,
+}
+
+/// What happened to the managed index during one `admin migrate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticHnswOutcome {
+    /// The managed index was dropped (`dropped`) or was not there to drop.
+    ///
+    /// `index` is the name the server actually stores (folded and cut at 63 bytes), so the
+    /// operator sees the object this command addressed, not a longer literal that never existed.
+    Off {
+        dropped: bool,
+        index: String,
+    },
+    /// The database has no `vector` extension, so semantic serving stays unavailable.
+    SkippedNoVector,
+    /// No embedding identity is known yet; search stays exact until a publish sets one.
+    ExactOnlyNoIdentity,
+    /// The identity names a dimension above pgvector's HNSW limit; search stays exact.
+    ExactOnlyDimension {
+        dimension: i32,
+    },
+    IndexReady {
+        index: String,
+        dimension: i32,
+        build_elapsed: Duration,
+    },
+}
+
+/// The full answer `admin migrate` prints.
+///
+/// The GUCs are reported, never changed: a slow build is measured, not repaired by a silent
+/// server-wide bump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticHnswReport {
+    pub outcome: SemanticHnswOutcome,
+    pub maintenance_work_mem: Option<String>,
+    pub max_parallel_maintenance_workers: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticPublishPhase {
     PrepareRows,
@@ -416,6 +475,15 @@ impl ExternalBaselineAdapter {
     pub fn migrate_storage(&self) -> Result<(), SearchError> {
         match self {
             Self::Postgres(adapter) => adapter.migrate_storage(),
+        }
+    }
+
+    pub fn migrate_storage_with(
+        &self,
+        options: SemanticHnswOptions<'_>,
+    ) -> Result<SemanticHnswReport, SearchError> {
+        match self {
+            Self::Postgres(adapter) => adapter.migrate_storage_with(options),
         }
     }
 

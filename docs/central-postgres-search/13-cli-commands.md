@@ -268,8 +268,39 @@ bsl-analyzer search baseline inspect show-embedding-coverage
 ```bash
 bsl-analyzer search baseline admin migrate \
   --baseline-config /etc/bsl-analyzer/baseline.toml \
-  --source-dir ./my-project
+  --source-dir ./my-project \
+  --semantic-hnsw on
 ```
+
+`--semantic-hnsw on` (значение по умолчанию) строит partial-HNSW-индекс
+`idx_<schema>_serving_semantic_hnsw` для размерности из `_schema_metadata_`/конфига
+эмбеддера. Пока identity не задана (до первой семантической публикации), команда
+печатает `Semantic HNSW: exact-only (embedding identity is not set; run admin migrate
+again after publish)` и ничего не строит — поиск в это время точный. Для размерности
+выше предела pgvector (2000) печатается
+`Semantic HNSW: exact-only (dimension <D> exceeds the HNSW limit 2000; managed index
+removed)`, а управляемый индекс (если был) удаляется. Без расширения `vector`
+команда сообщает `Semantic HNSW: skipped (vector extension is unavailable)` и
+оставляет lexical-поиск рабочим.
+
+Откат ускорителя — та же команда с `off`. Она выполняет обязательную структурную
+миграцию, не трогает данные, identity и btree-индексы, удаляет только управляемый
+HNSW и печатает `Semantic HNSW: off (index … dropped)` или
+`Semantic HNSW: off (no managed index)`. Версия схемы при этом не понижается:
+повторный `on` строит индекс заново. Чужой объект под управляемым именем не
+удаляется ни в `on`, ни в `off` — команда завершается ошибкой
+`semantic_hnsw_index_conflict`.
+
+```bash
+bsl-analyzer search baseline admin migrate \
+  --baseline-config /etc/bsl-analyzer/baseline.toml \
+  --source-dir ./my-project \
+  --semantic-hnsw off
+```
+
+Ограниченное ожидание DDL задаётся `lock_timeout = '2s'`; его истечение и провал
+построения индекса дают ненулевой выход с названной фазой, а чужая транзакция не
+отменяется — оператор повторяет команду.
 
 ## Retention и GC
 

@@ -202,10 +202,21 @@ pub struct SearchBaselineRetentionArgs {
     pub(super) limit: usize,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SearchBaselineSemanticHnswCli {
+    On,
+    Off,
+}
+
 #[derive(Args, Clone)]
 pub struct SearchBaselineAdminMigrateArgs {
     #[arg(short = 's', long = "source-dir", default_value = ".")]
     pub(super) source_dir: PathBuf,
+
+    /// Build the semantic HNSW index (`on`) or drop it (`off`). Both modes perform the
+    /// mandatory structural migration; `off` is the accelerator rollback, not a downgrade.
+    #[arg(long = "semantic-hnsw", value_enum, default_value = "on")]
+    pub(super) semantic_hnsw: SearchBaselineSemanticHnswCli,
 }
 
 pub fn run(command: SearchCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -257,6 +268,15 @@ pub(super) fn corpus_cli_to_domain(corpus: SearchBaselineCorpusCli) -> bsl_searc
     match corpus {
         SearchBaselineCorpusCli::WorkspaceCode => bsl_search::CorpusId::WorkspaceCode,
         SearchBaselineCorpusCli::Reference => bsl_search::CorpusId::Reference,
+    }
+}
+
+pub(super) fn semantic_hnsw_mode_cli_to_domain(
+    mode: SearchBaselineSemanticHnswCli,
+) -> bsl_search::SemanticHnswMode {
+    match mode {
+        SearchBaselineSemanticHnswCli::On => bsl_search::SemanticHnswMode::On,
+        SearchBaselineSemanticHnswCli::Off => bsl_search::SemanticHnswMode::Off,
     }
 }
 

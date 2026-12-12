@@ -1,13 +1,27 @@
-/// Version 3 keys a file by `(collection, root_id, path)` in EVERY carrier, semantic included.
+/// The version this build writes and the newest one it reads.
 ///
 /// Each bump is deliberate and its cost is a hard stop for older builds: a column added to a
 /// table is invisible to them, but the DATA is not. Once a build that knows roots publishes an
 /// extension, an older one on the same schema folds two files sharing a relative path into one
 /// key and silently serves one of them. The choice was never "hard stop versus rolling upgrade"
 /// — it was a hard stop versus losing a live file in silence. Version 2 brought the three
-/// mandatory carriers, and 3 brings `serving_semantic`, where the same two files would otherwise
-/// collide on one primary key.
-pub const SCHEMA_VERSION_CURRENT: i32 = 3;
+/// mandatory carriers, 3 brought `serving_semantic`, where the same two files would otherwise
+/// collide on one primary key, and 4 keeps that structure unchanged: it marks a schema this
+/// build may also build a semantic HNSW index on. The index itself is not part of readiness — an
+/// absent index is exact search, not an unready schema.
+pub const SCHEMA_VERSION_CURRENT: i32 = 4;
+
+/// The oldest version this build still serves unchanged.
+///
+/// A rolling upgrade needs it: readers and writers are replaced before `admin migrate` writes
+/// version 4, and until then the same binary has to keep serving version 3. Versions below it
+/// need the structural migration this build performs on the way to 4.
+pub const SCHEMA_VERSION_MIN_SUPPORTED: i32 = 3;
+
+/// Whether a schema at `version` can be served without a migration.
+pub fn accepts_schema_version(version: i32) -> bool {
+    (SCHEMA_VERSION_MIN_SUPPORTED..=SCHEMA_VERSION_CURRENT).contains(&version)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,6 +231,22 @@ pub(crate) mod reason {
     pub(crate) const PARENT_LINK_NOT_ENFORCED: ReasonCode = ReasonCode("parent_link_not_enforced");
     pub(crate) const SNAPSHOT_CHANGED_WHILE_COMPACTING: ReasonCode =
         ReasonCode("snapshot_changed_while_compacting");
+    pub(crate) const EMBEDDING_IDENTITY_INCOMPLETE: ReasonCode =
+        ReasonCode("embedding_identity_incomplete");
+    pub(crate) const EMBEDDING_IDENTITY_INVALID: ReasonCode =
+        ReasonCode("embedding_identity_invalid");
+    pub(crate) const SEMANTIC_HNSW_BUILD_FAILED: ReasonCode =
+        ReasonCode("semantic_hnsw_build_failed");
+    pub(crate) const SEMANTIC_HNSW_INDEX_CONFLICT: ReasonCode =
+        ReasonCode("semantic_hnsw_index_conflict");
+    pub(crate) const SEMANTIC_HNSW_IDENTITY_MISMATCH: ReasonCode =
+        ReasonCode("semantic_hnsw_identity_mismatch");
+    pub(crate) const SEMANTIC_HNSW_DATA_MISMATCH: ReasonCode =
+        ReasonCode("semantic_hnsw_data_mismatch");
+    pub(crate) const SEMANTIC_SEARCH_INVALID_DIMENSION: ReasonCode =
+        ReasonCode("semantic_search_invalid_dimension");
+    pub(crate) const SEMANTIC_SEARCH_EMBEDDING_DIMENSION_MISMATCH: ReasonCode =
+        ReasonCode("semantic_search_embedding_dimension_mismatch");
 }
 
 /// The whole vocabulary. A code missing from here is not a named refusal at all.
@@ -244,6 +274,14 @@ const KNOWN_REASON_CODES: &[ReasonCode] = &[
     reason::SNAPSHOT_STILL_REFERENCED,
     reason::PARENT_LINK_NOT_ENFORCED,
     reason::SNAPSHOT_CHANGED_WHILE_COMPACTING,
+    reason::EMBEDDING_IDENTITY_INCOMPLETE,
+    reason::EMBEDDING_IDENTITY_INVALID,
+    reason::SEMANTIC_HNSW_BUILD_FAILED,
+    reason::SEMANTIC_HNSW_INDEX_CONFLICT,
+    reason::SEMANTIC_HNSW_IDENTITY_MISMATCH,
+    reason::SEMANTIC_HNSW_DATA_MISMATCH,
+    reason::SEMANTIC_SEARCH_INVALID_DIMENSION,
+    reason::SEMANTIC_SEARCH_EMBEDDING_DIMENSION_MISMATCH,
 ];
 
 /// Refusals the caller may retry: the corpus is intact, the way to it was not.

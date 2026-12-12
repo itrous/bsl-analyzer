@@ -53,7 +53,9 @@ pub use engine::{
     ValidatedWorkspaceRootsTransitionPlan, WorkspaceOverlayDebt, WorkspaceRootsTransitionOutcome,
     WorkspaceRootsTransitionPlan, WorkspaceRootsTransitionSeed, WORKSPACE_APPLY_BATCH_ROWS,
 };
+pub use error::accepts_schema_version;
 pub use error::SCHEMA_VERSION_CURRENT;
+pub use error::SCHEMA_VERSION_MIN_SUPPORTED;
 pub use error::{EmbeddingFailure, EmbeddingFailureCode, SearchError};
 pub use external_baseline::ensure_the_roots_mean_the_same_elsewhere;
 pub use external_baseline::ExternalBaselineAdapter;
@@ -66,6 +68,7 @@ pub use external_baseline::{
     BaselineFileObjectReference, BaselineGcReport, BaselineHeadRecord, BaselineSemanticPublication,
     BaselineServingFootprint, BaselineSnapshotCatalog, BaselineSnapshotDetails,
     BaselineSnapshotRecord, BaselineTableFootprint, DeleteOutcome, FlattenOutcome,
+    SemanticHnswMode, SemanticHnswOptions, SemanticHnswOutcome, SemanticHnswReport,
     SemanticPublishPhase, SemanticPublishProgress,
 };
 pub use fingerprint::{fingerprint_documents, fingerprint_indexed_documents};
