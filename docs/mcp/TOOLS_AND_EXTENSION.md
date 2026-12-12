@@ -87,13 +87,13 @@
 `parent_byte_start`, `parent_byte_end`, `part_index`, `part_count`. Байтовые диапазоны
 относятся к полному исходному файлу, начинаются с нуля и не включают конец;
 номер части начинается с единицы. Части одного метода остаются отдельными hits.
-Без token policy `source_span` отсутствует. Версия `8` описывает эту форму code hit;
+Без token policy `source_span` отсутствует. Версия `9` описывает эту форму code hit;
 веса и порядок fusion не меняются.
 
-`search` публикует tool-wide `outputSchema` версии `9` в workspace и `7` в reference: `search_code` (включая `not_ready`) — версии `8`,
+`search` публикует tool-wide `outputSchema` версии `10` в workspace и `7` в reference: `search_code` (включая `not_ready`) — версии `9`,
 `find_docs` и `search_docs` (включая `not_ready`) — версии `6`; варианты различаются по
 `action` и `schema_version`. Номера действий независимы: `search_code` ранее получил версию `5` из-за
-`freshness.drift_watch`. Контракт `3.0` добавил indexing и повысил версии
+`freshness.drift_watch`, а версию `9` — из-за `freshness.build`. Контракт `3.0` добавил indexing и повысил версии
 `search_code` до `6`, справочных действий до `5`; контракт `3.1` добавляет необязательную
 диагностику `semantic_failure` и повышает их до `7` и `6`;
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму

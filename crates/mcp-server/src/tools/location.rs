@@ -452,7 +452,8 @@ pub struct Freshness {
     pub stale: Option<bool>,
     pub completeness: Completeness,
     /// Written only by the sources that follow the workspace themselves — the graph and
-    /// the workspace search index. Every other envelope stays byte-identical.
+    /// the workspace search index. It says nothing about the keys the other sources do write:
+    /// `build` is on every envelope, this one is not.
     pub drift_watch: Option<DriftWatch>,
 }
 
@@ -823,7 +824,7 @@ mod tests {
     }
 
     /// The drift watch is written only where a source set it: an envelope of any other source
-    /// is the same bytes it always was.
+    /// carries the fixed keys and `build`, never `drift_watch`.
     #[test]
     fn the_drift_watch_is_written_only_where_it_is_set() {
         let plain = Freshness::new(FreshnessSource::Resident, Completeness::complete()).to_value();

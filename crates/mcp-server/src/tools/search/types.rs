@@ -29,7 +29,11 @@ pub(super) const HYBRID_FETCH_MULTIPLIER: usize = 2;
 /// overlay's own state gives. The `reference` profile's documentation actions changed nothing
 /// and stayed on `4`: their number is independent. Structured indexing advances code to `6`
 /// and documentation to `5`; optional semantic failure diagnostics advance them to `7` and `6`.
-pub(super) const SEARCH_CODE_SCHEMA_VERSION: &str = "8";
+///
+/// `9` — `search_code` only — adds `freshness.build` to the envelope, so an answer can be
+/// dated to the code that produced it. The documentation actions carry no envelope and stay
+/// on `6`.
+pub(super) const SEARCH_CODE_SCHEMA_VERSION: &str = "9";
 pub(super) const DOCS_SCHEMA_VERSION: &str = "6";
 
 // Schema-only mirrors keep the MCP dependency out of the native search crate.
@@ -185,7 +189,7 @@ const_enum!(FindDocsAction, FindDocs, "find_docs");
 const_enum!(SearchDocsAction, SearchDocs, "search_docs");
 const_enum!(ListPlatformAction, ListPlatform, "list_platform");
 const_enum!(StatusAction, Status, "status");
-const_enum!(SearchCodeSchemaVersion, V8, "8");
+const_enum!(SearchCodeSchemaVersion, V9, "9");
 const_enum!(SearchSchemaVersion, V6, "6");
 const_enum!(ListPlatformSchemaVersion, V1, "1");
 const_enum!(StatusSchemaVersion, V4, "4");

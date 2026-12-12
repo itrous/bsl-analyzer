@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.6",
+  "contract_version": "3.7",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -132,6 +132,15 @@ uri: bsl-analyzer://contract
   действий не меняется. Отказ source-only действия в infobase mode предшествует
   проверке его source-параметров, а обязательные параметры проверяются до loading.
 
+- В контракте `3.7` конверт `freshness` всех инструментов контракта получает
+  необязательный ключ `build` — `{commit, committed}` сборки процесса, который ответил
+  (тот же объект, что отдаёт действие `status` резидента). Долгоживущий резидент
+  переживает бинарник на диске, и без ключа ответ устаревшего процесса неотличим от
+  свежего. Описание — `docs/mcp/LOCATION_CONTRACT.md`. Подняты версии формы ответа:
+  `graph` `output_schema_version`/`schema_version` `36`→`37`, `diagnostics` `20`→`21`,
+  `search_code` `8`→`9` (вместе с `outputSchema` `search` в workspace `9`→`10`).
+  Документационные действия `reference`-профиля конверта не несут и остались на `6`.
+
 - `tools` — то, что сервер отдаёт в `tools/list` при обычном запуске;
   `opt_in_tools` — то, что эта же сборка умеет, но отдаёт только по явному
   `mcp serve --enable-tool <имя>`. Читать их так: «сборка умеет» — объединение
@@ -152,7 +161,7 @@ uri: bsl-analyzer://contract
   `required: false` сам по себе говорит только о первом.
 - `output_schema_version` означает, что инструмент публикует стандартный
   `outputSchema` в `tools/list`. `structuredContent` несёт `schema_version`
-  соответствующего варианта ответа: у `search` это `8` (`search_code`) и `6`
+  соответствующего варианта ответа: у `search` это `9` (`search_code`) и `6`
   (справка) для hits/`not_ready`, `4` для `status` и `1` для `list_platform`. Поле отсутствует у инструментов
   без стабильной структурированной формы ответа.
 - Описания инструментов и параметров в декларацию **не входят**: это проза для

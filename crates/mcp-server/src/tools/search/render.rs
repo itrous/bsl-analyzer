@@ -1372,7 +1372,7 @@ mod tests {
         let code = no_hits_response(None, Envelope::Yes, "search_code", None);
         let body = code.structured_content.unwrap();
         assert!(body["freshness"].get("drift_watch").is_none());
-        assert_eq!(body["schema_version"], "8");
+        assert_eq!(body["schema_version"], "9");
     }
 
     #[test]
