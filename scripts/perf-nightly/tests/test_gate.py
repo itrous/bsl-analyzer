@@ -61,7 +61,7 @@ class Protocol(GateCase):
             ("symbol_info", {"symbol": S1}), ("symbol_info", {"symbol": S2}),
             ("graph", {"action": "resolve", "query": S1}), ("graph", {"action": "resolve", "query": S2}),
             ("diagnostics", {"action": "workspace", "max_files": 5000})])
-        self.assertEqual(self.clock.sleeps, [20.0, 60.0, 30.0])
+        self.assertEqual(self.clock.sleeps, [5.0, 10.0, 5.0])
         [launch] = self.launches()
         self.assertEqual(launch["argv"], ["mcp", "serve", "--profile", "workspace", "--source-dir", self.erp])
         self.assertEqual(launch["cwd"], self.erp)
@@ -88,24 +88,22 @@ class Protocol(GateCase):
         self.assertEqual((record["k"], record["runs"], record["controls"], record["reason"]), (1, 3, None, None))
         self.assertEqual(record["stop"]["final"]["left"], [])
 
-    def test_series_b_adds_the_references_tool_and_leaves_the_sweep(self):
+    def test_series_b_adds_the_references_tool_and_runs_only_references(self):
         record = self.one_run("B", "candidate")
         self.assertTrue(record["held"], record["errors"])
         self.assertEqual([(t["name"], t["arguments"]) for t in self.tools()], [
-            *STATUS, *RESOLVE, ("references", {"symbol": S1}), ("diagnostics", {"action": "file", "path": MODULE}),
-            ("symbol_info", {"symbol": S1}), ("symbol_info", {"symbol": S2}),
-            ("references", {"symbol": S1}), ("references", {"symbol": S2}),
-            ("graph", {"action": "resolve", "query": S1}), ("graph", {"action": "resolve", "query": S2})])
+            *STATUS, ("references", {"symbol": S1}), ("references", {"symbol": S1}),
+            ("references", {"symbol": S2})])
         [launch] = self.launches()
         self.assertEqual(launch["argv"], ["mcp", "serve", "--profile", "workspace", "--source-dir", self.erp,
                                           "--enable-tool", "references"])
-        self.assertEqual(self.clock.sleeps, [20.0, 60.0])
+        self.assertEqual(self.clock.sleeps, [5.0, 10.0])
         metrics = record["metrics"]
         self.assertEqual((metrics["references_1_s"], metrics["references_2_same_s"], metrics["references_3_other_s"]),
                          (56.5, 24.9, 50.3))
         self.assertNotIn("diagnostics_workspace_s", metrics)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.run_dir, "answers"))),
-                         sorted(f"{name}.json" for name in ANSWERS_A[:-1]))
+        self.assertNotIn("graph_resolve_s", metrics)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "answers")))
 
     def test_a_series_b_server_without_the_references_tool_is_not_held(self):
         set_mode("graph_answers", "sweep_answers")
@@ -202,7 +200,7 @@ class Order(GateCase):
         self.assertEqual((summary["answers"]["outcome"], summary["answers"]["control"]), ("ok", True))
         self.assertEqual(summary["noise"]["status"], "current")
         self.assertIsNone(summary["controls"])
-        self.assertEqual(summary["protocol"]["pauses_s"], [20.0, 60.0, 30.0])
+        self.assertEqual(summary["protocol"]["pauses_s"], [5.0, 10.0, 5.0])
         for key in ("verdict", "reasons", "rows", "answers", "ceilings", "runs", "noise", "controls", "protocol",
                     "base", "candidate", "started_at", "finished_at"):
             self.assertIn(key, summary)
@@ -281,15 +279,15 @@ class Order(GateCase):
         self.machine.quiet_of = lambda n: n > 3
         code, summary, _ = self.gate("--ready-only")
         self.assertEqual((code, summary["verdict"]), (0, "probe-ok"))
-        self.assertEqual(self.clock.sleeps[:3], [30.0, 30.0, 30.0])
-        self.assertEqual(summary["busy_spent_s"], 90.0)
+        self.assertEqual(self.clock.sleeps[:3], [5.0, 5.0, 5.0])
+        self.assertEqual(summary["busy_spent_s"], 15.0)
         self.assertEqual(self.roles(summary), "bcbcbc")
 
     def test_a_machine_that_never_quiets_ends_the_gate_without_a_run(self):
         self.machine.quiet_of = lambda n: False
         code, summary, _ = self.gate("--busy-budget-min", "1")
         self.assertEqual((code, summary["verdict"], summary["reasons"][0]), (2, "incomplete", "machine_busy"))
-        self.assertEqual(self.clock.sleeps, [30.0, 30.0])
+        self.assertEqual(self.clock.sleeps, [5.0] * 12)
         self.assertEqual((summary["runs"], self.launches()), ([], []))
 
     def test_more_cpu_is_shown_and_decides_nothing(self):

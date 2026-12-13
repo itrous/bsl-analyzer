@@ -88,7 +88,8 @@ python3 -B -m unittest discover -s scripts/perf-nightly/tests
 `graph_ready_s` от запуска до первого `graph ready`, CPU прогона к этому моменту
 `graph_ready_cpu_s`, затем `graph resolve` (`graph_resolve_s`) и свип `diagnostics
 workspace` на 5000 файлов (`diagnostics_workspace_s`); серия B — кандидат ×3 с
-`--enable-tool references`. Δ — медиана кандидата к медиане базы минус 1, ν — шум из
+`--enable-tool references` (после готовности графа — только три вызова `references`
+с паузами 5 / 10 с, без дублирования вызовов серии A и записи ответов). Δ — медиана кандидата к медиане базы минус 1, ν — шум из
 `$D/gate-noise.json`:
 
 | метрика | исход |
@@ -164,7 +165,9 @@ v0.4.1): замедление узаконено и подлежит возвр�
 
 Прогон, где чужая нагрузка за окно готовности графа больше двух ядер (`foreign_cores`
 по `/proc/stat`), не засчитывается (`foreign_load`) и повторяется на том же месте;
-перед каждым прогоном гейт ждёт MemAvailable ≥ 13 ГиБ и load1 ≤ 2. Ожидание и
+перед каждым прогоном гейт ждёт MemAvailable ≥ 13 ГиБ и тихую нагрузку: load1 ≤ 2
+либо (если после прошлого прогона держится затухающий хвост load1) мгновенную
+занятость по `/proc/stat` ≤ 0,5 ядра за 1 с (опрос раз в 5 с). Ожидание и
 незасчитанные прогоны делят бюджет `--busy-budget-min` (60 минут), его исчерпание —
 `incomplete` с `machine_busy`. Вердикт `pass`, `block` или `incomplete` (коды выхода
 0 / 1 / 2) — в `$D/gates/<метка>/summary.json` и `report.md`; занятые `gate.lock`

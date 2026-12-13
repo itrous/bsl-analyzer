@@ -18,7 +18,7 @@
     "extra_resolve": ["ЗначениеРеквизитаОбъекта", "ЗначениеРеквизит", "ОбщегоНазначения"],
     "extra_top": 50,
     "module": "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
-    "pauses_s": [20.0, 60.0, 30.0],
+    "pauses_s": [5.0, 10.0, 5.0],
     "runs": 3,
     "scenario": "mcp-graph",
     "sweep_max_files": 5000,

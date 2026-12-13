@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime
 
@@ -58,13 +59,15 @@ EXTRA_RESOLVE = ("ЗначениеРеквизитаОбъекта", "Значе
 EXTRA_TOP = 50
 CALL_TIMEOUT_S = 1800.0
 SWEEP_MAX_FILES = 5000
-PAUSE_READY_S = 20.0
-PAUSE_SETTLE_S = 60.0
-PAUSE_SWEEP_S = 30.0
+PAUSE_READY_S = 5.0
+PAUSE_SETTLE_S = 10.0
+PAUSE_SWEEP_S = 5.0
 RUNS = 3
 PRECONDITION_MEM_KB = 13 * 1024 * 1024
 PRECONDITION_LOAD1 = 2.0
-PRECONDITION_POLL_S = 30.0
+PRECONDITION_POLL_S = 5.0
+PRECONDITION_SAMPLE_S = 1.0
+PRECONDITION_LIVE_CORES = 0.5
 BUSY_BUDGET_MIN = 60.0
 # Minimum span over which `/proc/stat` (quantized to 1/CLK_TCK = 10 ms) gives a
 # meaningful foreign-core rate: sub-half-second gaps like 3 ms `between_calls`
@@ -129,20 +132,36 @@ class WindowExhausted(Exception):
 class Machine:
     """What the gate reads of the machine it measures on."""
 
-    def __init__(self, proc_root: str = "/proc"):
+    def __init__(self, proc_root: str = "/proc", sleep=time.sleep):
         self.proc_root = proc_root
+        self.sleep = sleep
 
     def busy_s(self) -> float:
         return procs.machine_busy_s(self.proc_root)
 
     def quiet(self) -> dict:
-        """The precondition of a run: enough memory and no load on start."""
+        """The precondition of a run: enough memory and no load on start.
+
+        After our own server exits, Linux `load1` decays over ~60 s even when
+        the box is idle. When `load1` is above the bar and `/proc/stat` exists,
+        check live busy cores over `PRECONDITION_SAMPLE_S` so a stale `load1`
+        tail does not stall the next run while real foreign load still waits."""
         mem = _proc_field(os.path.join(self.proc_root, "meminfo"), "MemAvailable")
         mem_kb = int(mem.split()[0]) if mem else None
         load1 = procs.machine_load(self.proc_root)["load1"]
-        ok = mem_kb is not None and mem_kb >= PRECONDITION_MEM_KB and load1 is not None \
-            and load1 <= PRECONDITION_LOAD1
-        return {"ok": ok, "mem_available_kb": mem_kb, "load1": load1}
+        mem_ok = mem_kb is not None and mem_kb >= PRECONDITION_MEM_KB
+        load_ok = load1 is not None and load1 <= PRECONDITION_LOAD1
+        live_cores = None
+        if mem_ok and not load_ok and load1 is not None and os.path.isfile(os.path.join(self.proc_root, "stat")):
+            try:
+                before = self.busy_s()
+                self.sleep(PRECONDITION_SAMPLE_S)
+                after = self.busy_s()
+                live_cores = max(0.0, after - before) / PRECONDITION_SAMPLE_S
+                load_ok = live_cores <= PRECONDITION_LIVE_CORES
+            except OSError:
+                pass
+        return {"ok": mem_ok and load_ok, "mem_available_kb": mem_kb, "load1": load1, "live_cores": live_cores}
 
     def fingerprint(self) -> dict:
         rustc = subprocess.run(["rustc", "-V"], capture_output=True, text=True, check=True).stdout.strip()
@@ -701,28 +720,28 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
         watch.raise_if_bad()
 
     ctx.clock.sleep(PAUSE_READY_S)
+    if series == "B":
+        call("references_1", "references", {"symbol": SYMBOL_1}, metric="references_1_s")
+        ctx.clock.sleep(PAUSE_SETTLE_S)
+        call("references_2_same", "references", {"symbol": SYMBOL_1}, metric="references_2_same_s")
+        call("references_3_other", "references", {"symbol": SYMBOL_2}, metric="references_3_other_s", last=True)
+        return
     call("symbol_info_1", "symbol_info", {"symbol": SYMBOL_1})
     call("graph_resolve", "graph", {"action": "resolve", "query": SYMBOL_1},
          ("c-graph-resolve", "resolve", "candidates"), "graph_resolve_s")
     for index, query in enumerate(EXTRA_RESOLVE):
         call(f"graph_resolve_extra_{index}", "graph", {"action": "resolve", "query": query, "top": EXTRA_TOP},
              (f"c-graph-resolve-extra-{index}", "resolve", "candidates"))
-    if series == "B":
-        call("references_1", "references", {"symbol": SYMBOL_1}, metric="references_1_s")
     call("diagnostics_file", "diagnostics", {"action": "file", "path": MODULE_REL})
     ctx.clock.sleep(PAUSE_SETTLE_S)
     call("symbol_info_2_same", "symbol_info", {"symbol": SYMBOL_1})
     call("symbol_info_3_other", "symbol_info", {"symbol": SYMBOL_2})
-    if series == "B":
-        call("references_2_same", "references", {"symbol": SYMBOL_1}, metric="references_2_same_s")
-        call("references_3_other", "references", {"symbol": SYMBOL_2}, metric="references_3_other_s")
     call("graph_resolve_2_same", "graph", {"action": "resolve", "query": SYMBOL_1})
     call("graph_resolve_3_other", "graph", {"action": "resolve", "query": SYMBOL_2},
-         ("d-graph-resolve-3", "resolve", "candidates"), last=series == "B")
-    if series == "A":
-        call("diagnostics_workspace", "diagnostics", {"action": "workspace", "max_files": SWEEP_MAX_FILES},
-             (SWEEP_ANSWER, "sweep", "aggregates"), "diagnostics_workspace_s", last=True)
-        ctx.clock.sleep(PAUSE_SWEEP_S)
+         ("d-graph-resolve-3", "resolve", "candidates"))
+    call("diagnostics_workspace", "diagnostics", {"action": "workspace", "max_files": SWEEP_MAX_FILES},
+         (SWEEP_ANSWER, "sweep", "aggregates"), "diagnostics_workspace_s", last=True)
+    ctx.clock.sleep(PAUSE_SWEEP_S)
 
 
 def trace_phases(trace: procs.ResourceTrace, log_path: str | None) -> None:
