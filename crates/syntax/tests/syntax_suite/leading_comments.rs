@@ -878,6 +878,43 @@ mod leading_comment_scan_tests {
     }
 
     #[test]
+    fn carriage_return_run_before_a_newline_is_a_method_barrier() {
+        // `\r\r\r\n` — два перевода строки для платформы, поэтому пустая строка
+        // между комментариями рвёт блок документации, как и `\n\n`.
+        let text = "// а\r\r\r\n// б\nПроцедура А()\nКонецПроцедуры\n";
+        assert_eq!(
+            extract_leading_comments_at_offset(off(text, "Процедура"), text, &runs(text)),
+            Some(vec!["б".to_string()])
+        );
+        // Контроль: пустая строка без `\r`.
+        let text = "// а\n\n// б\nПроцедура А()\nКонецПроцедуры\n";
+        assert_eq!(
+            extract_leading_comments_at_offset(off(text, "Процедура"), text, &runs(text)),
+            Some(vec!["б".to_string()])
+        );
+    }
+
+    #[test]
+    fn each_carriage_return_before_the_pair_breaks_a_line() {
+        // `\r\r\r\r\n` — три перевода строки: блок документации кончается на
+        // ближнем комментарии.
+        let text = "// а\r\r\r\r\n// б\nПроцедура А()\nКонецПроцедуры\n";
+        assert_eq!(
+            extract_leading_comments_at_offset(off(text, "Процедура"), text, &runs(text)),
+            Some(vec!["б".to_string()])
+        );
+        // Соседние формы — один перевод строки, комментарии в блоке остаются оба.
+        for separator in ["\r\n", "\r\r\n", "\r"] {
+            let text = format!("// а{separator}// б\nПроцедура А()\nКонецПроцедуры\n");
+            assert_eq!(
+                extract_leading_comments_at_offset(off(&text, "Процедура"), &text, &runs(&text)),
+                Some(vec!["а".to_string(), "б".to_string()]),
+                "{separator:?}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_method_offsets_do_not_clamp_to_real_comments() {
         let text = "// raw\nПроцедура П()";
         assert_eq!(extract_leading_comments_at_offset(0, text, &runs(text)), None);

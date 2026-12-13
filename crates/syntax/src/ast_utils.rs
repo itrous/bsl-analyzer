@@ -210,19 +210,32 @@ fn leading_comments(
     Some(comments)
 }
 
-/// Start of the line holding `pos`. A line ends at `\n` and at a lone `\r`,
-/// one not followed by `\n` after any further `\r`: the platform breaks the
-/// line there too.
+/// Начало строки, в которой стоит `pos`, по модели переводов строки платформы:
+/// `\n` и `\r\n` — один перевод, `\r\r\n` — тоже один, поэтому каждый `\r`
+/// перед этой парой — ещё один перевод строки; прогон `\r` без `\n` после него
+/// даёт перевод на каждый `\r`. Тот же счёт ведут
+/// `comment_run::line_breaks_of` (`crates/syntax/src/comment_run.rs:129`) и
+/// `LineIndex::platform_line` (`crates/line-index/src/lib.rs:103`).
 fn line_start_at(text: &str, pos: usize) -> usize {
     let bytes = text.as_bytes();
     (0..pos)
         .rev()
-        .find(|&index| match bytes[index] {
-            b'\n' => true,
-            b'\r' => bytes[index..].iter().find(|&&byte| byte != b'\r') != Some(&b'\n'),
-            _ => false,
-        })
+        .find(|&index| is_platform_line_end(bytes, index))
         .map_or(0, |terminator| terminator + 1)
+}
+
+/// Заканчивает ли байт `index` строку для платформы: `\n` или тот `\r`, который
+/// не вошёл в терминатор `\r\n`/`\r\r\n`. Из прогона `\r` перед `\n` два
+/// последних образуют один перевод вместе с `\n`, а каждый более ранний — свой.
+fn is_platform_line_end(bytes: &[u8], index: usize) -> bool {
+    match bytes[index] {
+        b'\n' => true,
+        b'\r' => {
+            let carriage_returns = bytes[index..].iter().take_while(|&&byte| byte == b'\r').count();
+            bytes.get(index + carriage_returns) != Some(&b'\n') || carriage_returns > 2
+        }
+        _ => false,
+    }
 }
 
 pub fn has_trailing_comment(node: &SyntaxNode, source_text: &str) -> bool {
@@ -498,4 +511,41 @@ pub fn new_expr_type_name_token(new_expr: &SyntaxNode) -> Option<SyntaxToken> {
         }
         tok.kind().is_name_token()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_start_at;
+
+    /// Строки текста по границам `line_start_at`, сверху вниз; конец строки
+    /// снят с содержимого.
+    fn platform_lines(text: &str) -> Vec<&str> {
+        let mut lines = Vec::new();
+        let mut end = text.len();
+        loop {
+            let start = line_start_at(text, end);
+            lines.push(text[start..end].trim_end_matches(['\n', '\r']));
+            if start == 0 {
+                break;
+            }
+            end = start - 1;
+        }
+        lines.reverse();
+        lines
+    }
+
+    #[test]
+    fn line_start_at_follows_the_platform_definition_of_a_line_break() {
+        // `\n`, `\r\n` и `\r\r\n` — один перевод строки.
+        for text in ["// а\n// б", "// а\r\n// б", "// а\r\r\n// б"] {
+            assert_eq!(platform_lines(text), ["// а", "// б"], "{text:?}");
+        }
+        // Прогон `\r` без `\n` — перевод на каждый `\r`.
+        assert_eq!(platform_lines("// а\r// б"), ["// а", "// б"]);
+        assert_eq!(platform_lines("// а\r\r// б"), ["// а", "", "// б"]);
+        // Каждый `\r` перед парой — ещё один перевод строки: `\r\r\r\n` даёт
+        // два перевода, `\r\r\r\r\n` — три.
+        assert_eq!(platform_lines("// а\r\r\r\n// б"), ["// а", "", "// б"]);
+        assert_eq!(platform_lines("// а\r\r\r\r\n// б"), ["// а", "", "", "// б"]);
+    }
 }
