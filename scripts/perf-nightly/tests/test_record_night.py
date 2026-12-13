@@ -31,7 +31,7 @@ from common import HARNESS_SCHEMA, read_json, write_json
 REAL_RECORD_NIGHT = gate.record_night
 A_ESTIMATE, B_ESTIMATE = gate.RECORD_RUN_ESTIMATE_S["A"], gate.RECORD_RUN_ESTIMATE_S["B"]
 # What the scripted runs take on the virtual clock: readiness 100 s and the pauses of the protocol.
-A_RUN_S, B_RUN_S = 210.0, 180.0
+A_RUN_S, B_RUN_S = 120.0, 115.0
 NAMES = ["A-c1", "A-c2", "A-c3", "B-c1", "B-c2", "B-c3"]
 
 
@@ -106,8 +106,8 @@ class RecordNight(RecordCase):
         self.assertAlmostEqual(row["delta"], 2.8 / 15)
 
     def test_a_window_that_ends_before_the_series_b_leaves_the_record_incomplete(self):
-        # Three runs of A (each estimated at 319.58 s) end by 630 s on the clock; B would end at 1031.89 s.
-        result = self.measure(seconds=900.0)
+        # Three runs of A (each estimated at 319.58 s) end by 360 s on the clock; B would end at 761.89 s.
+        result = self.measure(seconds=700.0)
         self.assertEqual((result["verdict"], result["record_verdict"]), ("incomplete", "incomplete"))
         self.assertIn("window_exhausted", result["reasons"])
         saved = self.saved(result)
@@ -122,24 +122,24 @@ class RecordNight(RecordCase):
         self.assertEqual(saved["record"]["verdict"], "incomplete")
 
     def test_the_estimate_of_the_next_night_is_the_longest_held_run_of_the_night_before(self):
-        # The runs of the first night take 210, 230 and 220 s in series A and 180, 170 and 185 s in series B.
+        # The runs of the first night take 120, 140 and 130 s in series A and 115, 105 and 120 s in series B.
         self.script.values["wall"] = lambda run: ((100.0, 120.0, 110.0) if run.series == "A" else (100.0, 90.0, 105.0))[run.n - 1]
         first = self.measure(date="2026-10-21")
-        self.assertEqual(self.saved(first)["durations"], {"A": [210.0, 230.0, 220.0], "B": [180.0, 170.0, 185.0]})
+        self.assertEqual(self.saved(first)["durations"], {"A": [120.0, 140.0, 130.0], "B": [115.0, 105.0, 120.0]})
         print_ = self.fingerprint()
-        self.assertEqual(gate.record_estimates(self.data, "2026-10-22", print_), {"A": 230.0, "B": 185.0})
+        self.assertEqual(gate.record_estimates(self.data, "2026-10-22", print_), {"A": 140.0, "B": 120.0})
         self.assertEqual(gate.record_estimates(self.data, "2026-10-21", print_), gate.RECORD_RUN_ESTIMATE_S,
                          "the night itself and the later ones are no history")
         self.assertEqual(gate.record_estimates(self.data, "2026-10-22", {**print_, "mem_total": "63 GiB"}),
                          gate.RECORD_RUN_ESTIMATE_S, "another profile has no history either")
-        # A window of 990 s, the runs of this night taking 210 and 180 s: by the longest runs of the night before
-        # (230 and 185 s) the first B ends by 810 s and the second would end at 995 s; by the shortest (210 and
-        # 170 s) it would fit, by the defaults not even the first B would.
+        # A window of 590 s, the runs of this night taking 120 and 115 s: by the longest runs of the night before
+        # (140 and 120 s) the first B ends by 475 s and the second would end at 595 s; by the shortest (120 and
+        # 105 s) it would fit, by the defaults not even the first B would.
         self.script.values["wall"] = 100.0
-        second = self.measure(date="2026-10-22", seconds=990.0)
+        second = self.measure(date="2026-10-22", seconds=590.0)
         self.assertEqual([r["run"] for r in self.saved(second)["runs"]], NAMES[:4])
         self.assertIn("window_exhausted", second["reasons"])
-        third = self.measure(date="2026-10-23", seconds=990.0, machine=self.other_profile())
+        third = self.measure(date="2026-10-23", seconds=590.0, machine=self.other_profile())
         self.assertEqual([r["run"] for r in self.saved(third)["runs"]], NAMES[:3],
                          "the defaults of the first night on this profile: B would end after the window")
 
@@ -148,12 +148,12 @@ class RecordNight(RecordCase):
         return machine
 
     def test_a_series_is_not_started_when_its_estimate_does_not_fit_and_a_wait_for_quiet_is_not_unbounded(self):
-        # The machine is quiet only from the fifth question. Each wait costs 30 s of the window: after three of
+        # The machine is quiet only from the fifth question. Each wait costs 5 s of the window: after three of
         # them the first run (319.58 s) no longer fits, so the fourth wait is never made.
         self.machine.quiet_of = lambda n: n > 4
-        result = self.measure(seconds=400.0)
+        result = self.measure(seconds=334.0)
         self.assertEqual(result["reasons"][:1], ["window_exhausted"])
-        self.assertEqual(self.clock.sleeps, [30.0, 30.0, 30.0])
+        self.assertEqual(self.clock.sleeps, [5.0, 5.0, 5.0])
         self.assertEqual((self.launches(), self.saved(result)["runs"]), ([], []))
 
     def test_a_window_that_fits_nothing_starts_nothing(self):
@@ -326,8 +326,8 @@ class NightRecord(NightCase):
 
     def test_the_record_shares_the_window_with_the_warm_set_and_is_incomplete_when_it_runs_out(self):
         self.fresh_noise()
-        # 1200 s from 05:00: A×3 end by 630 s, the first B by 810 s, the second would end at 1211.89 s.
-        summary = self.run_night(deadline="05:20")
+        # 840 s from 05:00: A×3 end by 360 s, the first B by 475 s, the second would end at 876.89 s.
+        summary = self.run_night(deadline="05:14")
         record = summary["record"]
         self.assertEqual((record["verdict"], record["record_verdict"]), ("incomplete", "incomplete"))
         self.assertIn("window_exhausted", record["reasons"])

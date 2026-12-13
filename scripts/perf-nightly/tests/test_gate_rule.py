@@ -489,6 +489,49 @@ class MachineLoad(unittest.TestCase):
         self.assertFalse(quiet("0.10", (13 << 20) - 1)["ok"])
         self.assertTrue(quiet("0.10", 13 << 20)["ok"])
 
+    def test_the_precondition_accepts_a_stale_load1_tail_when_live_cpu_is_idle(self):
+        stat = os.path.join(self.root, "stat")
+        meminfo = os.path.join(self.root, "meminfo")
+        loadavg = os.path.join(self.root, "loadavg")
+
+        def run(load1, busy_ticks_delta, available_kb=13 << 20):
+            with open(meminfo, "w") as fh:
+                fh.write(f"MemTotal: {64 << 20} kB\nMemAvailable: {available_kb} kB\n")
+            with open(loadavg, "w") as fh:
+                fh.write(f"{load1} 2.50 1.50 1/100 123\n")
+            with open(stat, "w") as fh:
+                fh.write("cpu  1000 0 0 10000 0 0 0 0 0 0\n")
+            slept = []
+
+            def advance(seconds):
+                slept.append(seconds)
+                with open(stat, "w") as fh:
+                    fh.write(f"cpu  {1000 + busy_ticks_delta} 0 0 10000 0 0 0 0 0 0\n")
+
+            got = gate.Machine(self.root, sleep=advance).quiet()
+            return got, slept
+
+        # Stale load1 from a finished run, live busy = 0.25 cores <= 0.5 → quiet.
+        got, slept = run("6.50", int(round(0.25 * procs.CLK_TCK)))
+        self.assertTrue(got["ok"])
+        self.assertAlmostEqual(got["live_cores"], 0.25)
+        self.assertEqual(slept, [gate.PRECONDITION_SAMPLE_S])
+        # Real foreign load: 1.50 live cores > 0.5 → still busy.
+        got, slept = run("6.50", int(round(1.50 * procs.CLK_TCK)))
+        self.assertFalse(got["ok"])
+        self.assertAlmostEqual(got["live_cores"], 1.50)
+        self.assertEqual(slept, [gate.PRECONDITION_SAMPLE_S])
+        # Low memory still blocks without sampling CPU.
+        got, slept = run("6.50", 0, (13 << 20) - 1)
+        self.assertFalse(got["ok"])
+        self.assertIsNone(got["live_cores"])
+        self.assertEqual(slept, [])
+        # Calm load1 skips the live sample completely.
+        got, slept = run("1.50", int(round(4.0 * procs.CLK_TCK)))
+        self.assertTrue(got["ok"])
+        self.assertIsNone(got["live_cores"])
+        self.assertEqual(slept, [])
+
 
 def _median3(rng, sigma, shift=0.0):
     return statistics.median(math.exp(rng.gauss(math.log1p(shift), sigma)) for _ in range(3))
