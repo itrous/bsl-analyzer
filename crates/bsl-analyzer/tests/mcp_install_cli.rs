@@ -853,9 +853,9 @@ echo ---\n"
 #[cfg(windows)]
 fn read_log(path: &Path) -> String {
     let bytes = fs::read(path).expect("log contents");
-    let chunks = bytes.chunks_exact(2);
-    assert!(chunks.remainder().is_empty(), "UTF-16LE log must have even byte length");
-    let units: Vec<u16> = chunks.map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    assert!(remainder.is_empty(), "UTF-16LE log must have even byte length");
+    let units: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
     String::from_utf16(&units).expect("UTF-16LE log contents")
 }
 
