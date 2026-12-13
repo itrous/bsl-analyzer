@@ -1223,7 +1223,7 @@ fn extract_from_body(
         else {
             continue;
         };
-        if !bsl_platform::is_callback_description_type_name(&type_name)
+        if !is_registration_spelling(&type_name)
             || !matches!(args.get(1), Some(idx) if matches!(body.expr_idx(*idx), Expr::Path(_)))
         {
             continue;
@@ -1479,7 +1479,7 @@ fn dynamic_notify_array_aliases(
     let DynamicNotifyAnalysisContext { caller, constructor, constructor_range, incomplete } =
         context;
     let type_name = args.first().and_then(|&idx| extract_string_literal(body, idx))?;
-    if !bsl_platform::is_callback_description_type_name(&type_name) {
+    if !is_registration_spelling(&type_name) {
         return None;
     }
     let Expr::Path(name) = body.expr_idx(*args.get(1)?) else { return None };
@@ -2721,6 +2721,15 @@ pub fn collect_body_notify_candidates(
     (candidates, has_dynamic)
 }
 
+/// The callback-description spellings this extractor treats as registrations: the
+/// Russian platform name, its legacy English alias and the current English name.
+/// The set comes from the platform facts, never from a list here: it decides which
+/// callbacks fix a method's signature and therefore the `UnusedParameters` finding
+/// set, so widening or narrowing it is an owner decision.
+fn is_registration_spelling(name: &str) -> bool {
+    bsl_platform::is_callback_description_type_name(name)
+}
+
 fn is_notify_constructor_candidate(
     body: &Body,
     type_name: Option<&Name>,
@@ -2728,7 +2737,7 @@ fn is_notify_constructor_candidate(
 ) -> bool {
     match type_name {
         Some(name) => {
-            bsl_platform::is_callback_description_type_name(name.as_str())
+            is_registration_spelling(name.as_str())
                 && args
                     .iter()
                     .any(|&arg| matches!(body.expr_idx(arg), Expr::Literal(Literal::String(_))))
@@ -2740,7 +2749,7 @@ fn is_notify_constructor_candidate(
                 && args
                     .first()
                     .and_then(|&arg| extract_string_literal(body, arg))
-                    .is_some_and(|name| bsl_platform::is_callback_description_type_name(&name))
+                    .is_some_and(|name| is_registration_spelling(&name))
         }
     }
 }
@@ -3807,6 +3816,105 @@ EndProcedure
             .notify_candidates
             .iter()
             .all(|candidate| candidate.range.start() < candidate.range.end()));
+    }
+
+    #[test]
+    fn extractor_registration_policy_is_the_declared_set() {
+        let declared = ["ОписаниеОповещения", "NotifyDescription", "CallbackDescription"];
+
+        let mut from_facts: Vec<String> = bsl_platform::callback_description_type_spelling_keys()
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+        let mut from_declared: Vec<String> =
+            declared.iter().map(|name| stdx::case::fold_lower_per_char(name)).collect();
+        from_facts.sort();
+        from_declared.sort();
+        assert_eq!(
+            from_facts, from_declared,
+            "the platform facts changed the callback-description spelling set; which spellings \
+             register a handler is an owner decision, not a code change"
+        );
+
+        for spelling in declared {
+            for written in [spelling.to_owned(), spelling.to_uppercase()] {
+                assert!(is_registration_spelling(&written), "{written}");
+                let bare = format!(
+                    "Процедура Тест()\n    О = Новый {written}(\"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n"
+                );
+                let literal = format!(
+                    "Процедура Тест()\n    О = Новый(\"{written}\", \"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n"
+                );
+                for (form, code) in [("bare", bare), ("literal", literal)] {
+                    let summary = parse_and_extract(&code);
+                    assert_eq!(
+                        summary.notify_candidates.len(),
+                        1,
+                        "{written} {form}: {summary:#?}"
+                    );
+                    let handlers = if spelling == "CallbackDescription" {
+                        &summary.notify_additional_signature_handlers
+                    } else {
+                        &summary.notify_signature_handlers
+                    };
+                    assert_eq!(
+                        handlers.iter().map(Name::as_str).collect::<Vec<_>>(),
+                        ["Обработчик"],
+                        "{written} {form}: {summary:#?}"
+                    );
+                }
+            }
+        }
+
+        for name in ["Структура", "Structure", "CallbackDescriptions"] {
+            assert!(!is_registration_spelling(name), "{name}");
+        }
+        let structure = parse_and_extract(
+            "Процедура Тест()\n    О = Новый Структура(\"Ключ\", 1);\nКонецПроцедуры\n",
+        );
+        assert!(structure.notify_candidates.is_empty(), "{structure:#?}");
+
+        // The upper bound of the predicate itself: a fourth spelling is not a registration,
+        // so widening the policy here instead of in the platform facts fails this test.
+        for name in [
+            "PlatformNotificationDescription",
+            "NotifyDescriptions",
+            "CallbackDescriptionV2",
+            "ОписаниеОповещений",
+            "ОписаниеОповещенияРасширенное",
+        ] {
+            assert!(!is_registration_spelling(name), "{name}");
+            for code in [
+                format!(
+                    "Процедура Тест()\n    О = Новый {name}(\"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n"
+                ),
+                format!(
+                    "Процедура Тест()\n    О = Новый(\"{name}\", \"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n"
+                ),
+            ] {
+                let summary = parse_and_extract(&code);
+                assert!(summary.notify_candidates.is_empty(), "{name}: {summary:#?}");
+                assert!(summary.notify_signature_handlers.is_empty(), "{name}: {summary:#?}");
+                assert!(
+                    summary.notify_additional_signature_handlers.is_empty(),
+                    "{name}: {summary:#?}"
+                );
+            }
+        }
+
+        // No platform type outside the declared set may pass the predicate, so widening it with
+        // any real type name fails here even though an arbitrary string cannot be enumerated.
+        let declared_keys: FxHashSet<String> =
+            declared.iter().map(|name| stdx::case::fold_lower_per_char(name)).collect();
+        let types = bsl_platform::PlatformData::instance().all_types();
+        assert!(!types.is_empty(), "the bundled platform facts must list types");
+        for name in types.iter().flat_map(|ty| [ty.name.as_str(), ty.english_name.as_str()]) {
+            assert_eq!(
+                is_registration_spelling(name),
+                declared_keys.contains(&stdx::case::fold_lower_per_char(name)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
