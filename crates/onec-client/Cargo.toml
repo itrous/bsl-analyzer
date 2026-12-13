@@ -20,6 +20,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 check-contract = { path = "../check-contract" }
+test-utils = { path = "../test-utils" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
