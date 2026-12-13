@@ -548,4 +548,77 @@ mod tests {
             "the findings do not depend on whether their fixes are built"
         );
     }
+
+    /// A callback literal fixes the signature of the method it names. The finding set of that
+    /// module must not depend on whether the fix path runs: the protected handler stays out of
+    /// the findings, and the one remaining finding keeps the same code, range and message.
+    #[test]
+    fn findings_do_not_depend_on_fixes_with_a_callback_constructor() {
+        let code = "Процедура Записать(Данные, Лишний)\n    Сообщить(Данные);\nКонецПроцедуры\n\n\
+                    Процедура Обработчик(Данные, ЛишнийОбработчика)\n    Сообщить(Данные);\nКонецПроцедуры\n\n\
+                    Процедура Обработать()\n    Записать(1, 2);\n    О = Новый CallbackDescription(\"Обработчик\", ЭтотОбъект);\nКонецПроцедуры\n";
+        let without_callback = code.replace(
+            "Новый CallbackDescription(\"Обработчик\", ЭтотОбъект)",
+            "Новый Структура(\"Ключ\", ЭтотОбъект)",
+        );
+        let metadata = || hir::ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::CommonModule,
+            execution_context: None,
+            common_module: None,
+            mdo: None,
+            register: None,
+            command: None,
+            http_service: None,
+            web_service: None,
+            integration_service: None,
+            form: None,
+        };
+        let run = |source: &str, quick_fixes: bool| {
+            let config =
+                crate::DiagnosticsConfig { quick_fixes, ..crate::DiagnosticsConfig::all_enabled() };
+            crate::test_utils::check_metadata_diagnostic_with_config(
+                metadata(),
+                source,
+                config,
+                |_metadata, ctx| super::super::check(ctx),
+            )
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::UnusedParameters)
+            .collect::<Vec<_>>()
+        };
+
+        let with_fixes = run(code, true);
+        assert_eq!(
+            with_fixes.len(),
+            1,
+            "the literal binding protects `Обработчик`: {with_fixes:#?}"
+        );
+        assert!(
+            with_fixes[0].message.contains("Лишний"),
+            "the reported parameter is the one of `Записать`: {with_fixes:#?}"
+        );
+        assert!(
+            !with_fixes[0].fixes.is_empty(),
+            "the fix path ran, so comparing it with the no-fix run means something"
+        );
+
+        let without_fixes = run(code, false);
+        assert_eq!(without_fixes.len(), 1);
+        assert!(without_fixes[0].fixes.is_empty());
+        let strip = |mut diagnostic: crate::Diagnostic| {
+            diagnostic.fixes.clear();
+            diagnostic
+        };
+        assert_eq!(
+            without_fixes,
+            with_fixes.into_iter().map(strip).collect::<Vec<_>>(),
+            "the findings do not depend on whether their fixes are built"
+        );
+
+        assert_eq!(
+            run(&without_callback, true).len(),
+            2,
+            "without a callback-description constructor `Обработчик` is not protected"
+        );
+    }
 }
