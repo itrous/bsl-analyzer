@@ -78,6 +78,12 @@ LOAD_SUSTAINED_S = 10.0
 RESOLVE_ANSWERS = ("c-graph-resolve", *[f"c-graph-resolve-extra-{i}" for i in range(len(EXTRA_RESOLVE))],
                    "d-graph-resolve-3")
 SWEEP_ANSWER = "f-diagnostics-workspace"
+# The saved answer of a `resolve` or a sweep: one versioned record per answer.
+ANSWER_SCHEMA = 1
+ANSWER_KINDS = {**{name: "resolve" for name in RESOLVE_ANSWERS}, SWEEP_ANSWER: "sweep"}
+# A source that could not answer: exactly `NameLookupResult::is_partial`.
+ANSWER_GAP_STATES = ("not_ready", "failed")
+ANSWER_GAP_REASON = "index_building"
 LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The graph build marks of the daemon log that bound readiness, in their order.
 PHASES = ("done", "validation", "published")
@@ -474,12 +480,57 @@ def build_pair(data: Data, base_tag: str, candidate: str | None, builder) -> tup
 # -- one run --------------------------------------------------------------------------
 
 
-def _answer(result, key: str):
-    structured = (result or {}).get("structuredContent") or {}
+def _answer_body(result, key: str):
+    """The body the key is taken from, and the value itself: the key may sit in
+    the tool's own result or in the whole structured content. A malformed
+    envelope reads as an absent body, never as a crash of the gate."""
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    structured = structured if isinstance(structured, dict) else {}
     inner = structured.get("result")
-    if isinstance(inner, dict) and key in inner:
-        return inner[key]
-    return structured.get(key)
+    body = inner if isinstance(inner, dict) and key in inner else structured
+    return body, body.get(key)
+
+
+def _providers(body) -> list[dict]:
+    """The (provider, state) pairs of an answer; an empty list means the answer
+    names no sources and is not a measurement."""
+    found = body.get("providers") if isinstance(body, dict) else None
+    if not isinstance(found, list) or not found:
+        return []
+    if not all(isinstance(p, dict) and isinstance(p.get("provider"), str) and isinstance(p.get("state"), str)
+               for p in found):
+        return []
+    return [{"provider": p["provider"], "state": p["state"]} for p in found]
+
+
+def _completeness(result):
+    """The envelope's completeness as (status, reason codes); the prose detail is
+    dropped: a wording change is not a change of the answer. A malformed
+    envelope reads as no completeness at all."""
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    freshness = structured.get("freshness") if isinstance(structured, dict) else None
+    found = freshness.get("completeness") if isinstance(freshness, dict) else None
+    if not isinstance(found, dict):
+        return None
+    reasons = found.get("reasons")
+    reasons = [r for r in (reasons if isinstance(reasons, list) else [])
+               if isinstance(r, dict) and isinstance(r.get("code"), str)]
+    return {"status": found.get("status"), "codes": sorted({r["code"] for r in reasons})}
+
+
+def _answer_record(kind: str, key: str, result) -> dict:
+    """One saved answer: the fields the criterion judges and nothing else. The
+    session and binary facts (`revision`, `stale`, `build`, …) differ between
+    base and candidate by construction."""
+    body, value = _answer_body(result, key)
+    record = {"schema": ANSWER_SCHEMA, "kind": kind, key: value}
+    if kind == "sweep":
+        return record
+    record.update({"total": body.get("total"), "total_exact": body.get("total_exact"),
+                   "truncated": body.get("truncated"),
+                   "providers": sorted(_providers(body), key=lambda p: (p["provider"], p["state"])),
+                   "completeness": _completeness(result)})
+    return record
 
 
 def _write_answer(run_dir: str, name: str, value) -> None:
@@ -624,10 +675,16 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
         ended = ctx.clock.now()
         if error is None:
             error = scenarios.check_tool_result(result)
-        value = _answer(result, answer[1]) if answer is not None and error is None else None
-        # An answer without its list would make two missing answers compare equal.
-        if answer is not None and error is None and not isinstance(value, list):
-            error = f"no `{answer[1]}` list in the answer"
+        body = value = None
+        if answer is not None and error is None:
+            body, value = _answer_body(result, answer[2])
+            # An answer without its list would make two missing answers compare equal.
+            if not isinstance(value, list):
+                error = f"no `{answer[2]}` list in the answer"
+            elif answer[1] == "resolve" and not _providers(body):
+                # The contract always names its sources; without them the answer
+                # cannot tell a gap from a zero, so it is not an answer.
+                error = "the answer names no providers"
         if trace is not None:
             trace.event("call_end", ended, call_id=name, ok=error is None)
         try:
@@ -640,16 +697,16 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
         if metric is not None:
             m[metric] = elapsed
         if answer is not None:
-            _write_answer(run_dir, answer[0], value)
+            _write_answer(run_dir, answer[0], _answer_record(answer[1], answer[2], result))
         watch.raise_if_bad()
 
     ctx.clock.sleep(PAUSE_READY_S)
     call("symbol_info_1", "symbol_info", {"symbol": SYMBOL_1})
     call("graph_resolve", "graph", {"action": "resolve", "query": SYMBOL_1},
-         ("c-graph-resolve", "candidates"), "graph_resolve_s")
+         ("c-graph-resolve", "resolve", "candidates"), "graph_resolve_s")
     for index, query in enumerate(EXTRA_RESOLVE):
         call(f"graph_resolve_extra_{index}", "graph", {"action": "resolve", "query": query, "top": EXTRA_TOP},
-             (f"c-graph-resolve-extra-{index}", "candidates"))
+             (f"c-graph-resolve-extra-{index}", "resolve", "candidates"))
     if series == "B":
         call("references_1", "references", {"symbol": SYMBOL_1}, metric="references_1_s")
     call("diagnostics_file", "diagnostics", {"action": "file", "path": MODULE_REL})
@@ -661,10 +718,10 @@ def _measure(ctx, series: str, ready_only: bool, controls: dict, machine, sample
         call("references_3_other", "references", {"symbol": SYMBOL_2}, metric="references_3_other_s")
     call("graph_resolve_2_same", "graph", {"action": "resolve", "query": SYMBOL_1})
     call("graph_resolve_3_other", "graph", {"action": "resolve", "query": SYMBOL_2},
-         ("d-graph-resolve-3", "candidates"), last=series == "B")
+         ("d-graph-resolve-3", "resolve", "candidates"), last=series == "B")
     if series == "A":
         call("diagnostics_workspace", "diagnostics", {"action": "workspace", "max_files": SWEEP_MAX_FILES},
-             (SWEEP_ANSWER, "aggregates"), "diagnostics_workspace_s", last=True)
+             (SWEEP_ANSWER, "sweep", "aggregates"), "diagnostics_workspace_s", last=True)
         ctx.clock.sleep(PAUSE_SWEEP_S)
 
 
@@ -992,22 +1049,32 @@ def ceiling_rows(series_a: list, series_b: list, confirm: tuple[list, list] | No
     return rows
 
 
-def _read_answer(run_dir: str, name: str) -> bytes | None:
+def _load_answer(run_dir: str, name: str) -> dict | None:
+    """The saved record of one answer, or None when the run has no file for it.
+    Another shape is refused: a bare list compared with a record would be a
+    silent mismatch of the writer and the reader."""
     path = os.path.join(run_dir, "answers", f"{name}.json")
     if not os.path.isfile(path):
         return None
     with open(path, "rb") as fh:
-        return fh.read()
+        try:
+            record = json.loads(fh.read())
+        except ValueError as exc:
+            raise HarnessError("answers_schema", f"{path}: {exc}") from None
+    kind = ANSWER_KINDS.get(name)
+    if not isinstance(record, dict) or record.get("schema") != ANSWER_SCHEMA or record.get("kind") != kind:
+        raise HarnessError("answers_schema", f"{path}: not a schema {ANSWER_SCHEMA} `{kind}` record")
+    return record
 
 
-def _aggregates(data: bytes | None) -> dict:
-    items = json.loads(data) if data else None
+def _aggregates(record: dict | None) -> dict:
+    items = (record or {}).get("aggregates") or []
     return {str(a.get("code")): {"count": a.get("count"), "files_affected": a.get("files_affected"),
                                  "severity": a.get("severity")}
-            for a in items or [] if isinstance(a, dict)}
+            for a in items if isinstance(a, dict)}
 
 
-def _sweep_delta(base: bytes | None, cand: bytes | None) -> dict:
+def _sweep_delta(base: dict | None, cand: dict | None) -> dict:
     """The sweep of the candidate against the base, by diagnostic code. Only
     reported: the correctness of diagnostics is the project's tests and the
     CHANGELOG, the gate judges time and memory."""
@@ -1022,37 +1089,68 @@ def _sweep_delta(base: bytes | None, cand: bytes | None) -> dict:
     }
 
 
+def _gap(record: dict | None) -> list[dict]:
+    """The sources a `resolve` record could not consult, as (provider, state):
+    a provider `not_ready`/`failed`, or, when no provider names the gap, the
+    reason code that says the same."""
+    if record is None:
+        return []
+    gaps = [{"provider": p["provider"], "state": p["state"]}
+            for p in record.get("providers") or [] if p.get("state") in ANSWER_GAP_STATES]
+    if not gaps and ANSWER_GAP_REASON in ((record.get("completeness") or {}).get("codes") or []):
+        gaps.append({"provider": None, "state": ANSWER_GAP_REASON})
+    return gaps
+
+
 def compare_answers(pairs: list[tuple[dict, dict]]) -> dict:
-    """Byte equality of every resolve answer of each pair (base, candidate) of
+    """Record equality of every resolve answer of each pair (base, candidate) of
     launches that held, and the control that the answers can differ at all: the
     first candidate run has two different non-empty extra resolves (`control`
-    None: no candidate run held, the control was not made). The sweep
+    None: no candidate run held, the control was not made). An answer whose
+    source did not answer is not compared: it is named in `unconsulted` and it
+    neither blocks nor passes, since a gap is not a difference. The sweep
     aggregates do not decide: they are listed as new, vanished and changed
     codes."""
-    compared, sweep = [], {"new": [], "vanished": [], "changed": []}
+    compared, unconsulted, sweep = [], [], {"new": [], "vanished": [], "changed": []}
     for base, cand in pairs:
         if not (base["held"] and cand["held"]):
             continue
-        differ = [name for name in RESOLVE_ANSWERS
-                  if _read_answer(base["dir"], name) != _read_answer(cand["dir"], name)]
-        delta = _sweep_delta(_read_answer(base["dir"], SWEEP_ANSWER), _read_answer(cand["dir"], SWEEP_ANSWER))
+        differ, gaps = [], []
+        for name in RESOLVE_ANSWERS:
+            left, right = _load_answer(base["dir"], name), _load_answer(cand["dir"], name)
+            if (left is None) != (right is None):
+                # A record on one side only is a difference, not a gap.
+                differ.append(name)
+                continue
+            if left is None:
+                continue
+            base_gap, cand_gap = _gap(left), _gap(right)
+            if base_gap or cand_gap:
+                gaps.append({"answer": name, "base": base_gap, "candidate": cand_gap})
+                continue
+            if left != right:
+                differ.append(name)
+        pair = f"{base['run']}/{cand['run']}"
+        unconsulted += [{"pair": pair, **gap} for gap in gaps]
+        delta = _sweep_delta(_load_answer(base["dir"], SWEEP_ANSWER), _load_answer(cand["dir"], SWEEP_ANSWER))
         for kind, items in delta.items():
             # A code whose values differ between pairs keeps a row per value: the spread is not hidden.
             sweep[kind] += [i for i in items if i not in sweep[kind]]
-        compared.append({"pair": f"{base['run']}/{cand['run']}", "differ": differ,
+        compared.append({"pair": pair, "differ": differ, "unconsulted": gaps,
                          **{kind: [i["code"] for i in items] for kind, items in delta.items()}})
     first = next((cand for _, cand in pairs if cand["held"]), None)
     control = None
     if first is not None:
-        a, b = (json.loads(_read_answer(first["dir"], f"c-graph-resolve-extra-{i}") or b"null") for i in (0, 1))
-        control = bool(a) and bool(b) and a != b
+        a = _load_answer(first["dir"], "c-graph-resolve-extra-0") or {}
+        b = _load_answer(first["dir"], "c-graph-resolve-extra-1") or {}
+        control = bool(a.get("candidates") and b.get("candidates") and a != b)
     if any(p["differ"] for p in compared):
         outcome = "block"
-    elif not compared or not control:
+    elif not compared or not control or unconsulted:
         outcome = "incomplete"
     else:
         outcome = "ok"
-    return {"pairs": compared, "control": control, "outcome": outcome,
+    return {"pairs": compared, "control": control, "unconsulted": unconsulted, "outcome": outcome,
             **{f"{kind}_codes": sorted(sweep[kind], key=lambda i: i["code"]) for kind in sweep}}
 
 
@@ -1492,6 +1590,8 @@ def _gate(args, clock, builder, machine, data: Data, out_dir: str, summary: dict
             reasons.append("answers_differ")
         elif answers["control"] is False:
             reasons.append("answers_control")
+        elif answers["unconsulted"]:
+            reasons.append("answers_unconsulted")
     section = record_section(baseline, print_, rounds, keys, probe)
     memory = None if ready_only else memory_base_row(baseline, print_, rounds)
     second_rows, second_reasons = second_base_judgement(section, memory)
@@ -1670,6 +1770,28 @@ def _outcome_text(outcome: str) -> str:
     return OBSERVATION_TEXT if outcome == "observation" else outcome
 
 
+def _source_text(source: dict) -> str:
+    return f"{source['provider']} {source['state']}" if source.get("provider") else str(source.get("state"))
+
+
+def _unconsulted_text(gap: dict) -> str:
+    """`<answer> (<side>: <provider> <state>)` for the pair line."""
+    sides = [f"{name}: {', '.join(map(_source_text, gap[side]))}"
+             for side, name in (("base", "база"), ("candidate", "кандидат")) if gap.get(side)]
+    return f"{gap['answer']} ({'; '.join(sides)})"
+
+
+def _pair_line(pair: dict) -> str:
+    """A pair of the answers section: the answers that differ, and separately
+    those that were not compared because a source did not answer."""
+    differ = ", ".join(pair["differ"])
+    gaps = pair.get("unconsulted") or []
+    if gaps:
+        named = f"не сравнено: {', '.join(map(_unconsulted_text, gaps))}"
+        return f"- {pair['pair']}: {differ}; {named}" if differ else f"- {pair['pair']}: {named}"
+    return f"- {pair['pair']}: {differ or 'равны'}"
+
+
 def _record_lines(summary: dict) -> list[str]:
     """The sections of the second base; a summary older than it has none, which
     says nothing about passing it."""
@@ -1721,9 +1843,10 @@ def _record_lines(summary: dict) -> list[str]:
         lines += [f"- второй раунд: {', '.join(confirmation['triggers'])}; "
                   f"{'полный' if confirmation['complete'] else 'неполный'}"]
     proposals = summary.get("record_proposals") or []
+    answers = (summary.get("answers") or {}).get("outcome")
     lines += [f"- {p['metric']}: {verdict.fmt(p['previous_value'])} → {verdict.fmt(p['value'])} {p['unit']}, "
               f"раунды {', '.join(verdict.fmt(v) for v in p['rounds'])}, SHA {p['record_sha']}" for p in proposals] or \
-        ["- нет"]
+        [f"- нет (критерий ответов: {answers})" if answers and answers != "ok" else "- нет"]
     return lines + [""]
 
 
@@ -1808,8 +1931,12 @@ def write_report(out_dir: str, summary: dict) -> None:
     answers = summary.get("answers")
     if answers:
         lines += ["## Ответы", "", f"- исход: {answers['outcome']}; контроль: {answers['control']}"]
-        lines += [f"- {p['pair']}: {', '.join(p['differ']) or 'равны'}" for p in answers["pairs"]]
-        lines += ["", "Агрегаты свипа вердикт не меняют: корректность диагностик судят тесты проекта и "
+        lines += [_pair_line(p) for p in answers["pairs"]]
+        lines += ["", "Ответ, у которого источник не опрошен (`not_ready`/`failed`), не сравнивается: прогон "
+                      "остаётся засчитанным, метрики действительны, критерий ответов неполон "
+                      "(`answers_unconsulted`), гейт повторяют с новой меткой. Состояния `not_asked` и "
+                      "`unavailable` пробелом не считаются.", ""]
+        lines += ["Агрегаты свипа вердикт не меняют: корректность диагностик судят тесты проекта и "
                       "CHANGELOG «Изменения поведения», гейт судит время и память. Изменения функционала "
                       "не расширяют временные пределы.", ""]
         for title, key, head, cells in (

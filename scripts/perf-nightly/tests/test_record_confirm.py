@@ -142,6 +142,18 @@ class Proposals(RecordCase):
         self.assertEqual((code, summary["verdict"]), (1, "block"))
         self.assertEqual(summary["record_proposals"], [])
 
+    def test_a_gap_withholds_the_record_proposals(self):
+        self.work_record()
+        self.work(per_run(98.0, 98.0, 98.0, 98.5, 98.5, 98.5))
+        set_mode(*self.modes.split(","), f"{CAND_LABEL}=graph_source_not_ready")
+        before = self.baseline_bytes()
+        code, summary, _ = self.gate(label="gap")
+        self.assertEqual((code, summary["verdict"], summary["answers"]["outcome"]),
+                         (2, "incomplete", "incomplete"))
+        self.assertEqual(summary["record_proposals"], [])
+        self.assertEqual(self.baseline_bytes(), before)
+        self.assertIn("- нет (критерий ответов: incomplete)", self.report_text("gap"))
+
     def test_a_block_of_another_metric_does_not_forbid_confirming_an_independent_improvement(self):
         self.work_record()
         self.set_record("diagnostics_workspace_s", 15.0, 0.01)   # 22.1 against 15: a block

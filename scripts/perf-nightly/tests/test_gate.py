@@ -132,6 +132,28 @@ class Protocol(GateCase):
         self.assertEqual((record["held"], record["reason"]), (False, "backend_failed"))
 
 
+    def test_answers_are_saved_as_records(self):
+        record = self.one_run("A")
+        self.assertTrue(record["held"], record["errors"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.run_dir, "answers"))),
+                         sorted(f"{name}.json" for name in ANSWERS_A))
+        for name in ANSWERS_A:
+            saved = read_json(os.path.join(self.run_dir, "answers", f"{name}.json"))
+            self.assertEqual((saved["schema"], saved["kind"]), (gate.ANSWER_SCHEMA, gate.ANSWER_KINDS[name]))
+            for absent in ("revision", "stale", "reload", "build", "drift_watch", "topology_fingerprint", "query"):
+                self.assertNotIn(absent, saved)
+            if name == gate.SWEEP_ANSWER:
+                self.assertEqual(set(saved), {"schema", "kind", "aggregates"})
+            else:
+                self.assertEqual(set(saved), {"schema", "kind", "candidates", "total", "total_exact",
+                                              "truncated", "providers", "completeness"})
+        resolved = read_json(os.path.join(self.run_dir, "answers", "c-graph-resolve.json"))
+        self.assertEqual([p["provider"] for p in resolved["providers"]],
+                         ["graph", "metadata_listing", "module_index", "module_members", "platform"])
+        raw = read_bytes(os.path.join(self.run_dir, "answers", "c-graph-resolve.json"))
+        self.assertEqual(raw, json.dumps(json.loads(raw), sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
 class WaitReady(GateCase):
     """`McpRun.wait_ready(on_ready)`: once per backend, at its first `ready`."""
 
@@ -429,29 +451,125 @@ class Answers(GateCase):
         with open(self.data.path("gates", label, "report.md"), encoding="utf-8") as fh:
             return fh.read()
 
+    def test_a_source_that_did_not_answer_is_not_a_difference(self):
+        for switch, state in (("graph_source_not_ready_short", "not_ready"),
+                              ("graph_source_failed_short", "failed")):
+            with self.subTest(state=state):
+                set_mode(*self.modes.split(","), f"{CAND_LABEL}={switch}")
+                code, summary, _ = self.gate(label=f"gap-{state}")
+                self.assertEqual((code, summary["verdict"], summary["answers"]["outcome"]),
+                                 (2, "incomplete", "incomplete"))
+                self.assertIn("answers_unconsulted", summary["reasons"])
+                self.assertNotIn("answers_differ", summary["reasons"])
+                self.assertTrue(all(r["held"] for r in summary["runs"]), summary["runs"])
+                self.assertEqual([p["differ"] for p in summary["answers"]["pairs"]], [[]] * 3)
+                named = [n for n in summary["answers"]["unconsulted"] if n["answer"] == "c-graph-resolve"]
+                self.assertTrue(named)
+                for entry in named:
+                    self.assertEqual((entry["base"], entry["candidate"]), ([], [{"provider": "graph", "state": state}]))
+
+    def test_a_source_gap_keeps_the_measured_metrics(self):
+        _, clean, _ = self.gate(label="clean")
+        set_mode(*self.modes.split(","), f"{CAND_LABEL}=graph_source_not_ready_short")
+        _, gapped, _ = self.gate(label="gap-metrics")
+        self.assertEqual((gapped["answers"]["outcome"], gapped["answers"]["control"]), ("incomplete", True))
+        self.assertEqual(gapped["rows"], clean["rows"])
+        self.assertEqual(gapped["ceilings"], clean["ceilings"])
+
+    def test_a_gap_that_leaves_the_answer_equal_leaves_the_gate_incomplete(self):
+        set_mode(*self.modes.split(","), f"{CAND_LABEL}=graph_source_not_ready")
+        code, summary, _ = self.gate(label="equal-gap")
+        self.assertEqual((code, summary["verdict"], summary["answers"]["outcome"]), (2, "incomplete", "incomplete"))
+        self.assertEqual(summary["answers"]["pairs"][0]["differ"], [])
+
+    def test_a_gap_in_the_base_answer_is_not_a_difference(self):
+        set_mode(*self.modes.split(","), f"{BASE_TAG}=graph_source_not_ready_short")
+        code, summary, _ = self.gate(label="base-gap")
+        self.assertEqual((code, summary["verdict"], summary["answers"]["outcome"]), (2, "incomplete", "incomplete"))
+        self.assertEqual(summary["answers"]["pairs"][0]["differ"], [])
+        named = [n for n in summary["answers"]["unconsulted"] if n["answer"] == "c-graph-resolve"][0]
+        self.assertEqual(named["base"], [{"provider": "graph", "state": "not_ready"}])
+        self.assertEqual(named["candidate"], [])
+
+    def test_an_answer_that_names_no_providers_fails_the_run(self):
+        set_mode(*self.modes.split(","), f"{CAND_LABEL}=graph_no_providers")
+        record = self.one_run("A", "candidate")
+        self.assertEqual((record["held"], record["reason"]), (False, "call_failed"))
+        self.assertTrue(any("names no providers" in e for e in record["errors"]), record["errors"])
+
+    def test_a_malformed_envelope_does_not_lose_the_gate(self):
+        # A valid body with a non-object `freshness` must not kill the gate before
+        # summary.json: the record reads it as no completeness at all.
+        set_mode(*self.modes.split(","), f"{BASE_TAG}=graph_freshness_not_a_dict",
+                 f"{CAND_LABEL}=graph_freshness_not_a_dict")
+        code, summary, _ = self.gate(label="malformed")
+        self.assertEqual((code, summary["verdict"]), (0, "pass"), summary["reasons"])
+        self.assertTrue(os.path.isfile(self.data.path("gates", "malformed", "summary.json")))
+        first = next(r for r in summary["runs"] if r["held"])
+        saved = read_json(os.path.join(first["dir"], "answers", "c-graph-resolve.json"))
+        self.assertIsNone(saved["completeness"])
+        self.assertTrue(saved["providers"])
+
+    def test_the_gap_is_named_in_summary_and_report(self):
+        set_mode(*self.modes.split(","), f"{CAND_LABEL}=graph_source_not_ready_short")
+        code, summary, _ = self.gate(label="named")
+        self.assertEqual((code, summary["verdict"]), (2, "incomplete"))
+        self.assertIn("answers_unconsulted", summary["reasons"])
+        self.assertEqual([n["answer"] for n in summary["answers"]["unconsulted"]],
+                         list(gate.RESOLVE_ANSWERS) * len(summary["answers"]["pairs"]))
+        self.assertEqual(summary["answers"]["unconsulted"][0]["candidate"],
+                         [{"provider": "graph", "state": "not_ready"}])
+        report = self.report("named")
+        self.assertIn("не сравнено: c-graph-resolve (кандидат: graph not_ready)", report)
+        self.assertIn("Состояния `not_asked` и `unavailable` пробелом не считаются.", report)
+
 
 class AnswerFiles(unittest.TestCase):
-    """`compare_answers` on answer files: what counts as a difference."""
+    """`compare_answers` on answer records: what counts as a difference."""
+
+    SWEEP = [{"code": "A", "count": 1, "files_affected": 1, "severity": "warning"},
+             {"code": "B", "count": 2, "files_affected": 2, "severity": "error"}]
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="perf-nightly-test-")
         self.addCleanup(self._tmp.cleanup)
         self.count = 0
 
+    @staticmethod
+    def complete():
+        return {"status": "complete", "codes": []}
+
+    @staticmethod
+    def partial(*codes):
+        return {"status": "partial", "codes": list(codes or (gate.ANSWER_GAP_REASON,))}
+
+    def resolve(self, name, candidates, providers=None, completeness=None, **fields):
+        record = {"schema": gate.ANSWER_SCHEMA, "kind": "resolve", "candidates": candidates,
+                  "total": len(candidates), "total_exact": True, "truncated": False,
+                  "providers": sorted(
+                      providers if providers is not None else
+                      [{"provider": "graph", "state": "answered"}, {"provider": "platform", "state": "answered"}],
+                      key=lambda p: (p["provider"], p["state"])),
+                  "completeness": self.complete() if completeness is None else completeness}
+        record.update(fields)
+        return record
+
+    @staticmethod
+    def sweep(aggregates):
+        return {"schema": gate.ANSWER_SCHEMA, "kind": "sweep", "aggregates": aggregates}
+
     def launch(self, held=True, **override):
         self.count += 1
-        answers = {name: [{"id": f"{name}-{i}"} for i in range(2)] for name in gate.RESOLVE_ANSWERS}
-        answers["c-graph-resolve-extra-0"] = [{"id": "x0"}]
-        answers["c-graph-resolve-extra-1"] = [{"id": "x1"}]
-        answers[gate.SWEEP_ANSWER] = [{"code": "A", "count": 1, "files_affected": 1, "severity": "warning"},
-                                      {"code": "B", "count": 2, "files_affected": 2, "severity": "error"}]
+        answers = {name: self.resolve(name, [{"id": f"{name}-{i}"} for i in range(2)])
+                   for name in gate.RESOLVE_ANSWERS}
+        answers["c-graph-resolve-extra-0"] = self.resolve("c-graph-resolve-extra-0", [{"id": "x0"}])
+        answers["c-graph-resolve-extra-1"] = self.resolve("c-graph-resolve-extra-1", [{"id": "x1"}])
+        answers[gate.SWEEP_ANSWER] = self.sweep(self.SWEEP)
         answers.update(override)
         run_dir = os.path.join(self._tmp.name, f"run{self.count}")
         for name, value in answers.items():
             if value is not None:
-                os.makedirs(os.path.join(run_dir, "answers"), exist_ok=True)
-                with open(os.path.join(run_dir, "answers", f"{name}.json"), "wb") as fh:
-                    fh.write(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+                gate._write_answer(run_dir, name, value)
         return {"run": f"run{self.count}", "dir": run_dir, "held": held}
 
     def compare(self, base=None, cand=None):
@@ -470,7 +588,7 @@ class AnswerFiles(unittest.TestCase):
         return {k: v for k, v in aggregate.items() if k != "code"}
 
     def sweep_of(self, cand):
-        result = self.compare(cand={gate.SWEEP_ANSWER: cand})
+        result = self.compare(cand={gate.SWEEP_ANSWER: self.sweep(cand)})
         self.assertEqual((result["outcome"], result["pairs"][0]["differ"]), ("ok", []))
         return result
 
@@ -499,7 +617,8 @@ class AnswerFiles(unittest.TestCase):
                 self.assertEqual((result["new_codes"], result["vanished_codes"]), ([], []))
 
     def test_a_code_changing_differently_in_two_pairs_keeps_both_rows(self):
-        pairs = [(self.launch(), self.launch(**{gate.SWEEP_ANSWER: [{**self.SWEEP[0], "count": count}, self.SWEEP[1]]}))
+        pairs = [(self.launch(), self.launch(**{gate.SWEEP_ANSWER: self.sweep(
+            [{**self.SWEEP[0], "count": count}, self.SWEEP[1]])}))
                  for count in (2, 3)]
         result = gate.compare_answers(pairs)
         self.assertEqual((result["outcome"], [c["candidate"]["count"] for c in result["changed_codes"]]),
@@ -514,8 +633,8 @@ class AnswerFiles(unittest.TestCase):
     def test_a_resolve_answer_that_differs_byte_for_byte_blocks(self):
         for name in gate.RESOLVE_ANSWERS:
             with self.subTest(name=name):
-                result = self.compare(cand={name: [{"id": "other"}] if name != "c-graph-resolve-extra-0" else
-                                            [{"id": "x0"}, {"id": "more"}]})
+                other = [{"id": "x0"}, {"id": "more"}] if name == "c-graph-resolve-extra-0" else [{"id": "other"}]
+                result = self.compare(cand={name: self.resolve(name, other)})
                 self.assertEqual(result["outcome"], "block")
                 self.assertEqual(result["pairs"][0]["differ"], [name])
 
@@ -525,10 +644,11 @@ class AnswerFiles(unittest.TestCase):
 
     def test_the_control_wants_two_different_non_empty_extra_answers(self):
         # Both sides give the same answers, so only the control can tell.
-        for name, extra in (("equal", {"c-graph-resolve-extra-1": [{"id": "x0"}]}),
-                            ("empty second", {"c-graph-resolve-extra-1": []}),
-                            ("empty first", {"c-graph-resolve-extra-0": []}),
-                            ("both empty", {"c-graph-resolve-extra-0": [], "c-graph-resolve-extra-1": []}),
+        for name, extra in (("equal", {"c-graph-resolve-extra-1": self.resolve("c-graph-resolve-extra-1", [{"id": "x0"}])}),
+                            ("empty second", {"c-graph-resolve-extra-1": self.resolve("c-graph-resolve-extra-1", [])}),
+                            ("empty first", {"c-graph-resolve-extra-0": self.resolve("c-graph-resolve-extra-0", [])}),
+                            ("both empty", {"c-graph-resolve-extra-0": self.resolve("c-graph-resolve-extra-0", []),
+                                            "c-graph-resolve-extra-1": self.resolve("c-graph-resolve-extra-1", [])}),
                             ("missing", {"c-graph-resolve-extra-1": None})):
             with self.subTest(name=name):
                 result = self.compare(base=extra, cand=extra)
@@ -536,11 +656,12 @@ class AnswerFiles(unittest.TestCase):
                                  ("incomplete", False, []))
 
     def test_a_difference_outranks_a_missing_control(self):
-        result = self.compare(cand={"c-graph-resolve-extra-1": [{"id": "x0"}], "d-graph-resolve-3": []})
+        result = self.compare(cand={"c-graph-resolve-extra-1": self.resolve("c-graph-resolve-extra-1", [{"id": "x0"}]),
+                                    "d-graph-resolve-3": self.resolve("d-graph-resolve-3", [])})
         self.assertEqual(result["outcome"], "block")
 
     def test_a_pair_with_a_run_that_did_not_hold_is_not_compared(self):
-        bad_base = self.launch(held=False, **{gate.SWEEP_ANSWER: []})
+        bad_base = self.launch(held=False, **{gate.SWEEP_ANSWER: self.sweep([])})
         good = (self.launch(), self.launch())
         result = gate.compare_answers([(bad_base, self.launch()), good])
         self.assertEqual((result["outcome"], len(result["pairs"])), ("ok", 1))
@@ -548,12 +669,135 @@ class AnswerFiles(unittest.TestCase):
         self.assertEqual(gate.compare_answers([])["outcome"], "incomplete")
 
     def test_the_control_reads_the_first_candidate_run_that_held(self):
-        same = {"c-graph-resolve-extra-1": [{"id": "x0"}]}
+        same = {"c-graph-resolve-extra-1": self.resolve("c-graph-resolve-extra-1", [{"id": "x0"}])}
         control_ok = (self.launch(), self.launch())
         no_control = (self.launch(**same), self.launch(**same))
         self.assertEqual(gate.compare_answers([(self.launch(), self.launch(held=False)), control_ok])["outcome"],
                          "ok")
         self.assertEqual(gate.compare_answers([no_control, control_ok])["outcome"], "incomplete")
+
+    # -- the record and the gap --------------------------------------------------------
+
+    def full_envelope(self):
+        return {"structuredContent": {
+            "revision": 7, "stale": False, "reload": "none", "query": "x",
+            "topology_fingerprint": "0123456789abcdef", "build": {"commit": "abc", "committed": True},
+            "drift_watch": {"watched": True},
+            "result": {"candidates": [{"id": "b"}, {"id": "a"}], "total": 2, "total_exact": True,
+                       "truncated": False,
+                       "providers": [{"provider": "platform", "state": "answered"},
+                                     {"provider": "graph", "state": "answered"}]},
+            "freshness": {"revision": 7, "stale": False, "source": "name_dictionary",
+                          "completeness": {"status": "partial", "reasons": [
+                              {"code": "result_cap", "detail": "capped"},
+                              {"code": "index_building", "detail": "prose"},
+                              {"code": "result_cap", "detail": "again"}]}}}}
+
+    def test_the_record_carries_exactly_the_compared_fields(self):
+        record = gate._answer_record("resolve", "candidates", self.full_envelope())
+        self.assertEqual(set(record), {"schema", "kind", "candidates", "total", "total_exact", "truncated",
+                                       "providers", "completeness"})
+        self.assertEqual((record["schema"], record["kind"]), (gate.ANSWER_SCHEMA, "resolve"))
+        self.assertEqual(record["candidates"], [{"id": "b"}, {"id": "a"}], "the rank order is the answer")
+        self.assertEqual((record["total"], record["total_exact"], record["truncated"]), (2, True, False))
+        self.assertEqual(record["providers"], [{"provider": "graph", "state": "answered"},
+                                               {"provider": "platform", "state": "answered"}])
+        self.assertEqual(record["completeness"], {"status": "partial", "codes": ["index_building", "result_cap"]})
+
+    def test_a_malformed_envelope_reads_as_absent_fields(self):
+        body, value = gate._answer_body({"structuredContent": "building"}, "candidates")
+        self.assertEqual((body, value), ({}, None))
+        self.assertIsNone(gate._completeness({"structuredContent": {"freshness": "building"}}))
+        self.assertEqual(gate._completeness({"structuredContent": {"freshness": {"completeness": {
+            "status": "partial", "reasons": 5}}}}), {"status": "partial", "codes": []})
+        record = gate._answer_record("resolve", "candidates", {
+            "structuredContent": {"result": {"candidates": [{"id": "a"}], "providers": [
+                {"provider": "graph", "state": "answered"}]}, "freshness": [1]}})
+        self.assertEqual((record["candidates"], record["completeness"]), ([{"id": "a"}], None))
+
+    def test_the_record_is_canonical_and_stable(self):
+        run_dir = os.path.join(self._tmp.name, "stable")
+        gate._write_answer(run_dir, "c-graph-resolve", gate._answer_record("resolve", "candidates", self.full_envelope()))
+        first = read_bytes(os.path.join(run_dir, "answers", "c-graph-resolve.json"))
+        gate._write_answer(run_dir, "c-graph-resolve", gate._answer_record("resolve", "candidates", self.full_envelope()))
+        self.assertEqual(read_bytes(os.path.join(run_dir, "answers", "c-graph-resolve.json")), first)
+        self.assertEqual(json.loads(first)["candidates"], [{"id": "b"}, {"id": "a"}])
+
+    def test_an_unconsulted_provider_does_not_differ(self):
+        gapped = self.resolve("c-graph-resolve", [{"id": "other"}],
+                              providers=[{"provider": "graph", "state": "not_ready"},
+                                         {"provider": "platform", "state": "answered"}])
+        result = self.compare(cand={"c-graph-resolve": gapped})
+        self.assertEqual((result["outcome"], result["pairs"][0]["differ"]), ("incomplete", []))
+        [named] = result["unconsulted"]
+        self.assertEqual((named["pair"], named["answer"], named["base"], named["candidate"]),
+                         (result["pairs"][0]["pair"], "c-graph-resolve", [],
+                          [{"provider": "graph", "state": "not_ready"}]))
+
+    def test_a_failed_provider_is_a_gap(self):
+        gapped = self.resolve("c-graph-resolve", [{"id": "other"}],
+                              providers=[{"provider": "graph", "state": "failed"},
+                                         {"provider": "platform", "state": "answered"}])
+        result = self.compare(cand={"c-graph-resolve": gapped})
+        self.assertEqual((result["outcome"], result["pairs"][0]["differ"]), ("incomplete", []))
+        self.assertEqual(result["unconsulted"][0]["candidate"], [{"provider": "graph", "state": "failed"}])
+
+    def test_an_index_building_reason_without_a_state_gap_is_a_gap(self):
+        gapped = self.resolve("c-graph-resolve", [{"id": "other"}], completeness=self.partial())
+        result = self.compare(cand={"c-graph-resolve": gapped})
+        self.assertEqual((result["outcome"], result["pairs"][0]["differ"]), ("incomplete", []))
+        self.assertEqual(result["unconsulted"][0]["candidate"], [{"provider": None, "state": "index_building"}])
+
+    def test_result_cap_is_not_a_gap(self):
+        capped = self.resolve("c-graph-resolve", [{"id": "other"}], truncated=True,
+                              completeness=self.partial("result_cap"))
+        result = self.compare(cand={"c-graph-resolve": capped})
+        self.assertEqual((result["outcome"], result["pairs"][0]["differ"], result["unconsulted"]),
+                         ("block", ["c-graph-resolve"], []))
+
+    def test_not_asked_and_unavailable_providers_are_compared(self):
+        compared = self.resolve("c-graph-resolve", [{"id": "other"}],
+                                providers=[{"provider": "graph", "state": "unavailable"},
+                                           {"provider": "platform", "state": "not_asked"}])
+        result = self.compare(cand={"c-graph-resolve": compared})
+        self.assertEqual((result["outcome"], result["pairs"][0]["differ"], result["unconsulted"]),
+                         ("block", ["c-graph-resolve"], []))
+
+    def test_a_difference_outranks_a_gap_in_another_answer_or_pair(self):
+        gapped = self.resolve("c-graph-resolve", [{"id": "other"}],
+                              providers=[{"provider": "graph", "state": "failed"},
+                                         {"provider": "platform", "state": "answered"}])
+        with self.subTest("another answer of the same pair"):
+            result = self.compare(cand={"c-graph-resolve": gapped,
+                                        "c-graph-resolve-extra-0": self.resolve("c-graph-resolve-extra-0",
+                                                                                [{"id": "other"}])})
+            self.assertEqual((result["outcome"], result["pairs"][0]["differ"]),
+                             ("block", ["c-graph-resolve-extra-0"]))
+            self.assertEqual([named["answer"] for named in result["unconsulted"]], ["c-graph-resolve"])
+        with self.subTest("another pair"):
+            differ = (self.launch(), self.launch(**{"c-graph-resolve": self.resolve("c-graph-resolve",
+                                                                                     [{"id": "other"}])}))
+            gap = (self.launch(), self.launch(**{"c-graph-resolve": gapped}))
+            result = gate.compare_answers([differ, gap])
+            self.assertEqual((result["outcome"], len(result["pairs"])), ("block", 2))
+            self.assertEqual(result["pairs"][1]["differ"], [])
+            self.assertEqual([named["answer"] for named in result["unconsulted"]], ["c-graph-resolve"])
+
+    def test_an_answer_of_another_schema_is_refused(self):
+        base, cand = self.launch(), self.launch()
+        with open(os.path.join(cand["dir"], "answers", "d-graph-resolve-3.json"), "wb") as fh:
+            fh.write(json.dumps([{"id": "x"}]).encode("utf-8"))
+        with self.assertRaises(HarnessError) as caught:
+            gate.compare_answers([(base, cand)])
+        self.assertEqual(caught.exception.reason, "answers_schema")
+
+    def test_the_sweep_delta_is_read_from_the_record(self):
+        result = self.compare(cand={gate.SWEEP_ANSWER: self.sweep(
+            [{**self.SWEEP[0], "count": 9},
+             {"code": "C", "count": 1, "files_affected": 1, "severity": "hint"}])})
+        self.assertEqual((result["outcome"], [c["code"] for c in result["new_codes"]],
+                          [c["code"] for c in result["vanished_codes"]],
+                          [c["code"] for c in result["changed_codes"]]), ("ok", ["C"], ["B"], ["A"]))
 
 
 def run_record(metrics, held=True, reason=None):
