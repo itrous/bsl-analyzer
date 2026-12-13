@@ -445,6 +445,51 @@ pub(crate) fn install_transaction_probe(
     state.metadata_rename.probe = probe;
 }
 
+/// Whether a receive ended because the awaited event can no longer arrive.
+#[cfg(test)]
+trait ClosedChannel {
+    fn closed(&self) -> bool;
+}
+
+#[cfg(test)]
+impl ClosedChannel for crossbeam_channel::RecvTimeoutError {
+    fn closed(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+#[cfg(test)]
+impl ClosedChannel for std::sync::mpsc::RecvTimeoutError {
+    fn closed(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+/// One observable event of the metadata runtime tests. A lost event is a hang, so the
+/// wait ends at the hang guard: the panic names the test, the event and the time, and a
+/// channel that can no longer send is reported as closed rather than as a used-up guard.
+#[cfg(test)]
+fn await_event<T, E: ClosedChannel>(
+    awaited: &str,
+    receive: impl FnOnce(Duration) -> Result<T, E>,
+) -> T {
+    let bound = test_utils::wait::hang_guard(Duration::from_secs(30));
+    let started = Instant::now();
+    match receive(bound) {
+        Ok(event) => event,
+        Err(error) if error.closed() => panic!(
+            "{}: {awaited} can no longer arrive: the awaiting channel is closed; waited {:?}",
+            std::thread::current().name().unwrap_or("<unnamed thread>"),
+            started.elapsed()
+        ),
+        Err(_) => panic!(
+            "{}: {awaited} did not arrive within {bound:?}; waited {:?}",
+            std::thread::current().name().unwrap_or("<unnamed thread>"),
+            started.elapsed()
+        ),
+    }
+}
+
 fn store(roots: &[MetadataPlanRoot]) -> Result<JournalStore> {
     let cache_parent = dirs::cache_dir()
         .context("no common cache authority for metadata journals")?
@@ -868,7 +913,14 @@ fn execute(
             #[cfg(test)]
             if let Some(probe) = probe.as_ref().filter(|probe| probe.before_writer) {
                 probe.paused.send(0)?;
-                probe.resume.recv_timeout(Duration::from_secs(30))?;
+                let bound = test_utils::wait::hang_guard(Duration::from_secs(30));
+                let started = Instant::now();
+                probe.resume.recv_timeout(bound).with_context(|| {
+                    format!(
+                        "the test probe release did not arrive within {bound:?}; waited {:?}",
+                        started.elapsed()
+                    )
+                })?;
             }
             let mut reload_filter = Some(mutation_filter(&context, expected));
             let mut writer = observation
@@ -934,7 +986,14 @@ fn execute(
                         }
                         if applied == 1 && !probe.before_writer {
                             probe.paused.send(applied)?;
-                            probe.resume.recv_timeout(Duration::from_secs(30))?;
+                            let bound = test_utils::wait::hang_guard(Duration::from_secs(30));
+                            let started = Instant::now();
+                            probe.resume.recv_timeout(bound).with_context(|| {
+                                format!(
+                                    "the test probe release did not arrive within {bound:?}; waited {:?}",
+                                    started.elapsed()
+                                )
+                            })?;
                         }
                         Ok(())
                     },
@@ -1439,7 +1498,9 @@ mod tests {
             state.metadata_rename.cache_authority = Some(cache.path().to_path_buf());
             state.set_workspace_root(source.path().to_path_buf()).unwrap();
             while !state.vfs_done {
-                let message = state.loader_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+                let message = await_event("a loader message before vfs_done", |bound| {
+                    state.loader_receiver.recv_timeout(bound)
+                });
                 crate::server::handle_loader_msg(&mut state, message).unwrap();
             }
             Self { state, receiver, source, _cache: cache, descriptor, module }
@@ -1452,17 +1513,15 @@ mod tests {
             )
             .unwrap();
             if self.state.metadata_rename.active.is_some() {
-                let completion = self
-                    .state
-                    .metadata_rename
-                    .completion_receiver
-                    .recv_timeout(Duration::from_secs(30))
-                    .unwrap();
+                let completion = await_event("the metadata rename completion", |bound| {
+                    self.state.metadata_rename.completion_receiver.recv_timeout(bound)
+                });
                 crate::server::finish_metadata_rename(&mut self.state, completion).unwrap();
             }
             while self.state.metadata_rename.writer.is_some() {
-                let message =
-                    self.state.loader_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+                let message = await_event("a loader message while the writer is active", |bound| {
+                    self.state.loader_receiver.recv_timeout(bound)
+                });
                 crate::server::handle_loader_msg(&mut self.state, message).unwrap();
             }
             self.receiver
@@ -1673,7 +1732,9 @@ mod tests {
         state.metadata_rename.cache_authority = Some(fixture._cache.path().to_path_buf());
         state.set_workspace_root(fixture.source.path().to_path_buf()).unwrap();
         while !state.vfs_done {
-            let message = state.loader_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            let message = await_event("a loader message before vfs_done", |bound| {
+                state.loader_receiver.recv_timeout(bound)
+            });
             crate::server::handle_loader_msg(&mut state, message).unwrap();
         }
         fixture.state = state;
@@ -2081,7 +2142,9 @@ mod tests {
             match owner.snapshot() {
                 WorkspaceRead::Ready(snapshot) => break snapshot,
                 WorkspaceRead::Loading => {
-                    wakes.recv_timeout(Duration::from_secs(30)).unwrap();
+                    await_event("a shared workspace generation change", |bound| {
+                        wakes.recv_timeout(bound)
+                    });
                 }
                 other => panic!(
                     "owner did not become ready: {}",
@@ -2153,7 +2216,12 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(pause_receiver.recv_timeout(Duration::from_secs(30)).unwrap(), 1);
+        assert_eq!(
+            await_event("the controlled transaction pause", |bound| {
+                pause_receiver.recv_timeout(bound)
+            }),
+            1
+        );
         let changed = usize::from(std::fs::read(&fixture.module).unwrap() != original_bsl)
             + usize::from(std::fs::read(&fixture.descriptor).unwrap() != original_xml);
         assert_eq!(changed, 1, "the pause must follow one installed source replacement");
@@ -2271,12 +2339,9 @@ mod tests {
             );
         }
         resume.send(()).unwrap();
-        let completion = fixture
-            .state
-            .metadata_rename
-            .completion_receiver
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        let completion = await_event("the metadata rename completion", |bound| {
+            fixture.state.metadata_rename.completion_receiver.recv_timeout(bound)
+        });
         if rollback_reload {
             assert_eq!(std::fs::read(&fixture.module).unwrap(), original_bsl);
             assert_eq!(std::fs::read(&fixture.descriptor).unwrap(), original_xml);
@@ -2416,7 +2481,9 @@ mod tests {
             match owner.snapshot() {
                 WorkspaceRead::Ready(snapshot) => break snapshot,
                 WorkspaceRead::Loading => {
-                    wakes.recv_timeout(Duration::from_secs(30)).unwrap();
+                    await_event("a shared workspace generation change", |bound| {
+                        wakes.recv_timeout(bound)
+                    });
                 }
                 _ => panic!("workspace owner did not initialize"),
             }
@@ -2483,7 +2550,12 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(pause_receiver.recv_timeout(Duration::from_secs(30)).unwrap(), 0);
+        assert_eq!(
+            await_event("the controlled pause before the writer", |bound| {
+                pause_receiver.recv_timeout(bound)
+            }),
+            0
+        );
         assert!(fixture.state.metadata_rename.committing());
         assert!(other_view.metadata_rename.active.is_none());
         assert!(!owner.disk_gate().is_frozen(), "pause precedes writer admission");
@@ -2562,12 +2634,9 @@ mod tests {
         assert_eq!(std::fs::read(&fixture.module).unwrap(), original_bsl);
         assert_eq!(std::fs::read(&fixture.descriptor).unwrap(), original_xml);
         resume.send(()).unwrap();
-        let completion = fixture
-            .state
-            .metadata_rename
-            .completion_receiver
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        let completion = await_event("the metadata rename completion", |bound| {
+            fixture.state.metadata_rename.completion_receiver.recv_timeout(bound)
+        });
         crate::server::finish_metadata_rename(&mut fixture.state, completion).unwrap();
         let response = fixture
             .receiver
@@ -2746,12 +2815,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let completion = fixture
-            .state
-            .metadata_rename
-            .completion_receiver
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap();
+        let completion = await_event("the durable commit completion", |bound| {
+            fixture.state.metadata_rename.completion_receiver.recv_timeout(bound)
+        });
         assert!(
             matches!(completion.result.as_ref(), Ok(Finished::Commit{receipt,..}) if receipt.status == Status::Committed)
         );
@@ -2792,7 +2858,9 @@ mod tests {
         restarted.metadata_rename.cache_authority = Some(fixture._cache.path().to_path_buf());
         restarted.set_workspace_root(fixture.source.path().to_path_buf()).unwrap();
         while !restarted.vfs_done {
-            let message = restarted.loader_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            let message = await_event("a loader message before vfs_done", |bound| {
+                restarted.loader_receiver.recv_timeout(bound)
+            });
             crate::server::handle_loader_msg(&mut restarted, message).unwrap();
         }
         fixture.state = restarted;
@@ -2827,8 +2895,9 @@ mod tests {
         );
         crate::server::finish_metadata_rename(&mut fixture.state, completion).unwrap();
         while fixture.state.metadata_rename.writer.is_some() {
-            let message =
-                fixture.state.loader_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            let message = await_event("a loader message while the writer is active", |bound| {
+                fixture.state.loader_receiver.recv_timeout(bound)
+            });
             crate::server::handle_loader_msg(&mut fixture.state, message).unwrap();
         }
         let response = fixture

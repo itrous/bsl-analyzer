@@ -3601,6 +3601,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "test-utils",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
