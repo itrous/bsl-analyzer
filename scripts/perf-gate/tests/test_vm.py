@@ -1,0 +1,841 @@
+"""`vm.py` on a mock transport: names, orders, codes and cleanup.
+
+Every test replaces `urlopen` with a bomb, so a test that reaches the network
+fails instead of billing an hour of VM time.
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import fcntl
+import io
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import fakes
+
+import vm
+
+
+def pair_writer(bench: fakes.Bench, verdict: str = "pass") -> None:
+    """The far side of `rsync`: the pair the gate would have written."""
+
+    def effect(argv):
+        target = argv[-1]
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        if target.endswith("summary.json"):
+            with open(target, "w", encoding="utf-8") as fh:
+                json.dump({"verdict": verdict, "base": {"sha": fakes.BASE_SHA},
+                           "candidate": {"sha": fakes.CANDIDATE}}, fh)
+        else:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("# report\n")
+        return ""
+
+    bench.shell.on("gates/", effect=effect)
+
+
+def quiet(func, *args, **kwargs):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        result = func(*args, **kwargs)
+    return result, out.getvalue()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.bench = fakes.Bench(self.root)
+        self._network = mock.patch.object(
+            vm.urllib.request, "urlopen",
+            side_effect=AssertionError("a test tried to reach the real network"))
+        self._network.start()
+        self.addCleanup(self._network.stop)
+
+    def fresh(self) -> fakes.Bench:
+        return fakes.Bench(tempfile.mkdtemp(dir=self.root))
+
+
+class CheckTest(Base):
+    def test_valid_inputs_touch_no_cloud(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_short_sha_is_refused_before_any_resource(self):
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE[:7], fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertIn("40-hex", ctx.exception.detail)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_tag_as_candidate_is_refused(self):
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.BASE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+
+    def test_candidate_outside_develop_and_tags_is_refused(self):
+        self.bench.shell.first("merge-base --is-ancestor", returncode=1)
+        self.bench.shell.first("tag --points-at", stdout="")
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertIn("origin/develop", ctx.exception.detail)
+
+    def test_uppercase_sha_is_the_same_candidate(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE.upper(), fakes.LABEL)
+
+    def test_tagged_candidate_is_accepted(self):
+        self.bench.shell.first("merge-base --is-ancestor", returncode=1)
+        self.bench.shell.first("tag --points-at", stdout=fakes.BASE + "\n")
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+
+    def test_base_must_be_a_release_tag(self):
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check("main", fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+
+    def test_label_rules(self):
+        for label in ("../x", "-leading-dash", "", "with space", "sla/sh"):
+            with self.subTest(label=label):
+                with self.assertRaises(vm.Failure) as ctx:
+                    self.bench.make().check(fakes.BASE, fakes.CANDIDATE, label)
+                self.assertEqual(ctx.exception.reason, "input_invalid")
+
+    def test_used_label_is_refused(self):
+        os.makedirs(os.path.join(self.bench.data_dir, fakes.LABEL))
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertIn("exists", ctx.exception.detail)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_missing_base_tag_is_refused_before_up(self):
+        self.bench.shell.first("rev-parse --verify refs/tags/", returncode=1)
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertIn("no such tag", ctx.exception.detail)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_missing_credential_refuses_before_up(self):
+        env = dict(self.bench.env)
+        env.pop("OS_PASSWORD")
+        settings = vm.Settings(env)
+        controller = vm.Controller(settings, http=self.bench.http, shell=self.bench.shell,
+                                   clock=self.bench.clock)
+        with self.assertRaises(vm.Failure) as ctx:
+            controller.check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "missing OS_PASSWORD")
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_missing_ssh_key_is_refused(self):
+        env = dict(self.bench.env)
+        env["PERF_GATE_SSH_KEY"] = os.path.join(self.root, "no-such-key")
+        settings = vm.Settings(env)
+        controller = vm.Controller(settings, http=self.bench.http, shell=self.bench.shell,
+                                   clock=self.bench.clock)
+        with self.assertRaises(vm.Failure) as ctx:
+            controller.check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "missing PERF_GATE_SSH_KEY")
+
+
+class CloudsYamlTest(unittest.TestCase):
+    def test_os_cloud_resolves_the_os_variables(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "clouds.yaml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("clouds:\n"
+                         "  vkcloud:\n"
+                         "    auth_url: https://auth.test/v3\n"
+                         "    username: perf\n"
+                         "    password: secret\n"
+                         "    project_id: p1\n"
+                         "    region_name: MS1\n"
+                         "    user_domain_name: users\n"
+                         "  other:\n"
+                         "    auth_url: https://other.test/v3\n")
+            settings = vm.Settings({"OS_CLOUD": "vkcloud", "OS_CLIENT_CONFIG_FILE": path})
+            self.assertEqual(settings.value("OS_AUTH_URL"), "https://auth.test/v3")
+            self.assertEqual(settings.value("OS_PROJECT_ID"), "p1")
+            self.assertEqual(settings.value("OS_REGION_NAME"), "MS1")
+            self.assertEqual(settings.value("OS_USER_DOMAIN_NAME"), "users")
+
+    def test_nested_auth_section_and_quoted_hash(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "clouds.yaml")
+            with open(path, "w", encoding="utf-8") as fh:
+                # The shape `openstacksdk` writes: auth keys under `auth:`.
+                fh.write("clouds:\n"
+                         "  vkcloud:\n"
+                         "    auth:\n"
+                         "      auth_url: https://auth.test/v3\n"
+                         "      username: perf\n"
+                         "      password: \"pa#ss\"\n"
+                         "      project_id: p1\n"
+                         "      user_domain_name: users\n"
+                         "    region_name: MS1   # comment starts after whitespace\n")
+            settings = vm.Settings({"OS_CLOUD": "vkcloud", "OS_CLIENT_CONFIG_FILE": path})
+            self.assertEqual(settings.value("OS_AUTH_URL"), "https://auth.test/v3")
+            self.assertEqual(settings.value("OS_USERNAME"), "perf")
+            self.assertEqual(settings.value("OS_PASSWORD"), "pa#ss")
+            self.assertEqual(settings.value("OS_PROJECT_ID"), "p1")
+            self.assertEqual(settings.value("OS_USER_DOMAIN_NAME"), "users")
+            self.assertEqual(settings.value("OS_REGION_NAME"), "MS1")
+
+    def test_unknown_cloud_gives_no_values(self):
+        settings = vm.Settings({"OS_CLOUD": "nope",
+                                "OS_CLIENT_CONFIG_FILE": os.path.join("/nonexistent", "clouds.yaml")})
+        self.assertIn("OS_AUTH_URL", settings.missing())
+
+    def test_secrets_are_masked_in_messages(self):
+        settings = vm.Settings({"OS_PASSWORD": "hunter2"})
+        self.assertEqual(settings.scrub("rc 401 password=hunter2"), "rc 401 password=***")
+
+
+class TransportTest(unittest.TestCase):
+    def test_transport_failure_is_a_failed_call_not_an_exception(self):
+        with mock.patch.object(vm.urllib.request, "urlopen", side_effect=OSError("network down")):
+            http = vm.Http()
+            reply = http.request("GET", "https://nova.test/v2.1/p/servers")
+        self.assertEqual(reply.status, 0)
+        self.assertIn("transport", reply.body["message"])
+        self.assertEqual(http.hosts, ["nova.test"])
+
+
+class UpTest(Base):
+    def test_volume_first_then_server(self):
+        controller = self.bench.make()
+        with contextlib.redirect_stdout(io.StringIO()):
+            controller.up(fakes.LABEL, "20112", "1")
+        paths = self.bench.http.paths()
+        self.assertIn(("GET", "/v2.1/proj0001/servers"), paths)
+        self.assertLess(paths.index(("POST", "/v3/proj0001/volumes")),
+                        paths.index(("POST", "/v2.1/proj0001/servers")))
+
+        state = fakes.read_state(self.root)
+        volume = self.bench.http.bodies("POST", "/volumes")[0]["volume"]
+        self.assertEqual(volume["name"], "perf-gate-20112-1-vol")
+        self.assertEqual(volume["volume_type"], "ceph-ssd")
+        self.assertEqual(volume["size"], vm.VOLUME_SIZE_GB)
+        self.assertEqual(volume["imageRef"], fakes.IMAGE_ID)
+        self.assertEqual(volume["availability_zone"], "MS1")
+        # Volume type inside `block_device_mapping_v2` needs Nova 2.67; the
+        # volume is created on its own request instead.
+        self.assertNotIn("block_device_mapping_v2", volume)
+
+        server = self.bench.http.bodies("POST", "/servers")[0]["server"]
+        self.assertEqual(server["name"], "perf-gate-20112-1-vm")
+        self.assertEqual(server["flavorRef"], fakes.FLAVOR_ID)
+        self.assertEqual(server["key_name"], "arch-itrous")
+        self.assertEqual(server["networks"], [{"uuid": fakes.NETWORK_ID}])
+        self.assertEqual(server["block_device_mapping_v2"],
+                         [{"boot_index": 0, "uuid": state["volume"]["id"], "source_type": "volume",
+                           "destination_type": "volume", "delete_on_termination": True}])
+
+        self.assertTrue(state["volume"]["id"])
+        self.assertTrue(state["server"]["id"])
+        self.assertEqual(state["server"]["ip"], fakes.VM_IP)
+        self.assertNotIn("adminPass", json.dumps(state))
+        self.assertEqual(state["platform"]["flavor"]["name"], "STD3-16-32")
+        self.assertEqual(state["platform"]["image"]["name"], "perf-gate-ubuntu24-20261213")
+
+    def test_nova_microversion_header_only_on_nova(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.bench.make().up(fakes.LABEL, "20112", "1")
+        for entry in self.bench.http.log:
+            header = entry["headers"].get("X-OpenStack-Nova-API-Version")
+            if "/v2.1/" in entry["path"]:
+                self.assertEqual(header, "2.42", entry["path"])
+            else:
+                self.assertIsNone(header, entry["path"])
+
+    def test_state_is_written_after_each_resource(self):
+        snapshots: list[dict] = []
+        real = vm.write_json
+
+        def spy(path, payload):
+            snapshots.append(json.loads(json.dumps(payload)))
+            real(path, payload)
+
+        with mock.patch.object(vm, "write_json", side_effect=spy):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bench.make().up(fakes.LABEL, "20112", "1")
+        seen = [(bool(s.get("volume")), bool(s.get("server")),
+                 bool((s.get("server") or {}).get("ip"))) for s in snapshots]
+        self.assertIn((False, False, False), seen)
+        self.assertIn((True, False, False), seen)
+        self.assertIn((True, True, False), seen)
+        self.assertIn((True, True, True), seen)
+
+    def test_flavor_name_mismatch_aborts(self):
+        self.bench.cloud.flavor = "STD3-16-32-OLD"
+        with self.assertRaises(vm.Failure) as ctx:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bench.make().up(fakes.LABEL, "20112", "1")
+        self.assertEqual(ctx.exception.reason, "flavor_mismatch")
+
+    def test_image_name_mismatch_aborts(self):
+        self.bench.cloud.image = "ubuntu-24.04-generic"
+        with self.assertRaises(vm.Failure) as ctx:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bench.make().up(fakes.LABEL, "20112", "1")
+        self.assertEqual(ctx.exception.reason, "image_mismatch")
+
+    def test_image_proxy_absence_is_reported_not_assumed(self):
+        self.bench.cloud.image_status = 404
+        controller = self.bench.make()
+        with contextlib.redirect_stdout(io.StringIO()):
+            controller.up(fakes.LABEL, "20112", "1")
+        self.assertEqual(fakes.read_state(self.root)["platform"]["image"]["name"], "unverified")
+
+    def test_ssh_wait_polls_until_the_vm_answers(self):
+        attempts = {"n": 0}
+
+        def effect(argv):
+            attempts["n"] += 1
+            return (1, "") if attempts["n"] < 3 else (0, "")
+
+        self.bench.shell.first("ubuntu@", effect=effect)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.bench.make().up(fakes.LABEL, "20112", "1")
+        self.assertEqual(attempts["n"], 3)
+
+
+class StateTest(Base):
+    def _write_state(self, payload: str) -> None:
+        directory = os.path.join(self.bench.data_dir, fakes.LABEL)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write(payload)
+
+    def test_a_failed_write_keeps_the_previous_state(self):
+        path = os.path.join(self.root, "state.json")
+        vm.write_json(path, {"a": 1})
+        with self.assertRaises(TypeError):
+            vm.write_json(path, {"bad": {1, 2}})
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"a": 1})
+        self.assertEqual([name for name in os.listdir(self.root) if ".tmp" in name], [])
+
+    def test_corrupt_state_is_a_named_refusal(self):
+        self._write_state("{")
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().status(fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "state_invalid")
+
+    def test_state_without_an_address_refuses_by_name(self):
+        self._write_state(json.dumps({"schema": 1, "server": {"id": "srv-1", "status": "BUILD"}}))
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().sync(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "no_ip")
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_up_refuses_a_label_that_already_holds_a_pair(self):
+        self.bench.up()
+        servers = dict(self.bench.cloud.servers)
+        with self.assertRaises(vm.Failure) as ctx:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bench.make().up(fakes.LABEL, "20113", "1")
+        self.assertEqual(ctx.exception.reason, "state_exists")
+        self.assertEqual(self.bench.cloud.servers, servers)
+
+
+class DownTest(Base):
+    def test_two_404_make_down_gone(self):
+        controller = self.bench.up()
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("server=gone", out)
+        self.assertIn("volume=gone", out)
+        self.assertIn("down=gone", out)
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_one_left_resource_fails_down(self):
+        controller = self.bench.up()
+        self.bench.http.routes.insert(
+            0, ("GET", re.compile(re.escape("/v3/proj0001/volumes/vol-1") + "$"),
+                lambda body, *groups: vm.Reply(200, {"volume": {"id": "vol-1", "status": "deleting"}})))
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 1)
+        self.assertIn("volume=left", out)
+        self.assertIn("down=left", out)
+
+    def test_nothing_created_is_gone(self):
+        controller = self.bench.make()
+        os.makedirs(os.path.join(self.bench.data_dir, fakes.LABEL))
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("server=none", out)
+        self.assertIn("volume=none", out)
+
+    def test_dead_transport_reports_the_resource_as_left(self):
+        controller = self.bench.up()
+        volume_id = fakes.read_state(self.root)["volume"]["id"]
+        self.bench.http.routes.insert(
+            0, ("GET", re.compile(re.escape(f"/v3/proj0001/volumes/{volume_id}") + "$"),
+                lambda body, *groups: vm.Reply(0, {"message": "transport: reset"})))
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 1)
+        self.assertIn("volume=left", out)
+        self.assertEqual(self.bench.cloud.servers, {})
+
+    def test_expired_token_is_renewed_before_reporting_a_leftover(self):
+        controller = self.bench.up()
+
+        def intercept(entry):
+            if entry["headers"].get("X-Auth-Token") == "expired":
+                return vm.Reply(401, {"message": "token expired"})
+            return None
+
+        self.bench.http.intercept = intercept
+        controller.cloud.token = "expired"
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("down=gone", out)
+        self.assertEqual(controller.cloud.token, fakes.TOKEN)
+
+    def test_auth_failure_during_down_is_reported(self):
+        controller = self.bench.up()
+        controller.cloud.token = None
+        self.bench.http.routes.insert(
+            0, ("POST", re.compile("/v3/auth/tokens$"),
+                lambda body, *groups: vm.Reply(401, {"message": "denied"})))
+        code, out = quiet(controller.down, fakes.LABEL)
+        self.assertEqual(code, 1)
+        self.assertIn("down=error", out)
+        self.assertIn("auth_failed", out)
+
+    def test_down_needs_a_target(self):
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().down()
+        self.assertEqual(ctx.exception.reason, "no_state")
+
+
+class SweepTest(Base):
+    def _seed(self):
+        cloud = self.bench.cloud
+        seeded = {
+            "old_gate_vm": cloud.add_server("perf-gate-20112-1-vm", age_h=7),
+            "young_gate_vm": cloud.add_server("perf-gate-20113-1-vm", age_h=5),
+            "old_prep_vm": cloud.add_server("perf-prep-2026-12-12-vm", age_h=19),
+            "young_prep_vm": cloud.add_server("perf-prep-2026-12-14-vm", age_h=17),
+            "foreign_vm": cloud.add_server("my-own-vm", age_h=30),
+            "old_gate_vol": cloud.add_volume("perf-gate-20112-1-vol", age_h=7),
+            "young_gate_vol": cloud.add_volume("perf-gate-20113-1-vol", age_h=5),
+            "old_prep_vol": cloud.add_volume("perf-prep-2026-12-12-vol", age_h=19),
+            "young_prep_vol": cloud.add_volume("perf-prep-2026-12-14-vol", age_h=17),
+            "foreign_vol": cloud.add_volume("my-own-vol", age_h=30),
+        }
+        return seeded
+
+    def test_thresholds_take_name_and_age(self):
+        seeded = self._seed()
+        code, out = quiet(self.bench.make().sweep)
+        self.assertEqual(code, 0)
+        self.assertIn("deleted=4", out)
+        self.assertIn("kept=4", out)
+        self.assertIn("failed=0", out)
+        self.assertIn("family=perf-gate- deleted=2 kept=2 failed=0", out)
+        self.assertIn("family=perf-prep- deleted=2 kept=2 failed=0", out)
+        for key in ("old_gate_vm", "old_prep_vm"):
+            self.assertNotIn(seeded[key], self.bench.cloud.servers)
+        for key in ("young_gate_vm", "young_prep_vm", "foreign_vm"):
+            self.assertIn(seeded[key], self.bench.cloud.servers)
+        for key in ("old_gate_vol", "old_prep_vol"):
+            self.assertNotIn(seeded[key], self.bench.cloud.volumes)
+        for key in ("young_gate_vol", "young_prep_vol", "foreign_vol"):
+            self.assertIn(seeded[key], self.bench.cloud.volumes)
+
+    def test_a_failed_sweep_stops_up_before_a_second_pair_exists(self):
+        self.bench.cloud.add_server("perf-gate-old-1-vm", age_h=7)
+        self.bench.http.routes.insert(
+            0, ("DELETE", re.compile(r"^/v2\.1/proj0001/servers/"),
+                lambda body, *groups: vm.Reply(500, {"message": "busy"})))
+        with self.assertRaises(vm.Failure) as ctx:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bench.make().up(fakes.LABEL, "20112", "1")
+        self.assertEqual(ctx.exception.reason, "sweep_failed")
+        self.assertEqual(self.bench.http.bodies("POST", "/volumes"), [])
+        self.assertEqual([s["name"] for s in self.bench.cloud.servers.values()],
+                         ["perf-gate-old-1-vm"])
+
+    def test_failed_delete_is_reported(self):
+        self._seed()
+        self.bench.http.routes.insert(
+            0, ("DELETE", re.compile(r"^/v2\.1/proj0001/servers/"),
+                lambda body, *groups: vm.Reply(500, {"message": "busy"})))
+        code, out = quiet(self.bench.make().sweep)
+        self.assertEqual(code, 1)
+        self.assertIn("sweep_failed", out)
+        self.assertIn("deleted=2", out)
+
+
+class SyncTest(Base):
+    def setUp(self):
+        super().setUp()
+        tree = os.path.join(self.root, "tree")
+        for name in ("perf-nightly", "lsp-bench"):
+            os.makedirs(os.path.join(tree, "scripts", name))
+            with open(os.path.join(tree, "scripts", name, "mod.py"), "w", encoding="utf-8") as fh:
+                fh.write(name)
+        for name in ("gate-noise-vkcloud.json", "baseline-vkcloud.json"):
+            with open(os.path.join(tree, "scripts", "perf-nightly", name), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+        self.tree = tree
+        for patcher in (mock.patch.object(vm, "SCRIPTS", os.path.join(tree, "scripts")),
+                        mock.patch.object(vm, "REPO", tree)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_dirs_data_names_and_pins(self):
+        controller = self.bench.up()
+        _, out = quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        joined = self.bench.shell.joined()
+        nightly = os.path.join(self.tree, "scripts", "perf-nightly")
+        bench = os.path.join(self.tree, "scripts", "lsp-bench")
+        remote_scripts = f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/src/scripts"
+        self.assertIn(f"rsync -a --delete {nightly}/ {remote_scripts}/perf-nightly/", joined)
+        self.assertIn(f"rsync -a --delete {bench}/ {remote_scripts}/lsp-bench/", joined)
+        self.assertIn(f"git -C /opt/perf-gate/src fetch origin {fakes.BASE} {fakes.CANDIDATE}", joined)
+        self.assertIn("cp /opt/perf-gate/corpora.toml /opt/perf-gate/data/corpora.toml", joined)
+        self.assertIn(f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/data/gate-noise.json", joined)
+        self.assertIn(f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/data/baseline-vkcloud.json", joined)
+        self.assertIn(f"harness_sha={fakes.HARNESS_SHA}", out)
+        self.assertIn("clone_created=no", out)
+        state = fakes.read_state(self.root)
+        self.assertEqual(state["harness_sha"], fakes.HARNESS_SHA)
+        self.assertEqual(state["base"], fakes.BASE)
+
+    def test_absent_data_files_are_named_not_invented(self):
+        os.unlink(os.path.join(self.tree, "scripts", "perf-nightly", "gate-noise-vkcloud.json"))
+        os.unlink(os.path.join(self.tree, "scripts", "perf-nightly", "baseline-vkcloud.json"))
+        controller = self.bench.up()
+        _, out = quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertIn("gate-noise.json=absent", out)
+        self.assertIn("baseline-vkcloud.json=absent", out)
+        self.assertNotIn("data/gate-noise.json", self.bench.shell.joined())
+
+    def test_missing_clone_is_created(self):
+        self.bench.shell.first("test -d /opt/perf-gate/src", stdout="no\n")
+        controller = self.bench.up()
+        _, out = quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertIn("git clone --no-checkout https://example.test/repo.git /opt/perf-gate/src",
+                      self.bench.shell.joined())
+        self.assertIn("clone_created=yes", out)
+
+
+class GateTest(Base):
+    def _command(self) -> str:
+        calls = self.bench.shell.find("perf_nightly.py gate")
+        self.assertEqual(len(calls), 1)
+        return calls[0][-1]
+
+    def test_clean_environment_and_arguments(self):
+        controller = self.bench.up()
+        quiet(controller.gate, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        command = self._command()
+        words = command.split()
+        self.assertEqual(words[:2], ["env", "-i"])
+        allowlist = []
+        for word in words[2:]:
+            name = word.split("=", 1)[0]
+            if "=" not in word or not re.fullmatch(r"[A-Z_]+", name):
+                break
+            allowlist.append(word)
+        self.assertEqual(allowlist, [f"{name}={value}" for name, value in vm.gate_env().items()])
+        self.assertNotIn("OS_", command)
+        for leaked in (fakes.PASSWORD, fakes.TOKEN):
+            self.assertNotIn(leaked, command)
+        for expected in ("--data-dir /opt/perf-gate/data", f"--base {fakes.BASE}",
+                         f"--candidate {fakes.CANDIDATE}", f"--label {fakes.LABEL}",
+                         "--baseline /opt/perf-gate/data/baseline-vkcloud.json"):
+            self.assertIn(expected, command)
+
+    def test_harness_code_is_returned_as_is(self):
+        controller = self.bench.up()
+        self.bench.shell.first("perf_nightly.py gate", returncode=1)
+        code, _ = quiet(controller.gate, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 1)
+        self.assertEqual(fakes.read_state(self.root)["gate"]["code"], 1)
+
+
+class RunTest(Base):
+    def test_pass_copies_the_pair_and_deletes_both_resources(self):
+        pair_writer(self.bench)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("run=pass", out)
+        local = os.path.join(self.bench.data_dir, fakes.LABEL)
+        with open(os.path.join(local, "run.json"), encoding="utf-8") as fh:
+            run = json.load(fh)
+        self.assertEqual(run["code"], 0)
+        self.assertEqual(run["verdict"], "pass")
+        self.assertEqual(run["harness_sha"], fakes.HARNESS_SHA)
+        state = fakes.read_state(self.root)
+        self.assertEqual(run["server"], state["server"]["id"])
+        self.assertEqual(run["volume"], state["volume"]["id"])
+        self.assertEqual(run["base"]["sha"], fakes.BASE_SHA)
+        self.assertEqual(run["cleanup"], "gone")
+        self.assertTrue(os.path.isfile(os.path.join(local, "summary.json")))
+        self.assertTrue(os.path.isfile(os.path.join(local, "report.md")))
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+        self.assertIn("down=gone", out)
+
+    def test_block_and_incomplete_keep_the_pair(self):
+        for rc, verdict, expected in ((1, "block", 1), (2, "incomplete", 2)):
+            with self.subTest(code=rc):
+                bench = self.fresh()
+                bench.shell.first("perf_nightly.py gate", returncode=rc)
+                pair_writer(bench, verdict)
+                code, out = quiet(bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+                self.assertEqual(code, expected)
+                self.assertIn(f"run={verdict}", out)
+                local = os.path.join(bench.data_dir, fakes.LABEL)
+                self.assertTrue(os.path.isfile(os.path.join(local, "summary.json")))
+                self.assertTrue(os.path.isfile(os.path.join(local, "run.json")))
+                self.assertEqual(bench.cloud.servers, {})
+                self.assertEqual(bench.cloud.volumes, {})
+
+    def test_transport_error_deletes_resources_and_skips_the_pair(self):
+        self.bench.shell.first("perf_nightly.py gate", returncode=255)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("run=error", out)
+        self.assertFalse(os.path.isfile(os.path.join(self.bench.data_dir, fakes.LABEL, "run.json")))
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_gate_timeout_is_an_error_not_a_block(self):
+        def boom(argv):
+            raise vm.subprocess.TimeoutExpired(argv, 1)
+
+        self.bench.shell.first("perf_nightly.py gate", effect=boom)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("gate_timeout", out)
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_unexpected_error_is_an_error_not_a_block(self):
+        def boom(argv):
+            raise OSError("rsync vanished")
+
+        self.bench.shell.first("gates/", effect=boom)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("run=error", out)
+        self.assertIn("OSError", out)
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_pass_with_a_left_resource_is_not_success(self):
+        pair_writer(self.bench)
+        local = os.path.join(self.bench.data_dir, fakes.LABEL)
+
+        def stubborn(body, *groups):
+            # Available while the gate measures; after the pair is fetched it
+            # refuses to disappear, which is what a stuck deletion looks like.
+            status = "deleting" if os.path.isfile(os.path.join(local, "summary.json")) else "available"
+            return vm.Reply(200, {"volume": {"id": "vol-1", "status": status}})
+
+        self.bench.http.routes.insert(
+            0, ("GET", re.compile(re.escape("/v3/proj0001/volumes/vol-1") + "$"), stubborn))
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("run=error", out)
+        self.assertIn("volume=left", out)
+        with open(os.path.join(local, "run.json"), encoding="utf-8") as fh:
+            run = json.load(fh)
+        self.assertEqual(run["code"], 3)
+        self.assertEqual(run["cleanup"], "left")
+        self.assertEqual(run["verdict"], "pass")
+
+    def test_run_deadline_turns_into_an_error(self):
+        pair_writer(self.bench)
+
+        def slow(argv):
+            self.bench.clock.t += vm.RUN_TIMEOUT_S + 1
+            return ""
+
+        self.bench.shell.first("perf_nightly.py gate", effect=slow)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("run_timeout", out)
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_code_zero_without_pass_is_not_success(self):
+        pair_writer(self.bench, "block")
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("pair_verdict", out)
+
+    def test_a_failed_sweep_makes_run_an_error_without_a_pair(self):
+        self.bench.cloud.add_server("perf-gate-old-1-vm", age_h=7)
+        self.bench.http.routes.insert(
+            0, ("DELETE", re.compile(r"^/v2\.1/proj0001/servers/"),
+                lambda body, *groups: vm.Reply(500, {"message": "busy"})))
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("sweep_failed", out)
+        self.assertFalse(os.path.isfile(os.path.join(self.bench.data_dir, fakes.LABEL, "run.json")))
+        self.assertEqual(self.bench.http.bodies("POST", "/volumes"), [])
+        self.assertEqual([s["name"] for s in self.bench.cloud.servers.values()],
+                         ["perf-gate-old-1-vm"])
+
+    def test_input_refusal_creates_nothing(self):
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE[:7], fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("preparation: input_invalid", out)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_two_runs_get_distinct_resource_ids(self):
+        pair_writer(self.bench)
+        pairs = []
+        for label in ("pilot-1", "pilot-2"):
+            code, _ = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, label)
+            self.assertEqual(code, 0)
+            with open(os.path.join(self.bench.data_dir, label, "run.json"), encoding="utf-8") as fh:
+                run = json.load(fh)
+            pairs.append((run["server"], run["volume"]))
+        self.assertNotEqual(pairs[0], pairs[1])
+        self.assertEqual(self.bench.cloud.servers, {})
+        self.assertEqual(self.bench.cloud.volumes, {})
+
+    def test_second_controller_gets_vm_busy(self):
+        os.makedirs(self.bench.data_dir, exist_ok=True)
+        with open(os.path.join(self.bench.data_dir, ".lock"), "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("vm_busy", out)
+        self.assertEqual(self.bench.http.log, [])
+
+
+class StatusTest(Base):
+    def test_state_resources_are_reported(self):
+        controller = self.bench.up()
+        code, out = quiet(controller.status, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("server=ACTIVE", out)
+        self.assertIn("volume=available", out)
+
+    def test_gone_resources_are_reported(self):
+        controller = self.bench.up()
+        self.bench.cloud.servers.clear()
+        self.bench.cloud.volumes.clear()
+        _, out = quiet(controller.status, fakes.LABEL)
+        self.assertIn("server=gone", out)
+        self.assertIn("volume=gone", out)
+
+    def test_no_state_lists_by_name(self):
+        self.bench.cloud.add_server("perf-gate-20112-1-vm", age_h=1)
+        self.bench.cloud.add_server("unrelated", age_h=1)
+        code, out = quiet(self.bench.make().status, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertIn("left perf-gate-20112-1-vm", out)
+        self.assertNotIn("left unrelated", out)
+
+    def test_empty_cloud_reports_gone(self):
+        _, out = quiet(self.bench.make().status, fakes.LABEL)
+        self.assertIn("status=gone", out)
+
+
+class ContractTest(Base):
+    def test_only_the_cloud_hosts_are_contacted(self):
+        pair_writer(self.bench)
+        code, _ = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertEqual(set(self.bench.http.hosts), {"auth.test", "nova.test", "cinder.test"})
+
+    def test_no_gate_workflow_in_the_repository(self):
+        workflows = os.path.join(vm.REPO, ".github", "workflows")
+        if not os.path.isdir(workflows):
+            return
+        for name in sorted(os.listdir(workflows)):
+            path = os.path.join(workflows, name)
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertNotIn("perf-gate", text, name)
+            self.assertNotIn("perf_nightly", text, name)
+
+
+class ProofTest(Base):
+    def test_a_run_opens_no_socket_and_calls_no_urlopen(self):
+        pair_writer(self.bench)
+        urlopen = mock.Mock(side_effect=AssertionError("urlopen"))
+        with mock.patch.object(vm.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(socket, "socket", side_effect=AssertionError("socket")):
+            code, _ = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertEqual(urlopen.call_count, 0)
+
+    def test_vm_imports_only_the_standard_library(self):
+        with open(vm.__file__, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules.add(node.module.split(".")[0])
+        self.assertIn("urllib", modules)
+        self.assertEqual(sorted(modules - set(sys.stdlib_module_names)), [])
+
+    def test_no_secret_reaches_the_console_or_the_artifacts(self):
+        pair_writer(self.bench)
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 0)
+        self.assertNotIn(fakes.PASSWORD, out)
+        local = os.path.join(self.bench.data_dir, fakes.LABEL)
+        for name in ("run.json", "state.json", "summary.json", "report.md"):
+            with open(os.path.join(local, name), encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertNotIn(fakes.PASSWORD, text, name)
+            self.assertNotIn("admin-not-a-real-secret", text, name)
+
+    def test_auth_error_with_a_secret_in_the_message_is_masked(self):
+        def deny(body, *groups):
+            return vm.Reply(401, {"message": f"bad password {fakes.PASSWORD}"})
+
+        self.bench.http.routes.insert(0, ("POST", re.compile("/v3/auth/tokens$"), deny))
+        code, out = quiet(self.bench.make().run, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(code, 3)
+        self.assertIn("***", out)
+        self.assertNotIn(fakes.PASSWORD, out)
+
+
+class CliTest(unittest.TestCase):
+    def test_help_lists_all_subcommands(self):
+        out = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stdout(out):
+            vm.main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        for name in ("check", "up", "sync", "warm", "gate", "fetch", "down", "status", "sweep", "run"):
+            self.assertIn(name, out.getvalue())
+
+    def test_every_subcommand_has_its_own_help(self):
+        for name in ("check", "up", "sync", "warm", "gate", "fetch", "down", "status", "sweep", "run"):
+            with self.subTest(command=name):
+                out = io.StringIO()
+                with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stdout(out):
+                    vm.main([name, "--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertIn("usage: vm.py", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
