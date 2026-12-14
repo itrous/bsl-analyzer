@@ -59,7 +59,7 @@ pub(crate) fn managed_form_self_types(form: &Form) -> Vec<&'static str> {
 }
 
 /// The catalog name of the ordinary (thick-client) form type, `Form` in English.
-const ORDINARY_FORM_TYPE_NAME: &str = "Форма";
+pub const ORDINARY_FORM_TYPE_NAME: &str = "Форма";
 
 /// Every extension the platform can mix into an ORDINARY form. The form's kind
 /// (item, list, choice) lives in the unread `Form.bin` dialog, so the extension

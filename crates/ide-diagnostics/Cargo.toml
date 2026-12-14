@@ -24,7 +24,6 @@ serde.workspace = true
 serde_json.workspace = true
 bsl-config.workspace = true
 bsl-metadata.workspace = true
-bsl-platform.workspace = true
 tracing.workspace = true
 regex.workspace = true
 once_cell.workspace = true
@@ -36,6 +35,7 @@ spellbook.workspace = true
 text-size.workspace = true
 
 [dev-dependencies]
+bsl-platform.workspace = true
 dataflow = { workspace = true, features = ["test-seams"] }
 tempfile.workspace = true
 expect-test.workspace = true

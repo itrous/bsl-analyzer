@@ -1,9 +1,9 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use bsl_platform::security::{registry, Category};
 use hir::BodySourceMap;
 use hir::LocalRange;
+use hir::SecurityCategory;
 use hir::{Expr, ExprId, IdConversion, Literal};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -21,7 +21,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 };
 
 fn is_internet_constructor(name: &str) -> bool {
-    registry().lookup_constructor(name).is_some_and(|e| matches!(e.category, Category::Internet))
+    hir::platform_facts::security_category_of_constructor(name) == Some(SecurityCategory::Internet)
 }
 
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
