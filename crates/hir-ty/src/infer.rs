@@ -4706,8 +4706,8 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Whether the receiver is a form control declared in this managed form's `Form.xml`
-    /// whose item set the form itself fixes, so the walk needs no path analysis to vouch for
-    /// its type.
+    /// whose item set the form itself fixes, which is the proof
+    /// [`Self::types_on_every_path`] uses for such a field.
     ///
     /// The every-path gate guards against a receiver that is a local holding another type on
     /// another path. `Элементы.<Имя>` (or `ЭтаФорма.Элементы.<Имя>` /
@@ -5003,7 +5003,10 @@ impl<'db> InferenceContext<'db> {
     /// vouched for.
     ///
     /// A member read or an index takes its type from its receiver alone, so it is vouched for
-    /// when the receiver's every type is the one the walk saw. A local is vouched for through
+    /// when the receiver's every type is the one the walk saw; a field `Элементы.<Имя>` of this
+    /// managed form's own closed item set is vouched for by the form description through
+    /// [`Self::form_control_fixed_by_the_form`], alongside a configuration metadata root and
+    /// an attested system enum. A local is vouched for through
     /// the right-hand sides of the writes reaching it and the collection of the loop that
     /// binds it. A constructor that writes its type name is that type on every path. A local
     /// being resolved that is reached again — a write that reads its own
@@ -5025,6 +5028,9 @@ impl<'db> InferenceContext<'db> {
             Some(vec![self.expr_types.get(&expr).copied()?])
         };
         match self.body.expr(expr) {
+            Expr::Field { .. } if self.form_control_fixed_by_the_form(expr) => {
+                Some(vec![self.expr_types.get(&expr).copied()?])
+            }
             Expr::Field { base, .. } | Expr::Index { base, .. } => through_receiver(base, walk),
             Expr::MethodCall { receiver, .. } if walk.inferred_leaves => {
                 through_receiver(receiver, walk)
@@ -6283,8 +6289,7 @@ impl<'db> InferenceContext<'db> {
                     let base_id = ExprId::from_idx(*base);
                     let closed_platform_object = self
                         .is_closed_platform_object(base_ty, MemberSurface::Fields)
-                        && (self.platform_field_miss_holds_on_every_path(base_id, field)
-                            || self.form_control_fixed_by_the_form(base_id));
+                        && self.platform_field_miss_holds_on_every_path(base_id, field);
                     // A metadata object read through a local is typed by the local's textually
                     // latest write; after `Если … ИначеЕсли` another branch may have written an
                     // object of another kind that owns the field, so the miss must hold for
