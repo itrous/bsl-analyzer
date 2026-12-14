@@ -121,8 +121,9 @@ class CalibrateRecord(RecordCase):
         self.script_series()
         before = read_bytes(self.data.path("gate-noise.json"))
         # The twelfth run is the last of the second series; from it the machine stays busy for the whole
-        # budget (60 min in polls of 30 s, and the check that spends it), then it is quiet again.
-        self.machine.quiet_of = lambda n: not 12 <= n <= 12 + 120
+        # budget (60 min in polls of PRECONDITION_POLL_S, and the check that spends it), then it is quiet again.
+        polls = int(gate.BUSY_BUDGET_MIN * 60 / gate.PRECONDITION_POLL_S)
+        self.machine.quiet_of = lambda n: not 12 <= n <= 12 + polls
         code, line = self.measure()
         self.assertEqual(code, 2, line)
         self.assertIn("merged=false", line)

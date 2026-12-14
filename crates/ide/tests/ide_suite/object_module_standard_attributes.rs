@@ -202,7 +202,6 @@ fn business_process_this_object_resolves_head_task_and_rejects_nonexistent_name(
 }
 
 #[test]
-#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn business_process_does_not_accept_the_name_the_platform_does_not_have() {
     // The model used to carry `ГлавнаяЗадача`, which no platform version has.
     assert_eq!(
@@ -212,7 +211,6 @@ fn business_process_does_not_accept_the_name_the_platform_does_not_have() {
 }
 
 #[test]
-#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn catalog_does_not_see_a_business_process_attribute() {
     // The control for the head-task test: same bare name, but the object is a catalog.
     assert_eq!(
@@ -222,7 +220,6 @@ fn catalog_does_not_see_a_business_process_attribute() {
 }
 
 #[test]
-#[ignore = "object-module implicit self requires both field and method surface attestation before bare reads report UnresolvedName"]
 fn name_that_is_no_attribute_is_still_reported() {
     assert_eq!(
         unresolved(

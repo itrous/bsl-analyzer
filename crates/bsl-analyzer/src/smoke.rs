@@ -469,13 +469,11 @@ fn run_boot(args: &SmokeArgs) -> Result<BootResult, String> {
 fn stream_loader_batch(state: &mut GlobalState, files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>) {
     const VFS_WRITE_MINI_BATCH: usize = 16;
 
-    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(files.len());
-    for (path, contents) in files {
+    let decoded = crate::loader_decode::decode_files(files, true);
+    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
+    for (path, contents_str) in decoded {
         let std_path: &std::path::Path = path.as_ref();
         let vfs_path = vfs::VfsPath::new(std_path);
-
-        let contents_str =
-            contents.and_then(|bytes| base_db::decode_disk_bytes(&bytes).map(Arc::from));
 
         if project_model::is_bsl_source_path(std_path) {
             let mutated = if contents_str.is_some() {
@@ -1287,6 +1285,33 @@ mod tests {
         let boot = run_boot(&args).expect("boot on empty tmpdir should succeed");
         assert_eq!(boot.degraded_files_count, 0);
         assert!(boot.vfs_done_ms < Budgets::default().boot_vfs_done_ms);
+    }
+
+    #[test]
+    fn boot_large_loader_batch_keeps_verbatim_disk_inputs() {
+        use base_db::{SourceDatabase, BSL_SOURCE_ROOT};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let text = "\u{feff}// Кириллица\r\n";
+        for index in 0..65 {
+            std::fs::write(tmp.path().join(format!("Module{index}.bsl")), text).unwrap();
+        }
+        let args = SmokeArgs {
+            source_dir: tmp.path().to_path_buf(),
+            scenarios: vec![Scenario::Boot],
+            budgets: Budgets::default(),
+            json: false,
+        };
+        let boot = bootstrap_smoke(&args).unwrap();
+        assert_eq!(boot.boot.degraded_files_count, 0);
+        let db = boot.state.analysis_host.raw_database();
+        let source = db.source_root_input(BSL_SOURCE_ROOT).root(db);
+        assert_eq!(source.iter().count(), 65);
+        for id in source.iter() {
+            assert!(db.try_file_text_input(id).is_none());
+            assert_eq!(db.file_revision_input(id).revision(db), base_db::content_revision(text));
+            assert_eq!(db.file_text(id).as_ref(), text);
+        }
     }
 
     #[test]

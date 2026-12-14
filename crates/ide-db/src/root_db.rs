@@ -12,6 +12,40 @@ pub trait RootDatabase:
 {
     fn get_configuration(&self, file_id: FileId) -> Option<Arc<bsl_metadata::Configuration>>;
 
+    /// Complete source-owned module metadata from prepared per-object inputs.
+    /// `None` asks the caller to use the full-configuration compatibility path.
+    fn source_module_metadata(&self, _file_id: FileId) -> Option<hir::ModuleMetadata> {
+        None
+    }
+
+    /// Raw privileged-common-module names from the file's prepared visible roots.
+    /// `None` preserves a provider's full-configuration compatibility path.
+    fn privileged_common_module_names_from_inputs(&self, _file_id: FileId) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Ordered visible roots which declare this object's raw identity. `None`
+    /// preserves providers without complete prepared listings.
+    fn metadata_object_roots_from_inputs(
+        &self,
+        _file_id: FileId,
+        _kind: bsl_metadata::MdoType,
+        _name: &str,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        None
+    }
+
+    /// A complete object in the file's defining root, before visibility overlays.
+    /// This raw identity is needed when checking an extension form's adoption.
+    fn source_metadata_object(
+        &self,
+        file_id: FileId,
+        kind: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Option<Arc<bsl_metadata::MetadataObject>> {
+        self.get_configuration(file_id)?.find_metadata_object(kind, name).cloned().map(Arc::new)
+    }
+
     /// The configurations VISIBLE to `file_id` as separate entries (no merge):
     /// the base first, then the file's dependency chain in order (own extension
     /// last). A base-config file sees only the base; an extension file sees the

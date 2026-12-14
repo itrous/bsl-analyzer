@@ -698,6 +698,34 @@ mod tests {
         (url, handle)
     }
 
+    /// A server that reads one complete request head and closes the connection without an
+    /// answer, so the client's transport failure is decided by the bytes, not by a clock.
+    /// Returns the request and the listener: the caller checks "no retry" after the client
+    /// has already finished, never inside a window.
+    fn dropped_response() -> (String, std::thread::JoinHandle<(String, std::net::TcpListener)>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(test_utils::wait::hang_guard(Duration::from_secs(30))))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    Err(error) => panic!("test server could not read the request: {error}"),
+                }
+            }
+            drop(stream);
+            (String::from_utf8_lossy(&request).into_owned(), listener)
+        });
+        (url, handle)
+    }
+
     #[test]
     fn execute_budget_defaults_and_validation() {
         let client = Client::new("http://localhost", "", "");
@@ -736,6 +764,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(timing_contract),
+        ignore = "timing contract: the execute budget is 25 ms of wall clock"
+    )]
     async fn execute_timeout_has_unknown_outcome_and_no_retry_while_server_continues() {
         let (url, server) =
             http_response("200 OK", r#"{"success":true}"#, Duration::from_millis(150));
@@ -749,6 +781,29 @@ mod tests {
         assert!(error.to_string().contains("unknown_execution_state"));
         assert!(!error.to_string().contains(&url));
         assert_eq!(server.join().unwrap(), 1, "the independent server marker completes once");
+    }
+
+    #[tokio::test]
+    async fn execute_lost_response_has_unknown_outcome_and_no_retry() {
+        let (url, server) = dropped_response();
+        let error = Client::new(&url, "private-user", "private-password")
+            .execute_code(&ExecuteRequest { code: "x=1;".into() })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::UnknownExecutionState(_)));
+        assert!(error.to_string().contains("unknown_execution_state"));
+        let source = std::error::Error::source(&error).expect("the transport error stays attached");
+        assert!(
+            !source.to_string().contains(&url),
+            "the transport error still names the endpoint: {source}"
+        );
+        let (request, listener) = server.join().unwrap();
+        assert!(request.starts_with("POST /execute "), "server read {request:?}");
+        listener.set_nonblocking(true).unwrap();
+        match listener.accept() {
+            Ok(_) => panic!("the client resent after an unknown outcome"),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+        }
     }
 
     #[tokio::test]

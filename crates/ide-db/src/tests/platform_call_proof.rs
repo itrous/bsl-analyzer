@@ -284,3 +284,25 @@ fn platform_call_effects_use_module_code_ids() {
     let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
     assert_eq!(effect_callees(bodies.module_code().unwrap(), effects), ["XMLString"]);
 }
+
+#[test]
+fn exception_source_effects_require_the_platform_callee() {
+    for (definition, expected) in [
+        ("", vec!["ErrorDescription", "ErrorInfo", "ИнформацияОбОшибке", "ОписаниеОшибки"]),
+        (
+            "Function ErrorDescription()\nReturn Undefined;\nEndFunction",
+            vec!["ErrorInfo", "ИнформацияОбОшибке", "ОписаниеОшибки"],
+        ),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "{definition}\nProcedure Test(ErrorDescription)\nErrorDescription();\nОписаниеОшибки();\nErrorInfo();\nИнформацияОбОшибке();\nObject.ErrorDescription();\nEndProcedure"
+        ));
+        let owner = fixture.owner(fixture.caller, "Test");
+        let effects =
+            hir_ty::infer::platform_call_effects(&fixture.db, fixture.caller, owner, None, None);
+        assert!(effects.values().all(|effect| effect.current_exception_to_result));
+        let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
+        let DefWithBodyId::Method(key) = owner else { unreachable!() };
+        assert_eq!(effect_callees(bodies.body(key).unwrap(), effects), expected);
+    }
+}

@@ -23,10 +23,18 @@ Every LSP didOpen and didClose is appended as `{"method", "uri"}` to FAKE_LOG/do
        never_ready, diag_failed, search_failed, graph_failed, graph_disabled, graph_busy,
        graph_busy_no_target, graph_busy_failure, help_warn_mcp, field_unavailable_m1
   mcp (the release gate):
-       graph_answers       `graph resolve` answers `structuredContent.result.candidates`: a non-empty list
-                           that differs between queries and is cut to `top`
+       graph_answers       `graph resolve` answers `structuredContent.result`: the body with `candidates`
+                           (a non-empty list that differs between queries and is cut to `top`), `total`,
+                           `total_exact`, `truncated` and `providers`, with `freshness.completeness` beside it
        graph_answers_same  the same list for every query (the gate's control cannot tell answers apart)
        resolve_other       `graph resolve` ids carry a prefix (the answers differ from the other binary's)
+       graph_source_not_ready       the `graph` source is `not_ready`: the answer says so and is `partial`
+                                    with the reason `index_building`
+       graph_source_not_ready_short the same, and the candidate list is one shorter (a difference caused by the gap)
+       graph_source_failed          the same with `failed` (the other state of `is_partial()`)
+       graph_source_failed_short    the same with `failed` and the shorter list
+       graph_no_providers  the body names no sources at all
+       graph_freshness_not_a_dict     the body is valid but `freshness` is a string, not an object
        sweep_answers       `diagnostics workspace` answers `structuredContent.aggregates`
        sweep_extra_code    one more aggregate code `X` (for the binary it is set on)
        sweep_other_count   the same codes, one of them counted 8 times instead of 7
@@ -296,6 +304,36 @@ def resolve_candidates(query, top):
     return candidates[:top] if top else candidates
 
 
+# The sources of `graph resolve`, as the contract names them.
+PROVIDERS = [{"provider": name, "state": "answered"}
+             for name in ("graph", "metadata_listing", "module_index", "module_members", "platform")]
+# A switch that leaves the `graph` source unconsulted, and the state it names.
+SOURCE_GAPS = {"graph_source_not_ready": "not_ready", "graph_source_not_ready_short": "not_ready",
+               "graph_source_failed": "failed", "graph_source_failed_short": "failed"}
+
+
+def resolve_answer(candidates):
+    """The `graph resolve` body and freshness envelope: the source states and the
+    reason code that make a gap visible to the answer criterion."""
+    switch = next((name for name in SOURCE_GAPS if name in MODE), None)
+    state = SOURCE_GAPS.get(switch, "answered")
+    if switch and switch.endswith("_short"):
+        candidates = candidates[:-1]
+    providers = [{**p, "state": state if p["provider"] == "graph" else p["state"]} for p in PROVIDERS]
+    body = {"candidates": candidates, "total": len(candidates), "total_exact": True, "truncated": False,
+            "providers": providers}
+    if "graph_no_providers" in MODE:
+        body.pop("providers")
+    partial = state != "answered"
+    completeness = {"status": "partial" if partial else "complete",
+                    "reasons": [{"code": "index_building",
+                                 "detail": f"some name sources could not be consulted (graph: {state})"}]
+                               if partial else []}
+    if "graph_freshness_not_a_dict" in MODE:
+        return body, "building"
+    return body, {"completeness": completeness}
+
+
 def tool_result(name, args, call_index):
     action = args.get("action")
     if name == "diagnostics" and action == "status":
@@ -324,8 +362,8 @@ def tool_result(name, args, call_index):
         state = "disabled" if "graph_disabled" in MODE else "ready"
         return text(json.dumps({"state": state}))
     if name == "graph" and action == "resolve" and ("graph_answers" in MODE or "graph_answers_same" in MODE):
-        candidates = resolve_candidates(args.get("query", ""), args.get("top"))
-        return text(json.dumps({"candidates": candidates}), structured={"result": {"candidates": candidates}})
+        body, freshness = resolve_answer(resolve_candidates(args.get("query", ""), args.get("top")))
+        return text(json.dumps(body), structured={"result": body, "freshness": freshness})
     if name == "diagnostics" and action == "workspace" and "sweep_answers" in MODE:
         aggregates = [{**a, "count": 8} if "sweep_other_count" in MODE and a["code"] == "BSL001" else a
                       for a in SWEEP_AGGREGATES]

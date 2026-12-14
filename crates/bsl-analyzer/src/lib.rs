@@ -19,6 +19,7 @@ pub mod frozen_context;
 pub mod global_state;
 pub mod handlers;
 pub mod help_bootstrap;
+mod loader_decode;
 pub mod locale;
 pub mod lsp;
 pub mod mcp_install;
