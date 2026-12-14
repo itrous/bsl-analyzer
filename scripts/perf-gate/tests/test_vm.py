@@ -514,7 +514,7 @@ class SyncTest(Base):
             self.assertIn("--delete", calls[0])
         self.assertIn(f"git -C /opt/perf-gate/src fetch origin {fakes.BASE} {fakes.CANDIDATE}", joined)
         self.assertIn("cp /opt/perf-gate/corpora.toml /opt/perf-gate/data/corpora.toml", joined)
-        self.assertIn(f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/data/gate-noise.json", joined)
+        self.assertNotIn("/opt/perf-gate/data/gate-noise.json", joined)
         self.assertIn(f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/data/baseline-vkcloud.json", joined)
         self.assertIn(f"harness_sha={fakes.HARNESS_SHA}", out)
         self.assertIn("clone_created=no", out)
@@ -554,14 +554,12 @@ class SyncTest(Base):
         for call in calls:
             self.assertTrue(call[-1].startswith(f"cd {vm.REMOTE_ERP} && "))
 
-    def test_absent_data_files_are_named_not_invented(self):
-        os.unlink(os.path.join(self.tree, "scripts", "perf-nightly", "gate-noise-vkcloud.json"))
+    def test_absent_baseline_is_named_not_invented(self):
         os.unlink(os.path.join(self.tree, "scripts", "perf-nightly", "baseline-vkcloud.json"))
         controller = self.bench.up()
         _, out = quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
-        self.assertIn("gate-noise.json=absent", out)
         self.assertIn("baseline-vkcloud.json=absent", out)
-        self.assertNotIn("data/gate-noise.json", self.bench.shell.joined())
+        self.assertNotIn("/opt/perf-gate/data/baseline-vkcloud.json", self.bench.shell.joined())
 
     def test_missing_clone_is_created(self):
         self.bench.shell.first("test -d /opt/perf-gate/src", stdout="no\n")

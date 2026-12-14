@@ -1061,6 +1061,59 @@ class Candidate(GateCase):
         self.assertEqual(calls[5:], [(BASE_TAG, None, True)], "a calibration builds the base alone; a refused base nothing")
 
 
+class CloudNoise(GateCase):
+    def setUp(self):
+        super().setUp()
+        self.cloud_baseline = os.path.join(self.tmp, "baseline-vkcloud.json")
+        write_json(self.cloud_baseline, read_json(self.baseline_path))
+
+    def script_values(self):
+        def elapsed(run, call):
+            multiplier = {"graph_resolve": 0.989, "diagnostics_workspace": 1.038}.get(call)
+            if multiplier is not None:
+                return 100.0 * multiplier if run.role == "c" else 100.0
+
+        return {"elapsed": elapsed}
+
+    def test_cloud_passes_without_a_calibration(self):
+        os.remove(self.data.path("gate-noise.json"))
+        code, summary, _ = self.gate("--baseline", self.cloud_baseline)
+        self.assertEqual((code, summary["verdict"], summary["record"]["verdict"]), (0, "pass", "pass"),
+                         summary["reasons"])
+        self.assertIsNone(summary["noise"])
+        self.assertEqual(len(summary["runs"]), 9)
+        for key, delta in (("graph_resolve_s", -0.011), ("diagnostics_workspace_s", 0.038)):
+            row = self.row(summary, key)
+            self.assertAlmostEqual(row["delta"], delta)
+            self.assertEqual((row["outcome"], row["limit"], row["noise"]), ("ok", 0.05, None))
+
+    def test_cloud_ignores_stale_calibration_but_still_blocks_above_the_bar(self):
+        self.write_noise(wall=0.067, decisive=0.077, fingerprints={})
+        self.script.values["wall"] = candidate_slower(1.057)
+        code, summary, _ = self.gate("--baseline", self.cloud_baseline)
+        self.assertEqual((code, summary["verdict"], summary["reasons"]), (1, "block", ["block: graph_ready_s"]))
+        self.assertEqual(self.decided(summary), {"ok", "block"})
+        self.assertEqual(self.row(summary, "graph_ready_s")["limit"], 0.05)
+
+    def test_cloud_blocks_work_over_the_bar_even_with_a_fresh_high_noise(self):
+        self.write_noise(decisive=0.077)
+        self.script.values["elapsed"] = timed("graph_resolve", lambda run: 105.1 if run.role == "c" else 100.0)
+        code, summary, _ = self.gate("--baseline", self.cloud_baseline)
+        self.assertEqual((code, summary["verdict"], summary["reasons"]), (1, "block", ["block: graph_resolve_s"]))
+        self.assertEqual(self.row(summary, "graph_resolve_s")["limit"], 0.05)
+
+    def test_home_calibration_still_makes_work_metrics_noisy(self):
+        self.script.values["wall"] = candidate_slower(1.057)
+        noise = self.write_noise(wall=0.067, decisive=0.077)
+        noise["entries"]["erp/mcp-graph/cold/diagnostics_workspace_s"]["noise"] = 0.074
+        write_json(self.data.path("gate-noise.json"), noise)
+        code, summary, _ = self.gate()
+        self.assertEqual((code, summary["verdict"]), (2, "incomplete"))
+        self.assertEqual(summary["reasons"], ["noisy: graph_resolve_s", "noisy: diagnostics_workspace_s"])
+        wall = self.row(summary, "graph_ready_s")
+        self.assertEqual((wall["outcome"], wall["limit"]), ("noise", 0.067))
+
+
 class StaleNoise(GateCase):
     def test_stale_noise_refuses_before_build(self):
         fingerprint = self.fingerprint()
