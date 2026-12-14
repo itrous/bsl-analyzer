@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "profile": {
+    "config_sha256": "b77bd7bbd78aa8dbf50bfb8966388a2314a6738c2d3c2cfce3d2fede49055c77",
+    "cpu_model": "Intel Xeon Processor (Icelake)",
+    "gate_schema": 1,
+    "harness_schema": 1,
+    "kernel": "6.8.0-134-generic",
+    "mem_total": "31 GiB",
+    "nproc": 16,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "source_commit": "9469321be80a4d3903b224d0ab7fab385d4ac655"
+  },
+  "protocol": {
+    "build": "release",
+    "call_timeout_s": 1800.0,
+    "corpus": "erp",
+    "extra_resolve": ["ЗначениеРеквизитаОбъекта", "ЗначениеРеквизит", "ОбщегоНазначения"],
+    "extra_top": 50,
+    "module": "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
+    "pauses_s": [5.0, 10.0, 5.0],
+    "runs": 3,
+    "scenario": "mcp-graph",
+    "sweep_max_files": 5000,
+    "symbols": ["ОбщегоНазначения.ОбщийМодуль", "ОбщегоНазначения.ЗначениеРеквизитаОбъекта"],
+    "temp": "cold"
+  },
+  "metrics": {
+    "graph_ready_s": {
+      "value": 178.01244792600005, "unit": "s", "aggregate": "median_A",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+    },
+    "graph_ready_cpu_s": {
+      "value": 1227.18, "unit": "s", "aggregate": "median_A",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+    },
+    "graph_resolve_s": {
+      "value": 18.48862886699999, "unit": "s", "aggregate": "median_A",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+    },
+    "diagnostics_workspace_s": {
+      "value": 31.880065082999863, "unit": "s", "aggregate": "median_A",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+    },
+    "hwm_kb": {
+      "value": 3906028, "unit": "KB", "aggregate": "max_A",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+    },
+    "references_1_s": {
+      "value": 35.98526438099998, "unit": "s", "aggregate": "median_B",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+    },
+    "references_2_same_s": {
+      "value": 8.14423615900023, "unit": "s", "aggregate": "median_B",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+    },
+    "references_3_other_s": {
+      "value": 18.342160988999694, "unit": "s", "aggregate": "median_B",
+      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
+      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+    }
+  }
+}

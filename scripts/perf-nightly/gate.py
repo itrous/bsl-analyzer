@@ -12,9 +12,11 @@ measured again. `gate-calibrate` measures the base alone and writes
 
 The second base is `baseline.json`: the best confirmed value of each metric,
 judged by `C > R·(1+ν)` on the full profile and protocol of the record. Memory
-without a measured ν is held to the bar instead, and never counts as improved. A
-second round measures an improvement over it; neither the gate nor the night
-writes the file. `record_night` measures develop against it with the same runs.
+without a measured ν is held to the bar instead, and never counts as improved.
+The VK Cloud row measures no ν at all: every record it holds is judged by the
+bar the same way. A second round measures an improvement over it; neither the
+gate nor the night writes the file. `record_night` measures develop against it
+with the same runs.
 
 The CPU time is observed against both bases and decides nothing. New features
 buy no time and no memory: the sweep and the CHANGELOG enter no judgement.
@@ -1223,6 +1225,9 @@ class Baseline:
 
     def __init__(self, path: str):
         self.path = path
+        # The cloud row carries its mark in the basename, the same mark the
+        # gate's own noise step reads: one file, one identification.
+        self.cloud = os.path.basename(path) == VKCLOUD_BASELINE_NAME
         self.sha256 = None
         self.profile: dict = {}
         self.protocol: dict = {}
@@ -1269,12 +1274,13 @@ class Baseline:
 
     def problem(self, key: str) -> str | None:
         """Why this record cannot judge its metric. Memory without a measured
-        tolerance still can: `record_row` holds it to the bar."""
+        tolerance still can: `record_row` holds it to the bar. The cloud row
+        does not require a measured tolerance, but rejects a malformed one."""
         invalid = self.invalid(key)
         if invalid:
             return invalid
         noise = self.metrics[key].get("noise")
-        if noise_value(noise) is not None or (key == HWM_METRIC.key and noise_absent(noise)):
+        if noise_value(noise) is not None or ((self.cloud or key == HWM_METRIC.key) and noise_absent(noise)):
             return None
         return f"record_no_noise:{key}"
 
@@ -1409,10 +1415,17 @@ def memory_base_row(baseline: Baseline, print_: dict | None, rounds: list[dict])
     row = {"metric": MEMORY_A_KEY, "kind": "memory_base", "base": {"state": None, "value": None},
            "candidate": {"state": None, "value": None}, "delta": None, "noise": nu, "limit": None,
            "outcome": "incomplete", "reason": None, "rounds": []}
-    blocked = "; ".join(baseline.incomparable(print_)) or (None if nu is not None else f"record_no_noise:{MEMORY_A_KEY}")
+    blocked = "; ".join(baseline.incomparable(print_))
+    base_noise = noise.get("base_A_noise") if isinstance(noise, dict) else None
+    outer_valid = noise_absent(noise) or noise_value(noise) is not None
+    inner_valid = noise_absent(base_noise) or nu is not None
+    if not blocked and (not baseline.cloud and nu is None or baseline.cloud and not (outer_valid and inner_valid)):
+        blocked = f"record_no_noise:{MEMORY_A_KEY}"
     if blocked:
         row["reason"] = blocked
         return row
+    # The bar is a margin, not a measured noise: `noise` stays null and nothing counts as improved.
+    margin = verdict.GATE_BAR if nu is None else nu
     for round_ in rounds:
         b_state, b_value = peak([round_["base"]])
         c_state, c_value = peak([round_["candidate"]])
@@ -1420,8 +1433,8 @@ def memory_base_row(baseline: Baseline, print_: dict | None, rounds: list[dict])
                 "delta": None, "limit": None, "outcome": side_outcome(b_state, c_state)}
         if cell["outcome"] is None:
             cell["delta"] = _delta(b_value, c_value)
-            cell["limit"] = verdict.record_limit(b_value, nu)
-            cell["outcome"] = verdict.record_outcome(c_value, b_value, nu)
+            cell["limit"] = verdict.record_limit(b_value, margin)
+            cell["outcome"] = verdict.record_outcome(c_value, b_value, margin)
         row["rounds"].append(cell)
     worst = _worst_cell(row["rounds"])
     row.update(base=worst["base"], candidate=worst["candidate"], delta=worst["delta"], limit=worst["limit"],
@@ -1549,7 +1562,7 @@ def _gate(args, clock, builder, machine, data: Data, out_dir: str, summary: dict
     print_ = fingerprint(machine, source)
     summary["record"] = record_section(baseline, print_, [], keys, probe)
     noise = None
-    if os.path.basename(baseline.path) != VKCLOUD_BASELINE_NAME:
+    if not baseline.cloud:
         noise = read_noise(data)
         stale = noise_stale(noise, print_)
         summary["noise"] = {"status": stale or "current",
