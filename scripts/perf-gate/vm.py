@@ -45,6 +45,7 @@ AVAILABILITY_ZONE = "MS1"
 
 REMOTE_SRC = "/opt/perf-gate/src"
 REMOTE_DATA = "/opt/perf-gate/data"
+BASELINE_NAME = "baseline-vkcloud.json"
 REMOTE_ERP = "/opt/perf-gate/erp-at-9469321"
 REMOTE_CORPORA = "/opt/perf-gate/corpora.toml"
 VM_USER = "ubuntu"
@@ -447,7 +448,7 @@ def gate_command(base: str, candidate: str, label: str) -> str:
     tokens = ["env", "-i", *(f"{name}={value}" for name, value in gate_env().items()),
               "python3", "-B", f"{REMOTE_SRC}/scripts/perf-nightly/perf_nightly.py", "gate",
               "--data-dir", REMOTE_DATA, "--base", base, "--candidate", candidate,
-              "--label", label, "--baseline", f"{REMOTE_DATA}/baseline-vkcloud.json"]
+              "--label", label, "--baseline", f"{REMOTE_DATA}/{BASELINE_NAME}"]
     return " ".join(tokens)
 
 
@@ -715,20 +716,14 @@ class Controller:
         if reply.returncode != 0:
             raise Failure("sync_failed", f"mkdir: {reply.stderr.strip()[:400]}")
 
-        # The harness reads `gate-noise.json` from the data dir by a fixed name
-        # and takes the record path from `--baseline`; the repository keeps both
-        # under their own names.
-        data_files = (("gate-noise-vkcloud.json", "gate-noise.json"),
-                      ("baseline-vkcloud.json", "baseline-vkcloud.json"))
-        for local_name, remote_name in data_files:
-            source = os.path.join(SCRIPTS, "perf-nightly", local_name)
-            if not os.path.isfile(source):
-                print(f"{remote_name}=absent")
-                continue
-            reply = self.rsync(source, f"{VM_USER}@{ip}:{REMOTE_DATA}/{remote_name}")
+        source = os.path.join(SCRIPTS, "perf-nightly", BASELINE_NAME)
+        if os.path.isfile(source):
+            reply = self.rsync(source, f"{VM_USER}@{ip}:{REMOTE_DATA}/{BASELINE_NAME}")
             if reply.returncode != 0:
-                raise Failure("sync_failed", f"rsync {local_name}: {reply.stderr.strip()[:400]}")
-            print(f"{remote_name}=present")
+                raise Failure("sync_failed", f"rsync {BASELINE_NAME}: {reply.stderr.strip()[:400]}")
+            print(f"{BASELINE_NAME}=present")
+        else:
+            print(f"{BASELINE_NAME}=absent")
 
         reply = self.ssh(ip, f"cp {REMOTE_CORPORA} {REMOTE_DATA}/corpora.toml")
         if reply.returncode != 0:
@@ -746,8 +741,7 @@ class Controller:
     def warm(self, label: str) -> None:
         """Read every tracked ERP file twice: the page cache must be hot for the gate.
 
-        A cold series on Ceph lifted ν above 5 % (plan И10), so the warm pass is
-        part of the contract, not an optimization.
+        A cold series on Ceph is not comparable to a warmed one.
         """
         self._guard("warm")
         state = self._load(label)
