@@ -3,7 +3,7 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::AnalysisContext;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig};
-use bsl_platform::deprecation::{self, DeprecationEntry, DisplayKind, ElementKind, Lookup};
+use hir::platform_facts::{DeprecationEntry, DisplayKind, ElementKind, Lookup};
 use hir::LocalRange;
 use hir::Name;
 use stdx::case::CaseExt;
@@ -38,10 +38,15 @@ pub fn from_hir(
     }
 
     let entry = if is_property {
-        deprecation::registry()
-            .lookup(Lookup::property(type_name.as_str(), member_name.as_str()))?
+        hir::platform_facts::deprecated_entry(Lookup::property(
+            type_name.as_str(),
+            member_name.as_str(),
+        ))?
     } else {
-        deprecation::registry().lookup(Lookup::method(type_name.as_str(), member_name.as_str()))?
+        hir::platform_facts::deprecated_entry(Lookup::method(
+            type_name.as_str(),
+            member_name.as_str(),
+        ))?
     };
     if !matches_expected_kind(entry, is_property) {
         return None;
@@ -86,7 +91,7 @@ pub(crate) fn is_excluded(config: &DiagnosticsConfig, flagged_name: &str) -> boo
     }
     let flagged = flagged_name.fold_lower();
     let excluded: Vec<String> = excluded.iter().map(|name| name.fold_lower()).collect();
-    deprecation::registry().entries().iter().any(|entry| {
+    hir::platform_facts::deprecated_entries().iter().any(|entry| {
         let names = entry_names(entry);
         names.contains(&flagged) && excluded.iter().any(|name| names.contains(name))
     })
@@ -137,7 +142,7 @@ pub(crate) fn unknown_excluded_names(diagnostics: &serde_json::Value) -> Vec<Exc
 
 fn is_registry_name(name: &str) -> bool {
     let name = name.fold_lower();
-    deprecation::registry().entries().iter().any(|entry| entry_names(entry).contains(&name))
+    hir::platform_facts::deprecated_entries().iter().any(|entry| entry_names(entry).contains(&name))
 }
 
 /// A ready `exclude` entry for an unknown `Deprecated…` key, so that the author of
@@ -149,7 +154,7 @@ pub(crate) fn exclude_suggestion(key: &str) -> Option<String> {
     let mut names: Vec<&'static str> = Vec::new();
     if let Some(rest) = key.strip_prefix("Deprecated").filter(|rest| !rest.is_empty()) {
         let rest = rest.fold_lower();
-        for entry in deprecation::registry().entries() {
+        for entry in hir::platform_facts::deprecated_entries() {
             if suggests_entry(entry, &rest) && !names.contains(&entry.ru) {
                 names.push(entry.ru);
             }
@@ -217,9 +222,9 @@ fn member_alias(entry: &DeprecationEntry, member_name: &str) -> Option<MemberAli
 fn type_name_for_alias(type_name: &str, alias: MemberAlias) -> &str {
     match alias {
         MemberAlias::Russian => type_name,
-        MemberAlias::English => match bsl_platform::PlatformData::instance().get_type(type_name) {
-            Some(ty) if !ty.english_name.is_empty() => ty.english_name.as_str(),
-            _ => type_name,
+        MemberAlias::English => match hir::platform_facts::platform_type_english_name(type_name) {
+            Some(english_name) => english_name,
+            None => type_name,
         },
     }
 }

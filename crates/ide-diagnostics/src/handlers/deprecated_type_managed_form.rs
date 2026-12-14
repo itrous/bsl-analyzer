@@ -1,6 +1,6 @@
 use crate::AnalysisContext;
 use crate::{Diagnostic, DiagnosticCode};
-use bsl_platform::deprecation::DeprecationEntry;
+use hir::platform_facts::DeprecationEntry;
 use hir::LocalRange;
 
 use super::deprecated_platform_api;

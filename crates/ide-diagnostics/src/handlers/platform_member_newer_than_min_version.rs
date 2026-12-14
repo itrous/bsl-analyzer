@@ -2,9 +2,9 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::{AnalysisContext, BodyContext};
 use crate::{Diagnostic, DiagnosticCode};
-use bsl_platform::PlatformVersion;
 use hir::LocalRange;
 use hir::Name;
+use hir::PlatformVersion;
 use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {

@@ -29,7 +29,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     };
     let name = ctx.text_of(range);
-    let Some(function) = bsl_platform::PlatformDataInner::instance().get_global_function(&name)
+    let Some(thick_client_only) = hir::platform_facts::global_function_is_thick_client_only(&name)
     else {
         return;
     };
@@ -46,12 +46,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if decl.directives.len() == 1
         && decl.directives[0] == hir::AnnotationKind::AtClient
         && ctx.module_metadata().form.as_ref().is_some_and(|form| {
-            form.form_type() == bsl_metadata::FormType::Managed
-                && function.context.is_some_and(|availability| {
-                    !availability.thin_client
-                        && !availability.web_client
-                        && !availability.mobile_client
-                })
+            form.form_type() == bsl_metadata::FormType::Managed && thick_client_only
         })
     {
         return;

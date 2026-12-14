@@ -1,7 +1,7 @@
 use crate::{
     handlers, AnalysisContext, BodyContext, Diagnostic, DiagnosticCode, DiagnosticsContext,
 };
-use bsl_platform::security::Category as SecurityCategory;
+use hir::SecurityCategory;
 use hir::{
     BodySourceMap, DefWithBodyId, ExprId, InferenceDiagnostic, LocalRange, RedundantAccessKind,
 };
