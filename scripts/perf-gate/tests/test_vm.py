@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import tempfile
@@ -504,8 +505,13 @@ class SyncTest(Base):
         nightly = os.path.join(self.tree, "scripts", "perf-nightly")
         bench = os.path.join(self.tree, "scripts", "lsp-bench")
         remote_scripts = f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/src/scripts"
-        self.assertIn(f"rsync -a --delete {nightly}/ {remote_scripts}/perf-nightly/", joined)
-        self.assertIn(f"rsync -a --delete {bench}/ {remote_scripts}/lsp-bench/", joined)
+        for source, name in ((nightly, "perf-nightly"), (bench, "lsp-bench")):
+            calls = [call for call in self.bench.shell.commands
+                     if call[0] == "rsync" and call[-2:] ==
+                     [f"{source}/", f"{remote_scripts}/{name}/"]]
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-a", calls[0])
+            self.assertIn("--delete", calls[0])
         self.assertIn(f"git -C /opt/perf-gate/src fetch origin {fakes.BASE} {fakes.CANDIDATE}", joined)
         self.assertIn("cp /opt/perf-gate/corpora.toml /opt/perf-gate/data/corpora.toml", joined)
         self.assertIn(f"ubuntu@{fakes.VM_IP}:/opt/perf-gate/data/gate-noise.json", joined)
@@ -515,6 +521,38 @@ class SyncTest(Base):
         state = fakes.read_state(self.root)
         self.assertEqual(state["harness_sha"], fakes.HARNESS_SHA)
         self.assertEqual(state["base"], fakes.BASE)
+
+    def test_rsync_uses_same_ssh_security_and_identity_options(self):
+        controller = self.bench.up()
+        quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        ssh = self.bench.shell.find("StrictHostKeyChecking=accept-new")[0]
+        rsyncs = [call for call in self.bench.shell.commands if call[0] == "rsync"]
+        self.assertTrue(rsyncs)
+        for call in rsyncs:
+            transport = shlex.split(call[call.index("-e") + 1])
+            self.assertEqual(transport, ssh[:-2])
+
+    def test_fresh_clone_has_parents_before_rsync(self):
+        self.bench.shell.first("test -d /opt/perf-gate/src", stdout="no\n")
+        controller = self.bench.up()
+        quiet(controller.sync, fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        calls = self.bench.shell.commands
+        commands = [call[-1] for call in calls]
+        parent = commands.index("mkdir -p /opt/perf-gate")
+        clone = next(i for i, cmd in enumerate(commands) if cmd.startswith("git clone "))
+        scripts = commands.index("mkdir -p /opt/perf-gate/src/scripts")
+        rsync = next(i for i, call in enumerate(calls) if call[0] == "rsync")
+        self.assertLess(parent, clone)
+        self.assertLess(clone, scripts)
+        self.assertLess(scripts, rsync)
+
+    def test_warm_reads_from_corpus_root(self):
+        controller = self.bench.up()
+        quiet(controller.warm, fakes.LABEL)
+        calls = self.bench.shell.find("ls-files -z")
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertTrue(call[-1].startswith(f"cd {vm.REMOTE_ERP} && "))
 
     def test_absent_data_files_are_named_not_invented(self):
         os.unlink(os.path.join(self.tree, "scripts", "perf-nightly", "gate-noise-vkcloud.json"))
