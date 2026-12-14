@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -518,17 +519,19 @@ class Controller:
 
     # ------------------------------------------------------------------ ssh
 
-    def ssh(self, ip: str, command: str, timeout: float | None = None):
-        argv = ["ssh", "-i", self.settings.ssh_key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+    def ssh_options(self) -> list[str]:
+        return ["ssh", "-i", self.settings.ssh_key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
-                "-o", f"UserKnownHostsFile={self.known_hosts()}", "-o", "ConnectTimeout=10",
-                f"{VM_USER}@{ip}", command]
+                "-o", f"UserKnownHostsFile={self.known_hosts()}", "-o", "ConnectTimeout=10"]
+
+    def ssh(self, ip: str, command: str, timeout: float | None = None):
+        argv = [*self.ssh_options(), f"{VM_USER}@{ip}", command]
         return self.shell.run(argv, timeout=timeout)
 
     def rsync(self, source: str, target: str, extra: list[str] | None = None):
         # A trailing slash on the source is load-bearing: it copies the
         # directory contents into the target instead of nesting the directory.
-        argv = ["rsync", "-a", *(extra or []), source, target]
+        argv = ["rsync", "-a", "-e", shlex.join(self.ssh_options()), *(extra or []), source, target]
         return self.shell.run(argv, timeout=UP_TIMEOUT_S)
 
     def _guard(self, phase: str) -> None:
@@ -687,9 +690,16 @@ class Controller:
             origin = self.git(["remote", "get-url", "origin"]).stdout.strip()
             if not origin:
                 raise Failure("sync_failed", "no origin remote to clone the harness from")
+            reply = self.ssh(ip, f"mkdir -p {os.path.dirname(REMOTE_SRC)}")
+            if reply.returncode != 0:
+                raise Failure("sync_failed", f"mkdir: {reply.stderr.strip()[:400]}")
             reply = self.ssh(ip, f"git clone --no-checkout {origin} {REMOTE_SRC}")
             if reply.returncode != 0:
                 raise Failure("sync_failed", f"clone: {reply.stderr.strip()[:400]}")
+
+        reply = self.ssh(ip, f"mkdir -p {REMOTE_SRC}/scripts")
+        if reply.returncode != 0:
+            raise Failure("sync_failed", f"mkdir scripts: {reply.stderr.strip()[:400]}")
 
         for name in HARNESS_DIRS:
             reply = self.rsync(os.path.join(SCRIPTS, name) + "/",
@@ -742,7 +752,7 @@ class Controller:
         self._guard("warm")
         state = self._load(label)
         ip = state["server"]["ip"]
-        command = f"git -C {REMOTE_ERP} ls-files -z | xargs -0 -n 64 cat > /dev/null"
+        command = f"cd {REMOTE_ERP} && git ls-files -z | xargs -0 -n 64 cat > /dev/null"
         times = []
         for _ in range(2):
             started = self.clock.monotonic()
