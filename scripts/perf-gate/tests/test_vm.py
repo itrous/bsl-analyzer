@@ -83,19 +83,112 @@ class CheckTest(Base):
             self.bench.make().check(fakes.BASE, fakes.BASE, fakes.LABEL)
         self.assertEqual(ctx.exception.reason, "input_invalid")
 
-    def test_candidate_outside_develop_and_tags_is_refused(self):
-        self.bench.shell.first("merge-base --is-ancestor", returncode=1)
+    def test_candidate_outside_origin_and_tags_is_refused(self):
+        self.bench.shell.first("for-each-ref --contains", stdout="")
         self.bench.shell.first("tag --points-at", stdout="")
         with self.assertRaises(vm.Failure) as ctx:
             self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
         self.assertEqual(ctx.exception.reason, "input_invalid")
-        self.assertIn("origin/develop", ctx.exception.detail)
+        self.assertIn("origin", ctx.exception.detail)
+
+    def test_candidate_reachable_from_origin_branch_is_accepted(self):
+        self.bench.shell.first(
+            "for-each-ref --contains",
+            stdout=f"{fakes.CANDIDATE} commit\trefs/remotes/origin/pio/release-0-4-9\n")
+        self.bench.shell.first("tag --points-at", stdout="")
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        calls = self.bench.shell.find("for-each-ref --contains")
+        self.assertEqual(calls[0][-1], "refs/remotes/origin")
+        self.assertTrue(self.bench.shell.find("fetch --quiet --prune origin"))
+
+    def test_fetch_is_noninteractive_and_has_no_stdin(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        index = next(i for i, env in enumerate(self.bench.shell.envs) if env is not None)
+        fetch_env = self.bench.shell.envs[index]
+        self.assertEqual(fetch_env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(fetch_env["GIT_ASKPASS"], "/bin/false")
+        self.assertEqual(fetch_env["SSH_ASKPASS"], "/bin/false")
+        self.assertEqual(fetch_env["SSH_ASKPASS_REQUIRE"], "never")
+        self.assertEqual(self.bench.shell.inputs[index], "")
+        self.assertTrue(self.bench.shell.sessions[index])
+
+    def test_fetch_preserves_configured_ssh_settings(self):
+        for ssh_env in ({"GIT_SSH_COMMAND": "ssh -i /tmp/key",
+                         "GIT_SSH": "/usr/local/bin/custom-ssh"},
+                        {"GIT_SSH_COMMAND": ""}):
+            with self.subTest(ssh_env=ssh_env):
+                bench = self.fresh()
+                with mock.patch.dict(os.environ, ssh_env):
+                    bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+                fetch_env = next(env for env in bench.shell.envs if env is not None)
+                for key, value in ssh_env.items():
+                    self.assertEqual(fetch_env[key], value)
+
+    def test_label_is_validated_before_fetch(self):
+        self.bench.shell.first("fetch --quiet --prune origin", returncode=128, stderr="offline\n")
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, "../bad")
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertEqual(self.bench.shell.find("fetch"), [])
+
+    def test_fetch_failure_is_named_with_its_reason(self):
+        self.bench.shell.first("fetch --quiet --prune origin", returncode=128,
+                               stderr="fatal: Could not read from remote repository.\n")
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "fetch_failed")
+        self.assertIn("Could not read from remote repository", ctx.exception.detail)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_fetch_failure_masks_credentials_in_stderr(self):
+        self.bench.shell.first(
+            "fetch --quiet --prune origin", returncode=128,
+            stderr="fatal: unable to access 'https://ci-token:S3CR3T@example.com/repo.git/': "
+                   "The requested URL returned error: 403\n")
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "fetch_failed")
+        self.assertNotIn("S3CR3T", str(ctx.exception))
+        self.assertIn("***@example.com", ctx.exception.detail)
+
+    def test_fetch_uses_explicit_heads_refspec(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        fetch = self.bench.shell.find("fetch --quiet --prune origin")[0]
+        self.assertIn("+refs/heads/*:refs/remotes/origin/*", fetch)
+
+    def test_base_tag_is_checked_after_fetch(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        calls = [" ".join(argv) for argv in self.bench.shell.commands]
+        fetch = next(i for i, call in enumerate(calls) if "fetch --quiet --prune origin" in call)
+        tag = next(i for i, call in enumerate(calls) if "rev-parse --verify refs/tags/" in call)
+        self.assertLess(fetch, tag)
+
+    def test_fetch_timeout_is_a_named_refusal(self):
+        def timeout(argv):
+            raise vm.subprocess.TimeoutExpired(argv, 120)
+
+        self.bench.shell.first("fetch --quiet --prune origin", effect=timeout)
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "fetch_failed")
+        self.assertIn("timed out", ctx.exception.detail)
+        self.assertEqual(self.bench.http.log, [])
+
+    def test_candidate_ancestor_of_develop_is_accepted(self):
+        self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+
+    def test_unknown_candidate_is_refused(self):
+        self.bench.shell.first(f"--verify {fakes.CANDIDATE}^{{commit}}", returncode=1)
+        with self.assertRaises(vm.Failure) as ctx:
+            self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
+        self.assertEqual(ctx.exception.reason, "input_invalid")
+        self.assertIn("unknown commit", ctx.exception.detail)
 
     def test_uppercase_sha_is_the_same_candidate(self):
         self.bench.make().check(fakes.BASE, fakes.CANDIDATE.upper(), fakes.LABEL)
 
     def test_tagged_candidate_is_accepted(self):
-        self.bench.shell.first("merge-base --is-ancestor", returncode=1)
+        self.bench.shell.first("for-each-ref --contains", stdout="")
         self.bench.shell.first("tag --points-at", stdout=fakes.BASE + "\n")
         self.bench.make().check(fakes.BASE, fakes.CANDIDATE, fakes.LABEL)
 
@@ -118,6 +211,7 @@ class CheckTest(Base):
         self.assertEqual(ctx.exception.reason, "input_invalid")
         self.assertIn("exists", ctx.exception.detail)
         self.assertEqual(self.bench.http.log, [])
+        self.assertEqual(self.bench.shell.find("fetch"), [])
 
     def test_missing_base_tag_is_refused_before_up(self):
         self.bench.shell.first("rev-parse --verify refs/tags/", returncode=1)
@@ -200,6 +294,49 @@ class CloudsYamlTest(unittest.TestCase):
     def test_secrets_are_masked_in_messages(self):
         settings = vm.Settings({"OS_PASSWORD": "hunter2"})
         self.assertEqual(settings.scrub("rc 401 password=hunter2"), "rc 401 password=***")
+        self.assertEqual(settings.scrub("https://user:token@example.com/repo.git"),
+                         "https://***@example.com/repo.git")
+        self.assertEqual(settings.scrub("https://alice@corp.example:S3CR3T@git.example.com/repo.git"),
+                         "https://***@git.example.com/repo.git")
+        self.assertEqual(settings.scrub("https://example.com?contact=a@b"),
+                         "https://example.com?contact=a@b")
+
+
+class ShellTest(unittest.TestCase):
+    def test_timeout_kills_the_process_group(self):
+        with mock.patch.object(vm.os, "killpg", wraps=vm.os.killpg) as killpg:
+            with self.assertRaises(vm.subprocess.TimeoutExpired):
+                vm.Shell().run([sys.executable, "-c", "import time; time.sleep(30)"],
+                               timeout=0.2, input="", start_new_session=True)
+        killpg.assert_called_once()
+        self.assertEqual(killpg.call_args[0][1], vm.signal.SIGKILL)
+
+    def test_timeout_after_group_kill_does_not_wait_forever(self):
+        process = mock.MagicMock()
+        process.pid = 12345
+        process.communicate.side_effect = [vm.subprocess.TimeoutExpired(["git"], 1),
+                                           vm.subprocess.TimeoutExpired(["git"], 1)]
+        process.__enter__.return_value = process
+        with mock.patch.object(vm.subprocess, "Popen", return_value=process), \
+                mock.patch.object(vm.os, "killpg"):
+            with self.assertRaises(vm.subprocess.TimeoutExpired):
+                vm.Shell().run(["git"], timeout=1, input="", start_new_session=True)
+        calls = process.communicate.call_args_list
+        self.assertEqual(calls[0], mock.call(input="", timeout=1))
+        self.assertIn("timeout", calls[1].kwargs)
+
+    def test_interrupt_kills_the_group_and_closes_the_process(self):
+        process = mock.MagicMock()
+        process.pid = 12345
+        process.communicate.side_effect = KeyboardInterrupt
+        process.__enter__.return_value = process
+        with mock.patch.object(vm.subprocess, "Popen", return_value=process), \
+                mock.patch.object(vm.os, "killpg") as killpg:
+            with self.assertRaises(KeyboardInterrupt):
+                vm.Shell().run(["git"], timeout=1, input="", start_new_session=True)
+        killpg.assert_called_once_with(12345, vm.signal.SIGKILL)
+        process.wait.assert_called_once()
+        process.__exit__.assert_called_once()
 
 
 class TransportTest(unittest.TestCase):

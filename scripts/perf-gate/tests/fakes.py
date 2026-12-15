@@ -199,6 +199,9 @@ class FakeShell:
     def __init__(self):
         self.rules: list[tuple] = []
         self.commands: list[list[str]] = []
+        self.envs: list[dict | None] = []
+        self.inputs: list[str | None] = []
+        self.sessions: list[bool] = []
         self.default = subprocess.CompletedProcess([], 0, "", "")
 
     def on(self, marker: str, stdout: str = "", returncode: int = 0, stderr: str = "",
@@ -210,9 +213,13 @@ class FakeShell:
         """A rule that wins over the fixture defaults."""
         self.rules.insert(0, (marker, stdout, returncode, stderr, effect))
 
-    def run(self, argv: list[str], timeout: float | None = None, input=None):
+    def run(self, argv: list[str], timeout: float | None = None, input=None, env=None,
+            start_new_session=False):
         joined = " ".join(argv)
         self.commands.append(argv)
+        self.envs.append(env)
+        self.inputs.append(input)
+        self.sessions.append(start_new_session)
         for marker, stdout, returncode, stderr, effect in self.rules:
             if marker in joined:
                 if effect is not None:
@@ -272,7 +279,8 @@ class Bench:
     def _install_shell(self) -> None:
         self.shell.on("rev-parse --verify refs/tags/", stdout=BASE_SHA + "\n")
         self.shell.on(f"--verify {CANDIDATE}^{{commit}}", stdout=CANDIDATE + "\n")
-        self.shell.on("merge-base --is-ancestor", returncode=0)
+        self.shell.on("for-each-ref --contains",
+                      stdout=f"{CANDIDATE} commit\trefs/remotes/origin/develop\n")
         self.shell.on("tag --points-at", stdout="")
         self.shell.on("rev-parse HEAD", stdout=HARNESS_SHA + "\n")
         self.shell.on("remote get-url origin", stdout="https://example.test/repo.git\n")
