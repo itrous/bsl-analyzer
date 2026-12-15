@@ -164,8 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
 конфиг search baseline и `bsl-analyzer cache list` / `cache prune`. Тип элементов управляемой
 формы (`Элементы.<Имя>`) доказывается путевой проверкой, поэтому несуществующий метод кнопки
 и свойство через локальный псевдоним отмечаются. `MissingCodeTryCatchEx`
-требует доказанного исхода обработчика, поиск ссылок на метаданные получил предел файлов с
-частичным ответом, а `mcp install` записывает флаги набора источников и `--cache-dir`.
+требует доказанного исхода обработчика, а поиск ссылок на метаданные получил предел файлов с
+частичным ответом.
 Пункты об аттестациях и о `start_line_platform` лежат также в `[Unreleased]`.
 
 - bsl-platform, diagnostics: аттестована поверхность МЕТОДОВ восьми видов объектов конфигурации
@@ -257,8 +257,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   с `--execute`, называя для каждого каталога причину выбора или отказа; инвентаризация лежит в
   `mcp-server` и годится обеим точкам входа.
 - cli, mcp, project-model: переменная `BSL_SEARCH_BASELINE_CONFIG` задаёт внешний TOML-конфиг
-  централизованного baseline (сервер, база, схема, `pool_max_size`) вместо серверных адресов в каждом
-  репозитории; конфиг применяется и к search baseline, и к PostgreSQL Graph Baseline.
+  централизованного baseline (`backend`, `postgres`, `embedding`) вместо серверных адресов в каждом
+  репозитории; конфиг применяется и к search baseline, и к PostgreSQL Graph Baseline. Размер пула
+  соединений задаёт отдельная переменная `BSL_SEARCH_PG_POOL_MAX` (`1..=16`), а не ключ TOML.
 - mcp, cli: `graph-baseline` публикует и выбирает снапшот графа в PostgreSQL: схема `graph_snapshots`,
   `graph_nodes`, `graph_edges`, `graph_in_degree`, `graph_files`, `graph_unresolved_calls`, миграции через
   роль `migrator`, публикация через `writer`, чтение — резолв снапшота плюс локальный оверлей.
@@ -280,12 +281,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   с разрешением исходной цели, отвечает `partial` с `file_limit`, если бюджета не хватило на оставшиеся
   контексты, и не приписывает найденные ссылки единственной цели; настройка LSP собственный предел MCP
   не меняет.
-- cli: `mcp install` записывает в конфигурацию клиента `--cache-dir` и флаги набора источников
-  (`--configuration-root`, `--extension`, `--extension-depends-on`, `--no-extensions`, `--external`,
-  `--external-depends-on`, `--no-externals`) сразу после `--source-dir`, а относительный `--cache-dir`
-  делает абсолютным от каталога проекта. Отказы (пресет без workspace, пресет с двумя серверами, пустой
-  `--cache-dir`, конфликтующие флаги, не-UTF-8 путь) срабатывают до записи, поэтому конфигурации, с которой
-  `mcp serve` откажется стартовать, `install` не оставляет.
 
 ### Производительность и память
 
