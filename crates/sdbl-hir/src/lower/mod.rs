@@ -81,6 +81,7 @@ fn lower_sdbl_to_hir_impl(
     } else {
         LoweringContext::new(resolver)
     };
+    ctx.syntax_clean = !sdbl_ast.has_errors();
 
     let mut sdbl_queries = Vec::new();
     let mut parameter_sources = Vec::new();
@@ -233,6 +234,15 @@ fn lower_sdbl_to_hir_impl(
 
                 sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
             }
+        }
+
+        let mismatches = {
+            let members: Vec<&crate::hir::SdblHir> =
+                sdbl_queries[first_member..].iter().map(|query| &query.hir).collect();
+            ctx.union_field_count_mismatches(&members)
+        };
+        for (index, diagnostic) in mismatches {
+            sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
         }
 
         collect_parameter_sources(

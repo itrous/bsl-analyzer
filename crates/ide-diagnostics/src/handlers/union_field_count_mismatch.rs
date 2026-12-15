@@ -1,0 +1,191 @@
+use crate::define_metadata;
+use crate::metadata::*;
+use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
+use sdbl_hir;
+
+pub const METADATA: DiagnosticMetadata = define_metadata! {
+    diagnostic_type: DiagnosticType::Error,
+    severity: DiagnosticSeverityLevel::Blocker,
+    scope: DiagnosticScope::Bsl,
+    modules: &[],
+    minutes_to_fix: 5,
+    activated_by_default: true,
+    compatibility_mode: DiagnosticCompatibilityMode::Undefined,
+    tags: &[MetadataTag::Error, MetadataTag::Sql],
+    can_locate_on_project: false,
+    extra_min_for_complexity: 0.0,
+    lsp_severity_override: "",
+};
+
+pub(crate) fn dispatch(
+    config: &DiagnosticsConfig,
+    diag: &sdbl_hir::SdblDiagnostic,
+    mapper: &crate::sdbl_utils::SdblPositionMapper,
+    query_text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { expected, actual, range } = diag {
+        let code = DiagnosticCode::UnionFieldCountMismatch;
+        diagnostics.push(Diagnostic {
+            code,
+            message: sdbl_hir::union_field_count_mismatch_message(*expected, *actual),
+            severity: config.severity(code),
+            range: mapper.map_range(*range, query_text),
+            tags: config.tags(code),
+            fixes: vec![],
+        });
+    }
+}
+
+pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    crate::sdbl_utils::collect_sdbl_via_dispatch(
+        ctx,
+        DiagnosticCode::UnionFieldCountMismatch,
+        dispatch,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::standalone_query::validate_query_text;
+    use crate::test_utils::format_diags;
+    use crate::{DiagnosticCode, DiagnosticsConfig};
+    use expect_test::{expect, Expect};
+
+    /// The count of a plain select list is a fact of the query text, so the rule is checked here
+    /// without a resolver on purpose.
+    fn check(query: &str, expected: Expect) {
+        let config = DiagnosticsConfig::all_enabled();
+        let diagnostics: Vec<_> = validate_query_text(&config, None, query)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UnionFieldCountMismatch)
+            .collect();
+        expected.assert_eq(&format_diags(query, &diagnostics));
+    }
+
+    #[test]
+    fn positive_second_part_has_fewer_fields() {
+        check(
+            "ВЫБРАТЬ
+	Б.Наименование КАК Наименование,
+	Б.ПометкаУдаления КАК ПометкаУдаления
+ИЗ
+	Справочник.ИнформационныеБазы КАК Б
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ
+	Т.Наименование КАК Наименование
+ИЗ
+	Справочник.ИнформационныеБазы КАК Т",
+            expect![[r#"
+                UnionFieldCountMismatch @ 8:2..8:33
+                  message: Разное количество полей в объединяемых запросах: в первом запросе 2, в этом 1
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn negative_equal_counts() {
+        check(
+            "ВЫБРАТЬ
+	Б.Наименование КАК Наименование,
+	Б.ПометкаУдаления КАК ПометкаУдаления
+ИЗ
+	Справочник.ИнформационныеБазы КАК Б
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ
+	Т.Наименование КАК Наименование,
+	Т.ПометкаУдаления КАК ПометкаУдаления
+ИЗ
+	Справочник.ИнформационныеБазы КАК Т",
+            expect![[""]],
+        );
+    }
+
+    #[test]
+    fn negative_asterisk_over_an_unenumerable_source_is_silent() {
+        check(
+            "ВЫБРАТЬ
+	Б.*
+ИЗ
+	Справочник.ИнформационныеБазы КАК Б
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ
+	Т.Наименование КАК Наименование
+ИЗ
+	Справочник.ИнформационныеБазы КАК Т",
+            expect![[""]],
+        );
+    }
+
+    #[test]
+    fn positive_only_the_mismatching_part_of_three_is_reported() {
+        check(
+            "ВЫБРАТЬ А.Код КАК Код ИЗ Справочник.Валюты КАК А
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код КАК Код ИЗ Справочник.Валюты КАК Б
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Г.Код КАК Код, Г.Наименование КАК Наименование ИЗ Справочник.Валюты КАК Г",
+            expect![[r#"
+                UnionFieldCountMismatch @ 5:9..5:55
+                  message: Разное количество полей в объединяемых запросах: в первом запросе 1, в этом 2
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn positive_union_inside_a_derived_table() {
+        check(
+            "ВЫБРАТЬ Т.Код КАК Код ИЗ (
+ВЫБРАТЬ А.Код КАК Код, А.Наименование КАК Наименование ИЗ Справочник.Валюты КАК А
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код КАК Код ИЗ Справочник.Валюты КАК Б) КАК Т",
+            expect![[r#"
+                UnionFieldCountMismatch @ 4:9..4:22
+                  message: Разное количество полей в объединяемых запросах: в первом запросе 2, в этом 1
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn positive_union_inside_in_subquery() {
+        check(
+            "ВЫБРАТЬ Т.Код КАК Код ИЗ Справочник.Валюты КАК Т
+ГДЕ Т.Код В (ВЫБРАТЬ А.Код ИЗ Справочник.Валюты КАК А
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код, Б.Наименование ИЗ Справочник.Валюты КАК Б)",
+            expect![[r#"
+                UnionFieldCountMismatch @ 4:9..4:30
+                  message: Разное количество полей в объединяемых запросах: в первом запросе 1, в этом 2
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn asterisk_over_a_derived_table_is_counted_through_its_select_list() {
+        check(
+            "ВЫБРАТЬ Т.* ИЗ (ВЫБРАТЬ А.Код КАК Код, А.Наименование КАК Наименование ИЗ Справочник.Валюты КАК А) КАК Т
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код КАК Код ИЗ Справочник.Валюты КАК Б",
+            expect![[r#"
+                UnionFieldCountMismatch @ 3:9..3:22
+                  message: Разное количество полей в объединяемых запросах: в первом запросе 2, в этом 1
+                  severity: Blocker"#]],
+        );
+        check(
+            "ВЫБРАТЬ Т.* ИЗ (ВЫБРАТЬ А.Код КАК Код, А.Наименование КАК Наименование ИЗ Справочник.Валюты КАК А) КАК Т
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код КАК Код, Б.Наименование КАК Наименование ИЗ Справочник.Валюты КАК Б",
+            expect![[""]],
+        );
+    }
+
+    #[test]
+    fn a_syntax_error_silences_the_count() {
+        check(
+            "ВЫБРАТЬ А.Код КАК Код, А.Наименование КАК Наименование ИЗ Справочник.Валюты КАК А
+ОБЪЕДИНИТЬ ВСЕ
+ВЫБРАТЬ Б.Код КАК Код ИЗ Справочник.Валюты КАК Б ГДЕ ((",
+            expect![[""]],
+        );
+    }
+}

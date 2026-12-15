@@ -227,6 +227,7 @@ pub enum DiagnosticCode {
     QueryParameterSourceWithoutInto,
     QueryTotalsInValueTableInto,
     UnknownFieldInQuery,
+    UnionFieldCountMismatch,
     UnknownQueryFunction,
     UnlimitedLengthStringUsageInQuery,
     RefOveruse,

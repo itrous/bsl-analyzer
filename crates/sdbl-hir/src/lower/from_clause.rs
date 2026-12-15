@@ -1,5 +1,5 @@
 use crate::diagnostics::SdblDiagnostic;
-use crate::hir::{FieldDef, Name, ParameterSource, ResolvedTable, TableRef};
+use crate::hir::{FieldDef, Name, ParameterSource, ResolvedTable, SdblHir, TableRef};
 use crate::standard_fields::{
     is_parameterized_virtual_table, register_has_open_table_set, register_table_kinds,
     register_table_of_path, virtual_table_parameters, ParameterSlot, VirtualTableType,
@@ -132,6 +132,14 @@ impl LoweringContext<'_> {
 
             if all_hirs.is_empty() {
                 return TableRef::missing(ds.syntax().text_range());
+            }
+
+            let mismatches = {
+                let members: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
+                self.union_field_count_mismatches(&members)
+            };
+            for (index, diagnostic) in mismatches {
+                all_hirs[index].diagnostics.push(diagnostic);
             }
 
             let alias_name = ds.alias().and_then(|a| a.name().map(|n| Name::from(n.as_str())));

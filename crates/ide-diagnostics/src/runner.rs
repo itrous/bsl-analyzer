@@ -90,6 +90,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnknownFieldInQuery,
+    DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownQueryFunction,
     DiagnosticCode::UnlimitedLengthStringUsageInQuery,
     DiagnosticCode::RefOveruse,
@@ -434,6 +435,7 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
     (DiagnosticCode::QueryToMissingMetadata, handlers::query_to_missing_metadata::dispatch),
     (DiagnosticCode::UnknownFieldInQuery, handlers::unknown_field_in_query::dispatch),
+    (DiagnosticCode::UnionFieldCountMismatch, handlers::union_field_count_mismatch::dispatch),
     (DiagnosticCode::UnknownQueryFunction, handlers::unknown_query_function::dispatch),
     (
         DiagnosticCode::UnlimitedLengthStringUsageInQuery,
