@@ -463,6 +463,21 @@ impl LoweringContext<'_> {
         }
 
         let mdo_type_str = &parts[0];
+
+        // A document journal has no `MdoType`: only whether it EXISTS is known, so a missing
+        // one is reported and an existing one stays unchecked inside, as before.
+        if is_document_journal_root(mdo_type_str) {
+            if let Some(resolver) = self.resolver {
+                if resolver.document_journal_exists(&parts[1]) == Some(false) {
+                    self.diagnostics.push(SdblDiagnostic::QueryToMissingMetadata {
+                        table_name: parts.join("."),
+                        range,
+                    });
+                }
+            }
+            return (None, None);
+        }
+
         let Ok(mdo_type) = mdo_type_str.parse::<MdoType>() else {
             tracing::debug!(mdo_type_str = mdo_type_str, "Failed to parse MDO type");
             return (None, None);
@@ -1965,4 +1980,9 @@ fn parameter_source(table_ref: &syntax::ast::SdblTableRef) -> Option<ParameterSo
         return None;
     }
     Some(ParameterSource { name: Name::from(name), range: token.text_range() })
+}
+
+/// The root segment of a journal source: `ЖурналДокументов` or its English form.
+fn is_document_journal_root(segment: &str) -> bool {
+    eq_ignore_case(segment, "ЖурналДокументов") || eq_ignore_case(segment, "DocumentJournal")
 }

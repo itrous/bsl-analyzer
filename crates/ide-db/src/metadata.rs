@@ -175,6 +175,7 @@ pub(crate) mod heap_estimate {
             Arc<Vec<super::IntegrationServiceEntry>>,
             Arc<Vec<super::SubsystemEntry>>,
             Arc<Vec<super::CommonAttributeEntry>>,
+            Arc<Vec<super::DocumentJournalEntry>>,
         ),
     ) -> usize {
         let (
@@ -189,6 +190,7 @@ pub(crate) mod heap_estimate {
             integration_services,
             subsystems,
             common_attributes,
+            document_journals,
         ) = fields;
 
         stdx::heap::vec_bytes::<super::MdoEntry>(entries.len())
@@ -213,6 +215,8 @@ pub(crate) mod heap_estimate {
             + subsystems.iter().map(|e| e.name.capacity()).sum::<usize>()
             + stdx::heap::vec_bytes::<super::CommonAttributeEntry>(common_attributes.len())
             + common_attributes.iter().map(|e| e.name.capacity()).sum::<usize>()
+            + stdx::heap::vec_bytes::<super::DocumentJournalEntry>(document_journals.len())
+            + document_journals.iter().map(|e| e.name.capacity()).sum::<usize>()
     }
 
     /// A `resolve_metadata_object` result is a clone of an `Arc` owned by
@@ -1540,6 +1544,14 @@ pub struct CommonAttributeEntry {
     pub main: vfs::FileId,
 }
 
+/// One discovered document journal in a config root's *structure* listing: its name only.
+/// The analyzer has no model of a journal's columns, so no file is tracked; the entry exists
+/// to answer whether `ЖурналДокументов.<Имя>` names something.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DocumentJournalEntry {
+    pub name: String,
+}
+
 /// One config root's discovered metadata listing, grouped for the database setter
 /// while keeping each metadata family typed separately.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -1555,6 +1567,7 @@ pub struct MetadataListingData {
     pub integration_services: Vec<IntegrationServiceEntry>,
     pub subsystems: Vec<SubsystemEntry>,
     pub common_attributes: Vec<CommonAttributeEntry>,
+    pub document_journals: Vec<DocumentJournalEntry>,
 }
 
 /// Storage-neutral handles to a prepared metadata listing. The values contain
@@ -1573,6 +1586,7 @@ pub struct MetadataListingSnapshot {
     pub integration_services: Arc<Vec<IntegrationServiceEntry>>,
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
+    pub document_journals: Arc<Vec<DocumentJournalEntry>>,
 }
 
 impl From<MetadataListingData> for MetadataListingSnapshot {
@@ -1589,6 +1603,7 @@ impl From<MetadataListingData> for MetadataListingSnapshot {
             integration_services: Arc::new(data.integration_services),
             subsystems: Arc::new(data.subsystems),
             common_attributes: Arc::new(data.common_attributes),
+            document_journals: Arc::new(data.document_journals),
         }
     }
 }
@@ -1614,6 +1629,7 @@ pub struct MetadataListingInput {
     pub integration_services: Arc<Vec<IntegrationServiceEntry>>,
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
+    pub document_journals: Arc<Vec<DocumentJournalEntry>>,
 }
 
 /// The composing-file identities for one MDO, as held in a [`ConfigIndex`].
@@ -1678,6 +1694,16 @@ pub fn config_index(
         }
     }
     Arc::new(ConfigIndex { by_name, register_by_name })
+}
+
+/// Whether one config root lists the document journal `name`. Reads only the journals family,
+/// so a query that names a journal does not depend on any other part of the listing.
+pub fn listing_has_document_journal(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    name: &str,
+) -> bool {
+    listing.document_journals(db).iter().any(|entry| stdx::case::eq_ignore_case(&entry.name, name))
 }
 
 /// Every common attribute of one config root, read through the versioned VFS. Depends on the

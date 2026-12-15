@@ -69,6 +69,12 @@ pub struct Configuration {
     #[serde(default)]
     read_objects: Vec<crate::read_object::ReadObject>,
 
+    /// Names of the document journals this root declares. Journals have no place in the
+    /// type system: the set only answers "does this source exist". `None` means the
+    /// root was never scanned for them, which is not the same as "has none".
+    #[serde(rename = "documentJournals", default, skip_serializing_if = "Option::is_none")]
+    document_journals: Option<Vec<String>>,
+
     #[serde(rename = "httpServices", default)]
     http_services: Vec<HTTPService>,
 
@@ -150,6 +156,7 @@ impl PartialEq for Configuration {
             && self.roles == other.roles
             && self.subsystems == other.subsystems
             && self.read_objects == other.read_objects
+            && self.document_journals == other.document_journals
             && self.http_services == other.http_services
             && self.web_services == other.web_services
             && self.integration_services == other.integration_services
@@ -180,6 +187,7 @@ impl Configuration {
             roles: Vec::new(),
             subsystems: Vec::new(),
             read_objects: Vec::new(),
+            document_journals: None,
             uri_to_module: HashMap::new(),
             uri_lower_to_common_module: HashMap::new(),
             name_to_common_module: FxHashMap::default(),
@@ -605,6 +613,21 @@ impl Configuration {
             }
         }
 
+        // A union is only provable when both sides were scanned; otherwise the merged set
+        // would claim to be exhaustive while missing the unscanned side's journals.
+        self.document_journals = match (self.document_journals.take(), &extension.document_journals)
+        {
+            (Some(mut base), Some(ext)) => {
+                for name in ext {
+                    if !base.iter().any(|known| stdx::case::eq_ignore_case(known, name)) {
+                        base.push(name.clone());
+                    }
+                }
+                Some(base)
+            }
+            _ => None,
+        };
+
         for object in &extension.read_objects {
             if let Some(base) = self.read_objects.iter_mut().find(|base| object.adopts(base)) {
                 base.apply_overlay(object);
@@ -764,6 +787,18 @@ impl Configuration {
 
     pub fn subsystems(&self) -> &[crate::subsystem::Subsystem] {
         &self.subsystems
+    }
+
+    /// Record the document journals this root declares (see the field for what `None` means).
+    pub fn set_document_journals(&mut self, names: Vec<String>) {
+        self.document_journals = Some(names);
+    }
+
+    /// Whether the document journal `name` exists, or `None` when the root was never
+    /// scanned for journals and the answer is unknown.
+    pub fn has_document_journal(&self, name: &str) -> Option<bool> {
+        let names = self.document_journals.as_ref()?;
+        Some(names.iter().any(|known| stdx::case::eq_ignore_case(known, name)))
     }
 
     pub fn read_objects(&self) -> &[crate::read_object::ReadObject] {
@@ -2405,5 +2440,44 @@ mod tests {
         let accum_found = config.find_register("РегистрНакопления1");
         assert!(accum_found.is_some());
         assert!(accum_found.unwrap().is_accumulation_register());
+    }
+
+    #[test]
+    fn a_scanned_root_answers_for_journals_and_an_unscanned_one_cannot() {
+        let mut scanned = Configuration::new("Scanned");
+        scanned.set_document_journals(vec!["ЖурналПродаж".to_string()]);
+
+        assert_eq!(scanned.has_document_journal("ЖурналПродаж"), Some(true));
+        assert_eq!(scanned.has_document_journal("журналпродаж"), Some(true));
+        assert_eq!(scanned.has_document_journal("НетТакого"), Some(false));
+        assert_eq!(Configuration::new("Unscanned").has_document_journal("ЖурналПродаж"), None);
+    }
+
+    #[test]
+    fn an_extension_adds_its_journals_to_the_merged_set() {
+        let mut base = Configuration::new("Base");
+        base.set_document_journals(vec!["ЖурналПродаж".to_string()]);
+        let mut extension = Configuration::new("Ext");
+        extension
+            .set_document_journals(vec!["ЖурналРасширения".to_string(), "жУрналпродаж".into()]);
+
+        let merged = base.merged_with_extension(&extension, None, None);
+
+        assert_eq!(merged.has_document_journal("ЖурналПродаж"), Some(true));
+        assert_eq!(merged.has_document_journal("ЖурналРасширения"), Some(true));
+        assert_eq!(merged.has_document_journal("НетТакого"), Some(false));
+        assert_eq!(merged.document_journals.as_ref().map(Vec::len), Some(2), "no case-twin");
+    }
+
+    /// The merged set claims to be exhaustive only when both sides were scanned; a side that
+    /// was not could hold the very journal a query names.
+    #[test]
+    fn a_merge_with_an_unscanned_side_cannot_prove_a_journal_missing() {
+        let mut base = Configuration::new("Base");
+        base.set_document_journals(vec!["ЖурналПродаж".to_string()]);
+
+        let merged = base.merged_with_extension(&Configuration::new("Unscanned"), None, None);
+
+        assert_eq!(merged.has_document_journal("НетТакого"), None);
     }
 }

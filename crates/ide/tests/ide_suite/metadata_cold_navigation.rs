@@ -130,6 +130,7 @@ fn setup_with_role_substrate(fixture_text: &str) -> (Analysis, FileId, u32) {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -225,6 +226,7 @@ fn setup_with_http_service_substrate(fixture_text: &str) -> (Analysis, FileId, u
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -284,6 +286,7 @@ fn setup_with_web_service_substrate(fixture_text: &str) -> (Analysis, FileId, u3
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -347,6 +350,7 @@ fn setup_with_integration_service_substrate(fixture_text: &str) -> (Analysis, Fi
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -400,6 +404,7 @@ fn setup_with_scheduled_job_xml(
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),

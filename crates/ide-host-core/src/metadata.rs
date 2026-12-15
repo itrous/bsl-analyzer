@@ -15,9 +15,9 @@ use std::time::Instant;
 use base_db::{SourceDatabase, SourceRoot, METADATA_SOURCE_ROOT};
 use bsl_conventions::DirTree as _;
 use ide_db::metadata::{
-    CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, EventSubscriptionEntry,
-    HTTPServiceEntry, IntegrationServiceEntry, MdoEntry, MetadataListingData, RoleEntry,
-    ScheduledJobEntry, SubsystemEntry, WebServiceEntry,
+    CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, DocumentJournalEntry,
+    EventSubscriptionEntry, HTTPServiceEntry, IntegrationServiceEntry, MdoEntry,
+    MetadataListingData, RoleEntry, ScheduledJobEntry, SubsystemEntry, WebServiceEntry,
 };
 use vfs::{file_set::FileSet, FileId, Vfs, VfsPath};
 
@@ -128,6 +128,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         integration_services: Vec<bsl_metadata::DiscoveredIntegrationService>,
         subsystems: Vec<bsl_metadata::DiscoveredSubsystem>,
         common_attributes: Vec<bsl_metadata::DiscoveredCommonAttribute>,
+        document_journals: Vec<String>,
     }
 
     // Discover every root's structure WITHOUT the vfs lock — discovery walks
@@ -168,6 +169,9 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 ),
                 subsystems: bsl_metadata::discover_subsystem_structure(root_path, &tree),
                 common_attributes: bsl_metadata::discover_common_attribute_structure(
+                    root_path, &tree,
+                ),
+                document_journals: bsl_metadata::discover_document_journal_structure(
                     root_path, &tree,
                 ),
             }
@@ -464,10 +468,13 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 };
                 common_attributes.push(CommonAttributeEntry { name: attribute.name, main });
             }
+            let document_journals =
+                d.document_journals.into_iter().map(|name| DocumentJournalEntry { name }).collect();
             listings.push(RootStructureListing {
                 root: d.root_string,
                 data: MetadataListingData {
                     common_attributes,
+                    document_journals,
                     entries,
                     defined_types,
                     common_modules,
@@ -849,10 +856,15 @@ pub fn refresh_metadata_substrate(
                 };
                 common_attributes.push(CommonAttributeEntry { name: d.name, main });
             }
+            let document_journals = bsl_metadata::discover_document_journal_structure(root, &tree)
+                .into_iter()
+                .map(|name| DocumentJournalEntry { name })
+                .collect();
             listings.push(RootStructureListing {
                 root: root.to_string_lossy().to_string(),
                 data: MetadataListingData {
                     common_attributes,
+                    document_journals,
                     entries,
                     defined_types,
                     common_modules,
@@ -902,6 +914,7 @@ pub fn refresh_metadata_substrate(
                     || input.integration_services(db).as_ref() != &data.integration_services
                     || input.subsystems(db).as_ref() != &data.subsystems
                     || input.common_attributes(db).as_ref() != &data.common_attributes
+                    || input.document_journals(db).as_ref() != &data.document_journals
             }
             None => true,
         };

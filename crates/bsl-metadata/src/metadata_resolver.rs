@@ -32,9 +32,21 @@ pub trait QueryMetadataResolver: MetadataResolver {
         -> Option<Arc<MetadataObject>>;
 
     fn resolve_register(&self, mdo_type: MdoType, name: &str) -> Option<Arc<Register>>;
+
+    /// Whether the document journal `name` exists: `Some(false)` is a PROOF that it does
+    /// not, `None` means this resolver cannot tell (journals were never listed for the
+    /// root). Journals are known by name only; their columns are not modelled, so a journal
+    /// that exists is never checked inside.
+    fn document_journal_exists(&self, _name: &str) -> Option<bool> {
+        None
+    }
 }
 
 impl QueryMetadataResolver for Configuration {
+    fn document_journal_exists(&self, name: &str) -> Option<bool> {
+        self.has_document_journal(name)
+    }
+
     fn resolve_metadata_object(
         &self,
         mdo_type: MdoType,
