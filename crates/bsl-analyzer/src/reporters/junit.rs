@@ -1,7 +1,7 @@
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use super::{AnalysisResults, FileAnalysis, Reporter};
+use super::{AnalysisResults, FailedFile, FailedFileKind, FileAnalysis, Reporter};
 
 /// JUnit XML reporter.
 ///
@@ -29,13 +29,26 @@ impl Reporter for JunitReporter {
         // of `<testcase>` nodes and confuse CI parsers.
         let total_failures: usize = results.diagnostics.iter().map(|f| f.diagnostics.len()).sum();
         let total_tests: usize =
-            results.diagnostics.iter().map(|f| f.diagnostics.len().max(1)).sum();
+            results.diagnostics.iter().map(|f| f.diagnostics.len().max(1)).sum::<usize>()
+                + results.failed_files.len();
+        let total_errors = results
+            .failed_files
+            .iter()
+            .filter(|failed| failed.kind == FailedFileKind::Analysis)
+            .count();
 
         writeln!(w, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
-        writeln!(
-            w,
-            r#"<testsuites name="bsl-analyzer" tests="{total_tests}" failures="{total_failures}">"#
-        )?;
+        if total_errors == 0 {
+            writeln!(
+                w,
+                r#"<testsuites name="bsl-analyzer" tests="{total_tests}" failures="{total_failures}">"#
+            )?;
+        } else {
+            writeln!(
+                w,
+                r#"<testsuites name="bsl-analyzer" tests="{total_tests}" failures="{total_failures}" errors="{total_errors}">"#
+            )?;
+        }
         // No `<properties>` here: the JUnit schema allows it only inside a `<testsuite>`,
         // and a document with one under `<testsuites>` fails validation in the consumers
         // this format exists for. The baseline summary is carried by the JSON and SARIF
@@ -46,6 +59,12 @@ impl Reporter for JunitReporter {
 
         for file in files {
             write_suite(&mut w, file)?;
+        }
+
+        let mut failed: Vec<&FailedFile> = results.failed_files.iter().collect();
+        failed.sort_by_key(|f| junit_path(&f.relative_path));
+        for file in failed {
+            write_failed_suite(&mut w, file)?;
         }
 
         writeln!(w, "</testsuites>")?;
@@ -109,6 +128,41 @@ fn write_suite<W: Write>(w: &mut W, file: &FileAnalysis) -> std::io::Result<()> 
         )?;
         writeln!(w, "    </testcase>")?;
     }
+    writeln!(w, "  </testsuite>")?;
+    Ok(())
+}
+
+fn write_failed_suite<W: Write>(w: &mut W, file: &FailedFile) -> std::io::Result<()> {
+    let path = junit_path(&file.relative_path);
+
+    match file.kind {
+        FailedFileKind::Read => {
+            writeln!(w, r#"  <testsuite name="{}" tests="1" skipped="1">"#, escape_attr(&path))?;
+            writeln!(
+                w,
+                r#"    <testcase name="{}" classname="{}">"#,
+                escape_attr(&path),
+                escape_attr(&path)
+            )?;
+            writeln!(w, r#"      <skipped message="{}"/>"#, escape_attr(&file.error))?;
+        }
+        FailedFileKind::Analysis => {
+            writeln!(w, r#"  <testsuite name="{}" tests="1" errors="1">"#, escape_attr(&path))?;
+            writeln!(
+                w,
+                r#"    <testcase name="{}" classname="{}">"#,
+                escape_attr(&path),
+                escape_attr(&path)
+            )?;
+            writeln!(
+                w,
+                r#"      <error message="{}" type="FileAnalysisError">{}</error>"#,
+                escape_attr(&file.error),
+                escape_text(&file.error)
+            )?;
+        }
+    }
+    writeln!(w, "    </testcase>")?;
     writeln!(w, "  </testsuite>")?;
     Ok(())
 }
@@ -196,6 +250,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -223,6 +278,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -256,6 +312,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -280,6 +337,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -287,6 +345,42 @@ mod tests {
         assert!(!xml.contains('\u{1}'));
         assert!(!xml.contains('\u{8}'));
         assert!(xml.contains("badvalue"));
+    }
+
+    #[test]
+    fn failed_file_kind_chooses_skipped_or_error() {
+        let results = AnalysisResults {
+            files_analyzed: 0,
+            files_with_issues: 0,
+            total_diagnostics: 0,
+            elapsed_secs: 0.1,
+            diagnostics: Vec::new(),
+            failed_files: vec![
+                FailedFile {
+                    relative_path: PathBuf::from("read.bsl"),
+                    error: "stream did not contain valid UTF-8".to_owned(),
+                    kind: FailedFileKind::Read,
+                },
+                FailedFile {
+                    relative_path: PathBuf::from("panic.bsl"),
+                    error: "panic during analysis".to_owned(),
+                    kind: FailedFileKind::Analysis,
+                },
+            ],
+            source_dir: PathBuf::from("."),
+            workspace_dir: PathBuf::from("."),
+            baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
+        };
+        let xml = render(&results);
+
+        assert!(xml.contains(r#"tests="2" failures="0" errors="1""#), "{xml}");
+        assert!(xml.contains(r#"<testsuite name="read.bsl" tests="1" skipped="1">"#), "{xml}");
+        assert!(
+            xml.contains(r#"<skipped message="stream did not contain valid UTF-8"/>"#),
+            "{xml}"
+        );
+        assert!(xml.contains(r#"<testsuite name="panic.bsl" tests="1" errors="1">"#), "{xml}");
+        assert!(xml.contains(r#"<error message="panic during analysis" type="FileAnalysisError">panic during analysis</error>"#), "{xml}");
     }
 
     #[test]
@@ -305,6 +399,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let xml = render(&results);
@@ -329,6 +424,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         for state in [

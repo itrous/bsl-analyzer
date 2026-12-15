@@ -14,10 +14,17 @@ impl Reporter for JsonReporter {
             "summary": {
                 "files_analyzed": results.files_analyzed,
                 "files_with_issues": results.files_with_issues,
+                "failed_files": results.failed_files.len(),
                 "total_diagnostics": results.total_diagnostics,
                 "elapsed_secs": results.elapsed_secs,
             },
             "baseline": results.baseline,
+            "file_errors": results.failed_files.iter().map(|failed| {
+                serde_json::json!({
+                    "file": failed.relative_path.to_string_lossy(),
+                    "error": failed.error,
+                })
+            }).collect::<Vec<_>>(),
             "diagnostics": results.diagnostics.iter().map(|f| {
                 serde_json::json!({
                     "file": f.relative_path.to_string_lossy(),
@@ -52,6 +59,7 @@ mod tests {
             diagnostics: Vec::new(),
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         JsonReporter.report(&results, temp.path()).unwrap();
