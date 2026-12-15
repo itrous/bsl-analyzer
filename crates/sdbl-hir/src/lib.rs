@@ -14,8 +14,8 @@ pub use context_detector::{detect_context, is_mdo_type, parse_nested_column_ref}
 pub use diagnostics::{
     ambiguous_qualified_head_message, invalid_virtual_table_parameters_message,
     query_condition_without_index_message, query_order_by_document_date_message,
-    union_field_count_mismatch_message, LikeUsageKind, SdblDiagnostic,
-    VirtualTableParameterProblem, SCHEDULE_DATA_NULL_MESSAGE,
+    union_field_count_mismatch_message, unknown_predefined_value_message, LikeUsageKind,
+    SdblDiagnostic, VirtualTableParameterProblem, SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{
     ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir, JoinType, Name,

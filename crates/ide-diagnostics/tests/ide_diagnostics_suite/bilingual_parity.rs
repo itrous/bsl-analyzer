@@ -434,6 +434,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "SDBL union shape diagnostic; counts columns, no BSL identifier lookup",
     ),
     (
+        DiagnosticCode::UnknownPredefinedValueInQuery,
+        "SDBL value-name diagnostic; requires configuration metadata fixture",
+    ),
+    (
         DiagnosticCode::UnknownQueryFunction,
         "SDBL function vocabulary check; the message names the misspelled function by design",
     ),
@@ -857,7 +861,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 232, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 233, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

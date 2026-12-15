@@ -531,6 +531,30 @@ impl LoweringContext<'_> {
             tracing::debug!("No metadata available for validation");
         }
 
+        // The third segment of these kinds is a tabular section or, past the list below, a table
+        // the platform adds itself (`Изменения`). A name that is neither is a missing source.
+        // Other kinds are not judged: a chart of accounts or calculation types, an exchange plan,
+        // a business process or a task name further tables of their own that the model does not
+        // list.
+        if let (Some(resolver), Some(section)) = (self.resolver, tabular_section_name) {
+            let section_is_closed_set = matches!(
+                mdo_type,
+                MdoType::Catalog | MdoType::Document | MdoType::ChartOfCharacteristicTypes
+            ) && !eq_ignore_case(section, "Изменения")
+                && !eq_ignore_case(section, "Changes");
+            let parent_lacks_section = section_is_closed_set
+                && resolver
+                    .resolve_metadata_object(mdo_type, object_name)
+                    .is_some_and(|parent| parent.find_tabular_section(section).is_none());
+            if parent_lacks_section {
+                self.diagnostics.push(SdblDiagnostic::QueryToMissingMetadata {
+                    table_name: parts.join("."),
+                    range,
+                });
+                return (Some(mdo_type), None);
+            }
+        }
+
         let full_name_for_logging = parts.join(".");
 
         if is_register

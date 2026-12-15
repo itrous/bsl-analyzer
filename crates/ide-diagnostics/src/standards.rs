@@ -267,6 +267,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::QueryTotalsInValueTableInto => &[],
         DiagnosticCode::UnknownFieldInQuery => &[],
         DiagnosticCode::UnionFieldCountMismatch => &[],
+        DiagnosticCode::UnknownPredefinedValueInQuery => &[],
         DiagnosticCode::UnknownQueryFunction => &[],
         DiagnosticCode::InvalidVirtualTableParameters => &[],
         DiagnosticCode::UnlimitedLengthStringUsageInQuery => &[432],

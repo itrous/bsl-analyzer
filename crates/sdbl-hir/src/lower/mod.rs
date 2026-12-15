@@ -6,6 +6,8 @@ mod from_clause;
 mod join_clause;
 mod missing_row;
 #[cfg(test)]
+mod query_source_checks_tests;
+#[cfg(test)]
 mod register_table_tests;
 mod register_tables;
 mod select_fields;
@@ -136,15 +138,7 @@ fn lower_sdbl_to_hir_impl(
             ctx.scope.pop_frame();
 
             if let Some(ref temp_name) = query_hir.into_table {
-                let temp_fields: Vec<crate::hir::FieldDef> = query_hir
-                    .select
-                    .fields
-                    .iter()
-                    .filter_map(|f| {
-                        f.alias_or_name()
-                            .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                    })
-                    .collect();
+                let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
 
                 tracing::debug!(
                     temp_table = %temp_name,
@@ -213,15 +207,7 @@ fn lower_sdbl_to_hir_impl(
                 ctx.scope.pop_frame();
 
                 if let Some(ref temp_name) = query_hir.into_table {
-                    let temp_fields: Vec<crate::hir::FieldDef> = query_hir
-                        .select
-                        .fields
-                        .iter()
-                        .filter_map(|f| {
-                            f.alias_or_name()
-                                .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                        })
-                        .collect();
+                    let temp_fields = temp_table_fields(&query_hir, false);
 
                     tracing::debug!(
                         temp_table = %temp_name,
@@ -264,6 +250,51 @@ fn lower_sdbl_to_hir_impl(
     }
 
     crate::hir::SdblPackage { queries: sdbl_queries, parameter_sources, source_map: ctx.source_map }
+}
+
+/// The columns a `ПОМЕСТИТЬ` query leaves in its temporary table.
+///
+/// A column copied through a plain `Источник.Поле` keeps the declared type of that attribute and
+/// says so (`FieldDef::declared_type`), which is what lets a later query walk through the
+/// reference. `trust_types` is false when the table is a union: the same column of another part
+/// may be typed differently, and the first part alone would speak for all of them.
+fn temp_table_fields(hir: &SdblHir, trust_types: bool) -> Vec<crate::hir::FieldDef> {
+    hir.select
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let name = field.alias_or_name()?;
+            let def = crate::hir::FieldDef::new(name.as_str(), field.ty.clone());
+            Some(if trust_types && copies_declared_attribute(hir, &field.expr) {
+                def.with_declared_type()
+            } else {
+                def
+            })
+        })
+        .collect()
+}
+
+/// Whether `expr` is `Источник.Поле` where the field is declared by the source: an attribute of
+/// a metadata table, or a column of an earlier temporary table that was itself copied so.
+fn copies_declared_attribute(hir: &SdblHir, expr: &crate::hir::ExprHir) -> bool {
+    use crate::hir::{ExprHir, ResolvedTable};
+
+    let ExprHir::ColumnRef { parts, .. } = expr else { return false };
+    let [source, column] = parts.as_slice() else { return false };
+    let mut sources = hir.from.iter().chain(hir.joins.iter().map(|join| &join.table));
+    let Some(table) = sources.find(|t| t.binding_name().eq_ignore_ascii_case(source.as_str()))
+    else {
+        return false;
+    };
+    let Some(resolved) = table.metadata.as_ref() else { return false };
+    let Some(field) = resolved.find_field(column.as_str()) else { return false };
+    if field.provisional {
+        return false;
+    }
+    match resolved {
+        ResolvedTable::Metadata { .. } | ResolvedTable::Register { .. } => true,
+        ResolvedTable::TempTable { .. } => table.subquery.is_empty() && field.declared_type,
+    }
 }
 
 /// Records the parameter sources of one batch statement. `INTO` and `TOTALS` belong to the
