@@ -76,13 +76,16 @@ fn before_request(code: &'static str) -> Error {
     Error::ModuleCheckBeforeRequest { code }
 }
 
-fn remaining(deadline: Instant, cancel: &CancellationToken) -> Result<Duration, Error> {
+fn remaining(
+    deadline: Instant,
+    now: Instant,
+    cancel: &CancellationToken,
+) -> Result<Duration, Error> {
     if cancel.is_cancelled() {
         return Err(before_request("epf_cancelled"));
     }
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(EPF_MODULE_TIMEOUT_MS));
+    let remaining =
+        deadline.saturating_duration_since(now).min(Duration::from_millis(EPF_MODULE_TIMEOUT_MS));
     if remaining.as_millis() == 0 {
         return Err(before_request("epf_deadline_exceeded"));
     }
@@ -100,13 +103,25 @@ impl Client {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<EpfModuleCheckResult, Error> {
+        self.check_epf_module_with_clock(request_id, module, deadline, cancel, Instant::now).await
+    }
+
+    // Injectable clock keeps production deadline accounting while letting tests freeze time.
+    async fn check_epf_module_with_clock(
+        &self,
+        request_id: &str,
+        module: &epf_carrier::AdmittedModule<'_>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        now: impl Fn() -> Instant,
+    ) -> Result<EpfModuleCheckResult, Error> {
         if request_id.is_empty() || request_id.len() > 64 || !request_id.is_ascii() {
             return Err(before_request("invalid_epf_request_id"));
         }
-        remaining(deadline, cancel)?;
+        remaining(deadline, now(), cancel)?;
         let carrier = module.pack().map_err(|_| before_request("epf_carrier_failed"))?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(&carrier);
-        let timeout = remaining(deadline, cancel)?;
+        let timeout = remaining(deadline, now(), cancel)?;
         let frame = EpfModuleCheckRequest {
             carrier_format: CARRIER_FORMAT,
             request_id,
@@ -114,7 +129,7 @@ impl Client {
             timeout_ms: timeout.as_millis() as u64,
         };
         let body = serde_json::to_vec(&frame).map_err(|_| before_request("epf_frame_failed"))?;
-        let timeout = remaining(deadline, cancel)?;
+        let timeout = remaining(deadline, now(), cancel)?;
         let mut request = self
             .execute_http
             .post(format!("{}/check-module", self.base_url))
