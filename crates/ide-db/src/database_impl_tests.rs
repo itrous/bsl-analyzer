@@ -7991,6 +7991,130 @@ fn source_module_metadata_keeps_complete_raw_owner_without_loading_inventory() {
 }
 
 #[test]
+fn graph_batches_share_cached_whole_configuration_without_reparsing() {
+    use bsl_metadata::MdoType;
+    use hir::ConfigsDatabase;
+
+    let fixture = extension_metadata_db_fixture_in(false, RootDatabaseImpl::new());
+    let consumer = fixture.consumer;
+    let mut db = fixture.db;
+    let cache = Arc::new(crate::GraphConfigCache::default());
+    db.set_graph_config_cache(Arc::clone(&cache));
+
+    assert!(db.source_module_metadata(consumer).is_none());
+    let metadata = db.module_metadata(ModuleId::new(consumer));
+    assert!(metadata.mdo.is_some());
+    assert!(!cache.is_empty(), "the batch loaded its configuration into the shared cache");
+    let raw = db.source_metadata_object(consumer, MdoType::Document, "Заказ").unwrap();
+    assert!(
+        raw.read_properties.members.is_empty(),
+        "the cached semantic configuration is reused instead of re-parsing inspection payloads"
+    );
+    assert!(!db.global_common_module_candidates(consumer).is_empty());
+    let first_config = db.get_configuration(consumer).unwrap();
+
+    let second_fixture =
+        extension_metadata_db_fixture_in(false, RootDatabaseImpl::new_with_salsa_events());
+    let second_consumer = second_fixture.consumer;
+    let mut second = second_fixture.db;
+    second.set_graph_config_cache(Arc::clone(&cache));
+    let second_metadata = second.module_metadata(ModuleId::new(second_consumer));
+    assert!(second_metadata.mdo.is_some());
+    let second_config = second.get_configuration(second_consumer).unwrap();
+    assert!(
+        Arc::ptr_eq(&first_config, &second_config),
+        "the next batch reuses the cached configuration instead of parsing it again"
+    );
+    assert!(
+        second
+            .salsa_event_report()
+            .unwrap()
+            .iter()
+            .all(|row| !row.name.contains("load_configuration")),
+        "the next batch does not run the tracked whole-configuration loader"
+    );
+}
+
+#[test]
+fn reference_snapshot_batch_keeps_prepared_listing_revision_checks() {
+    let fixture = extension_metadata_db_fixture(true);
+    let consumer = fixture.consumer;
+    let extension_document_xml = fixture.extension_document_xml;
+    let mut source_db = fixture.db;
+    source_db.set_file_revision_from_disk(
+        extension_document_xml,
+        base_db::content_revision("previous XML"),
+    );
+
+    let snapshot = source_db.reference_snapshot();
+    let batch = snapshot.open_batch();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        batch.module_metadata(ModuleId::new(consumer))
+    }));
+    assert!(
+        outcome.is_err(),
+        "a frozen XML revision that disagrees with disk must cancel the read instead of loading disk metadata"
+    );
+    assert_eq!(batch.disk_drift_count(), 1);
+}
+
+#[test]
+fn prepared_listings_do_not_load_whole_configuration_through_graph_cache() {
+    use bsl_metadata::MdoType;
+    use hir::ConfigsDatabase;
+
+    let fixture = extension_metadata_db_fixture(true);
+    let consumer = fixture.consumer;
+    let extension_common_module = fixture.extension_common_module;
+    let mut db = fixture.db;
+    db.use_prepared_metadata_inputs();
+
+    let snapshot = db.reference_snapshot();
+    let batch = snapshot.open_batch();
+    assert!(batch.source_module_metadata(consumer).is_some());
+    let raw = batch.source_metadata_object(consumer, MdoType::Document, "Заказ").unwrap();
+    assert!(
+        !raw.read_properties.members.is_empty(),
+        "the prepared owner keeps inspection properties instead of loading the whole project"
+    );
+    assert!(!batch.global_common_module_candidates(consumer).is_empty());
+    assert!(
+        !batch.module_metadata(ModuleId::new(extension_common_module)).common_module.is_none(),
+        "common-module metadata resolves from the prepared listings"
+    );
+    let batch_cache = batch
+        .graph_config_cache
+        .as_ref()
+        .expect("the opened batch shares the reference snapshot cache");
+    assert!(
+        batch_cache.is_empty(),
+        "prepared-listing batches must not populate the opened batch cache with whole configurations"
+    );
+}
+
+#[test]
+fn prepared_listing_metadata_mode_is_independent_of_graph_config_cache() {
+    let plain_fixture = extension_metadata_db_fixture(true);
+    let plain_consumer = plain_fixture.consumer;
+    let module = ModuleId::new(plain_consumer);
+    let without_cache = plain_fixture.db.module_metadata(module);
+
+    let cached_fixture = extension_metadata_db_fixture(true);
+    let cached_consumer = cached_fixture.consumer;
+    let mut cached_db = cached_fixture.db;
+    let cache = Arc::new(crate::GraphConfigCache::default());
+    cached_db.set_graph_config_cache(Arc::clone(&cache));
+    let with_cache = cached_db.module_metadata(ModuleId::new(cached_consumer));
+    assert_eq!(without_cache, with_cache);
+    assert!(
+        !with_cache.mdo.as_ref().expect("owner present").read_properties.members.is_empty(),
+        "prepared listings stay authoritative instead of switching to the whole-config compatibility path"
+    );
+    assert!(cached_db.source_module_metadata(cached_consumer).is_some());
+    assert!(cache.is_empty());
+}
+
+#[test]
 fn privileged_module_flags_keep_raw_visible_union_and_follow_content_edits() {
     let mut fixture =
         extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
