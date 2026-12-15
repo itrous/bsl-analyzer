@@ -335,6 +335,7 @@ impl WorkspaceCacheLayout {
         let Some(workspace) = self.workspace.as_deref() else { return };
         let marker = self.root.join(WORKSPACE_MARKER_FILE);
         let content = workspace.as_os_str().as_encoded_bytes();
+        // gate-exempt: the cache directory marker, not a configuration source
         if std::fs::read(&marker).is_ok_and(|existing| existing == content) {
             return;
         }
@@ -556,6 +557,7 @@ pub(crate) fn is_abandoned(dir: &Path) -> bool {
 /// The tree recorded in `dir`'s marker is provably gone. No marker, an empty or undecodable
 /// one, or a relative path proves nothing.
 fn marked_tree_is_gone(dir: &Path) -> bool {
+    // gate-exempt: the cache directory marker, not a configuration source
     let Ok(bytes) = std::fs::read(dir.join(WORKSPACE_MARKER_FILE)) else { return false };
     let Ok(text) = String::from_utf8(bytes) else { return false };
     !text.is_empty() && tree_is_gone(Path::new(&text))

@@ -49,7 +49,7 @@ pub fn parse_command_from_bsl_path(bsl_path: &std::path::Path) -> Result<Command
 
     let xml_path = bsl_conventions::find_child_ci(collection_dir, &format!("{name}.xml"))
         .unwrap_or_else(|| collection_dir.join(format!("{name}.xml")));
-    let xml = std::fs::read_to_string(&xml_path).map_err(|error| {
+    let xml = stdx::read_gate::read_to_string(&xml_path).map_err(|error| {
         MetadataError::InvalidFormat(format!("cannot read {}: {error}", xml_path.display()))
     })?;
 

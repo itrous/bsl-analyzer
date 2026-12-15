@@ -310,7 +310,7 @@ impl WorkspaceRootsTransitionSeed {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let bytes = std::fs::read(&file.walked);
+            let bytes = stdx::read_gate::read(&file.walked);
             let read = match &bytes {
                 Ok(bytes) if std::str::from_utf8(bytes).is_ok() => {
                     WorkspaceTransitionReadState::Readable(blake3::hash(bytes).as_bytes().to_vec())
@@ -411,7 +411,7 @@ impl WorkspaceRootsTransitionPlan {
                 continue;
             };
             validation.entry(key).or_insert_with(|| {
-                let read = match std::fs::read(&file.walked) {
+                let read = match stdx::read_gate::read(&file.walked) {
                     Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => {
                         WorkspaceTransitionReadState::Readable(
                             blake3::hash(&bytes).as_bytes().to_vec(),
@@ -1314,7 +1314,7 @@ impl SearchEngine {
         let mut total_chunks = 0usize;
 
         for (key, file_path) in &bsl_files {
-            let content = match std::fs::read_to_string(file_path) {
+            let content = match stdx::read_gate::read_to_string(file_path) {
                 Ok(c) => c,
                 Err(e) => {
                     lifecycle::decision(self.store.db_path(), key, Reason::ReadError, None, None);
@@ -2508,7 +2508,7 @@ impl SearchEngine {
         chunk_plainly: bool,
         stored: Option<&[u8]>,
     ) -> DraftedBootFile {
-        let content = match std::fs::read_to_string(file_path) {
+        let content = match stdx::read_gate::read_to_string(file_path) {
             Ok(content) => content,
             Err(error) => return DraftedBootFile::Unread(error),
         };
@@ -2949,7 +2949,7 @@ impl SearchEngine {
             let mut indexed = 0;
             let mut unread = 0;
             for (key, file_path) in bsl_files {
-                let content = match std::fs::read_to_string(file_path) {
+                let content = match stdx::read_gate::read_to_string(file_path) {
                     Ok(c) => c,
                     Err(e) => {
                         lifecycle::decision(
@@ -4849,7 +4849,7 @@ impl SearchEngine {
                         retained_context = true;
                         continue;
                     };
-                    let content = match std::fs::read_to_string(&path) {
+                    let content = match stdx::read_gate::read_to_string(&path) {
                         Ok(content) => content,
                         Err(error) => {
                             tracing::warn!(root = %key.root_id, path = %key.path, "context refresh source read failed; keeping dirty mark: {error}");
@@ -4936,7 +4936,7 @@ impl SearchEngine {
                     .workspace_roots
                     .as_ref()
                     .and_then(|roots| roots.resolve(&key))
-                    .and_then(|path| std::fs::read_to_string(path).ok());
+                    .and_then(|path| stdx::read_gate::read_to_string(path).ok());
                 let mut render_failed = false;
                 let mut updates = Vec::new();
                 for (id, symbol_name, kind, stored) in rows {

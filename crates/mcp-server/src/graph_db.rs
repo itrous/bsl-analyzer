@@ -1134,6 +1134,7 @@ fn thread_state_summary() -> String {
     let mut entries: Vec<String> = Vec::new();
     for task in tasks.flatten() {
         let read = |name: &str| {
+            // gate-exempt: graph cache task bookkeeping, not a configuration source
             std::fs::read_to_string(task.path().join(name)).unwrap_or_default().trim().to_owned()
         };
         let comm = read("comm");

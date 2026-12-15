@@ -204,7 +204,7 @@ impl DiagnosticsState {
             Deleted,
             Unreadable(Option<u64>),
         }
-        let disk = match std::fs::read(&path) {
+        let disk = match stdx::read_gate::read(&path) {
             Ok(bytes) => match base_db::decode_disk_bytes(&bytes) {
                 Some(text) => {
                     let hash = blake3::hash(&bytes);

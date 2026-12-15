@@ -14,7 +14,7 @@ use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDataba
 ///
 /// Metadata bootstrap uses [`read_disk_revision`] with the same UTF-8 contract.
 pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
+    stdx::read_gate::read_to_string(path)
 }
 
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
@@ -56,7 +56,7 @@ fn read_disk_revision_once(path: &Path) -> Result<(u64, usize), RevisionReadErro
     use std::io::{Error, ErrorKind, Read};
 
     let unreadable = Error::other;
-    let mut file = std::fs::File::open(path).map_err(RevisionReadError::Unreadable)?;
+    let mut file = stdx::read_gate::open(path).map_err(RevisionReadError::Unreadable)?;
     let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
         .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
     if len <= REVISION_CHUNK_BYTES {

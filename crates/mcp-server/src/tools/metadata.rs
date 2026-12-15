@@ -1438,7 +1438,7 @@ fn forms_in_container(
                 None,
             ));
         }
-        let xml = std::fs::read_to_string(&form_xml_path)
+        let xml = stdx::read_gate::read_to_string(&form_xml_path)
             .map_err(|e| McpError::internal_error(format!("Ошибка чтения формы: {e}"), None))?;
         let form = bsl_metadata::xml_parser::parse_form_xml(&xml)
             .map_err(|e| McpError::internal_error(format!("Ошибка разбора формы: {e}"), None))?;

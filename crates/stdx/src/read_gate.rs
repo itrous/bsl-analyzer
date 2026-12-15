@@ -210,6 +210,198 @@ fn forget_seen(source_dir: &Path) {
     }
 }
 
+/// `std::fs::read` that waits for the pause covering `path` to end first. For a reader that
+/// cannot defer; bounded like [`wait_until_open`]. Reading a source file in a crate that
+/// carries the guard test ([`unmarked_raw_reads`]) goes through here or through `vfs-notify`.
+pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    wait_until_open(path.as_ref(), &|| false);
+    std::fs::read(path)
+}
+
+/// `std::fs::read_to_string` behind the pause gate; see [`read`].
+pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+    wait_until_open(path.as_ref(), &|| false);
+    std::fs::read_to_string(path)
+}
+
+/// `std::fs::File::open` behind the pause gate; see [`read`].
+pub fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    wait_until_open(path.as_ref(), &|| false);
+    std::fs::File::open(path)
+}
+
+/// Marker that exempts a raw read from [`unmarked_raw_reads`]: put it, with the reason, on the
+/// line of the read or on one of the four lines above it.
+pub const EXEMPT_MARKER: &str = "gate-exempt:";
+
+/// The raw content reads (`fs::read(`, `fs::read_to_string(`, `File::open(`) in the production
+/// code under `src_dir` that neither go through this module nor carry [`EXEMPT_MARKER`].
+///
+/// This is the rule that makes the gate checkable: a crate that reads configuration sources
+/// calls it from a test, and a new raw read fails that test instead of leaking silently.
+/// Production code is everything outside `#[cfg(test)] mod … {` blocks (at any nesting), files
+/// and directories named for tests, and modules declared `#[cfg(test)] mod name;`; `skip_dirs`
+/// names directories (relative to `src_dir`) whose reads are not source reads at all, each of
+/// which the caller has to defend.
+pub fn unmarked_raw_reads(src_dir: &Path, skip_dirs: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    scan_dir(src_dir, src_dir, skip_dirs, &mut found);
+    found.sort();
+    found
+}
+
+fn scan_dir(root: &Path, dir: &Path, skip_dirs: &[&str], found: &mut Vec<String>) {
+    let mut test_only = Vec::new();
+    declared_test_modules(dir, &mut test_only);
+    scan_dir_inner(root, dir, skip_dirs, &test_only, found);
+}
+
+/// Names of the modules the crate declares `#[cfg(test)] mod name;`, whose files hold nothing
+/// but test code even though their own text says nothing about it.
+fn declared_test_modules(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            declared_test_modules(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let text = text.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for pair in lines.windows(2) {
+                if pair[0] == "#[cfg(test)]" && pair[1].ends_with(';') {
+                    let declaration = pair[1].trim_end_matches(';');
+                    if let Some(name) = declaration.rsplit(' ').next() {
+                        if declaration.contains("mod ") {
+                            out.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_dir_inner(
+    root: &Path,
+    dir: &Path,
+    skip_dirs: &[&str],
+    test_only: &[String],
+    found: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = name.trim_end_matches(".rs").to_owned();
+        let relative =
+            path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        if name.contains("test") || test_only.contains(&stem) {
+            continue;
+        }
+        if path.is_dir() {
+            if skip_dirs.contains(&relative.as_str()) {
+                continue;
+            }
+            scan_dir_inner(root, &path, skip_dirs, test_only, found);
+        } else if name.ends_with(".rs") {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            scan_text(&relative, &text, found);
+        }
+    }
+}
+
+fn scan_text(file: &str, text: &str, found: &mut Vec<String>) {
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let code = lines[index].trim_start();
+        // A `#[cfg(test)] mod name {` is skipped to its closing brace, wherever it is nested.
+        if code == "#[cfg(test)]" {
+            // Other attributes may sit between the cfg and the module they apply to.
+            let mut at = index + 1;
+            while lines.get(at).is_some_and(|next| next.trim_start().starts_with("#[")) {
+                at += 1;
+            }
+            let opens_module = lines.get(at).is_some_and(|next| {
+                let next = next.trim_start();
+                (next.starts_with("mod ")
+                    || next.starts_with("pub mod ")
+                    || next.starts_with("pub(crate) mod "))
+                    && next.trim_end().ends_with('{')
+            });
+            if opens_module {
+                // A module at the top level of a file runs to its end: brace counting is
+                // unreliable over a whole test module (braces inside strings and chars), and
+                // production code does not follow one. A nested module is counted out.
+                if !lines[index].starts_with(' ') {
+                    return;
+                }
+                let mut depth = 0i32;
+                index = at;
+                while index < lines.len() {
+                    depth += lines[index].matches('{').count() as i32;
+                    depth -= lines[index].matches('}').count() as i32;
+                    index += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        let raw = !code.starts_with("//")
+            && ["fs::read(", "fs::read_to_string(", "File::open("]
+                .iter()
+                .any(|needle| code.contains(needle))
+            && !code.contains("read_gate::");
+        if raw {
+            let exempt =
+                lines[index.saturating_sub(4)..=index].iter().any(|l| l.contains(EXEMPT_MARKER));
+            if !exempt {
+                found.push(format!("{file}:{}: {}", index + 1, code.trim_end()));
+            }
+        }
+        index += 1;
+    }
+}
+
+/// For the tests of a reader that goes through this module: with a pause in force over `root`,
+/// `reader` (run on its own thread) must still be waiting after a while, and must complete with
+/// its real result once the pause is lifted. Returns that result.
+///
+/// The wait is the proof that the file system was not touched: a read that had started would
+/// have finished (or failed on a sharing violation) at once, not blocked.
+pub fn assert_waits_for_pause<T: Send + 'static>(
+    root: &Path,
+    reader: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    register_gate(PauseGate::with_ttl(root, Duration::ZERO));
+    pause(root, Duration::from_secs(300)).expect("write the pause signal");
+    let worker = std::thread::spawn(reader);
+    std::thread::sleep(Duration::from_millis(400));
+    let still_waiting = !worker.is_finished();
+    resume(root).expect("lift the pause");
+    let result = worker.join().expect("the reader does not panic");
+    unregister(root);
+    assert!(still_waiting, "the reader finished while a pause covered {}", root.display());
+    result
+}
+
+/// The control of [`assert_waits_for_pause`]: with no pause the same reader returns at once.
+pub fn assert_reads_unpaused<T: Send + 'static>(
+    root: &Path,
+    reader: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    register_gate(PauseGate::with_ttl(root, Duration::ZERO));
+    let started = Instant::now();
+    let result = reader();
+    unregister(root);
+    assert!(started.elapsed() < Duration::from_secs(2), "an unpaused read must not wait");
+    result
+}
+
 /// Pause reading under `source_dir` for `lasting` (cut to [`MAX_PAUSE`]) by writing the signal
 /// file. The same file a build step writes by hand; this is the entry for a client that already
 /// has a session. Calling it again refreshes the deadline.
@@ -431,5 +623,66 @@ mod tests {
         write_signal(&dir, &epoch_in(1));
         assert_eq!(wait_until_open(&probe, &|| false), Wait::Open);
         unregister(&dir.0);
+    }
+
+    #[test]
+    fn the_gated_readers_wait_and_then_read_and_unpaused_they_just_read() {
+        let dir = Dir::new("gate-readers");
+        register_gate(PauseGate::with_ttl(&dir.0, Duration::ZERO));
+        let file = dir.0.join("a.txt");
+        std::fs::write(&file, "hello").unwrap();
+        // Control: no pause, no wait.
+        let started = Instant::now();
+        assert_eq!(read_to_string(&file).unwrap(), "hello");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        write_signal(&dir, &epoch_in(3600));
+        let root = dir.0.clone();
+        let lifter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            resume(&root).unwrap();
+        });
+        let started = Instant::now();
+        assert_eq!(read(&file).unwrap(), b"hello");
+        assert!(started.elapsed() >= Duration::from_millis(200), "the read waited out the pause");
+        lifter.join().unwrap();
+        assert!(open(&file).is_ok());
+        unregister(&dir.0);
+    }
+
+    #[test]
+    fn the_scan_finds_raw_reads_unless_marked_or_gated_or_in_tests() {
+        let mut found = Vec::new();
+        let text = "fn a() { std::fs::read_to_string(p); }\n\
+                    // gate-exempt: a cache file\nfn b() { std::fs::read(p); }\n\
+                    fn c() { stdx::read_gate::read(p); }\n\
+                    // fs::read( in a comment\n\
+                    fn f1() {}\nfn f2() {}\nfn f3() {}\nfn f4() {}\n\
+                    fn d() { let f = File::open(p); }\n\
+                    #[cfg(test)]\nmod tests {\n    fn t() { std::fs::read(p); }\n}\n";
+        scan_text("x.rs", text, &mut found);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("x.rs:1:") && found[1].starts_with("x.rs:10:"), "{found:?}");
+    }
+
+    /// Why only content reads are gated: a listing and a stat do not collide with a writer's
+    /// exclusive open, a content read does. Measured here, on the one platform where it matters.
+    #[cfg(windows)]
+    #[test]
+    fn a_listing_and_a_stat_do_not_collide_with_an_exclusive_writer_but_a_read_does() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Dir::new("gate-sharing");
+        let file = dir.0.join("Form.xml");
+        std::fs::write(&file, "x").unwrap();
+        // The other direction: a directory handle held open by a listing does not stop a
+        // writer from taking one of its files exclusively.
+        let mut listing = std::fs::read_dir(&dir.0).unwrap();
+        let _writer =
+            std::fs::OpenOptions::new().write(true).share_mode(0).open(&file).expect("exclusive");
+        assert!(listing.next().is_some());
+        assert!(std::fs::read_dir(&dir.0).unwrap().count() == 1, "a listing is fine");
+        assert!(std::fs::metadata(&file).is_ok(), "a stat is fine");
+        let error = std::fs::read(&file).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32), "a read hits the sharing violation: {error}");
     }
 }

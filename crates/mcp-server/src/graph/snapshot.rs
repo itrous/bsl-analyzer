@@ -848,6 +848,7 @@ impl GraphPathIdentity {
         let (metadata, volume_serial_number, file_index) = {
             use std::os::windows::io::AsRawHandle;
 
+            // gate-exempt: graph cache file, not a configuration source
             let file = std::fs::File::open(path)?;
             let metadata = file.metadata()?;
             let mut info = WindowsFileInformation::default();
@@ -1605,6 +1606,7 @@ impl GraphState {
             .open
             .iter()
             .map(|path| {
+                // gate-exempt: graph cache file, not a configuration source
                 let level = match std::fs::File::open(path) {
                     Ok(_) => super::debt::Level::Granted,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2007,7 +2009,7 @@ impl GraphState {
                 fp_state.clean = false;
                 return;
             };
-            match std::fs::read(&entry.canonical) {
+            match stdx::read_gate::read(&entry.canonical) {
                 Ok(bytes) => updates.push((key, Some(*blake3::hash(&bytes).as_bytes()))),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     updates.push((key, None));

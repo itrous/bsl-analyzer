@@ -1444,6 +1444,7 @@ fn heartbeat_tick(lease: &WorkspaceLease) -> LeaseOperationOutcome<(), io::Error
 }
 
 fn read_record_result(path: &Path) -> io::Result<Option<LeaseRecord>> {
+    // gate-exempt: the writer lease file, not a configuration source
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

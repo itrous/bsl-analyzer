@@ -359,6 +359,7 @@ pub(crate) fn read_registrations(family: &Path) -> Registrations {
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
+        // gate-exempt: cache family bookkeeping, not a configuration source
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
         let Some((secs, workspace)) = text.split_once('\n') else { continue };
         let Ok(secs) = secs.trim().parse::<u64>() else { continue };
@@ -605,6 +606,7 @@ fn select(
 }
 
 fn read_marker(dir: &Path) -> Option<PathBuf> {
+    // gate-exempt: cache family bookkeeping, not a configuration source
     let bytes = std::fs::read(dir.join(WORKSPACE_MARKER_FILE)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     (!text.is_empty()).then(|| PathBuf::from(text))
