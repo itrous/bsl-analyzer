@@ -306,6 +306,7 @@ impl WorkspaceCacheLayout {
             return Err(invalid("workspace cache path changed during startup"));
         }
         self.write_workspace_marker();
+        self.cover_sources_with_pause_gate();
         self.sweep_abandoned_siblings();
         Ok(())
     }
@@ -334,6 +335,19 @@ impl WorkspaceCacheLayout {
         let staged = self.root.join(format!("{WORKSPACE_MARKER_FILE}.{}.tmp", std::process::id()));
         if std::fs::write(&staged, content).is_err() || std::fs::rename(&staged, &marker).is_err() {
             let _ = std::fs::remove_file(&staged);
+        }
+    }
+
+    /// Name the workspace as a tree whose sources an external tool may ask this process to stop
+    /// reading (`stdx::read_gate`): both spellings, because paths reach the readers declared or
+    /// resolved. Registering twice is harmless.
+    fn cover_sources_with_pause_gate(&self) {
+        let Some(workspace) = self.workspace.as_deref() else { return };
+        stdx::read_gate::register(workspace);
+        if let Ok(resolved) = workspace.canonicalize() {
+            if resolved != workspace {
+                stdx::read_gate::register(&resolved);
+            }
         }
     }
 

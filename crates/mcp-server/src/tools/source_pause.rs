@@ -1,0 +1,117 @@
+//! The `source_pause` tool: the MCP face of the pause gate (`stdx::read_gate`).
+//!
+//! It does nothing the signal file does not: `pause` writes `<workspace>/.bsl-analyzer/
+//! watch-paused` with a deadline, `resume` removes it. Keeping one mechanism means a client
+//! with a session and a build step with only a shell are stopped, and released, by the same
+//! rule and the same lease.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rmcp::{model::CallToolResult, ErrorData as McpError};
+use serde_json::json;
+
+use stdx::read_gate;
+
+/// Pause length when the caller names none.
+pub const DEFAULT_PAUSE_SECONDS: u64 = 120;
+
+pub fn answer(
+    workspace_root: &Path,
+    action: &str,
+    seconds: Option<u64>,
+) -> Result<CallToolResult, McpError> {
+    // Covered already when the cache layout was ensured; a workspace served without one is
+    // covered here, before the first signal is written for it.
+    let gate = read_gate::register(workspace_root);
+    match action {
+        "pause" => {
+            let lasting = Duration::from_secs(seconds.unwrap_or(DEFAULT_PAUSE_SECONDS).max(1));
+            read_gate::pause(workspace_root, lasting).map_err(|error| {
+                McpError::internal_error(format!("cannot write the pause signal: {error}"), None)
+            })?;
+        }
+        "resume" => {
+            let lifted = read_gate::resume(workspace_root).map_err(|error| {
+                McpError::internal_error(format!("cannot remove the pause signal: {error}"), None)
+            })?;
+            let mut body = state_of(&gate, workspace_root);
+            body["lifted"] = json!(lifted);
+            return Ok(crate::tools::response::structured(body));
+        }
+        "status" => {}
+        other => {
+            return Err(McpError::invalid_params(
+                format!("Unknown action '{other}'. Expected: status, pause, resume"),
+                None,
+            ))
+        }
+    }
+    Ok(crate::tools::response::structured(state_of(&gate, workspace_root)))
+}
+
+fn state_of(gate: &read_gate::PauseGate, workspace_root: &Path) -> serde_json::Value {
+    let deadline = gate.deadline();
+    let epoch =
+        |time: SystemTime| time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    json!({
+        "paused": deadline.is_some(),
+        "until_epoch_secs": deadline.map(epoch),
+        "remaining_seconds": deadline
+            .and_then(|time| time.duration_since(SystemTime::now()).ok())
+            .map(|left| left.as_secs()),
+        "signal_file": read_gate::signal_path(workspace_root),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        result.structured_content.clone().expect("a structured answer")
+    }
+
+    #[test]
+    fn pause_and_resume_move_the_same_signal_file_a_build_step_would() {
+        let root = stdx::test_temp::unique_dir("source-pause");
+        let signal = read_gate::signal_path(&root);
+
+        let idle = answer(&root, "status", None).unwrap();
+        assert_eq!(body(&idle)["paused"], false);
+        assert!(!signal.exists());
+
+        let paused = answer(&root, "pause", Some(60)).unwrap();
+        assert_eq!(body(&paused)["paused"], true);
+        assert!(signal.exists(), "the tool writes the file, it keeps no state of its own");
+        assert!(read_gate::is_paused(&root.join("src/Module.bsl")), "and readers obey it");
+
+        let resumed = answer(&root, "resume", None).unwrap();
+        assert_eq!(body(&resumed)["paused"], false);
+        assert_eq!(body(&resumed)["lifted"], true);
+        assert!(!signal.exists());
+        assert!(!read_gate::is_paused(&root.join("src/Module.bsl")));
+        read_gate::unregister(&root);
+    }
+
+    #[test]
+    fn a_pause_signalled_by_hand_is_visible_to_status() {
+        let root = stdx::test_temp::unique_dir("source-pause-hand");
+        let signal = read_gate::signal_path(&root);
+        std::fs::create_dir_all(signal.parent().unwrap()).unwrap();
+        std::fs::write(&signal, "").unwrap();
+        assert_eq!(body(&answer(&root, "status", None).unwrap())["paused"], true);
+        read_gate::unregister(&root);
+    }
+
+    #[test]
+    fn a_pause_longer_than_the_cap_is_cut_and_an_unknown_action_is_refused() {
+        let root = stdx::test_temp::unique_dir("source-pause-cap");
+        let paused = answer(&root, "pause", Some(24 * 3600)).unwrap();
+        let left = body(&paused)["remaining_seconds"].as_u64().unwrap();
+        assert!(left <= read_gate::MAX_PAUSE.as_secs() + 1, "{left}");
+        assert!(answer(&root, "stop", None).is_err());
+        read_gate::resume(&root).unwrap();
+        read_gate::unregister(&root);
+    }
+}

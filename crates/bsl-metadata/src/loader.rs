@@ -58,6 +58,11 @@ fn load_from_directory_impl(
     let scope = ScopedFs::new(excluded);
     let _span = tracing::info_span!("load_from_directory", ?path, include_inspection).entered();
 
+    // Held back, never refused: a caller above turns a failed load into an empty configuration
+    // and caches it, so an error here would outlive the pause it was caused by. The wait is
+    // bounded by the pause lease. A load already past this point is not interrupted.
+    stdx::read_gate::wait_until_open(path, &|| false);
+
     // Reaching this under an exclusive-pool job means a pre-pool warm-up missed
     // this config root: the load is about to park a build worker for a whole
     // configuration's XML parse. `off_exclusive_pool` keeps that from

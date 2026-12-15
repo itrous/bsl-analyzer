@@ -1042,6 +1042,16 @@ struct DiagnosticsParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct SourcePauseParams {
+    /// status | pause | resume.
+    action: String,
+    /// `pause`: how long to stay away from the sources, in seconds (default 120, at most
+    /// 1800). Calling `pause` again renews the deadline.
+    seconds: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct OutlineParams {
     /// Absolute or workspace-relative `.bsl` path, or a path relative to `root_id`.
     path: String,
@@ -3289,6 +3299,30 @@ impl McpServer {
         })
         .await
         .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?
+    }
+
+    /// Make this server stop reading the workspace sources while an external tool rewrites
+    /// them in bulk (a Designer configuration dump fails with a sharing violation on every file
+    /// the server holds open). Actions: `pause` — stay away for `seconds` (default 120, at
+    /// most 1800; a repeat call renews the deadline); `resume` — read again now, re-reading
+    /// what changed meanwhile; `status` — whether a pause is in force and until when. The same
+    /// switch is the file `<workspace>/.bsl-analyzer/watch-paused` (content: deadline in epoch
+    /// seconds; empty = two minutes from the file's mtime), for a build step that cannot reach
+    /// this tool. A pause ends by itself at its deadline. While paused, answers that need a
+    /// fresh read of the sources wait for the end of the pause.
+    #[tool(name = "source_pause")]
+    async fn source_pause(
+        &self,
+        params: Parameters<SourcePauseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let Some(workspace_root) = self.state.workspace_root().cloned() else {
+            return Err(McpError::invalid_params(
+                "`source_pause` is only available in the workspace profile",
+                None,
+            ));
+        };
+        tools::source_pause::answer(&workspace_root, &p.action, p.seconds)
     }
 }
 
@@ -6146,6 +6180,20 @@ mod tool_descriptions {
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query for the selected search action.
+
+            ## source_pause
+            Make this server stop reading the workspace sources while an external tool rewrites
+            them in bulk (a Designer configuration dump fails with a sharing violation on every file
+            the server holds open). Actions: `pause` — stay away for `seconds` (default 120, at
+            most 1800; a repeat call renews the deadline); `resume` — read again now, re-reading
+            what changed meanwhile; `status` — whether a pause is in force and until when. The same
+            switch is the file `<workspace>/.bsl-analyzer/watch-paused` (content: deadline in epoch
+            seconds; empty = two minutes from the file's mtime), for a build step that cannot reach
+            this tool. A pause ends by itself at its deadline. While paused, answers that need a
+            fresh read of the sources wait for the end of the pause.
+              - action: status | pause | resume.
+              - seconds: `pause`: how long to stay away from the sources, in seconds (default 120, at most
+            1800). Calling `pause` again renews the deadline.
 
             ## symbol_info
             One symbol's consolidated card: kind, signature, type, doc, definition site, and a
