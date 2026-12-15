@@ -386,7 +386,7 @@ fn completion_after_add_returns_row_shows_columns_and_line_number() {
 
 #[test]
 fn completion_dedup_user_attribute_collides_with_platform_method() {
-    let temp_dir = tempfile::tempdir().expect("create synthetic config tempdir");
+    let temp_dir = stdx::test_temp::tempdir().expect("create synthetic config tempdir");
     write_collision_catalog_fixture(temp_dir.path());
     let object_module_path = temp_dir.path().join("Catalogs/КоллизияМетодов/Ext/ObjectModule.bsl");
 
@@ -514,7 +514,7 @@ fn completion_after_dot_on_information_register_ref_shows_dimensions() {
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn completion_filter_recorder_detail_contains_wrapper_and_recorder_type() {
-    let temp_dir = tempfile::tempdir().expect("create synthetic register config tempdir");
+    let temp_dir = stdx::test_temp::tempdir().expect("create synthetic register config tempdir");
     write_accumulation_register_with_recorder_fixture(temp_dir.path());
 
     let items = complete_with_config_path(
@@ -576,7 +576,7 @@ fn completion_bare_ident_in_form_marks_regular_form_attribute() {
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn hover_filter_dimension_price_shows_wrapper_and_value_type() {
-    let temp_dir = tempfile::tempdir().expect("create synthetic register config tempdir");
+    let temp_dir = stdx::test_temp::tempdir().expect("create synthetic register config tempdir");
     write_accumulation_register_with_recorder_fixture(temp_dir.path());
     let (analysis, file_id, offset) = setup_with_config_path(
         r#"//- /test.bsl
@@ -736,7 +736,8 @@ fn write_catalog_with_metadata_attribute(root: &Path) {
 
 #[test]
 fn completion_object_module_attribute_shadows_hbk_global() {
-    let temp_dir = tempfile::tempdir().expect("create synthetic HBK-collision config tempdir");
+    let temp_dir =
+        stdx::test_temp::tempdir().expect("create synthetic HBK-collision config tempdir");
     write_catalog_with_metadata_attribute(temp_dir.path());
     let object_module_path =
         temp_dir.path().join("Catalogs/СправочникСМетаданными/Ext/ObjectModule.bsl");
@@ -1213,7 +1214,7 @@ fn assigned_collection_shadows_same_named_method() {
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn assigned_local_over_method_beats_same_named_object_member() {
-    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let temp_dir = stdx::test_temp::tempdir().expect("tempdir");
     write_catalog_with_metadata_attribute(temp_dir.path());
     let object_module_path =
         temp_dir.path().join("Catalogs/СправочникСМетаданными/Ext/ObjectModule.bsl");
@@ -1276,7 +1277,7 @@ fn write_enum_fixture(root: &Path) {
 
 #[test]
 fn completion_after_enum_manager_offers_enum_values() {
-    let temp_dir = tempfile::tempdir().expect("create synthetic config tempdir");
+    let temp_dir = stdx::test_temp::tempdir().expect("create synthetic config tempdir");
     write_enum_fixture(temp_dir.path());
 
     let items = complete_with_config_path(

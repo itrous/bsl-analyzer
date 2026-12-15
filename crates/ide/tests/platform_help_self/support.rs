@@ -6,7 +6,7 @@ use vfs::{FileId, FileSet, VfsPath};
 pub const SOURCE: &str = "Процедура Тест()\n    Закрыть();\n    Заголовок = Заголовок;\n    НеизвестнаяФормаФункция();\nКонецПроцедуры\n";
 
 pub fn database() -> (RootDatabaseImpl, FileId, tempfile::TempDir) {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let form = root.path().join("DataProcessors/Обработка1/Forms/Форма");
     let module = form.join("Ext/Form/Module.bsl");
     std::fs::create_dir_all(module.parent().unwrap()).unwrap();

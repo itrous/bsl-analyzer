@@ -4,17 +4,19 @@ release protocol measured it, and its noise calibration.
 
 `gate` measures series A (pairs base/candidate in turn: graph readiness, the
 resolve and sweep calls) and series B (the candidate with the references
-tool), judges every metric by its Δ against `gate-noise.json`, checks the
-absolute ceilings and the byte equality of the answers. A run during which the
+tool), judges each Δ with `gate-noise.json` (except for the VK Cloud row),
+checks the absolute ceilings and the byte equality of the answers. A run during which the
 machine spent more than two cores on work outside the run does not count and is
 measured again. `gate-calibrate` measures the base alone and writes
 `gate-noise.json`, separate from the nightly `noise.json`.
 
 The second base is `baseline.json`: the best confirmed value of each metric,
 judged by `C > R·(1+ν)` on the full profile and protocol of the record. Memory
-without a measured ν is held to the bar instead, and never counts as improved. A
-second round measures an improvement over it; neither the gate nor the night
-writes the file. `record_night` measures develop against it with the same runs.
+without a measured ν is held to the bar instead, and never counts as improved.
+The VK Cloud row measures no ν at all: every record it holds is judged by the
+bar the same way. A second round measures an improvement over it; neither the
+gate nor the night writes the file. `record_night` measures develop against it
+with the same runs.
 
 The CPU time is observed against both bases and decides nothing. New features
 buy no time and no memory: the sweep and the CHANGELOG enter no judgement.
@@ -96,6 +98,7 @@ READY_ONLY_METRICS = ("graph_ready_s", "graph_ready_cpu_s")
 REFS_METRICS = tuple(verdict.GATE_REFS_LIMITS_S)
 BASELINE_SCHEMA = 1
 BASELINE_PATH = os.path.join(HERE, "baseline.json")
+VKCLOUD_BASELINE_NAME = "baseline-vkcloud.json"
 EVIDENCE_FIELDS = ("kind", "summary", "role", "series", "runs", "confirmation")
 MEMORY_A_KEY = "hwm_A_kb"
 HWM_METRIC = verdict.Metric("hwm_kb", "hwm_kb")
@@ -564,11 +567,11 @@ def _spawn(code: str, args: list, env: dict):
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def burn_count(burn_s: float, noise: dict) -> int:
+def burn_count(burn_s: float, noise: dict | None) -> int:
     """Burners for X CPU seconds: each one's share fits into half the
     calibrated readiness, so it is done before the graph is."""
-    ready = calibrated_median(noise, "graph_ready_s") or 0.0
-    return max(4, math.ceil(burn_s / (0.5 * ready))) if ready > 0 else 4
+    ready = calibrated_median(noise, "graph_ready_s") if noise is not None else None
+    return max(4, math.ceil(burn_s / (0.5 * ready))) if ready is not None and ready > 0 else 4
 
 
 class _Live:
@@ -974,30 +977,33 @@ def traded_outcome(key: str, delta: float, wall_delta: float | None, noise: floa
     return (outcome, None) if outcome != "block" else repaid_outcome(delta, wall_delta)
 
 
-def observation_row(key: str, base: list, cand: list, nu: float | None) -> dict:
+def observation_row(key: str, base: list, cand: list, noise: dict | None) -> dict:
     """The numbers of an observed metric against the previous release. What is
     missing is told in the row and leaves the gate as it is."""
     b_state, b_value = side(base, METRICS[key])
     c_state, c_value = side(cand, METRICS[key])
     missing = [f"{name}: {state}" for name, state in (("base", b_state), ("candidate", c_state)) if state != "valid"]
+    nu = noise_of(noise, key) if noise is not None else None
+    reason = missing + (["no_noise"] if noise is not None and nu is None else [])
     return {"metric": key, "kind": "observation", "base": {"state": b_state, "value": b_value},
             "candidate": {"state": c_state, "value": c_value},
             "delta": None if missing else _delta(b_value, c_value), "noise": nu, "limit": None,
-            "outcome": "observation", "reason": "; ".join(missing + ([] if nu is not None else ["no_noise"])) or None}
+            "outcome": "observation", "reason": "; ".join(reason) or None}
 
 
-def rule_rows(base: list, cand: list, noise: dict, ready_only: bool) -> list[dict]:
+def rule_rows(base: list, cand: list, noise: dict | None, ready_only: bool) -> list[dict]:
+    """No calibration for VK Cloud means zero assumed noise, not a measured zero."""
     keys = READY_ONLY_METRICS if ready_only else (*verdict.GATE_WALL, *verdict.GATE_OBSERVED, *verdict.GATE_DECISIVE)
     rows = []
     wall_delta = None
     for key in keys:
         if key in verdict.GATE_OBSERVED:
-            rows.append(observation_row(key, base, cand, noise_of(noise, key)))
+            rows.append(observation_row(key, base, cand, noise))
             continue
         metric = METRICS[key]
         b_state, b_value = side(base, metric)
         c_state, c_value = side(cand, metric)
-        nu = noise_of(noise, key)
+        nu = noise_of(noise, key) if noise is not None else None
         wall = key in verdict.GATE_WALL
         row = {"metric": key, "kind": "wall" if wall else "decisive",
                "base": {"state": b_state, "value": b_value}, "candidate": {"state": c_state, "value": c_value},
@@ -1006,11 +1012,12 @@ def rule_rows(base: list, cand: list, noise: dict, ready_only: bool) -> list[dic
         outcome = side_outcome(b_state, c_state)
         if outcome is None:
             row["delta"] = _delta(b_value, c_value)
+            rule_nu = 0.0 if noise is None else nu
             if key in TRADED_METRICS:
-                outcome, row["basis"] = traded_outcome(key, row["delta"], wall_delta, nu)
+                outcome, row["basis"] = traded_outcome(key, row["delta"], wall_delta, rule_nu)
                 row["wall_delta"] = wall_delta
             else:
-                outcome = verdict.gate_outcome(key, row["delta"], nu)
+                outcome = verdict.gate_outcome(key, row["delta"], rule_nu)
         if wall:
             wall_delta = row["delta"]
         row["outcome"] = outcome
@@ -1218,6 +1225,9 @@ class Baseline:
 
     def __init__(self, path: str):
         self.path = path
+        # The cloud row carries its mark in the basename, the same mark the
+        # gate's own noise step reads: one file, one identification.
+        self.cloud = os.path.basename(path) == VKCLOUD_BASELINE_NAME
         self.sha256 = None
         self.profile: dict = {}
         self.protocol: dict = {}
@@ -1264,12 +1274,13 @@ class Baseline:
 
     def problem(self, key: str) -> str | None:
         """Why this record cannot judge its metric. Memory without a measured
-        tolerance still can: `record_row` holds it to the bar."""
+        tolerance still can: `record_row` holds it to the bar. The cloud row
+        does not require a measured tolerance, but rejects a malformed one."""
         invalid = self.invalid(key)
         if invalid:
             return invalid
         noise = self.metrics[key].get("noise")
-        if noise_value(noise) is not None or (key == HWM_METRIC.key and noise_absent(noise)):
+        if noise_value(noise) is not None or ((self.cloud or key == HWM_METRIC.key) and noise_absent(noise)):
             return None
         return f"record_no_noise:{key}"
 
@@ -1404,10 +1415,17 @@ def memory_base_row(baseline: Baseline, print_: dict | None, rounds: list[dict])
     row = {"metric": MEMORY_A_KEY, "kind": "memory_base", "base": {"state": None, "value": None},
            "candidate": {"state": None, "value": None}, "delta": None, "noise": nu, "limit": None,
            "outcome": "incomplete", "reason": None, "rounds": []}
-    blocked = "; ".join(baseline.incomparable(print_)) or (None if nu is not None else f"record_no_noise:{MEMORY_A_KEY}")
+    blocked = "; ".join(baseline.incomparable(print_))
+    base_noise = noise.get("base_A_noise") if isinstance(noise, dict) else None
+    outer_valid = noise_absent(noise) or noise_value(noise) is not None
+    inner_valid = noise_absent(base_noise) or nu is not None
+    if not blocked and (not baseline.cloud and nu is None or baseline.cloud and not (outer_valid and inner_valid)):
+        blocked = f"record_no_noise:{MEMORY_A_KEY}"
     if blocked:
         row["reason"] = blocked
         return row
+    # The bar is a margin, not a measured noise: `noise` stays null and nothing counts as improved.
+    margin = verdict.GATE_BAR if nu is None else nu
     for round_ in rounds:
         b_state, b_value = peak([round_["base"]])
         c_state, c_value = peak([round_["candidate"]])
@@ -1415,8 +1433,8 @@ def memory_base_row(baseline: Baseline, print_: dict | None, rounds: list[dict])
                 "delta": None, "limit": None, "outcome": side_outcome(b_state, c_state)}
         if cell["outcome"] is None:
             cell["delta"] = _delta(b_value, c_value)
-            cell["limit"] = verdict.record_limit(b_value, nu)
-            cell["outcome"] = verdict.record_outcome(c_value, b_value, nu)
+            cell["limit"] = verdict.record_limit(b_value, margin)
+            cell["outcome"] = verdict.record_outcome(c_value, b_value, margin)
         row["rounds"].append(cell)
     worst = _worst_cell(row["rounds"])
     row.update(base=worst["base"], candidate=worst["candidate"], delta=worst["delta"], limit=worst["limit"],
@@ -1543,13 +1561,15 @@ def _gate(args, clock, builder, machine, data: Data, out_dir: str, summary: dict
     source = check_source(data)
     print_ = fingerprint(machine, source)
     summary["record"] = record_section(baseline, print_, [], keys, probe)
-    noise = read_noise(data)
-    stale = noise_stale(noise, print_)
-    summary["noise"] = {"status": stale or "current",
-                        "values": {key: noise_of(noise, key) for key in METRICS} if noise else None}
-    if stale is not None:
-        summary.update(verdict="incomplete", reasons=[f"noise_stale: {stale}", *baseline.incomparable(print_)])
-        return
+    noise = None
+    if not baseline.cloud:
+        noise = read_noise(data)
+        stale = noise_stale(noise, print_)
+        summary["noise"] = {"status": stale or "current",
+                            "values": {key: noise_of(noise, key) for key in METRICS} if noise else None}
+        if stale is not None:
+            summary.update(verdict="incomplete", reasons=[f"noise_stale: {stale}", *baseline.incomparable(print_)])
+            return
     base, cand = build_pair(data, args.base, args.candidate, builder)
     summary["base"] = {"label": base["label"], "sha": base["sha"]}
     summary["candidate"] = {"label": cand["label"], "sha": cand["sha"]}

@@ -1,11 +1,14 @@
-use hir_def::call_graph::NotifyReg;
+use hir_def::call_graph::{CallerId, NotifyReg, NotifyTarget};
 use hir_def::effective_module::EffectiveModuleId;
 use hir_def::execution_env::{self, EnvFlags, EnvOptions};
+use hir_def::resolver::{QualifiedMethodError, Resolver};
 use hir_def::weaving::WeavingModuleId;
-use hir_def::{MethodId, ModuleId, Name};
-use rustc_hash::FxHashSet;
+use hir_def::{normalize_match_name, MethodId, ModuleId, Name};
+use intern::NormName;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::HirDatabase;
+use crate::notify_targets::NotifyCandidate;
 
 /// Runtime models considered by notify projection, independent of which build a project editor
 /// currently selects. A registration is checked against source-supported environments; narrower
@@ -143,6 +146,118 @@ pub enum NotifyHandlerAvailability {
     Unknown,
 }
 
+/// A checkable registration, retaining the spelling and location of this particular site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyHandlerVerdict {
+    pub range: syntax::TextRange,
+    pub callback_name: Name,
+    pub module: Option<Name>,
+    pub availability: NotifyHandlerAvailability,
+}
+
+/// Resolve callback availability in candidate order, reporting identical failing slots once.
+pub fn notify_handler_verdicts<'db>(
+    db: &'db dyn HirDatabase,
+    file_id: vfs::FileId,
+    candidates: &[NotifyCandidate],
+    effective: Option<EffectiveModuleId<'db>>,
+    weaving: Option<WeavingModuleId<'db>>,
+) -> Vec<NotifyHandlerVerdict> {
+    use NotifyHandlerAvailability::{NotExported, NotFound, Unknown};
+
+    let module = ModuleId::new(file_id);
+    let mut suppressed = FxHashMap::default();
+    let mut cache = FxHashMap::default();
+    let mut reported = FxHashSet::default();
+    let mut verdicts = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if index & 0xff == 0 {
+            db.unwind_if_revision_cancelled();
+        }
+        let Some(reg) = &candidate.registration else { continue };
+        // Signature protection may treat the current module by name as self. A qualified
+        // callback still needs resolver priority, even when it names the current module.
+        let qualifier = match &reg.target {
+            NotifyTarget::ThisObject => None,
+            NotifyTarget::Module(name) => Some(name),
+            NotifyTarget::LocalBinding
+            | NotifyTarget::NotCompiled { .. }
+            | NotifyTarget::Unsupported => continue,
+        };
+        // A missing edge could hide a shadowing write. This uncertainty belongs to the
+        // caller, not to the declaration shared by other registrations.
+        let incomplete = qualifier.is_some()
+            && *suppressed.entry(reg.caller).or_insert_with(|| {
+                let merged;
+                let bodies = if let Some(eid) = effective {
+                    merged = hir_def::effective_module::module_bodies_effective(db, eid);
+                    &merged
+                } else {
+                    db.module_bodies_ref(module)
+                };
+                let body = match reg.caller {
+                    CallerId::Method(key) => bodies.body(key),
+                    CallerId::ModuleCode => bodies.module_code(),
+                };
+                body.is_none_or(hir_def::body::events::hir_suppressed)
+            });
+        let target =
+            (qualifier.map(normalize_match_name), normalize_match_name(&reg.callback_name));
+        let availability = if incomplete {
+            Unknown
+        } else {
+            *cache.entry((target.clone(), reg.environments)).or_insert_with(|| match qualifier {
+                Some(name) => qualified_notify_availability(db, module, name, reg),
+                None => {
+                    let methods =
+                        notify_handler_methods(db, file_id, &reg.callback_name, effective, weaving);
+                    let base = effective
+                        .map(|id| id.base_file(db))
+                        .or_else(|| weaving.map(|id| id.base_file(db)));
+                    local_notify_availability(db, module, reg, methods, base)
+                }
+            })
+        };
+        if matches!(availability, NotExported | NotFound) && !reported.insert((reg.range, target)) {
+            continue;
+        }
+        verdicts.push(NotifyHandlerVerdict {
+            range: reg.range,
+            callback_name: reg.callback_name.clone(),
+            module: qualifier.cloned(),
+            availability,
+        });
+    }
+    verdicts
+}
+
+fn qualified_notify_availability(
+    db: &dyn HirDatabase,
+    module: ModuleId,
+    qualifier: &Name,
+    reg: &NotifyReg,
+) -> NotifyHandlerAvailability {
+    if db.resolve_common_module(module.file_id, qualifier.as_str()).is_none() {
+        return NotifyHandlerAvailability::Unknown;
+    }
+    let (bodies, incomplete_tail) = match Resolver::with_workspace_scope(module)
+        .resolve_qualified_method_declarations(db, qualifier, &reg.callback_name)
+    {
+        Ok(declarations) => (declarations.bodies, declarations.incomplete_tail),
+        Err(QualifiedMethodError::NotFound) => (Vec::new(), false),
+        Err(QualifiedMethodError::BodyUnread | QualifiedMethodError::NotVisibleInConfigs) => {
+            return NotifyHandlerAvailability::Unknown;
+        }
+    };
+    notify_handler_availability_for_method_bodies_in_registration(
+        db,
+        module,
+        reg,
+        &bodies,
+        incomplete_tail,
+    )
+}
+
 /// Checks same-module callback declarations against one registration, accounting for
 /// form surfaces that are not represented by the supplied declarations.
 pub fn notify_handler_availability_in_registration(
@@ -151,14 +266,42 @@ pub fn notify_handler_availability_in_registration(
     registration: &NotifyReg,
     methods: &[MethodId],
 ) -> NotifyHandlerAvailability {
+    local_notify_availability(db, module, registration, methods.to_vec(), None)
+}
+
+fn local_notify_availability(
+    db: &dyn HirDatabase,
+    module: ModuleId,
+    registration: &NotifyReg,
+    mut methods: Vec<MethodId>,
+    base_file: Option<vfs::FileId>,
+) -> NotifyHandlerAvailability {
+    use NotifyHandlerAvailability::{Exported, Unknown};
+
     let metadata = db.module_metadata(module);
-    // A base form can supply a handler outside the local declaration surface.
-    if !notify_form_is_eligible(&metadata)
-        || metadata.form.as_deref().is_some_and(|form| form.has_base_form())
-    {
-        return NotifyHandlerAvailability::Unknown;
+    if !notify_form_is_eligible(&metadata) {
+        return Unknown;
     }
-    notify_handler_availability_for_bodies(db, registration, &[methods.to_vec()], false)
+    if !metadata.form.as_deref().is_some_and(|form| form.has_base_form()) {
+        return notify_handler_availability_for_bodies(db, registration, &[methods], false);
+    }
+
+    // BaseForm does not guarantee a complete surface. Only an export proven on the
+    // paired managed form itself can refine the otherwise unknown result.
+    let Some(base) = base_file.filter(|&file| !db.file_is_unread(file)).map(ModuleId::new) else {
+        return Unknown;
+    };
+    let base_metadata = db.module_metadata(base);
+    if base_metadata.module_type != bsl_metadata::ModuleType::FormModule
+        || !notify_form_is_eligible(&base_metadata)
+    {
+        return Unknown;
+    }
+    methods.retain(|method| method.module == base);
+    match notify_handler_availability_for_bodies(db, registration, &[methods], false) {
+        Exported => Exported,
+        _ => Unknown,
+    }
 }
 
 fn notify_form_is_eligible(metadata: &hir_def::ModuleMetadata) -> bool {
@@ -213,6 +356,108 @@ pub fn notify_methods_exported_in_registrations(
         }
     }
     exported
+}
+
+/// Exported procedures a proven common-module notification registration may call in
+/// another module. Registrations of the file are grouped by the pair of project
+/// identities `(module, callback)` with their possible environments unioned; each group
+/// resolves the common module's readable declaration bodies in resolver priority order.
+/// A body covers the environments of every same-name declaration it contains, so a
+/// lower-priority body is considered only where the higher one has no declaration at all.
+pub fn notify_foreign_module_methods<'a>(
+    db: &dyn HirDatabase,
+    caller_file: vfs::FileId,
+    candidates: impl IntoIterator<Item = &'a NotifyCandidate>,
+) -> Vec<MethodId> {
+    struct Group {
+        module_name: Name,
+        callback_name: Name,
+        possible: EnvFlags,
+    }
+
+    let mut groups: FxHashMap<(NormName, NormName), Group> = FxHashMap::default();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if index & 0xff == 0 {
+            db.unwind_if_revision_cancelled();
+        }
+        let Some(registration) = candidate.foreign_module_registration() else { continue };
+        let key = (
+            NormName::intern(registration.module_name.as_str()),
+            NormName::intern(registration.callback_name.as_str()),
+        );
+        groups
+            .entry(key)
+            .and_modify(|group| {
+                group.possible = group.possible | registration.possible_environments;
+            })
+            .or_insert_with(|| Group {
+                module_name: registration.module_name,
+                callback_name: registration.callback_name,
+                possible: registration.possible_environments,
+            });
+    }
+
+    let options = notify_env_options();
+    let resolver = Resolver::with_workspace_scope(ModuleId::new(caller_file));
+    let mut methods: Vec<MethodId> = Vec::new();
+    for group in groups.into_values() {
+        db.unwind_if_revision_cancelled();
+        if group.possible.is_empty() {
+            continue;
+        }
+        if db.resolve_common_module(caller_file, group.module_name.as_str()).is_none() {
+            continue;
+        }
+        let Ok(declarations) = resolver.resolve_qualified_method_declarations(
+            db,
+            &group.module_name,
+            &group.callback_name,
+        ) else {
+            continue;
+        };
+        let mut remaining = group.possible;
+        for body in &declarations.bodies {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut body_environments = EnvFlags::EMPTY;
+            let mut unknown_in_body = false;
+            for &method in body {
+                let Some(declaration) = db.interface_method(method) else {
+                    unknown_in_body = true;
+                    continue;
+                };
+                let Some(possible) = possible_method_env(db, method, &options) else {
+                    unknown_in_body = true;
+                    continue;
+                };
+                body_environments = body_environments | possible;
+                let is_exported_procedure = declaration.is_export && !declaration.is_function;
+                let is_interception =
+                    declaration.directives.iter().any(|directive| directive.is_interception());
+                if is_exported_procedure
+                    && !is_interception
+                    && method.module.file_id != caller_file
+                    && possible.intersects(remaining)
+                {
+                    methods.push(method);
+                }
+            }
+            remaining = remaining.without(body_environments);
+            if unknown_in_body {
+                break;
+            }
+        }
+    }
+    methods.sort_by(|left, right| {
+        (left.module.file_id.0, left.local_id.name.as_str(), left.local_id.ordinal).cmp(&(
+            right.module.file_id.0,
+            right.local_id.name.as_str(),
+            right.local_id.ordinal,
+        ))
+    });
+    methods.dedup();
+    methods
 }
 
 /// Checks conditional declarations in common-module bodies against the registration's

@@ -5,7 +5,7 @@ use serde_json::json;
 
 #[test]
 fn g1_framed_semantics_survive_watched_changes_and_keep_open_buffer_authoritative() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let src = root.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     let caller = src.join("Caller.bsl");
@@ -109,7 +109,7 @@ fn g1_framed_semantics_survive_watched_changes_and_keep_open_buffer_authoritativ
 
 #[test]
 fn g1_framed_initial_config_failure_keeps_semantic_readiness_closed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let caller = root.path().join("Caller.bsl");
     let caller_text = "Процедура TargetProcedure()\nКонецПроцедуры\n\nПроцедура Caller()\n    TargetProcedure();\nКонецПроцедуры\n";
     std::fs::write(&caller, caller_text).unwrap();

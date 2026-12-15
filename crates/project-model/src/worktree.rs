@@ -485,7 +485,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::{tempdir, TempDir};
+    use tempfile::TempDir;
 
     fn descriptor(root: &Path) {
         fs::create_dir_all(root).unwrap();
@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn fixture() -> (TempDir, Project) {
-        let temp = tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         for path in ["base", "owner", "old/a", "old/b", "old/legacy", "wt/a", "wt/b", "skip"] {
             descriptor(&temp.path().join(path));
         }

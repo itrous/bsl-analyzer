@@ -36,7 +36,7 @@ fn web_client_findings(root: &Path) -> Vec<String> {
 /// does produce the finding the next test expects to disappear.
 #[test]
 fn default_checked_environments_report_the_web_client_gap() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     web_client_only_gap(root);
     write(root, "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
@@ -47,7 +47,7 @@ fn default_checked_environments_report_the_web_client_gap() {
 
 #[test]
 fn checked_environments_without_web_client_silence_the_web_client_gap() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     web_client_only_gap(root);
     write(
@@ -66,7 +66,7 @@ fn checked_environments_without_web_client_silence_the_web_client_gap() {
 
 #[test]
 fn explicit_empty_checked_environments_disable_the_availability_check() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     web_client_only_gap(root);
     write(
@@ -82,7 +82,7 @@ fn explicit_empty_checked_environments_disable_the_availability_check() {
 /// Whether the execution model of a freshly built resident supports the ordinary
 /// application.
 fn built_ordinary_app_support(run_mode: &str, features: &str) -> bool {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = &dir.path().canonicalize().unwrap();
     sample_workspace(root);
     write(

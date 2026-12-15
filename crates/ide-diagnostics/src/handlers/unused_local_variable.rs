@@ -29,9 +29,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-const MANAGED_FORM_TYPE_NAME: &str = "ФормаКлиентскогоПриложения";
-const ORDINARY_FORM_TYPE_NAME: &str = "Форма";
-
 fn build_attribute_names_to_skip(ctx: &DiagnosticsContext) -> FxHashSet<String> {
     let metadata = ctx.module_metadata();
 
@@ -99,29 +96,11 @@ fn build_attribute_names_to_skip(ctx: &DiagnosticsContext) -> FxHashSet<String> 
             // store. Enumerate the full platform contract rather than a
             // hand-maintained subset, picking the contract that matches the form
             // kind; absent metadata defaults to the managed form (the superset).
-            let form_type_name = match metadata.form.as_ref() {
-                Some(form) if !form.is_managed() => ORDINARY_FORM_TYPE_NAME,
-                _ => MANAGED_FORM_TYPE_NAME,
-            };
-            let platform = bsl_platform::PlatformDataInner::instance();
-            let mut names: FxHashSet<String> = platform
-                .get_type_properties(form_type_name)
-                .into_iter()
-                .flat_map(|prop| {
-                    [fold_lower_per_char(&prop.name), fold_lower_per_char(&prop.english_name)]
-                })
-                .collect();
-
-            // The managed/ordinary base above omits per-MDO form-extension
-            // properties (`ВариантМодифицирован`,
-            // `ПользовательскиеНастройкиМодифицированы`, …): assigning one is
-            // still a write to the form context, not a dead local. Which
-            // extension a form pulls in depends on its owner MDO, which is not
-            // threaded here, so union every extension name; these are specific
-            // reserved identifiers, unlike a bare local.
-            names.extend(
-                platform.form_extension_property_names().iter().map(|name| name.to_string()),
-            );
+            let managed_form = metadata.form.as_ref().is_none_or(|form| form.is_managed());
+            let mut names: FxHashSet<String> =
+                hir::platform_facts::form_context_property_names(managed_form)
+                    .into_iter()
+                    .collect();
 
             if let Some(form) = &metadata.form {
                 for attr_name in form.attribute_names() {
@@ -633,7 +612,7 @@ mod tests {
         use ide_db::RootDatabaseImpl;
         use vfs::{FileId, FileSet, VfsPath};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let main_root = temp.path().join("src/cf");
         let ext_root = temp.path().join("src/cfe/X");
         std::fs::create_dir_all(&main_root).unwrap();

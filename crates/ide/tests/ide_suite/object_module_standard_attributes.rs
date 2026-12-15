@@ -80,7 +80,7 @@ fn configuration(root: &Path) {
 
 /// The `UnresolvedName` messages that mention `name`, for `code` placed at `rel`.
 fn unresolved(rel: &str, code: &str, name: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     configuration(root);
     write(root, rel, code);
@@ -105,7 +105,7 @@ fn unresolved(rel: &str, code: &str, name: &str) -> Vec<String> {
 
 /// The `UnresolvedField` field names emitted by type inference for `code` placed at `rel`.
 fn unresolved_fields(rel: &str, code: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     configuration(root);
     write(root, rel, code);

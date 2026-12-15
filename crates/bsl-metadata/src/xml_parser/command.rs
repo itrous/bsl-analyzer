@@ -130,7 +130,7 @@ mod tests {
     /// both for an object command (`Catalogs/…/Commands/…`) and a common one.
     #[test]
     fn reads_the_command_from_a_bsl_module_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         let write_command = |collection: &str, name: &str, xml: &str| {

@@ -1688,7 +1688,7 @@ mod tests {
     /// its budget.
     #[test]
     fn a_held_lock_is_waited_out_to_exactly_its_budget_on_a_held_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lock = dir.path().join(LEASE_LOCK_FILE);
         let _held = LockGuard::try_acquire(&lock).expect("the stand takes the free lock");
         let clock = crate::test_clock::TestClock::default();
@@ -1715,7 +1715,7 @@ mod tests {
     /// Control: a free lock is taken by the first attempt, with no pause and no time spent.
     #[test]
     fn a_free_lock_is_taken_by_the_first_attempt_without_a_pause() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lock = dir.path().join(LEASE_LOCK_FILE);
         let clock = crate::test_clock::TestClock::default();
         let started = clock.now();
@@ -1740,7 +1740,7 @@ mod tests {
     /// contention budget.
     #[test]
     fn a_failure_that_is_not_contention_ends_the_wait_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lock = dir.path().join("missing").join(LEASE_LOCK_FILE);
         let clock = crate::test_clock::TestClock::default();
         let started = clock.now();
@@ -1768,7 +1768,7 @@ mod tests {
     /// dropping it gives the system clock back.
     #[test]
     fn a_virtual_lock_wait_carries_the_wait_on_its_clock_for_its_own_thread_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lock = dir.path().join(LEASE_LOCK_FILE);
         let _held = LockGuard::try_acquire(&lock).expect("the stand takes the free lock");
         let clock = Arc::new(crate::test_clock::TestClock::default());
@@ -1797,7 +1797,7 @@ mod tests {
     /// where the production budget is played out in full on the held clock.
     #[test]
     fn a_stand_held_lock_keeps_the_full_wait_only_inside_a_virtual_wait() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         cache.ensure().unwrap();
         let lease = WorkspaceLease::claim_cache_without_heartbeat(&cache);
@@ -1821,7 +1821,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "already holds the lease lock")]
     fn a_stand_holding_the_lease_lock_twice_fails_instead_of_waiting_on_itself() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         let (_holder, _release) = WorkspaceLease::hold_cache_lock_until_released(&cache);
         WorkspaceLease::while_cache_lock_held(&cache, || ());
@@ -1829,8 +1829,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_lease_admission_detects_project_drift() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         let project = crate::project::at(workspace.path()).unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_project(
@@ -1855,7 +1855,7 @@ mod tests {
     fn external_discovery_summary_is_bounded_quiet_on_repeats_and_reports_recovery() {
         use tracing_subscriber::prelude::*;
 
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         for index in 0..4 {
             std::fs::create_dir_all(workspace.path().join(format!("src/epf/invalid-{index}")))
                 .unwrap();
@@ -1863,7 +1863,7 @@ mod tests {
         std::fs::write(workspace.path().join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n")
             .unwrap();
         let initial_project = crate::project::at(workspace.path()).unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_project(
             &initial_project,
             Some(&cache_parent.path().join("cache")),
@@ -2009,7 +2009,7 @@ mod tests {
         assert!(unmanaged.ownership_was_checked(), "an unmanaged lease needs no check");
         assert!(unmanaged.owns_caches_cached());
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
 
         // A claim that wrote its record: checked, and it owns.
@@ -2029,7 +2029,7 @@ mod tests {
         assert!(!newer.owns_caches_cached());
 
         // And an attempt that answered nothing leaves the question where it was.
-        let other = tempfile::tempdir().unwrap();
+        let other = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(other.path());
         let unknown =
             WorkspaceLease::while_cache_lock_held(&cache, || WorkspaceLease::claim_cache(&cache));
@@ -2067,7 +2067,7 @@ mod tests {
     /// maintaining caches it still owns.
     #[test]
     fn a_failed_refresh_keeps_the_verdict_the_last_check_established() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         let lease = WorkspaceLease::claim_cache(&cache);
         // Premises off disk, for the same reason as above.
@@ -2100,7 +2100,7 @@ mod tests {
     /// the lock file.
     #[test]
     fn the_published_verdict_is_readable_while_a_check_holds_the_lifecycle_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         let lease = WorkspaceLease::claim_cache(&cache);
         assert!(lease.ownership_was_checked());
@@ -2165,7 +2165,7 @@ mod tests {
     /// caller, for a verdict the next background pass brings anyway.
     #[test]
     fn a_cached_ownership_verdict_before_any_check_succeeded_is_not_an_answer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         let lease =
             WorkspaceLease::while_cache_lock_held(&cache, || WorkspaceLease::claim_cache(&cache));
@@ -2198,9 +2198,9 @@ mod tests {
     /// that window is exactly what this input holds open (github#272).
     #[test]
     fn a_second_workspace_does_not_take_a_foreign_cache() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let first_ws = tempfile::tempdir().unwrap();
-        let second_ws = tempfile::tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
+        let first_ws = stdx::test_temp::tempdir().unwrap();
+        let second_ws = stdx::test_temp::tempdir().unwrap();
 
         let first = WorkspaceLease::claim_cache(&explicit_cache(cache_dir.path(), first_ws.path()));
         assert!(first.owns_caches(), "the first workspace claims a fresh cache");
@@ -2225,8 +2225,8 @@ mod tests {
     /// another configuration's graph.
     #[test]
     fn a_stale_foreign_record_still_refuses() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let ours = tempfile::tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
+        let ours = stdx::test_temp::tempdir().unwrap();
         let layout = explicit_cache(cache_dir.path(), ours.path());
 
         let stale_foreign = LeaseRecord {
@@ -2249,8 +2249,8 @@ mod tests {
     /// for every writing path that follows.
     #[test]
     fn a_record_without_an_owner_is_adopted_and_named() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let ours = tempfile::tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
+        let ours = stdx::test_temp::tempdir().unwrap();
         let layout = explicit_cache(cache_dir.path(), ours.path());
         let nameless = LeaseRecord {
             generation: 3,
@@ -2278,9 +2278,9 @@ mod tests {
     /// publish rather than only across the first claim.
     #[test]
     fn the_workspace_owner_survives_a_restamp() {
-        let cache_dir = tempfile::tempdir().unwrap();
-        let ours = tempfile::tempdir().unwrap();
-        let third_ws = tempfile::tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
+        let ours = stdx::test_temp::tempdir().unwrap();
+        let third_ws = stdx::test_temp::tempdir().unwrap();
         let layout = explicit_cache(cache_dir.path(), ours.path());
         let lease = WorkspaceLease::claim_cache(&layout);
         assert!(lease.owns_caches());
@@ -2301,7 +2301,7 @@ mod tests {
     /// of canonicalization's reach; the check then errs by refusing, never by serving.
     #[test]
     fn the_identity_folds_path_spellings() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let through_dot = workspace.path().join(".");
 
         assert_eq!(workspace_identity(workspace.path()), workspace_identity(&through_dot));
@@ -2315,7 +2315,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let base = tempfile::tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
         let first = base.path().join(OsStr::from_bytes(b"ws-\xff"));
         let second = base.path().join(OsStr::from_bytes(b"ws-\xfe"));
         if std::fs::create_dir_all(&first).is_err() || std::fs::create_dir_all(&second).is_err() {
@@ -2337,8 +2337,8 @@ mod tests {
 
     #[test]
     fn explicit_cache_layout_holds_lease_outside_workspace() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         let layout = crate::cache::WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
 
         let lease = WorkspaceLease::claim_cache(&layout);
@@ -2394,7 +2394,7 @@ mod tests {
 
     #[test]
     fn callback_error_preserves_operation_origin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let mut prepared = ();
         let outcome = lease.publish_short(&mut prepared, |_| Err::<(), _>("store failed"));
@@ -2406,7 +2406,7 @@ mod tests {
 
     #[test]
     fn contention_unclaimed_and_missing_are_transient() {
-        let busy_dir = tempfile::tempdir().unwrap();
+        let busy_dir = stdx::test_temp::tempdir().unwrap();
         let busy = WorkspaceLease::claim(busy_dir.path());
         let held = busy.hold_file_lock_for_test();
         let mut prepared = ();
@@ -2416,14 +2416,14 @@ mod tests {
         ));
         drop(held);
 
-        let unclaimed_dir = tempfile::tempdir().unwrap();
+        let unclaimed_dir = stdx::test_temp::tempdir().unwrap();
         let unclaimed = unclaimed_lease(unclaimed_dir.path());
         assert!(matches!(
             unclaimed.publish_short(&mut prepared, |_| Ok::<_, ()>(())),
             LeaseOperationOutcome::TransientRefusal
         ));
 
-        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_dir = stdx::test_temp::tempdir().unwrap();
         let missing = WorkspaceLease::claim(missing_dir.path());
         std::fs::remove_file(lease_path(missing_dir.path())).unwrap();
         assert!(matches!(
@@ -2434,7 +2434,7 @@ mod tests {
 
     #[test]
     fn managed_lease_io_error_is_not_transient() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let mut prepared = ();
 
@@ -2457,7 +2457,7 @@ mod tests {
 
     #[test]
     fn heartbeat_refusal_waits_for_normal_tick() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let held = lease.hold_file_lock_for_test();
 
@@ -2468,7 +2468,7 @@ mod tests {
 
     #[test]
     fn publish_short_restamp_failure_skips_commit_and_success_commits_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let mut commits = 0_u8;
         lease.inner.fail_managed_restamp.store(true, Ordering::SeqCst);
@@ -2492,7 +2492,7 @@ mod tests {
 
     #[test]
     fn live_foreign_token_returns_superseded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let foreign = LeaseRecord {
             generation: lease.generation().unwrap() + 1,
@@ -2512,7 +2512,7 @@ mod tests {
 
     #[test]
     fn pre_admission_release_skips_callback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         lease.release();
         let mut commits = 0_u8;
@@ -2528,7 +2528,7 @@ mod tests {
 
     #[test]
     fn checkpointed_atomic_publish_rolls_back_at_boundary() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let worker_lease = lease.clone();
         let releaser_lease = lease.clone();
@@ -2560,7 +2560,7 @@ mod tests {
 
     #[test]
     fn checkpoint_restamp_error_rolls_back_as_operation_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let operation_lease = lease.clone();
         let mut rolled_back = false;
@@ -2582,7 +2582,7 @@ mod tests {
 
     #[test]
     fn checkpoint_observes_live_foreign_token_and_rolls_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let root = dir.path().to_path_buf();
         let newer = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -2609,7 +2609,7 @@ mod tests {
 
     #[test]
     fn first_terminal_cause_survives_release() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         lease.inner.superseded.store(true, Ordering::SeqCst);
         lease.inner.released.store(true, Ordering::SeqCst);
@@ -2622,7 +2622,7 @@ mod tests {
 
     #[test]
     fn checkpointed_operation_outlives_stale_after_without_self_supersession() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let stale_mine = LeaseRecord {
             generation: lease.generation().unwrap(),
@@ -2648,7 +2648,7 @@ mod tests {
     /// the draining generation would keep ownership while the client-facing one goes read-only.
     #[test]
     fn the_newest_claim_owns_the_workspace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let first = WorkspaceLease::claim(dir.path());
         assert!(first.owns_caches(), "the only daemon owns the caches");
 
@@ -2669,7 +2669,7 @@ mod tests {
     /// workspace would rename itself over what the new owner had just published.
     #[test]
     fn publish_fence_latches_supersession() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         assert!(matches!(
             publish_test(&lease, || "written"),
@@ -2698,7 +2698,7 @@ mod tests {
 
     #[test]
     fn typed_fence_distinguishes_transient_and_terminal_refusals() {
-        let busy_dir = tempfile::tempdir().unwrap();
+        let busy_dir = stdx::test_temp::tempdir().unwrap();
         let busy = WorkspaceLease::claim(busy_dir.path());
         let held = busy.hold_file_lock_for_test();
         assert!(matches!(
@@ -2707,7 +2707,7 @@ mod tests {
         ));
         drop(held);
 
-        let unclaimed_dir = tempfile::tempdir().unwrap();
+        let unclaimed_dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(unclaimed_dir.path());
         cache.ensure().unwrap();
         let unclaimed = WorkspaceLease {
@@ -2745,7 +2745,7 @@ mod tests {
             LeaseOperationOutcome::TransientRefusal
         ));
 
-        let foreign_dir = tempfile::tempdir().unwrap();
+        let foreign_dir = stdx::test_temp::tempdir().unwrap();
         let foreign = WorkspaceLease::claim(foreign_dir.path());
         let newer = LeaseRecord {
             generation: foreign.generation().unwrap() + 1,
@@ -2760,7 +2760,7 @@ mod tests {
         assert!(matches!(publish_test(&foreign, || "written"), LeaseOperationOutcome::Superseded));
         assert!(foreign.is_superseded());
 
-        let released_dir = tempfile::tempdir().unwrap();
+        let released_dir = stdx::test_temp::tempdir().unwrap();
         let released = WorkspaceLease::claim(released_dir.path());
         released.release();
         assert!(matches!(publish_test(&released, || "written"), LeaseOperationOutcome::Released));
@@ -2768,7 +2768,7 @@ mod tests {
 
     #[test]
     fn checkpoint_refreshes_heartbeat_and_preserves_callback_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let path = lease_path(dir.path());
         let record = LeaseRecord {
@@ -2816,7 +2816,7 @@ mod tests {
     /// on a window of sixty seconds just as happily as on one second.
     #[test]
     fn the_restamp_window_spans_separate_fences() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let path = lease_path(dir.path());
         let stamp = || std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -2858,7 +2858,7 @@ mod tests {
     /// over a new owner for the length of the window.
     #[test]
     fn a_throttled_checkpoint_still_reports_a_release() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let releaser = lease.clone();
         let observer = lease.clone();
@@ -2883,7 +2883,7 @@ mod tests {
 
     #[test]
     fn release_during_checkpointed_callback_rolls_back_as_terminal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let worker_lease = lease.clone();
         let releaser_lease = lease.clone();
@@ -2920,7 +2920,7 @@ mod tests {
 
     #[test]
     fn release_waits_for_only_the_admitted_batch_and_refuses_the_next() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let worker_lease = lease.clone();
         let releaser_lease = lease.clone();
@@ -2958,7 +2958,7 @@ mod tests {
 
     #[test]
     fn takeover_between_batches_preserves_the_first_and_terminates_the_next() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let applied = Arc::new(Mutex::new(Vec::new()));
         let first = Arc::clone(&applied);
@@ -2982,7 +2982,7 @@ mod tests {
     /// the lease exists to prevent. The token is what tells them apart.
     #[test]
     fn a_reused_generation_does_not_make_two_daemons_owners() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let first = WorkspaceLease::claim(dir.path()); // generation 1
         let second = WorkspaceLease::claim(dir.path()); // generation 2
         let third = WorkspaceLease::claim(dir.path()); // generation 3
@@ -3015,7 +3015,7 @@ mod tests {
     /// over a workspace nobody owns — unless the claim puts the directory back.
     #[test]
     fn deleting_the_whole_cache_directory_does_not_strand_every_daemon() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         std::fs::remove_dir_all(crate::cache::workspace_cache_dir(dir.path())).unwrap();
 
@@ -3029,7 +3029,7 @@ mod tests {
     /// so a moment's contention costs a check interval rather than the daemon's whole life.
     #[test]
     fn transient_unclaimed_is_not_superseded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache_dir = crate::cache::ensure_workspace_cache_dir(dir.path()).unwrap();
         let held = LockHeldByThisThread::acquire(&cache_dir.join(LEASE_LOCK_FILE));
 
@@ -3051,7 +3051,7 @@ mod tests {
     /// neither the owner's clean exit nor a third claim lets the old process write again.
     #[test]
     fn observed_foreign_owner_is_permanent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let daemon = WorkspaceLease::claim(dir.path());
         let short_lived = WorkspaceLease::claim(dir.path());
 
@@ -3074,7 +3074,7 @@ mod tests {
 
     #[test]
     fn observed_owner_race_cannot_reclaim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let contender = lease.clone();
         let newer = WorkspaceLease::claim(dir.path());
@@ -3114,7 +3114,7 @@ mod tests {
     /// way out.
     #[test]
     fn a_released_lease_never_takes_the_workspace_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         lease.release();
 
@@ -3132,7 +3132,7 @@ mod tests {
     /// owned until it went stale a minute later.
     #[test]
     fn a_claim_does_not_complete_after_the_process_has_released() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache_dir = crate::cache::ensure_workspace_cache_dir(dir.path()).unwrap();
         let held = LockHeldByThisThread::acquire(&cache_dir.join(LEASE_LOCK_FILE));
 
@@ -3155,7 +3155,7 @@ mod tests {
     /// we were shutting down keeps it, rather than being silently unclaimed by our exit.
     #[test]
     fn releasing_leaves_a_newer_owners_record_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let path = lease_path(dir.path());
         let newer = LeaseRecord {
@@ -3176,7 +3176,7 @@ mod tests {
     /// intentionally unmanaged lease still allows unrelated reference-profile work.
     #[test]
     fn workspace_cache_coordination_failed_blocks_derived_writes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("not-a-directory");
         std::fs::write(&file, "").unwrap();
 
@@ -3202,7 +3202,7 @@ mod tests {
     /// current daemon may reclaim it, preserving recovery after crashes and missed brief claims.
     #[test]
     fn non_witness_states_remain_reclaimable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let mine = lease.generation().unwrap();
 
@@ -3223,7 +3223,7 @@ mod tests {
         assert_eq!(lease.generation(), Some(mine + 6), "the reclaim steps above the ghost");
         assert_eq!(record_at(&path).generation, mine + 6);
 
-        let corrupt_dir = tempfile::tempdir().unwrap();
+        let corrupt_dir = stdx::test_temp::tempdir().unwrap();
         let corrupt = WorkspaceLease::claim(corrupt_dir.path());
         std::fs::write(lease_path(corrupt_dir.path()), "not a lease record").unwrap();
         assert!(!corrupt.owns_caches_now(), "a corrupt record may still belong to a live owner");
@@ -3236,7 +3236,7 @@ mod tests {
         assert!(corrupt.owns_caches_now(), "a corrupt record remains recoverable once stale");
         assert!(!corrupt.is_superseded());
 
-        let brief_dir = tempfile::tempdir().unwrap();
+        let brief_dir = stdx::test_temp::tempdir().unwrap();
         let incumbent = WorkspaceLease::claim(brief_dir.path());
         let brief = WorkspaceLease::claim(brief_dir.path());
         brief.release();
@@ -3248,7 +3248,7 @@ mod tests {
     /// superseded daemon stays read-only however often it checks.
     #[test]
     fn a_heartbeating_owner_is_never_reclaimed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let path = lease_path(dir.path());
         let owner = LeaseRecord {
@@ -3272,7 +3272,7 @@ mod tests {
     /// workspace back rather than read the absence as a demotion.
     #[test]
     fn a_wiped_record_is_reclaimed_by_the_live_daemon() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let path = lease_path(dir.path());
         std::fs::remove_file(&path).unwrap();
@@ -3288,7 +3288,7 @@ mod tests {
     /// would publish over each other — precisely the state the lease exists to prevent.
     #[test]
     fn a_wiped_record_never_leaves_two_daemons_owning_the_workspace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let older = WorkspaceLease::claim(dir.path());
         let newer = WorkspaceLease::claim(dir.path());
         older.invalidate_verdict_for_test();
@@ -3326,7 +3326,7 @@ mod tests {
             let _ = std::io::stdin().read_line(&mut line);
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.access.lock");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3374,7 +3374,7 @@ mod tests {
     /// rewritten it for longer than a live owner's heartbeat allows.
     #[test]
     fn an_unreadable_record_is_taken_only_once_it_has_gone_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         cache.ensure().unwrap();
         std::fs::write(cache.lease_path(), b"{ not a record").unwrap();
@@ -3395,7 +3395,7 @@ mod tests {
     /// waiting for a finding that differs from one it never received.
     #[test]
     fn a_late_observer_hears_the_last_finding() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = WorkspaceLease::claim(dir.path());
         let held = lease.hold_file_lock_for_test();
         std::fs::remove_file(lease_path(dir.path())).unwrap();
@@ -3429,7 +3429,7 @@ mod tests {
     /// key: the first keeps serving, and the second says who holds the directory.
     #[test]
     fn a_live_owner_of_the_same_version_keeps_the_workspace_until_it_stops_reporting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let owner = foreign_owner(dir.path(), Some(PROGRAM_VERSION), now_secs());
 
         let second = WorkspaceLease::claim(dir.path());
@@ -3457,7 +3457,7 @@ mod tests {
         for (theirs, taken) in
             [(Some("0.0.1"), true), (Some("999.0.0"), false), (Some("dev"), false), (None, false)]
         {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             foreign_owner(dir.path(), theirs, now_secs());
             let lease = WorkspaceLease::claim(dir.path());
             assert_eq!(lease.owns_caches_now(), taken, "owner version {theirs:?}");
@@ -3468,7 +3468,7 @@ mod tests {
     /// A lease handed out because no managed claim could be made at all says so.
     #[test]
     fn a_claim_that_cannot_be_made_is_marked_as_uncoordinated() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let blocker = dir.path().join("not-a-directory");
         std::fs::write(&blocker, b"file").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::from_root(blocker.join("cache"));

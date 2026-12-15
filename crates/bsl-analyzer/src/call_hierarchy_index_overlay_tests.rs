@@ -55,7 +55,7 @@ fn workspace_disk_background_frozen_derivatives_retain_ticket_and_register_token
 #[test]
 fn call_hierarchy_index_overlay_prefers_frozen_open_buffer_text() {
     // Given: a disk module with an unsaved editor buffer.
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let path = directory.path().join("Module.bsl");
     std::fs::write(&path, "Процедура НаДиске() КонецПроцедуры").expect("disk module");
     let file_id = FileId(0);
@@ -98,7 +98,7 @@ fn call_hierarchy_index_overlay_prefers_frozen_open_buffer_text() {
 #[test]
 fn call_hierarchy_index_batch_reads_cross_batch_targets_from_frozen_revisions() {
     // Given: a caller, an exported common-module target, and an unrelated module.
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let config_root = directory.path().join("src");
     let caller_path = config_root.join("CommonModules/Первый/Ext/Module.bsl");
     let target_path = config_root.join("CommonModules/Второй/Ext/Module.bsl");
@@ -206,7 +206,7 @@ fn call_hierarchy_index_batch_reads_cross_batch_targets_from_frozen_revisions() 
 #[test]
 fn call_hierarchy_index_batch_revision_registration_is_linear() {
     fn registration_counts(module_count: usize) -> (usize, usize) {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = stdx::test_temp::tempdir().expect("temporary directory");
         let source_root_id = SourceRootId(0);
         let mut file_set = FileSet::new();
         let mut contents = Vec::new();
@@ -300,7 +300,7 @@ fn call_hierarchy_index_batch_revision_registration_is_linear() {
 #[test]
 fn call_hierarchy_index_overlay_uses_captured_disk_revision_after_buffer_closes() {
     // Given: a frozen open buffer backed by a registered disk revision.
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let path = directory.path().join("Module.bsl");
     let disk_text = "Процедура НаДиске() КонецПроцедуры";
     std::fs::write(&path, disk_text).expect("disk module");
@@ -334,7 +334,7 @@ fn call_hierarchy_index_overlay_uses_captured_disk_revision_after_buffer_closes(
 
 #[test]
 fn call_hierarchy_index_overlay_refresh_after_close_rejects_disk_drift() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let caller_path = directory.path().join("Caller.bsl");
     let target_path = directory.path().join("Target.bsl");
     let caller_text = "Процедура Начать() КонецПроцедуры";
@@ -385,7 +385,7 @@ fn call_hierarchy_index_overlay_refresh_after_close_rejects_disk_drift() {
 #[test]
 fn call_hierarchy_index_overlay_materializes_captured_disk_revision() {
     // Given: metadata captured while its disk module still exists.
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let path = directory.path().join("Module.bsl");
     std::fs::write(&path, "Процедура НаДиске() КонецПроцедуры").expect("disk module");
     let file_id = FileId(0);
@@ -415,7 +415,7 @@ fn call_hierarchy_index_overlay_materializes_captured_disk_revision() {
 #[test]
 fn call_hierarchy_index_non_bsl_filter() {
     // Given: a source root containing one BSL module and unrelated metadata files.
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let bsl_path = directory.path().join("Module.bsl");
     let xml_path = directory.path().join("Configuration.xml");
     let json_path = directory.path().join("manifest.json");
@@ -477,7 +477,7 @@ fn call_hierarchy_index_non_bsl_filter() {
 fn call_hierarchy_index_overlay_keeps_root_kinds_and_closures() {
     use ide_db::RootDatabase as _;
 
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let cf = directory.path().join("cf");
     let ext = directory.path().join("ext");
     let epf = directory.path().join("epf");

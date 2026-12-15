@@ -2222,7 +2222,7 @@ fn assert_replacement(records: &[Value], reason: &str) {
 
 #[test]
 fn vector_lifecycle_unchanged_warm_reopen_preserves_mixed_vectors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = dir.path();
     let (engine, rows) = seed(source);
     let before = engine.store().load_all_embeddings(2).unwrap();
@@ -2247,7 +2247,7 @@ fn vector_lifecycle_unchanged_warm_reopen_preserves_mixed_vectors() {
 
 #[test]
 fn vector_lifecycle_changed_file_attributes_actual_non_null_loss() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (mut engine, rows) = seed(dir.path());
     std::fs::write(dir.path().join("Module.bsl"), "Процедура Другая()\nКонецПроцедуры").unwrap();
     let records = capture(|| emit(&mut engine, dir.path(), &rows));
@@ -2257,7 +2257,7 @@ fn vector_lifecycle_changed_file_attributes_actual_non_null_loss() {
 
 #[test]
 fn vector_lifecycle_hash_lookup_error_reindexes_without_claiming_new_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (mut engine, rows) = seed(dir.path());
     let connection = rusqlite::Connection::open(engine.store().db_path()).unwrap();
     connection.execute("UPDATE files SET hash = 17 WHERE path = 'Module.bsl'", []).unwrap();
@@ -2270,7 +2270,7 @@ fn vector_lifecycle_hash_lookup_error_reindexes_without_claiming_new_file() {
 
 #[test]
 fn vector_lifecycle_cleared_hash_and_missing_record_keep_distinct_causes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (mut engine, rows) = seed(dir.path());
     engine.store().clear_file_hashes("code").unwrap();
     let records = capture(|| emit(&mut engine, dir.path(), &rows));
@@ -2292,7 +2292,7 @@ fn vector_lifecycle_cleared_hash_and_missing_record_keep_distinct_causes() {
 
 #[test]
 fn vector_lifecycle_read_error_preserves_rows_and_vectors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = rootless_source(&dir);
     let (engine, rows) = seed(&source);
     assert_read_error_preserves_rows_and_vectors(&source, engine, &rows);
@@ -2300,7 +2300,7 @@ fn vector_lifecycle_read_error_preserves_rows_and_vectors() {
 
 #[test]
 fn vector_lifecycle_read_error_with_root_table_preserves_rows_and_vectors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (engine, rows) = seed_with_roots(dir.path(), true);
     assert_read_error_preserves_rows_and_vectors(dir.path(), engine, &rows);
 }
@@ -2308,7 +2308,7 @@ fn vector_lifecycle_read_error_with_root_table_preserves_rows_and_vectors() {
 #[cfg(unix)]
 #[test]
 fn vector_lifecycle_read_error_through_symlinked_root_with_root_table_preserves_rows_and_vectors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = rootless_source(&dir);
     let (engine, rows) = seed_with_roots(&source, true);
     assert_read_error_preserves_rows_and_vectors(&source, engine, &rows);
@@ -2317,7 +2317,7 @@ fn vector_lifecycle_read_error_through_symlinked_root_with_root_table_preserves_
 #[test]
 fn vector_lifecycle_missing_prefix_neighbor_stays_outside_with_or_without_root_table() {
     for install_roots in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let source = dir.path().join("cf");
         let outsider_dir = dir.path().join("cf_ext");
         std::fs::create_dir_all(&source).unwrap();
@@ -2339,7 +2339,7 @@ fn vector_lifecycle_missing_prefix_neighbor_stays_outside_with_or_without_root_t
 
 #[test]
 fn vector_lifecycle_fused_writer_retains_totals_across_emit_batches_and_takeover() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = dir.path();
     let (mut engine, rows) = seed(source);
     let cache = crate::cache::WorkspaceCacheLayout::for_workspace(source);

@@ -2,9 +2,9 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::AnalysisContext;
 use crate::{Diagnostic, DiagnosticCode};
-use bsl_platform::PlatformVersion;
 use hir::LocalRange;
 use hir::Name;
+use hir::PlatformVersion;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,

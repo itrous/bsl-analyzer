@@ -32,7 +32,7 @@ fn designer_fixture() -> PathBuf {
 /// caches (graph/search) never land in the repo tree, and each run starts cold.
 fn stage_workspace() -> TempDir {
     let src = designer_fixture();
-    let dst = TempDir::new().expect("scratch workspace");
+    let dst = stdx::test_temp::tempdir().expect("scratch workspace");
     for entry in walkdir::WalkDir::new(&src) {
         let entry = entry.expect("walk fixture");
         let rel = entry.path().strip_prefix(&src).expect("path under fixture root");
@@ -431,7 +431,7 @@ fn write_common_module_with_flags(root: &Path, name: &str, body: &str, flags: &s
 /// is an input on which that mistake is visible. Random temporary names would make the same
 /// gate pass or fail by luck of the draw.
 fn stage_woven_workspace() -> (TempDir, PathBuf) {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -623,7 +623,7 @@ async fn a_column_is_read_in_the_unit_the_answers_are_published_in() {
 /// stopped publishing `before` sites would pass the first half of this gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inapplicable_interception_is_not_published_as_a_site() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -780,7 +780,7 @@ async fn a_base_site_from_an_extension_names_its_extension() {
 /// every list having grown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_object_module_method_publishes_its_interceptors_too() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -860,7 +860,7 @@ async fn an_object_module_method_publishes_its_interceptors_too() {
 /// matching flags every implementation prints the same label and the gate is vacuous.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_container_context_comes_from_the_declaring_body() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -911,7 +911,7 @@ async fn the_container_context_comes_from_the_declaring_body() {
 /// sorting first, a method only the configuration declares then reads as absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_manager_module_method_follows_root_rank() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -967,7 +967,7 @@ async fn a_manager_module_method_follows_root_rank() {
 /// usable extension export — and the card then says the method does not exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_private_base_method_does_not_hide_an_exported_one() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -1131,7 +1131,7 @@ async fn a_module_card_names_the_configuration_body() {
 /// stand, whose interceptor must still appear.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interceptor_of_a_private_method_is_not_a_site() {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let ws = dir.path().join("configuration");
     let ext = dir.path().join("00-extension");
     for root in [&ws, &ext] {
@@ -1233,7 +1233,7 @@ async fn an_interceptor_of_a_private_method_is_not_a_site() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_name_from_another_extension_needs_a_declared_dependency() {
     async fn resolve_with(depends_on: Option<&str>) -> Value {
-        let dir = TempDir::new().expect("scratch workspace");
+        let dir = stdx::test_temp::tempdir().expect("scratch workspace");
         let ws = dir.path().join("configuration");
         let provider = dir.path().join("provider");
         let consumer = dir.path().join("consumer");

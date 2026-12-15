@@ -2,6 +2,7 @@ pub mod bare_root;
 mod definition;
 pub mod metadata_symbol;
 pub mod name_classify;
+pub mod platform_facts;
 mod semantic_symbol;
 pub mod type_facade;
 
@@ -32,13 +33,15 @@ pub use hir_ty::{
 };
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
-    method_has_form_context, notify_handler_availability_for_method_bodies_in_registration,
-    notify_handler_availability_in_registration, notify_handler_methods,
+    method_has_form_context, notify_foreign_module_methods,
+    notify_handler_availability_for_method_bodies_in_registration,
+    notify_handler_availability_in_registration, notify_handler_methods, notify_handler_verdicts,
     notify_method_is_exported_in_registration, notify_methods_exported_in_registrations,
-    owner_has_form_context, NotifyHandlerAvailability,
+    owner_has_form_context, NotifyHandlerAvailability, NotifyHandlerVerdict,
 };
 pub use hir_ty::{PlatformMethodHandle, PlatformMethodOrigin};
 pub use name_classify::{classify_token, NameClass};
+pub use platform_facts::{PlatformVersion, SecurityCategory};
 pub use semantic_symbol::{
     FileSymbolCtx, MemberReceiver, SemanticSymbol, SemanticSymbolKey, SemanticSymbolKind,
     SymbolDeclaration,
@@ -67,7 +70,7 @@ pub use hir_def::{
 pub use hir_def::{ExecutionContext, QualifiedName};
 pub use hir_def::{RedundantAccessKind, SdblExprId};
 
-pub use hir_def::body::events::BodyEvents;
+pub use hir_def::body::events::{hir_suppressed, BodyEvents};
 pub use hir_def::body::SourceMapAt;
 pub use hir_def::body::{
     DeprecatedKind8312, ExistingBindingKind, ExternalRef, MagicNumberContext, ManagerType,
@@ -197,13 +200,15 @@ pub use hir_def::{MethodIdInput, ModuleNameInput};
 
 pub use hir_def::{
     conditional_tree_query, file_dependencies_query, file_external_refs_query,
-    file_name_offsets_query, file_name_usage_query, foreign_handler_binding_scan_files,
-    interface_method_query, interface_variable_named_query, item_tree_query, method_body_query,
-    method_lower_query, module_bodies_query, module_call_summary_query, module_code_lower_query,
-    module_data_query, module_index_query, module_interface_query, module_members_query,
-    prime_file_foreign_handler_bindings, region_tree_query, set_lowering_lru_sweep_mode,
+    file_name_offsets_query, file_name_usage_query, file_notify_module_names_query,
+    foreign_handler_binding_scan_files, interface_method_query, interface_variable_named_query,
+    item_tree_query, method_body_query, method_lower_query, module_bodies_query,
+    module_call_summary_query, module_code_lower_query, module_data_query, module_index_query,
+    module_interface_query, module_members_query, notify_module_name_index_query,
+    notify_module_spellings_query, prime_file_foreign_handler_bindings,
+    prime_file_notify_module_names, region_tree_query, set_lowering_lru_sweep_mode,
     source_root_name_usage_query, symbol_tree_query, workspace_foreign_handler_bindings_query,
-    workspace_index_query,
+    workspace_index_query, FileNotifyModuleNames, NotifyModuleNameIndex, NotifyModuleSpellings,
 };
 
 pub use bsl_config::VisibleConfig;
@@ -215,7 +220,8 @@ pub use hir_def::effective_module::{
     EffectiveModuleId,
 };
 pub use hir_def::extension_merge::{
-    extract_change_and_validate, pair_base_module_path, unquote_bsl_string, Origin, Segment,
+    cav_body_ranges, extract_change_and_validate, pair_base_module_path, unquote_bsl_string,
+    Origin, Segment,
 };
 pub use hir_def::weaving::{
     interception_applicable, interception_effective, interceptor_target, signature_mismatch,

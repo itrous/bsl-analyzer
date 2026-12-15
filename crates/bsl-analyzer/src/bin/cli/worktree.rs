@@ -226,9 +226,9 @@ mod tests {
     fn worktree_daemon_rechecks_scope_binding_and_resume_uris() {
         use std::fs;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let cache_dir = tempfile::tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
         let config = root.join("bsl-analyzer.toml");
         fs::write(&config, "[source]\nroot='main'\nexclude=['original/private']\nextensions=[{name='Test',path='original'}]\n")
             .unwrap();
@@ -315,7 +315,7 @@ mod tests {
 
         const CHILD_ROOT: &str = "BSL_TEST_WORKTREE_HELP_ROOT";
         let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             for name in ["main", "original", "other"] {
                 fs::create_dir(root.join(name)).unwrap();
@@ -348,7 +348,7 @@ mod tests {
         };
         write_source("source='none'");
         let base = mcp_server::project::at(&root).unwrap();
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let cache =
             WorkspaceCacheLayout::for_project(&base, Some(directory.path()), &root, None).unwrap();
         let binding = std::env::var_os("BSL_TEST_WORKTREE_HELP_BINDING").unwrap();

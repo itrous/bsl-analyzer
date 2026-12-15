@@ -2967,7 +2967,7 @@ mod stall_report_tests {
 
     #[test]
     fn episodes_append_to_one_report_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_stall_report(dir.path(), 600, "call_edges batch 52/59", "t1:S:futex");
         write_stall_report(dir.path(), 1200, "call_edges batch 52/59", "t1:S:futex");
         let report =
@@ -2978,7 +2978,7 @@ mod stall_report_tests {
 
     #[test]
     fn missing_directory_is_a_warning_not_a_panic() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_stall_report(&dir.path().join("gone"), 600, "index batch 1/2", "t1:S:futex");
     }
 }
@@ -3047,7 +3047,7 @@ mod tests {
     /// The writer thread persists portions in the order they were sent, and loses none.
     #[test]
     fn row_writer_thread_keeps_send_order_and_every_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let writer = RowWriterThread::spawn(GraphDbWriter::create(&path).unwrap(), |w, n, e| {
             w.write_nodes(n)?;
@@ -3079,7 +3079,7 @@ mod tests {
     /// channel's capacity, then a closed channel) and surfaces as the writer's error.
     #[test]
     fn row_writer_thread_reports_a_failing_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let mut written = 0;
         let writer =
@@ -3108,7 +3108,7 @@ mod tests {
     /// A panic on the writer thread is an error for the build, never a hang.
     #[test]
     fn row_writer_thread_reports_a_panicking_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let mut written = 0;
         let writer =
@@ -3134,7 +3134,7 @@ mod tests {
 
     #[test]
     fn writes_and_reads_back_nodes_and_edges() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let mut w = GraphDbWriter::create(&path).unwrap();
@@ -3185,7 +3185,7 @@ mod tests {
 
     #[test]
     fn first_node_spelling_wins_on_duplicate_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let mut first = method_node("method/common/X/A", "A");
@@ -3221,7 +3221,7 @@ mod tests {
     #[test]
     fn only_read_rows_are_offered_for_reuse() {
         use crate::graph::content_hash::{Observation, StatIdentity};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let observation = Observation {
             stat: StatIdentity { len: 3, mtime_ns: 5, change: None },
@@ -3257,7 +3257,7 @@ mod tests {
 
     #[test]
     fn write_files_round_trips_fingerprints_and_null_sig_hash() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let mut w = GraphDbWriter::create(&path).unwrap();
@@ -3312,7 +3312,7 @@ mod tests {
 
     #[test]
     fn in_degree_counts_incoming_edges() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let mut w = GraphDbWriter::create(&path).unwrap();
@@ -3419,7 +3419,7 @@ mod tests {
 
     #[test]
     fn create_truncates_a_prior_database() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let mut w = GraphDbWriter::create(&path).unwrap();
@@ -3455,7 +3455,7 @@ mod tests {
         // the body-only caller-delta path: the subscription's `mdo -> method` edge has a
         // fileless source the delta never revisits, so it would go stale. The planner must
         // return None (force a full rebuild).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
 
         let handler = method_node("method/common/X/Обработчик", "Обработчик");
@@ -3579,7 +3579,7 @@ mod tests {
     fn a_build_of_many_batches_keeps_at_most_two_batch_databases_alive() {
         use std::sync::{Mutex, Weak};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         stage_catalog_workspace(root, "Процедура П0() Экспорт КонецПроцедуры");
         for index in 1..7 {
@@ -3896,7 +3896,7 @@ mod tests {
     fn a_namesake_pair_is_stored_by_its_first_declaration() {
         for case in namesake_cases() {
             let NamesakeCase { label, body, top } = case;
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             stage_catalog_workspace(root, &body);
             write_catalog(root);
@@ -3946,7 +3946,7 @@ mod tests {
     /// decides which of them a first-wins store keeps, wherever a write batch ends.
     #[test]
     fn a_reprojection_hands_the_store_namesakes_in_declaration_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let body: String = (0..8)
             .map(|i| format!("Процедура Дважды(П{i})\nКонецПроцедуры\n\n"))
@@ -3978,7 +3978,7 @@ mod tests {
         assert_eq!(rows.iter().map(|row| row.name_offset).collect::<Vec<_>>(), expected);
 
         let stored_offset = |rows: &[&[NodeRow]]| -> i64 {
-            let store = tempfile::tempdir().unwrap();
+            let store = stdx::test_temp::tempdir().unwrap();
             let path = store.path().join("rows.db");
             let mut writer = GraphDbWriter::create(&path).unwrap();
             for batch in rows {
@@ -4161,7 +4161,7 @@ mod tests {
     /// fields and observation time are fixed because they describe the disk and the clock
     /// rather than the input; the content hashes and lengths stay the real ones.
     fn cold_build_child(order: &str, target: &Path, out: &Path) {
-        let preparatory = tempfile::tempdir().unwrap();
+        let preparatory = stdx::test_temp::tempdir().unwrap();
         let mut names: Vec<String> = COLD_NAMES
             .iter()
             .map(|name| format!("Процедура {name}() Экспорт\nКонецПроцедуры\n"))
@@ -4224,7 +4224,7 @@ mod tests {
             return;
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("target");
         let build = |order: &str| -> PathBuf {
             let out = dir.path().join(order);
@@ -4293,7 +4293,7 @@ mod tests {
     /// spellings of one name keep their own ids. The namesake pair's lower call survives.
     #[test]
     fn unique_methods_and_other_modules_keep_their_rows_beside_a_namesake_pair() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         stage_cold_target(root);
         let db = root.join(".build/graph.db");
@@ -4351,7 +4351,7 @@ mod tests {
     /// never overwrites a row it finds.
     #[test]
     fn a_full_build_stores_the_file_an_object_is_defined_by() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         stage_catalog_workspace(
             root,
@@ -4384,7 +4384,7 @@ mod tests {
     /// start delivering here.
     #[test]
     fn the_incremental_path_places_an_object_that_appeared_after_the_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         stage_catalog_workspace(root, "&НаСервере\nПроцедура Выполнить() Экспорт\nКонецПроцедуры");
 
@@ -4434,7 +4434,7 @@ mod tests {
 
     #[test]
     fn variable_insertion_preserves_durable_body_only_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let module_path = root.join("CommonModules/Модуль/Ext/Module.bsl");
         std::fs::create_dir_all(module_path.parent().expect("module path has a parent")).unwrap();
@@ -4588,7 +4588,7 @@ mod tests {
     #[test]
     fn constant_manager_call_persists_method_to_method_call_edge() {
         // Given: a constant manager exporting `Цель` and a common-module caller.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let manager_module = root.join("Constants/Тест/Ext/ManagerModule.bsl");
         let caller_module = root.join("CommonModules/Тест/Ext/Module.bsl");
@@ -4668,7 +4668,7 @@ mod tests {
     #[test]
     fn call_hierarchy_sqlite_method_digest() {
         // Given: persisted method calls alongside metadata and SetAction rows.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let mut subscription = method_node("mdo/EventSubscription/ПриЗаписи", "ПриЗаписи");
         subscription.kind = "mdo";
@@ -4768,7 +4768,7 @@ mod tests {
     #[test]
     fn source_root_scoped_method_digest_keeps_only_internal_pairs() {
         // Given: direct method calls within two distinct source roots and across their boundary.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let root_a = dir.path().join("root-a");
         let root_b = dir.path().join("root-b");

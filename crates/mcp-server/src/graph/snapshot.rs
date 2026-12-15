@@ -2093,7 +2093,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         for round in 0..8 {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             crate::graph::test_support::sample_workspace(root);
             let hub = crate::graph::test_support::workspace_hub(root);
@@ -2170,7 +2170,7 @@ mod tests {
     #[test]
     fn closing_a_scan_cursor_prevents_resubscription_and_stale_writeback() {
         use crate::graph::state::lock_recover;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -2225,7 +2225,7 @@ mod tests {
 
     #[test]
     fn a_read_returns_its_handle_on_error_and_on_unwind() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = ready_graph(dir.path());
         let idle = || graph.store.lock_pool().len();
         let before = idle();
@@ -2246,7 +2246,7 @@ mod tests {
 
     #[test]
     fn a_read_planned_against_another_generation_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = ready_graph(dir.path());
         let generation = graph.read(|snapshot| snapshot.generation()).unwrap();
 
@@ -2264,7 +2264,7 @@ mod tests {
 
     #[test]
     fn a_waiting_read_is_served_by_the_next_returned_handle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = ready_graph(dir.path());
         let mut held: Vec<_> =
             (0..SNAPSHOT_POOL_CAP).map(|_| graph.snapshot().expect("idle handle")).collect();
@@ -2291,7 +2291,7 @@ mod tests {
     fn the_context_provider_holds_no_handle_and_refuses_a_newer_generation() {
         use bsl_search::GraphContextProvider as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = ready_graph(dir.path());
         let (generation, fingerprint, force_stale, roots) = graph
             .read(|snapshot| {
@@ -2343,7 +2343,7 @@ mod tests {
         use bsl_search::GraphContextProvider as _;
         use std::sync::atomic::Ordering;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = ready_graph(dir.path());
         let provider = crate::graph_query::GraphDbContextProvider::new(
             graph.store.clone(),
@@ -2372,7 +2372,7 @@ mod tests {
         use std::sync::{mpsc, Mutex};
         use std::time::Instant;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let module_path = "CommonModules/Контракт/Ext/Module.bsl";
         assert!(
@@ -2458,7 +2458,7 @@ mod tests {
 
     #[test]
     fn path_identity_detects_equal_size_and_time_replacement() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let current = dir.path().join("graph.db");
         let replacement = dir.path().join("replacement.db");
         let old = dir.path().join("old.db");
@@ -2521,7 +2521,7 @@ mod tests {
     /// A request miss never reopens a replaced shared file, even when its token looks compatible.
     #[test]
     fn a_replaced_graph_file_is_not_opened_on_request_miss() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -2540,7 +2540,7 @@ mod tests {
 
     #[test]
     fn final_install_rechecks_token_through_the_preopened_descriptor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -2598,7 +2598,7 @@ mod tests {
 
     #[test]
     fn a_request_miss_never_consults_the_lease() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -2621,7 +2621,7 @@ mod tests {
         drop(held);
         assert!(graph.snapshot().is_some(), "a returned handle serves again");
 
-        let transient_dir = tempfile::tempdir().unwrap();
+        let transient_dir = stdx::test_temp::tempdir().unwrap();
         let transient_root = transient_dir.path();
         sample_workspace(transient_root);
         let transient_cache = crate::cache::WorkspaceCacheLayout::for_workspace(transient_root);
@@ -2659,7 +2659,7 @@ mod tests {
 
     #[test]
     fn snapshot_pool_reuses_and_discards_superseded_handles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -2703,7 +2703,7 @@ mod tests {
 
     #[test]
     fn checkout_cannot_discard_a_concurrently_published_pool() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -2751,7 +2751,7 @@ mod tests {
             crate::test_clock::TestClock::default(),
         ));
         let ready_graph = || {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -2803,7 +2803,8 @@ mod tests {
         ));
         graph.set_background_snapshot_failure_for_test(None);
 
-        let missing = GraphState::for_workspace(tempfile::tempdir().unwrap().path().to_path_buf());
+        let missing =
+            GraphState::for_workspace(stdx::test_temp::tempdir().unwrap().path().to_path_buf());
         assert!(matches!(missing.snapshot_blocking(), LeaseOperationOutcome::Applied(None)));
 
         let (_dir, graph, lease) = ready_graph();
@@ -2824,7 +2825,7 @@ mod tests {
     fn publication_without_a_complete_descriptor_pool_cannot_be_ready() {
         use std::sync::atomic::Ordering;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // The failed publication retries its open after a pause, played out on this clock.
@@ -2864,7 +2865,7 @@ mod tests {
 
     #[test]
     fn drift_marks_stale_and_async_reload_bumps_generation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2910,7 +2911,7 @@ mod tests {
 
     #[test]
     fn graph_freshness_invalidates_on_hub_delivery() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         sample_workspace(root);
@@ -2979,7 +2980,7 @@ mod tests {
     fn a_depends_on_only_edit_marks_a_served_graph_stale_and_reloads() {
         use super::super::test_support::{write_extension_config, write_extension_workspace};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
 
@@ -3019,9 +3020,9 @@ mod tests {
     fn a_topology_reload_rearms_the_hub_onto_the_new_extension_root() {
         use super::super::test_support::write;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
-        let ext_dir = tempfile::tempdir().unwrap();
+        let ext_dir = stdx::test_temp::tempdir().unwrap();
         let ext = ext_dir.path();
         super::super::test_support::sample_workspace(root);
         write(root, "Configuration.xml", "<Configuration/>");
@@ -3095,7 +3096,7 @@ mod tests {
     /// forever if its thread is gone.
     #[test]
     fn a_foreign_cursors_debt_does_not_cost_the_graph_a_walk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3140,7 +3141,7 @@ mod tests {
     fn a_hub_that_cannot_deliver_still_sends_the_graph_back_to_a_walk() {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = WorkspaceChangeHub::start_with_unstartable_thread(vec![WatchTarget::recursive(
@@ -3169,7 +3170,7 @@ mod tests {
     fn graph_freshness_sees_a_config_edit_through_the_hub() {
         use super::super::test_support::{write_extension_config, write_extension_workspace};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         let (graph, hub) = built_on_a_manual_hub(root);
@@ -3191,7 +3192,7 @@ mod tests {
 
     #[test]
     fn graph_freshness_ignores_non_scan_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         sample_workspace(root);
@@ -3227,7 +3228,7 @@ mod tests {
     /// told apart from a short one, a restricted fallback, and a patch that never looked.
     #[test]
     fn only_three_positives_retire_an_obligation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         // Real places on disk, because a descriptor whose roots do not resolve may not say
         // that an address has gone away — and a test that asserted removal against a spelling
@@ -3474,7 +3475,7 @@ mod tests {
     /// error.
     #[test]
     fn strict_unread_errors_never_become_an_empty_answer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         lock_recover(&graph.debt).record_publication(
             std::time::Instant::now(),
@@ -3548,7 +3549,7 @@ mod tests {
 
     #[test]
     fn prepare_snapshot_rejects_corrupt_unread_metadata() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fingerprint = workspace_fingerprint(root);

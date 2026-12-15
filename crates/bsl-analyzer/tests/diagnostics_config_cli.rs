@@ -18,7 +18,7 @@ fn analyze(project: &TempDir) -> std::process::Output {
 }
 
 fn project() -> TempDir {
-    let project = TempDir::new().expect("tempdir");
+    let project = stdx::test_temp::tempdir().expect("tempdir");
     fs::write(project.path().join("Module.bsl"), "Процедура Тест()\nКонецПроцедуры\n")
         .expect("fixture");
     project
@@ -46,7 +46,7 @@ fn analyze_distinguishes_absent_and_invalid_diagnostics_config() {
 
 #[test]
 fn invalid_rule_shape_warns_in_analyze_and_check_config_without_changing_exit_policy() {
-    let project = TempDir::new().unwrap();
+    let project = stdx::test_temp::tempdir().unwrap();
     rules::project(project.path());
     for args in
         [&["analyze", "-s", ".", "-q"][..], &["check-config", "--config", "bsl-analyzer.toml"][..]]

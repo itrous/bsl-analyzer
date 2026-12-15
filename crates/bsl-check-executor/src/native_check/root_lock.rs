@@ -442,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn root_lock_fails_closed_when_its_path_is_replaced() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path().join("private-root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();

@@ -577,7 +577,7 @@ mod tests {
 
     /// A workspace that IS its own configuration, holding one module with `body`.
     fn stand(body: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),

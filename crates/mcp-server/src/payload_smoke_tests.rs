@@ -254,7 +254,7 @@ async fn payload_mcp_smoke_build_failure_recovery_and_query_locality() {
     tokio::time::timeout(CASE_TIMEOUT, async {
         let endpoint = Endpoint::new(600);
         let config = endpoint.config(600);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path().join("source");
         write_modules(&root, "первая");
         let db = temp.path().join("search.db");
@@ -370,7 +370,7 @@ async fn payload_mcp_smoke_build_failure_recovery_and_query_locality() {
 async fn payload_mcp_contract_reference_handlers_both_profiles() {
     tokio::time::timeout(CASE_TIMEOUT, async {
         let endpoint = Endpoint::new(512);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let mut engine =
             SearchEngine::new(&temp.path().join("reference.db"), endpoint.config(512)).unwrap();
         let docs = [Document {

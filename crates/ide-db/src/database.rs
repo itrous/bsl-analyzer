@@ -122,6 +122,10 @@ pub struct RootDatabaseImpl {
     /// `config_index`/`resolve_metadata_object` re-derivation for that root only.
     metadata_listings:
         Arc<DashMap<String, metadata::MetadataListingInput, BuildHasherDefault<FxHasher>>>,
+    /// Whether any metadata structure listing was installed on this storage or a
+    /// clone sharing it. Mirrors `!metadata_listings.is_empty()` without walking
+    /// every DashMap shard on point metadata lookups.
+    metadata_listings_present: Arc<AtomicBool>,
 
     type_kernel: Arc<TypeKernelInner>,
 
@@ -272,6 +276,7 @@ impl Clone for RootDatabaseImpl {
             frozen_file_content: Arc::clone(&self.frozen_file_content),
             config_revisions: Arc::clone(&self.config_revisions),
             metadata_listings: Arc::clone(&self.metadata_listings),
+            metadata_listings_present: Arc::clone(&self.metadata_listings_present),
             type_kernel: Arc::clone(&self.type_kernel),
             // Share the same cache across clones so a per-job db clone sees configs
             // loaded by its siblings.
@@ -398,6 +403,7 @@ impl RootDatabaseImpl {
             frozen_file_content: Arc::new(OnceLock::new()),
             config_revisions: Arc::new(DashMap::default()),
             metadata_listings: Arc::new(DashMap::default()),
+            metadata_listings_present: Arc::new(AtomicBool::new(false)),
             type_kernel: Arc::new(TypeKernelInner::new()),
             graph_config_cache: None,
             salsa_events,
@@ -764,6 +770,35 @@ impl RootDatabaseImpl {
         }
     }
 
+    /// Warm the lexical reverse index behind `UnusedParameters`' foreign common-module
+    /// callbacks: only the per-file shares and their fold, never semantic inference.
+    pub fn prime_notify_module_names(&self, source_root_id: base_db::SourceRootId) {
+        self.prime_notify_module_names_while(source_root_id, || true);
+    }
+
+    /// [`Self::prime_notify_module_names`] for a caller that may be told to stop; the
+    /// remaining shares stay to whoever asks for the fold next.
+    pub fn prime_notify_module_names_while(
+        &self,
+        source_root_id: base_db::SourceRootId,
+        keep_going: impl Fn() -> bool + Sync,
+    ) {
+        use rayon::prelude::*;
+
+        let source_root_input = self.source_root_input(source_root_id);
+        hir::foreign_handler_binding_scan_files(self, source_root_input).par_iter().for_each_with(
+            self.clone(),
+            |db, &file_id| {
+                if keep_going() && !db.file_is_unread(file_id) {
+                    hir::prime_file_notify_module_names(&*db, file_id);
+                }
+            },
+        );
+        if keep_going() {
+            let _ = hir::notify_module_name_index_query(self, source_root_input);
+        }
+    }
+
     fn workspace_configs(&self) -> metadata::WorkspaceConfigsInput {
         metadata::WorkspaceConfigsInput::try_get(self)
             .expect("WorkspaceConfigsInput is created in RootDatabaseImpl::new")
@@ -1103,6 +1138,7 @@ impl RootDatabaseImpl {
         listing: metadata::MetadataListingSnapshot,
     ) {
         use salsa::Setter;
+        self.metadata_listings_present.store(true, Ordering::Release);
         let key = metadata::canonicalize_configuration_path(root);
         let metadata::MetadataListingSnapshot {
             entries,
@@ -1166,6 +1202,10 @@ impl RootDatabaseImpl {
     pub fn metadata_listing(&self, root: &str) -> Option<metadata::MetadataListingInput> {
         let key = metadata::canonicalize_configuration_path(root);
         self.metadata_listings.get(&key).map(|e| *e.value())
+    }
+
+    fn has_metadata_listings(&self) -> bool {
+        self.metadata_listings_present.load(Ordering::Acquire)
     }
 
     /// Copy a prepared metadata listing into storage-neutral values. A second
@@ -3720,20 +3760,22 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         if !self.workspace_load_complete() {
             return Vec::new();
         }
-        let Some((main, chain, true)) = self.metadata_listings_for_file(file_id) else {
-            return self
-                .configurations(file_id)
-                .iter()
-                .flat_map(|cfg| cfg.configuration.common_modules())
-                .filter(|module| module.is_global())
-                .map(|module| hir::Name::new(module.name()))
-                .collect();
-        };
-        main.into_iter()
-            .chain(chain.into_iter().flatten())
-            .flat_map(|listing| {
-                metadata::global_common_module_candidates(self, listing).iter().cloned()
-            })
+        if self.has_metadata_listings() {
+            if let Some((main, chain, true)) = self.metadata_listings_for_file(file_id) {
+                return main
+                    .into_iter()
+                    .chain(chain.into_iter().flatten())
+                    .flat_map(|listing| {
+                        metadata::global_common_module_candidates(self, listing).iter().cloned()
+                    })
+                    .collect();
+            }
+        }
+        self.configurations(file_id)
+            .iter()
+            .flat_map(|cfg| cfg.configuration.common_modules())
+            .filter(|module| module.is_global())
+            .map(|module| hir::Name::new(module.name()))
             .collect()
     }
 
@@ -4225,7 +4267,7 @@ impl RootDatabase for RootDatabaseImpl {
     }
 
     fn source_module_metadata(&self, file_id: FileId) -> Option<hir::ModuleMetadata> {
-        if !self.workspace_load_complete() {
+        if !self.workspace_load_complete() || !self.has_metadata_listings() {
             return None;
         }
         let path = vfs_helpers::get_file_path(self, file_id)?;
@@ -4269,6 +4311,9 @@ impl RootDatabase for RootDatabaseImpl {
         if !self.workspace_load_complete() {
             return Some(Vec::new());
         }
+        if !self.has_metadata_listings() {
+            return None;
+        }
         let (main, chain, bootstrapped) = self.metadata_listings_for_file(file_id)?;
         if !bootstrapped {
             return None;
@@ -4291,6 +4336,9 @@ impl RootDatabase for RootDatabaseImpl {
     ) -> Option<Vec<PathBuf>> {
         if !self.workspace_load_complete() {
             return Some(Vec::new());
+        }
+        if !self.has_metadata_listings() {
+            return None;
         }
         let (_, _, bootstrapped) = self.metadata_listings_for_file(file_id)?;
         if !bootstrapped {

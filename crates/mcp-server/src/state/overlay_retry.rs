@@ -850,7 +850,6 @@ mod tests {
     };
     use super::*;
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     /// The shared hang watchdog's bound under `timing_contract`, in the milliseconds
     /// [`wait_for`] counts.
@@ -860,7 +859,7 @@ mod tests {
     fn payload_lifecycle_overlay_failure_and_retry_preserve_the_main_owner() {
         let _lock = env_lock();
         let server = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("Module.bsl");
         std::fs::write(
             &path,
@@ -1104,7 +1103,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1148,7 +1147,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1374,7 +1373,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(workspace.join("New.bsl"), "Процедура Новая()\nКонецПроцедуры").unwrap();
         let mut engine =
@@ -1455,7 +1454,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1503,7 +1502,7 @@ mod tests {
         retry.kick_fresh();
         assert!(wait_for(5_000, || retry.pass_count() >= 1), "the blind pass runs");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1565,7 +1564,7 @@ mod tests {
 
     #[test]
     fn temporary_lock_refusal_remains_retryable() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         let (retry, lease) =
             crate::workspace_lease::WorkspaceLease::while_cache_lock_held(&cache, || {
@@ -1630,7 +1629,7 @@ mod tests {
         // would publish before the last had a hold to be refused by.
         let built: Vec<_> = (0..ORDERS.len())
             .map(|_| {
-                let dir = tempdir().unwrap();
+                let dir = stdx::test_temp::tempdir().unwrap();
                 let workspace = dir.path();
                 std::fs::write(workspace.join("Модуль.bsl"), "Процедура П()\nКонецПроцедуры")
                     .unwrap();
@@ -1731,7 +1730,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(workspace.join("Модуль.bsl"), "Процедура П()\nКонецПроцедуры").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(workspace);
@@ -1787,7 +1786,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1861,7 +1860,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1899,7 +1898,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -1944,7 +1943,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let closed = workspace.join("closed");
         std::fs::create_dir(&closed).unwrap();
@@ -2003,7 +2002,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -2058,7 +2057,6 @@ mod lexical_first_driver_tests {
     use super::*;
     use crate::state::test_support::{env_lock, mock_semantic_config, spawn_mock_embedding_server};
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2070,7 +2068,7 @@ mod lexical_first_driver_tests {
     #[test]
     fn a_pass_without_an_embedder_publishes_lexically_and_parks() {
         let _lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(dir.path().join("Changed.bsl"), "Процедура Локальная()\nКонецПроцедуры")
             .unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
@@ -2110,7 +2108,7 @@ mod lexical_first_driver_tests {
     fn a_clean_overlay_reaches_a_finite_verdict_without_another_pass() {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine =
             SearchEngine::new(&dir.path().join("search.db"), mock_semantic_config(&mock)).unwrap();
         engine.set_workspace_roots(roots(dir.path()));
@@ -2152,7 +2150,6 @@ mod incomplete_scan_tests {
         env_lock, mock_semantic_config, spawn_recording_embedding_server,
     };
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2166,7 +2163,7 @@ mod incomplete_scan_tests {
         use std::os::unix::fs::PermissionsExt;
         let _lock = env_lock();
         let (url, requests) = spawn_recording_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(workspace.join("Changed.bsl"), "Процедура Читаемая()\nКонецПроцедуры")
             .unwrap();
@@ -2226,7 +2223,6 @@ mod settled_debt_tests {
     use super::*;
     use crate::state::test_support::{env_lock, mock_semantic_config, spawn_mock_embedding_server};
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2240,7 +2236,7 @@ mod settled_debt_tests {
     fn a_settled_point_debt_turns_a_latched_syncing_verdict_into_ready() {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine =
             SearchEngine::new(&dir.path().join("search.db"), mock_semantic_config(&mock)).unwrap();
         engine.set_workspace_roots(roots(dir.path()));
@@ -2321,7 +2317,6 @@ mod refused_file_tests {
         env_lock, mock_semantic_config, spawn_recording_embedding_server,
     };
     use bsl_search::{SearchEngine, TokenPolicy};
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2337,7 +2332,7 @@ mod refused_file_tests {
         use std::os::unix::fs::PermissionsExt;
         let _lock = env_lock();
         let (url, requests) = spawn_recording_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let tokenizer = workspace.join("tokenizer.json");
         let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#;
@@ -2401,7 +2396,6 @@ mod residual_debt_tests {
         env_lock, mock_semantic_config, spawn_latched_embedding_server,
     };
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2415,7 +2409,7 @@ mod residual_debt_tests {
     fn a_point_edit_during_phase_b_leaves_a_superseded_verdict() {
         let _lock = env_lock();
         let (url, latch) = spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(workspace.join("Changed.bsl"), "Процедура Первая()\nКонецПроцедуры")
             .unwrap();
@@ -2533,7 +2527,6 @@ mod refused_file_recovery_tests {
         env_lock, mock_semantic_config, spawn_recording_embedding_server,
     };
     use bsl_search::{SearchEngine, TokenPolicy};
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2546,7 +2539,7 @@ mod refused_file_recovery_tests {
     fn a_file_semantic_refusal_never_latches_the_runtime_and_recovers() {
         let _lock = env_lock();
         let (url, requests) = spawn_recording_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let tokenizer = workspace.join("tokenizer.json");
         let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#;
@@ -2659,7 +2652,6 @@ mod batch_rollback_tests {
         env_lock, mock_semantic_config, spawn_failing_after_embedding_server,
     };
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -2672,7 +2664,7 @@ mod batch_rollback_tests {
     fn a_failed_later_batch_keeps_the_lexical_plan_and_the_paid_vectors() {
         let _lock = env_lock();
         let (url, recorded) = spawn_failing_after_embedding_server(1, vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         for name in ["First", "Second", "Third"] {
             std::fs::write(

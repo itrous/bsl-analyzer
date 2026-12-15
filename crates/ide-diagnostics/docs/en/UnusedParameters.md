@@ -4,7 +4,7 @@
 
 Methods should not declare parameters that are never used in the method body.
 
-Unused parameters make the API harder to understand and complicate call sites. The current implementation skips several categories of methods that are expected to have fixed signatures, such as platform handlers, HTTP handlers, web service operation handlers, integration service message receive handlers, attachable methods, and local callbacks registered through `NotifyDescription`.
+Unused parameters make the API harder to understand and complicate call sites. The current implementation skips several categories of methods that are expected to have fixed signatures, such as platform handlers, HTTP handlers, web service operation handlers, integration service message receive handlers, attachable methods, and callbacks registered through `NotifyDescription`, including exported procedures of a common module targeted by a proven registration from another module.
 
 In form modules a method bound as a handler at runtime keeps its platform-fixed signature and is skipped as well: both direct `УстановитьДействие` registrations and any method named by an identifier-shaped string literal in the same module (a command created in code, a helper module fed a parameter structure). String data that coincides with a method name therefore also exempts that method's parameters.
 

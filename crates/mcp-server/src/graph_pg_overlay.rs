@@ -1404,7 +1404,7 @@ mod tests {
 
     #[test]
     fn cli_graph_topology_fp_matches_mcp_cache_exclusions() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let root_a = tmp.path().join("publisher-checkout");
         let root_b = tmp.path().join("container-workspace");
         for root in [&root_a, &root_b] {
@@ -1728,7 +1728,7 @@ mod tests {
         adapter.migrate().unwrap();
         adapter.verify_ready().unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let root = tmp.path();
         write_test_config_xml(root, &["МодульА", "МодульБ", "МодульВ"]);
         write_test_module(

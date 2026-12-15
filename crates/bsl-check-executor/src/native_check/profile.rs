@@ -3626,8 +3626,16 @@ fn signal_verified_leaderless_members(
             return Err(NativeProfileError::CleanupFailed);
         }
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
-        if !leaderless_member_is_owned(member_pid as u32, pgid, member_start, owned_directory)? {
-            return Err(NativeProfileError::CleanupFailed);
+        if leaderless_member_is_owned(
+            &RealProcEntry,
+            member_pid as u32,
+            pgid,
+            member_start,
+            owned_directory,
+        )?
+        .is_none()
+        {
+            continue;
         }
         pinned.push(pidfd);
     }
@@ -3651,14 +3659,149 @@ fn signal_verified_leaderless_members(
     Ok(())
 }
 
+/// The parts of a `/proc/<pid>` entry that the scan reads at separate moments: its `stat` line,
+/// its owning directory, its working directory and its exit flag. The kernel finishes a dying
+/// process between those reads, so they go through this seam and a vanished entry is reported as
+/// gone; a test substitutes an entry whose reads fail the way the kernel reports a process that
+/// has just exited.
+#[cfg(target_os = "linux")]
+trait ProcEntry {
+    fn stat(&self, pid: u32) -> std::io::Result<String>;
+    fn directory_uid(&self, pid: u32) -> std::io::Result<u32>;
+    fn cwd(&self, pid: u32) -> std::io::Result<PathBuf>;
+    fn exiting(&self, pid: u32) -> std::io::Result<bool>;
+}
+
+/// `PF_EXITING` from `<linux/sched.h>`: the task is already running `do_exit`.
+#[cfg(target_os = "linux")]
+const PF_EXITING: u64 = 0x0000_0004;
+
+#[cfg(target_os = "linux")]
+struct RealProcEntry;
+
+#[cfg(target_os = "linux")]
+impl ProcEntry for RealProcEntry {
+    fn stat(&self, pid: u32) -> std::io::Result<String> {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+    }
+
+    fn directory_uid(&self, pid: u32) -> std::io::Result<u32> {
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(fs::metadata(format!("/proc/{pid}"))?.uid())
+    }
+
+    fn cwd(&self, pid: u32) -> std::io::Result<PathBuf> {
+        fs::canonicalize(format!("/proc/{pid}/cwd"))
+    }
+
+    fn exiting(&self, pid: u32) -> std::io::Result<bool> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Flags:"))
+            .and_then(|flags| u64::from_str_radix(flags.trim(), 16).ok())
+            .map(|flags| flags & PF_EXITING != 0)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
+    }
+}
+
+/// Whether a process whose working directory could not be read has already left the group. A live
+/// process whose working directory (or an ancestor of it) was deleted answers that read with
+/// `ENOENT` too, and so does a task inside `do_exit`: the kernel releases its working directory
+/// before it becomes a zombie, while `stat` still shows it running. Only a vanished, reaped,
+/// zombie, `PF_EXITING` or reused-pid task counts as gone; any other live one still has to be
+/// verified, and the caller refuses the recovery rather than passing it over.
+#[cfg(target_os = "linux")]
+fn departed_after_failed_cwd(
+    proc_entry: &impl ProcEntry,
+    pid: u32,
+    start_time: u64,
+) -> Result<bool, NativeProfileError> {
+    match proc_entry.stat(pid) {
+        Ok(stat) => match proc_scan_identity(&stat)? {
+            None => Ok(true),
+            // A different start time belongs to another process: the snapshot's member is gone.
+            Some((_, _, actual_start)) if actual_start != start_time => Ok(true),
+            Some((b'Z', _, _)) => Ok(true),
+            Some(_) => match proc_entry.exiting(pid) {
+                Ok(exiting) => Ok(exiting),
+                Err(error) if super::process_gone(&error) => Ok(true),
+                Err(_) => Err(NativeProfileError::CleanupFailed),
+            },
+        },
+        Err(error) if super::process_gone(&error) => Ok(true),
+        Err(_) => Err(NativeProfileError::CleanupFailed),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum LeaderlessMember {
+    /// Still in the group and still signallable.
+    Live(u64),
+    /// In the group, but caught while exiting: it can no longer be signalled.
+    Departed,
+    /// Not in the group at all.
+    Foreign,
+}
+
+/// Decides what a process seen in a `stat` snapshot is to the leaderless group. A process that
+/// disappears while its directory and working directory are read is [`LeaderlessMember::Departed`]
+/// and not an error: the group is being reaped, so the wait sees it gone. A live process whose
+/// working directory was deleted while it runs is refused instead, because its ownership cannot
+/// be proven.
+#[cfg(target_os = "linux")]
+fn leaderless_member(
+    proc_entry: &impl ProcEntry,
+    pid: u32,
+    stat: &str,
+    pgid: u32,
+    leader_start_time: u64,
+    owned_directory: &Path,
+) -> Result<LeaderlessMember, NativeProfileError> {
+    let Some((state, member_group, member_start)) = proc_scan_identity(stat)? else {
+        return Ok(LeaderlessMember::Foreign);
+    };
+    if member_group != pgid {
+        return Ok(LeaderlessMember::Foreign);
+    }
+    if member_start < leader_start_time {
+        return Err(NativeProfileError::CleanupFailed);
+    }
+    if matches!(state, b'Z' | b'X') {
+        return Ok(LeaderlessMember::Departed);
+    }
+    let uid = match proc_entry.directory_uid(pid) {
+        Ok(uid) => uid,
+        Err(error) if super::process_gone(&error) => return Ok(LeaderlessMember::Departed),
+        Err(_) => return Err(NativeProfileError::CleanupFailed),
+    };
+    if uid != unsafe { libc::geteuid() } {
+        return Err(NativeProfileError::CleanupFailed);
+    }
+    let cwd = match proc_entry.cwd(pid) {
+        Ok(cwd) => cwd,
+        Err(error) if super::process_gone(&error) => {
+            if departed_after_failed_cwd(proc_entry, pid, member_start)? {
+                return Ok(LeaderlessMember::Departed);
+            }
+            return Err(NativeProfileError::CleanupFailed);
+        }
+        Err(_) => return Err(NativeProfileError::CleanupFailed),
+    };
+    if !cwd.starts_with(owned_directory) {
+        return Err(NativeProfileError::CleanupFailed);
+    }
+    Ok(LeaderlessMember::Live(member_start))
+}
+
 #[cfg(target_os = "linux")]
 fn leaderless_group_members(
     pgid: u32,
     leader_start_time: u64,
     owned_directory: &Path,
 ) -> Result<(Vec<(u32, u64)>, bool), NativeProfileError> {
-    use std::os::unix::fs::MetadataExt;
-
     let entries = fs::read_dir("/proc").map_err(|_| NativeProfileError::CleanupFailed)?;
     let mut members = Vec::new();
     let mut group_has_process = false;
@@ -3668,73 +3811,74 @@ fn leaderless_group_members(
         else {
             continue;
         };
-        let stat_path = entry.path().join("stat");
-        let stat = match fs::read_to_string(&stat_path) {
+        let stat = match RealProcEntry.stat(member_pid) {
             Ok(stat) => stat,
             Err(error) if super::process_gone(&error) => continue,
             Err(_) => return Err(NativeProfileError::CleanupFailed),
         };
-        let Some((state, member_group, member_start)) = proc_scan_identity(&stat)? else {
-            continue;
-        };
-        if member_group != pgid {
-            continue;
+        match leaderless_member(
+            &RealProcEntry,
+            member_pid,
+            &stat,
+            pgid,
+            leader_start_time,
+            owned_directory,
+        )? {
+            LeaderlessMember::Foreign => {}
+            LeaderlessMember::Departed => group_has_process = true,
+            LeaderlessMember::Live(member_start) => {
+                group_has_process = true;
+                members.push((member_pid, member_start));
+            }
         }
-        group_has_process = true;
-        if member_start < leader_start_time {
-            return Err(NativeProfileError::CleanupFailed);
-        }
-        if matches!(state, b'Z' | b'X') {
-            continue;
-        }
-        let metadata = fs::metadata(entry.path()).map_err(|_| NativeProfileError::CleanupFailed)?;
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(NativeProfileError::CleanupFailed);
-        }
-        let cwd = fs::canonicalize(entry.path().join("cwd"))
-            .map_err(|_| NativeProfileError::CleanupFailed)?;
-        if !cwd.starts_with(owned_directory) {
-            return Err(NativeProfileError::CleanupFailed);
-        }
-        members.push((member_pid, member_start));
     }
     Ok((members, group_has_process))
 }
 
+/// Confirms that `pid` is still the same owned member before it is signalled. `None` means it
+/// disappeared between the group scan and this confirmation (or that the pid now names another
+/// process), so there is nothing left to signal.
 #[cfg(target_os = "linux")]
 fn leaderless_member_is_owned(
+    proc_entry: &impl ProcEntry,
     pid: u32,
     pgid: u32,
     start_time: u64,
     owned_directory: &Path,
-) -> Result<bool, NativeProfileError> {
-    use std::os::unix::fs::MetadataExt;
-
-    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+) -> Result<Option<()>, NativeProfileError> {
+    let stat = match proc_entry.stat(pid) {
         Ok(stat) => stat,
-        Err(error) if super::process_gone(&error) => return Ok(false),
+        Err(error) if super::process_gone(&error) => return Ok(None),
         Err(_) => return Err(NativeProfileError::CleanupFailed),
     };
-    if parse_proc_identity(&stat) != Some((pgid, start_time)) {
-        return Ok(false);
+    let Some((_, group, actual_start)) = proc_scan_identity(&stat)? else {
+        return Ok(None);
+    };
+    if group != pgid || actual_start != start_time {
+        return Ok(None);
     }
-    let metadata = match fs::metadata(format!("/proc/{pid}")) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let uid = match proc_entry.directory_uid(pid) {
+        Ok(uid) => uid,
+        Err(error) if super::process_gone(&error) => return Ok(None),
         Err(_) => return Err(NativeProfileError::CleanupFailed),
     };
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    if uid != unsafe { libc::geteuid() } {
         return Err(NativeProfileError::CleanupFailed);
     }
-    let cwd = match fs::canonicalize(format!("/proc/{pid}/cwd")) {
+    let cwd = match proc_entry.cwd(pid) {
         Ok(cwd) => cwd,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if super::process_gone(&error) => {
+            if departed_after_failed_cwd(proc_entry, pid, start_time)? {
+                return Ok(None);
+            }
+            return Err(NativeProfileError::CleanupFailed);
+        }
         Err(_) => return Err(NativeProfileError::CleanupFailed),
     };
     if !cwd.starts_with(owned_directory) {
         return Err(NativeProfileError::CleanupFailed);
     }
-    Ok(true)
+    Ok(Some(()))
 }
 
 /// The state, process group and start time of a `/proc/<pid>/stat` entry, or `None` for a task
@@ -4204,7 +4348,7 @@ mod tests {
     fn ibcmd_path_keeps_linux_name_and_executable_validation() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let designer = directory.path().join("1cv8");
         let ibcmd = directory.path().join("ibcmd");
         fs::write(&designer, b"designer stub").unwrap();
@@ -4300,7 +4444,7 @@ mod tests {
         );
         assert_eq!(result.failure.as_ref().unwrap().code, "position_unavailable");
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let workspace = JobWorkspace { path: root.path().join("already-removed-owned-job") };
         let result = super::super::tests::guard_future(
             finish_with_cleanup(result, workspace),
@@ -4370,7 +4514,7 @@ mod tests {
 
     #[test]
     fn native_module_writer_preserves_second_and_later_line_boms() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let path = directory.path().join("module.bsl");
         create_private_file(&path).unwrap();
         let double_bom = prepare_native_module(
@@ -4536,7 +4680,7 @@ mod tests {
         use std::time::{Duration, Instant};
         use tokio_util::sync::CancellationToken;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let designer = root.path().join("1cv8");
         let ibcmd = root.path().join("ibcmd");
         fs::write(&designer, b"stub").unwrap();
@@ -4823,7 +4967,7 @@ mod tests {
             ("Russian", "English", ScriptVariant::English),
             ("English", "Russian", ScriptVariant::Russian),
         ] {
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let base_xml = root.path().join("base");
             let extension_xml = root.path().join("extension");
             for (path, variant) in [(&base_xml, base), (&extension_xml, extension)] {
@@ -4902,7 +5046,7 @@ mod tests {
 
     #[test]
     fn synthetic_common_module_is_discoverable_from_its_owned_source_tree() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let common_modules = root.path().join("CommonModules");
         fs::create_dir(&common_modules).unwrap();
         fs::write(
@@ -4934,8 +5078,8 @@ mod tests {
         use crate::native_check::commands::CheckModulesMode as Mode;
         use crate::native_check::types::ModuleType;
 
-        let base = tempfile::tempdir().unwrap();
-        let extension = tempfile::tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
+        let extension = stdx::test_temp::tempdir().unwrap();
         fs::write(
             base.path().join("Configuration.xml"),
             "<Configuration><UseManagedFormInOrdinaryApplication>true</UseManagedFormInOrdinaryApplication></Configuration>",
@@ -4994,7 +5138,7 @@ mod tests {
     async fn startup_cleanup_removes_only_owned_directories_and_never_follows_symlinks() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5034,7 +5178,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5114,7 +5258,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let ready = directory.path().join("group-ready");
         let child_pid_path = directory.path().join("descendant-pid");
         let body = format!(
@@ -5188,7 +5332,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5244,9 +5388,14 @@ mod tests {
         drop(manifest);
         leader.kill().unwrap();
         super::super::tests::wait_child(leader, "owned process-group leader exit").unwrap();
-        assert_eq!(
-            leaderless_group_members(pgid, descendant_start, &attempt).unwrap().0,
-            [(descendant_pid, descendant_start)]
+        super::super::tests::wait_until_sync(
+            "leaderless group to hold the surviving member",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(5),
+            || {
+                leaderless_group_members(pgid, descendant_start, &attempt)
+                    .is_ok_and(|(members, _)| members == [(descendant_pid, descendant_start)])
+            },
         );
 
         super::super::tests::guard_future(
@@ -5257,13 +5406,19 @@ mod tests {
         .unwrap();
 
         assert!(!job.exists(), "startup cleanup retained a proven owned orphan job");
-        let still_running = fs::read_to_string(format!("/proc/{descendant_pid}/stat"))
-            .ok()
-            .and_then(|stat| parse_proc_state_identity(&stat))
-            .is_some_and(|(state, group, start)| {
-                group == pgid && start == descendant_start && !matches!(state, b'Z' | b'X')
-            });
-        assert!(!still_running, "startup cleanup left the owned orphan running");
+        super::super::tests::wait_until_sync(
+            "the owned orphan to be reaped",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(5),
+            || {
+                !fs::read_to_string(format!("/proc/{descendant_pid}/stat"))
+                    .ok()
+                    .and_then(|stat| parse_proc_state_identity(&stat))
+                    .is_some_and(|(state, group, start)| {
+                        group == pgid && start == descendant_start && !matches!(state, b'Z' | b'X')
+                    })
+            },
+        );
     }
 
     /// Every process on the machine passes through a `/proc` scan, including one that has just
@@ -5281,6 +5436,287 @@ mod tests {
         assert_eq!(
             proc_scan_identity("1416293 (true) S 1"),
             Err(NativeProfileError::CleanupFailed)
+        );
+    }
+
+    /// The kernel finishes a dying process between the reads of its `/proc` entry: one snapshot
+    /// still sees it live, and the next read of the same entry is already gone. That is a member
+    /// the wait has to pass over; it is not a cleanup failure. A live member whose working
+    /// directory was deleted answers the same read, and it must still be refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leaderless_scan_passes_over_a_member_reaped_between_its_proc_reads() {
+        #[derive(Clone, Copy)]
+        enum DirectoryRead {
+            Owned,
+            NotFound,
+            Gone,
+        }
+
+        #[derive(Clone, Copy)]
+        enum CwdRead {
+            Owned,
+            Foreign,
+            NotFound,
+            Gone,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Restat {
+            Stat(&'static str),
+            NotFound,
+            Gone,
+        }
+
+        struct ScriptedProcEntry {
+            directory: DirectoryRead,
+            cwd: CwdRead,
+            restat: Restat,
+            exiting: bool,
+            owned: PathBuf,
+            foreign: PathBuf,
+        }
+
+        impl ProcEntry for ScriptedProcEntry {
+            fn stat(&self, _pid: u32) -> std::io::Result<String> {
+                match self.restat {
+                    Restat::Stat(stat) => Ok(stat.to_owned()),
+                    Restat::NotFound => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                    Restat::Gone => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+                }
+            }
+
+            fn exiting(&self, _pid: u32) -> std::io::Result<bool> {
+                Ok(self.exiting)
+            }
+
+            fn directory_uid(&self, _pid: u32) -> std::io::Result<u32> {
+                match self.directory {
+                    DirectoryRead::Owned => Ok(unsafe { libc::geteuid() }),
+                    DirectoryRead::NotFound => {
+                        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                    }
+                    DirectoryRead::Gone => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+                }
+            }
+
+            fn cwd(&self, _pid: u32) -> std::io::Result<PathBuf> {
+                match self.cwd {
+                    CwdRead::Owned => Ok(self.owned.clone()),
+                    CwdRead::Foreign => Ok(self.foreign.clone()),
+                    CwdRead::NotFound => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                    CwdRead::Gone => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+                }
+            }
+        }
+
+        let owned = stdx::test_temp::tempdir().unwrap().path().canonicalize().unwrap();
+        let foreign = stdx::test_temp::tempdir().unwrap().path().canonicalize().unwrap();
+        let pid = 1416293;
+        let pgid = 1416290;
+        let start = 68553836;
+        let live = "1416293 (sleep) S 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+                    0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
+        let zombie = "1416293 (sleep) Z 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+                      0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
+        // A task inside `do_exit` has already released its working directory, but `stat` still
+        // shows it running: the exit flag is the only witness that it is leaving.
+        let exiting = "1416293 (sleep) R 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+                       0 68553836 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
+        let reused = "1416293 (sleep) S 1 1416290 1416290 0 -1 4227084 60 0 0 0 0 0 0 0 20 0 1 \
+                      0 68553837 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 27 0 0 0 0 0 0\n";
+        let probe = |directory, cwd, restat| ScriptedProcEntry {
+            directory,
+            cwd,
+            restat,
+            exiting: false,
+            owned: owned.clone(),
+            foreign: foreign.clone(),
+        };
+        let probe_exiting = |directory, cwd, restat| ScriptedProcEntry {
+            directory,
+            cwd,
+            restat,
+            exiting: true,
+            owned: owned.clone(),
+            foreign: foreign.clone(),
+        };
+
+        assert_eq!(
+            leaderless_member(
+                &probe(DirectoryRead::Owned, CwdRead::Owned, Restat::Stat(live)),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(LeaderlessMember::Live(start))
+        );
+        for gone in [DirectoryRead::NotFound, DirectoryRead::Gone] {
+            assert_eq!(
+                leaderless_member(
+                    &probe(gone, CwdRead::Owned, Restat::Gone),
+                    pid,
+                    live,
+                    pgid,
+                    start,
+                    &owned
+                ),
+                Ok(LeaderlessMember::Departed),
+                "a member reaped while its directory is read is gone, not a failure"
+            );
+        }
+        for gone in [CwdRead::NotFound, CwdRead::Gone] {
+            assert_eq!(
+                leaderless_member(
+                    &probe(DirectoryRead::Owned, gone, Restat::Gone),
+                    pid,
+                    live,
+                    pgid,
+                    start,
+                    &owned
+                ),
+                Ok(LeaderlessMember::Departed),
+                "a member reaped while its working directory is read is gone, not a failure"
+            );
+            assert_eq!(
+                leaderless_member(
+                    &probe(DirectoryRead::Owned, gone, Restat::Stat(live)),
+                    pid,
+                    live,
+                    pgid,
+                    start,
+                    &owned
+                ),
+                Err(NativeProfileError::CleanupFailed),
+                "a live process whose working directory was deleted cannot be proven owned"
+            );
+        }
+        assert_eq!(
+            leaderless_member(
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(zombie)),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(LeaderlessMember::Departed),
+            "a member that became a zombie while its working directory is read is gone"
+        );
+        assert_eq!(
+            leaderless_member(
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::NotFound),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(LeaderlessMember::Departed),
+            "a member whose re-read stat is gone is gone"
+        );
+        assert_eq!(
+            leaderless_member(
+                &probe_exiting(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(LeaderlessMember::Departed),
+            "a task inside do_exit has released its cwd but is still leaving"
+        );
+        assert_eq!(
+            leaderless_member(
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(reused)),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(LeaderlessMember::Departed),
+            "a reused pid with a different start time is not the snapshot's member"
+        );
+        assert_eq!(
+            leaderless_member(
+                &probe(DirectoryRead::Owned, CwdRead::Foreign, Restat::Stat(live)),
+                pid,
+                live,
+                pgid,
+                start,
+                &owned
+            ),
+            Err(NativeProfileError::CleanupFailed),
+            "a live member outside the owned directory still fails the cleanup"
+        );
+
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe(DirectoryRead::Owned, CwdRead::Owned, Restat::Stat(live)),
+                pid,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(Some(()))
+        );
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe(DirectoryRead::Owned, CwdRead::Owned, Restat::Stat(live)),
+                pid,
+                pgid,
+                start + 1,
+                &owned
+            ),
+            Ok(None),
+            "a reused pid is not the member from the snapshot"
+        );
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(live)),
+                pid,
+                pgid,
+                start,
+                &owned
+            ),
+            Err(NativeProfileError::CleanupFailed),
+            "a live member whose working directory was deleted cannot be proven owned"
+        );
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe(DirectoryRead::Owned, CwdRead::Gone, Restat::Gone),
+                pid,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe_exiting(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(exiting)),
+                pid,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(None),
+            "a task inside do_exit is leaving and cannot be signalled"
+        );
+        assert_eq!(
+            leaderless_member_is_owned(
+                &probe(DirectoryRead::Owned, CwdRead::NotFound, Restat::Stat(reused)),
+                pid,
+                pgid,
+                start,
+                &owned
+            ),
+            Ok(None),
+            "a reused pid with a different start time is not the snapshot's member"
         );
     }
 }

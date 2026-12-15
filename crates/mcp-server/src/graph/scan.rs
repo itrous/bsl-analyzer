@@ -542,7 +542,7 @@ mod sig_hash_tests {
     /// the whole byte cap, an unreadable entry (a directory) and non-XML rows mixed in.
     #[test]
     fn parallel_sig_hashes_equal_sequential_ones_in_stats_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut stats = Vec::new();
         for i in 0..45u32 {
             let path = dir.path().join(format!("Obj{i}.xml"));

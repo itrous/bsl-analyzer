@@ -1989,7 +1989,7 @@ mod tests {
     fn a_key_survives_a_door_closed_above_the_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         let closed = real.join("closed");
         std::fs::create_dir_all(&closed).unwrap();
@@ -2027,7 +2027,7 @@ mod tests {
     /// run on unnamed workers with no guard, which is exactly what this refuses.
     #[test]
     fn the_sweep_runs_only_on_its_own_guarded_pool() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2066,7 +2066,7 @@ mod tests {
     /// request is the same case: it wants an answer no longer.
     #[test]
     fn a_sweep_with_nothing_to_sweep_warms_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2126,7 +2126,7 @@ mod tests {
     /// the fan-out jobs recorded by then rather than only the builds.
     #[test]
     fn the_sweep_builds_the_handler_binding_fold_ahead_of_its_first_chunk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         super::super::test_support::write_common_module(
@@ -2208,7 +2208,7 @@ mod tests {
     /// through every file of the source root, under the resident lock, for nothing.
     #[test]
     fn a_sweep_without_a_form_module_builds_no_fold() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         join_load(&state);
@@ -2254,7 +2254,7 @@ mod tests {
             }
         };
         let workspace = || {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             sample_workspace(dir.path());
             super::super::test_support::write_common_module(
                 dir.path(),
@@ -2308,7 +2308,7 @@ mod tests {
     #[test]
     fn a_fold_build_that_panics_leaves_the_sweep_its_answer() {
         let answer = |disturb: &dyn Fn(&super::sweep_probe::Watch)| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             sample_workspace(dir.path());
             super::super::test_support::write_common_module(
                 dir.path(),
@@ -2385,7 +2385,7 @@ mod tests {
     #[test]
     fn the_sweep_trims_deep_between_its_chunks() {
         let chunk = super::SWEEP_CHUNK.max_files;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         // One file over the cap of two chunks: the sweep has to split in three.
         for n in 0..=2 * chunk {
@@ -2449,7 +2449,7 @@ mod tests {
             while body.matches('\n').count() < LINES {
                 body.push('\n');
             }
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             super::super::test_support::write_common_module(dir.path(), "Модуль", true, &body);
             let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
             join_load(&state);
@@ -2493,7 +2493,7 @@ mod tests {
     /// path to a FileId, then computes diagnostics for it.
     #[test]
     fn builds_resident_and_serves_file_diagnostics() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2519,7 +2519,7 @@ mod tests {
     /// held resident as a salsa input.
     #[test]
     fn resident_text_is_disk_backed_not_pinned() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2549,7 +2549,7 @@ mod tests {
     fn an_added_path_id_collision_requires_rebuild_without_mutating_registration() {
         use base_db::SourceDatabase;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "Other.bsl", "Процедура Другая()\nКонецПроцедуры\n");
@@ -2641,7 +2641,7 @@ mod tests {
     /// than of the batch.
     #[test]
     fn an_applied_add_without_a_rebuild_request_advances_the_generation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2680,7 +2680,7 @@ mod tests {
     /// `Configuration.xml`.
     #[test]
     fn the_resident_follows_the_ordinary_form_setting_of_the_configuration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         sample_workspace(root);
         let xml = |value: &str| {
@@ -2717,7 +2717,7 @@ mod tests {
     /// an edit of `Configuration.xml`.
     #[test]
     fn the_resident_follows_the_run_mode_of_the_configuration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         sample_workspace(root);
         let xml = |mode: &str| {
@@ -2751,7 +2751,7 @@ mod tests {
     /// as a fresh build would read them.
     #[test]
     fn the_resident_rederives_ordinary_app_support_on_a_configuration_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         sample_workspace(root);
         let xml = |mode: &str| {
@@ -2813,7 +2813,7 @@ mod tests {
     /// leave the resident exactly as it was.
     #[test]
     fn a_batch_that_requests_a_rebuild_mutates_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2863,7 +2863,7 @@ mod tests {
     fn resident_config_reflects_project_toml() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(
@@ -2900,7 +2900,7 @@ mod tests {
     /// against the workspace root, not the process CWD.
     #[test]
     fn file_id_resolves_relative_path_against_workspace_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3181,7 +3181,7 @@ mod tests {
     #[test]
     fn a_key_of_a_file_reached_through_a_link_out_of_the_tree_still_resolves() {
         use super::super::test_support::{sample_workspace, write};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let outside = dir.path().join("outside-tree");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -3220,7 +3220,7 @@ mod tests {
     /// and `common_module_for_file_id` would return `None`.
     #[test]
     fn resident_substrate_backlinks_common_module_to_its_own_file_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3277,7 +3277,7 @@ mod tests {
 
         use crate::cancel::RequestCancel;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         super::super::test_support::write_common_module(
@@ -3339,7 +3339,7 @@ mod tests {
 
         use crate::cancel::RequestCancel;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // A second module, so the scope has something to exclude.
@@ -3395,7 +3395,7 @@ mod tests {
     fn pre_cancelled_sweep_is_partial_and_leaves_the_resident_usable() {
         use crate::cancel::RequestCancel;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3448,7 +3448,7 @@ mod tests {
         use ide::DiagnosticsConfig;
         use std::panic::AssertUnwindSafe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3488,7 +3488,7 @@ mod tests {
         use crate::cancel::RequestCancel;
         use ide::DiagnosticsConfig;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3524,7 +3524,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resident_substrate_backlinks_common_module_through_symlinked_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path();
         let root = base.join("ws");
         std::fs::create_dir_all(&root).unwrap();
@@ -3669,7 +3669,7 @@ mod trim_tests {
     /// would still be memoised (the count would equal the module count).
     #[test]
     fn a_sweep_trims_the_swept_syntax_trees_down_to_the_sweep_window() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
@@ -3711,7 +3711,7 @@ mod trim_tests {
     /// or `SymbolTree` across the whole workspace.
     #[test]
     fn warm_name_indexes_memoises_both_halves_for_every_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
@@ -3743,7 +3743,7 @@ mod trim_tests {
     /// doc comments and pinning per-method metadata across the whole workspace.
     #[test]
     fn warm_module_members_memoises_symbol_trees_and_no_name_sets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
@@ -3779,7 +3779,7 @@ mod trim_tests {
         // (500 files), so the warm-up runs three chunks and an untrimmed one shows.
         const WIDE: usize = 1100;
         const PARSE_WINDOW: usize = 512;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_modules(dir.path(), WIDE);
 
         // The control: one unchunked warm-up inside one read holds every tree.
@@ -3813,7 +3813,7 @@ mod trim_tests {
     /// whether the item trees were warmed first or the fold parsed them itself.
     #[test]
     fn resolve_candidates_do_not_depend_on_the_warm_up() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
@@ -3839,7 +3839,7 @@ mod trim_tests {
     /// master db.
     #[test]
     fn a_pre_cancelled_warm_module_members_warms_nothing_and_leaves_the_resident_usable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
@@ -3976,7 +3976,7 @@ mod trim_tests {
         // Walking references moves the process-global span counter the cancellation
         // gates measure with; taking their gate keeps this test out of their numbers.
         let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), CALLERS);
         let request = callers_request();
 
@@ -4037,7 +4037,7 @@ mod trim_tests {
         // Walking references moves the process-global span counter the cancellation
         // gates measure with; taking their gate keeps this test out of their numbers.
         let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), CALLERS);
         let request = callers_request();
         let state = joined_state(dir.path());
@@ -4145,7 +4145,7 @@ mod trim_tests {
         const _: () = assert!(METHODS > INFER_INTERACTIVE / 2);
         const INFERENCE: &str = "BodyInferenceResult";
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let body: String = (0..METHODS_PER_FILE)
             .map(|i| {
                 format!(
@@ -4225,7 +4225,7 @@ mod trim_tests {
             std::ptr::eq(&**a, &**b)
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_common_module(
             dir.path(),
             "Модуль",
@@ -4273,7 +4273,7 @@ mod trim_tests {
         // Walking references moves the process-global span counter the cancellation
         // gates measure with; taking their gate keeps this test out of their numbers.
         let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), CALLERS);
         let state = joined_state(dir.path());
         let params = callers_params();
@@ -4321,7 +4321,7 @@ mod trim_tests {
     fn a_cancel_raised_inside_a_job_stops_the_walk_at_the_next_file() {
         use std::panic::AssertUnwindSafe;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), 2);
         let state = joined_state(dir.path());
 
@@ -4370,7 +4370,7 @@ mod trim_tests {
     fn a_request_cancelled_before_its_handle_is_taken_runs_nothing_on_it() {
         use std::cell::Cell;
         use std::panic::AssertUnwindSafe;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), 1);
         let state = joined_state(dir.path());
 
@@ -4401,7 +4401,7 @@ mod trim_tests {
     /// more than the interactive window of them has been read.
     #[test]
     fn every_read_trims_the_caches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
@@ -4422,7 +4422,7 @@ mod trim_tests {
     /// hanging the suite.
     #[test]
     fn an_empty_sweep_returns_through_its_final_trim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = std::sync::Arc::new(ready_state(dir.path()));
 
@@ -4456,7 +4456,7 @@ mod trim_tests {
     fn parallel_walk_matches_serial_walk_and_honors_cancel() {
         use std::panic::AssertUnwindSafe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         workspace_with_n_callers(dir.path(), 20);
         let state = joined_state(dir.path());
         let request = callers_request();

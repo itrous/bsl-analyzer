@@ -7208,7 +7208,7 @@ mod tests {
         };
         let embedder = Embedder::new(config().embedder);
         let claim = embedder.token_layout_claim().unwrap().to_owned();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("claimed-corrupt.db");
         let mut store = Store::open(&db_path).unwrap();
         let text = "Procedure Original()\n// DistinctiveLexicalNeedle\nEndProcedure";
@@ -7416,7 +7416,7 @@ mod tests {
 
     #[test]
     fn manifest_and_fingerprint_transitions_checkpoint_and_rollback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
         let original = baseline_manifest("original", 1);
@@ -7494,7 +7494,7 @@ mod tests {
     /// manifest leaves that unknown instead of keeping the resident-fed reindex inert.
     #[test]
     fn a_clean_start_with_an_unreadable_manifest_still_initializes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db = dir.path().join("search.db");
         let mut engine = SearchEngine::fts_only(&db).unwrap();
         engine.set_workspace_root(dir.path().to_path_buf());
@@ -7512,7 +7512,7 @@ mod tests {
     /// file is not hidden, and is not counted among deleted baseline files for ever.
     #[test]
     fn a_local_drift_removal_hides_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         engine.set_workspace_root(dir.path().to_path_buf());
         engine.initialize_workspace_overlay_clean().unwrap();
@@ -7533,7 +7533,7 @@ mod tests {
 
     #[test]
     fn prepared_drift_batch_rolls_back_owner_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let removed = FileKey::configuration("Removed.bsl");
         let context = FileKey::configuration("Context.bsl");
@@ -7563,7 +7563,7 @@ mod tests {
     /// exactly those marks; a slice without context rows reports none.
     #[test]
     fn a_drift_slice_reports_the_seq_of_the_marks_it_placed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let context = FileKey::configuration("Context.bsl");
         let mut checkpoint = || ControlFlow::Continue(());
@@ -7591,7 +7591,6 @@ mod tests {
         engine.refresh_dirty_contexts(&NoContext, placed).unwrap();
         assert!(!engine.context_dirty_paths("code").unwrap().contains(&context));
     }
-    use tempfile::tempdir;
 
     #[test]
     fn workspace_apply_n_plus_one_rows_use_two_fenced_transactions() {
@@ -7683,7 +7682,7 @@ mod tests {
 
     #[test]
     fn fused_file_rolls_back_hash_and_all_chunks_at_the_64_chunk_checkpoint() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let key = FileKey::configuration("Module.bsl");
         let old = crate::Chunk {
@@ -7845,7 +7844,7 @@ mod tests {
             })
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         // Refusing the first group neither creates nor migrates a store.
         let refused_open = dir.path().join("refused-open.db");
@@ -8099,7 +8098,7 @@ mod tests {
                 progress_interval: 1,
             },
         };
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let created = dir.path().join("created-by-wrapper.db");
         assert!(
@@ -8514,7 +8513,7 @@ mod tests {
             }
         });
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("search.db");
         let file_path = workspace.join("Module.bsl");
@@ -8648,7 +8647,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         fs::write(
             dir.path().join("Module.bsl"),
@@ -8777,7 +8776,7 @@ mod tests {
 
     #[test]
     fn boot_ingest_drafted_in_windows_writes_the_rows_of_the_sequential_ingest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         // Sizes across the window's byte cap: the big module closes a window on its own,
         // the small ones share windows, and one file is unreadable as source.
@@ -8863,7 +8862,7 @@ mod tests {
     /// hash, and a file that is not UTF-8 as its read error.
     #[test]
     fn a_draft_parses_only_a_changed_file_under_the_plain_chunker() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("Module.bsl");
         let text = "Процедура Черновик()\nКонецПроцедуры\n";
         fs::write(&path, text).unwrap();
@@ -8902,7 +8901,7 @@ mod tests {
 
     #[test]
     fn text_search_sees_workspace_overlay_without_reindex() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -8936,7 +8935,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура Тест()\nКонецПроцедуры").unwrap();
 
@@ -8985,7 +8984,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура Тест()\nКонецПроцедуры").unwrap();
 
@@ -9011,7 +9010,7 @@ mod tests {
 
     #[test]
     fn text_search_hides_deleted_baseline_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура УдаляемаяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9036,7 +9035,7 @@ mod tests {
     /// in a profile whose overlay is never built at all.
     #[test]
     fn an_uninitialized_overlay_owes_what_its_counts_cannot_say() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9074,7 +9073,7 @@ mod tests {
 
     #[test]
     fn workspace_overlay_stats_report_changed_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9098,7 +9097,7 @@ mod tests {
 
     #[test]
     fn resolved_workspace_view_combines_local_baseline_with_overlay() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let changed = workspace.join("ChangedModule.bsl");
         let stable = workspace.join("StableModule.bsl");
@@ -9126,7 +9125,7 @@ mod tests {
 
     #[test]
     fn resolved_workspace_view_can_target_explicit_baseline_snapshot() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let changed = workspace.join("ChangedModule.bsl");
         fs::write(&changed, "Процедура ЛокальнаяВерсия()\nКонецПроцедуры").unwrap();
@@ -9193,7 +9192,7 @@ mod tests {
 
     #[test]
     fn workspace_overlay_stats_use_persisted_manifest_without_hiding_unchanged_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура БазоваяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9229,7 +9228,7 @@ mod tests {
 
     #[test]
     fn workspace_overlay_lexical_hits_use_persisted_manifest_for_modified_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура ЛокальнаяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9266,7 +9265,7 @@ mod tests {
 
     #[test]
     fn watcher_mode_applies_dirty_file_updates() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -9297,7 +9296,7 @@ mod tests {
     /// would stop the corpus from ever following the disk (github#186).
     #[test]
     fn a_dirty_mark_alone_does_not_enable_watcher_mode() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
@@ -9326,7 +9325,7 @@ mod tests {
     /// flipping the mode there would leave a hub-less daemon following nothing (github#186).
     #[test]
     fn a_removal_alone_does_not_enable_watcher_mode() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
@@ -9353,7 +9352,7 @@ mod tests {
         // Populate a file-backed store with two chunks carrying distinct stored vectors, so the
         // engine builds a real vector index from them. The embedder points at an unreachable URL:
         // the embedding-free search paths must never call it, so the query resolves offline.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
 
         let chunk = |name: &str| Chunk {
@@ -9414,7 +9413,7 @@ mod tests {
 
     #[test]
     fn cancelled_overlay_phase_c_rolls_back_and_retries_the_same_bundle() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut manifest = HashMap::new();
         let mut manifest_files = Vec::new();
@@ -9504,7 +9503,7 @@ mod tests {
         // ReuseOnly: with no cached vectors it must NOT embed the changed file's chunks inline
         // (that would hit the dead embedder and stall the lock-held query). The overlay still
         // refreshes lexically, and the call returns promptly rather than blocking on an embed.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура ЛокальнаяПравка()\nКонецПроцедуры").unwrap();
@@ -9604,7 +9603,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         let chunk = |name: &str| Chunk {
             kind: ChunkKind::Procedure,
@@ -9677,7 +9676,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let first_seq =
             engine.store().mark_context_dirty("code", CONFIGURATION_ROOT_ID, "M.bsl").unwrap();
@@ -9777,7 +9776,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let source = "Процедура Первый()\nКонецПроцедуры\nПроцедура Второй()\nКонецПроцедуры";
         fs::write(workspace.join("M.bsl"), source).unwrap();
@@ -9864,7 +9863,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура Локальная()\nКонецПроцедуры").unwrap();
@@ -9950,7 +9949,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура Локальная()\nКонецПроцедуры")
             .unwrap();
@@ -10015,7 +10014,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let base = "Процедура Локальная()\nКонецПроцедуры";
         let edited = "Процедура Локальная()\n    Возврат;\nКонецПроцедуры";
@@ -10124,7 +10123,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let tokenizer = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
         let tokenizer_path = workspace.join("tokenizer.json");
@@ -10265,7 +10264,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let tokenizer = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
         let tokenizer_path = workspace.join("tokenizer.json");
@@ -10396,7 +10395,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         let chunks: Vec<_> = (0..=WORKSPACE_APPLY_BATCH_ROWS)
             .map(|index| Chunk {
@@ -10547,7 +10546,7 @@ mod tests {
             }
         });
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         let source = "Процедура Owned()\n    Возврат;\nКонецПроцедуры\n";
@@ -10667,7 +10666,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         {
             let mut store = Store::open(&db_path).unwrap();
@@ -10721,7 +10720,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
 
@@ -10765,7 +10764,7 @@ mod tests {
         use crate::embedder::EmbedderConfig;
         use crate::{Chunk, ChunkKind, Store};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let chunk = |name: &str| Chunk {
@@ -10868,7 +10867,7 @@ mod tests {
     /// a namesake at the same size and mtime to inherit the claim across a restart.
     #[test]
     fn a_denied_fingerprint_retraction_fails_the_removal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -10915,7 +10914,7 @@ mod tests {
         use crate::embedder::EmbedderConfig;
         use crate::{Chunk, ChunkKind, Store};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let vector = vec![1.0f32, 0.0, 0.0];
@@ -10987,7 +10986,7 @@ mod tests {
     /// than reporting nothing.
     #[test]
     fn an_unreadable_overlay_fails_the_reconcile_instead_of_sweeping_without_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("AfterBoot.bsl");
         fs::write(&file, "Процедура ПослеСтарта()\nКонецПроцедуры").unwrap();
@@ -11018,7 +11017,7 @@ mod tests {
     /// of the carriers this mode does have.
     #[test]
     fn a_local_reconcile_ignores_an_unreadable_inactive_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11041,7 +11040,7 @@ mod tests {
     /// the evidence a retry needs while reporting a failure.
     #[test]
     fn an_unreadable_manifest_header_leaves_the_fingerprint_rows_alone() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11094,7 +11093,7 @@ mod tests {
     /// the caller was told the file is gone.
     #[test]
     fn an_unreadable_manifest_fails_the_removal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Removed.bsl");
         fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
@@ -11133,7 +11132,7 @@ mod tests {
     /// The failure is still reported — it just no longer strands the tail.
     #[test]
     fn a_reconcile_batch_outlives_a_failing_key() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11201,7 +11200,7 @@ mod tests {
     /// entry keeps serving a file that is gone from disk.
     #[test]
     fn a_reconcile_removes_a_key_known_only_to_the_overlay() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("AfterBoot.bsl");
         fs::write(&file, "Процедура ПослеСтарта()\nКонецПроцедуры").unwrap();
@@ -11233,7 +11232,7 @@ mod tests {
     /// a namesake recreated at the same size and mtime inherit the claim across a restart.
     #[test]
     fn a_reconcile_removes_a_key_known_only_to_the_fingerprint_row() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11275,7 +11274,7 @@ mod tests {
     /// deleted locally keeps arriving from the baseline.
     #[test]
     fn a_reconcile_hides_a_key_known_only_to_the_served_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11316,7 +11315,7 @@ mod tests {
     fn removing_a_subtree_clears_its_carriers_and_spares_a_namesake_directory() {
         use crate::{Chunk, ChunkKind, Store};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         fs::create_dir(workspace.join("Dir")).unwrap();
@@ -11405,7 +11404,7 @@ mod tests {
     fn removing_a_registered_root_clears_the_files_it_held() {
         use crate::{Chunk, ChunkKind, Store};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("src/cf");
         let extension = workspace.join("ext");
@@ -11473,7 +11472,7 @@ mod tests {
     fn removing_a_subtree_clears_an_obligation_to_re_read_a_file_under_it() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::create_dir(workspace.join("Dir")).unwrap();
         let unread = workspace.join("Dir/Unread.bsl");
@@ -11515,7 +11514,7 @@ mod tests {
     /// there is expressed by hiding rather than by deleting someone else's row.
     #[test]
     fn removing_a_subtree_hides_the_baseline_copies_under_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine = SearchEngine::fts_only(&workspace.join("bsl-search.db")).unwrap();
         engine.set_workspace_root(workspace);
@@ -11560,7 +11559,7 @@ mod tests {
     /// ghosts of another mode's corpus.
     #[test]
     fn an_inherited_manifest_yields_no_candidates_in_the_local_mode() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11603,7 +11602,7 @@ mod tests {
     /// to what search serves.
     #[test]
     fn a_second_reconcile_over_an_unchanged_tree_removes_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11640,7 +11639,7 @@ mod tests {
     /// for good.
     #[test]
     fn a_hidden_key_whose_row_survives_is_still_a_candidate() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Hidden.bsl");
         fs::write(&file, "Процедура Спрятанная()\nКонецПроцедуры").unwrap();
@@ -11673,7 +11672,7 @@ mod tests {
     /// present on disk stays, however many carriers know about it.
     #[test]
     fn a_reconcile_keeps_an_overlay_only_file_that_is_still_on_disk() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Alive.bsl");
         fs::write(&file, "Процедура Живая()\nКонецПроцедуры").unwrap();
@@ -11703,7 +11702,7 @@ mod tests {
     /// (github#233) — so the promise is pinned where it is actually delivered.
     #[test]
     fn remove_workspace_path_hides_a_baseline_hit_so_it_cannot_resurrect() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -11768,8 +11767,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_deletion_reached_through_an_alias_removes_the_row_the_file_lived_under() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -11814,8 +11813,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_subtree_removed_through_an_alias_clears_the_root_it_lived_under() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -11859,7 +11858,7 @@ mod tests {
     /// query's refresh.
     #[test]
     fn remove_workspace_path_drops_the_cached_overlay_entry() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Ext.bsl");
         fs::write(&file, "Процедура Живая()\nКонецПроцедуры").unwrap();
@@ -11901,7 +11900,7 @@ mod tests {
         use crate::embedder::EmbedderConfig;
         use crate::{Chunk, ChunkKind, Store};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         let chunk = |name: &str| Chunk {
             kind: ChunkKind::Procedure,
@@ -11977,7 +11976,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_non_source_target_keys_by_its_walked_spelling() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe");
@@ -12010,8 +12009,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_non_source_target_under_a_linked_root_keys_by_the_declared_root() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -12053,8 +12052,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_directory_target_spelled_bsl_keys_by_the_walked_spelling() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe");
@@ -12094,7 +12093,7 @@ mod tests {
     /// resolved (github#190). The candidates stay gated by the absence proof.
     #[test]
     fn a_removed_alias_spelling_reaches_roots_under_its_vanished_target() {
-        let base = tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
         let workspace = base.path().join("w");
         let alias = workspace.join("alias");
         let target = base.path().join("outside").join("outer");
@@ -12133,7 +12132,7 @@ mod tests {
     /// under it are the ones whose keys the removal has to reach (github#190).
     #[test]
     fn a_removal_inside_an_alias_spelling_still_reaches_its_target() {
-        let base = tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
         let workspace = base.path().join("w");
         let alias = workspace.join("alias");
         let target = base.path().join("outside").join("outer");
@@ -12168,8 +12167,8 @@ mod tests {
     /// delivers; `target` is where the file physically lives.
     fn link_spelling_journal_fixture(
     ) -> (tempfile::TempDir, tempfile::TempDir, SearchEngine, PathBuf, PathBuf) {
-        let workspace_dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let workspace_dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = workspace_dir.path().to_path_buf();
         let configuration = workspace.join("cf");
         let extension = outside.path().join("ext");
@@ -12272,8 +12271,8 @@ mod tests {
     /// resolves the same removal (github#192, invariant 4).
     #[test]
     fn the_journal_resolves_a_removal_after_a_restart_without_a_walk() {
-        let workspace_dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let workspace_dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = workspace_dir.path().to_path_buf();
         let configuration = workspace.join("cf");
         let extension = outside.path().join("ext");
@@ -12313,7 +12312,7 @@ mod tests {
     /// (github#192, invariant 5).
     #[test]
     fn a_store_that_predates_the_journal_is_populated_again_by_the_next_write() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Точка()\nКонецПроцедуры").unwrap();
@@ -12340,7 +12339,7 @@ mod tests {
     /// arriving as the file's own spelling finds its key (github#192, population).
     #[test]
     fn the_boot_ingest_records_the_files_spellings() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -12360,7 +12359,7 @@ mod tests {
     /// the key (github#192, population).
     #[test]
     fn a_point_mark_records_the_spelling_it_arrived_as() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Точка()\nКонецПроцедуры").unwrap();
@@ -12380,7 +12379,7 @@ mod tests {
     /// other walk (github#192, population).
     #[test]
     fn a_cold_overlay_refresh_records_the_scanned_spellings() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Оверлейная()\nКонецПроцедуры").unwrap();
@@ -12403,7 +12402,7 @@ mod tests {
     /// "unreachable, retry" and leave a ghost entry serving hits forever.
     #[test]
     fn removing_a_file_under_a_vanished_root_drops_its_overlay_entry() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -12426,7 +12425,7 @@ mod tests {
     /// canonical)` would inherit the dead file's "verified" claim across a restart.
     #[test]
     fn a_proven_removal_retracts_the_fingerprint_row() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Локальная()\nКонецПроцедуры").unwrap();
@@ -12472,7 +12471,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_a_symlink_to_a_non_bsl_target_is_not_indexed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe");
@@ -12503,7 +12502,7 @@ mod tests {
     #[test]
     fn an_unreadable_subtree_does_not_erase_its_indexed_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let closed = workspace.join("closed");
         fs::create_dir(&closed).unwrap();
@@ -12541,7 +12540,7 @@ mod tests {
     /// of a private traversal with its own symlink and error policy.
     #[test]
     fn a_cold_prime_walks_the_workspace_exactly_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("M.bsl"), "Процедура Раз()\nКонецПроцедуры").unwrap();
 
@@ -12566,7 +12565,7 @@ mod tests {
     /// still tell the old story.
     #[test]
     fn a_failed_removal_still_leaves_the_retry_mark() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -12630,7 +12629,7 @@ mod tests {
     /// evidence for a LOCAL engine: a removal must not hide anything on its account.
     #[test]
     fn a_local_removal_ignores_an_inherited_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Removed.bsl");
         let content = "Процедура П()\nКонецПроцедуры";
@@ -12669,7 +12668,7 @@ mod tests {
     /// fingerprint must still become an overlay entry.
     #[test]
     fn a_local_point_refresh_ignores_an_inherited_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         let local = "Процедура Локальная()\nКонецПроцедуры";
@@ -12716,7 +12715,7 @@ mod tests {
     /// switch back to the remote mode.
     #[test]
     fn declaring_the_local_mode_clears_inherited_fingerprint_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("bsl-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
@@ -12751,7 +12750,7 @@ mod tests {
     /// found under one root but owned by another keeps its owner's key.
     #[test]
     fn a_subset_walk_visits_only_the_roots_it_was_given() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = dir.path().join("outside-ext");
@@ -12786,7 +12785,7 @@ mod tests {
     /// the stale graph context is served on.
     #[test]
     fn a_relative_path_is_spelled_against_the_configuration_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("src").join("cf");
         let module = configuration.join("CommonModules").join("Б").join("Ext");
@@ -12810,7 +12809,7 @@ mod tests {
     /// the key the file was indexed under, and a later removal of that spelling has to find it.
     #[test]
     fn a_context_mark_leaves_the_spelling_journal_alone() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let module = configuration.join("CommonModules").join("Б").join("Ext").join("Module.bsl");
@@ -12837,7 +12836,7 @@ mod tests {
     /// withheld over it.
     #[test]
     fn a_directory_in_place_of_an_indexed_file_proves_the_file_gone() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let module = configuration.join("CommonModules").join("Б").join("Ext").join("Module.bsl");
@@ -12869,7 +12868,7 @@ mod tests {
 
     #[test]
     fn live_root_transition_adds_and_removes_an_extension_with_a_namesake_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -12919,7 +12918,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_in_a_stable_root_does_not_block_adding_an_extension() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -12960,7 +12959,7 @@ mod tests {
 
     #[test]
     fn unread_surviving_remote_overlay_entry_is_preserved() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13019,7 +13018,7 @@ mod tests {
 
     #[test]
     fn invalid_utf8_in_a_new_root_is_unread_not_deleted_and_later_heals() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13065,7 +13064,7 @@ mod tests {
 
     #[test]
     fn unread_present_remote_baseline_is_not_hidden() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13112,7 +13111,7 @@ mod tests {
 
     #[test]
     fn unread_file_becoming_readable_during_validation_supersedes_the_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13137,7 +13136,7 @@ mod tests {
 
     #[test]
     fn changing_the_configuration_directory_rebuilds_the_stable_empty_root_id() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let old_configuration = workspace.join("old-cf");
         let new_configuration = workspace.join("new-cf");
@@ -13173,9 +13172,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_retargeted_root_transitions_under_the_same_id_and_re_reads_its_content() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
-        let outside = tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let configuration = workspace.join("cf");
         write_transition_module(&configuration, "Конфигурация");
         let first = outside.path().join("one");
@@ -13227,7 +13226,7 @@ mod tests {
 
     #[test]
     fn moving_workspace_roots_preserves_matching_chunks_and_vectors() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let old_workspace = dir.path().join("old");
         let new_workspace = dir.path().join("new");
         let old_configuration = old_workspace.join("cf");
@@ -13275,7 +13274,7 @@ mod tests {
     /// that key must not survive as its content.
     #[test]
     fn an_unreadable_file_in_a_rebound_root_drops_the_old_directory_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let old_configuration = workspace.join("old-cf");
         let new_configuration = workspace.join("new-cf");
@@ -13308,7 +13307,7 @@ mod tests {
     /// file equals the baseline just because the bytes match the baseline hash.
     #[test]
     fn a_rebound_root_does_not_keep_an_overlay_edit_from_the_old_directory() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let edited_configuration = workspace.join("edited-cf");
         let baseline_configuration = workspace.join("baseline-cf");
@@ -13373,7 +13372,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_transition_scan_keeps_the_last_known_good_roots() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let missing_extension = workspace.join("missing-extension");
@@ -13395,7 +13394,7 @@ mod tests {
 
     #[test]
     fn a_file_change_between_plan_and_apply_supersedes_the_transition() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13426,7 +13425,7 @@ mod tests {
 
     #[test]
     fn remote_overlay_transition_is_lexical_without_embedding_and_hides_removed_baseline() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13498,7 +13497,7 @@ mod tests {
 
     #[test]
     fn a_store_failure_keeps_the_old_root_table_and_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13534,7 +13533,7 @@ mod tests {
 
     #[test]
     fn a_file_created_between_plan_and_apply_supersedes_the_transition() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13563,7 +13562,7 @@ mod tests {
 
     #[test]
     fn a_file_deleted_between_plan_and_apply_supersedes_the_transition() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13592,7 +13591,7 @@ mod tests {
 
     #[test]
     fn a_removed_root_drops_a_dirty_only_key() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13624,7 +13623,7 @@ mod tests {
 
     #[test]
     fn a_vector_candidate_failure_rolls_back_sql_and_keeps_the_live_index() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13672,7 +13671,7 @@ mod tests {
     /// the engine's success below is a property of its budget and not of an idle database.
     #[test]
     fn a_fenced_open_leaves_the_engine_on_the_operational_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("live.db");
         let root = dir.path().join("cf");
         fs::create_dir_all(root.join("CommonModules/А/Ext")).unwrap();
@@ -13730,7 +13729,7 @@ mod tests {
     /// outright instead of waited out, which would measure the retry rather than the wait.
     #[test]
     fn a_contended_fenced_open_never_spans_the_contention_in_one_admission() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("contended.db");
         drop(crate::store::Store::open(&db_path).unwrap());
 
@@ -13808,7 +13807,7 @@ mod tests {
             (admissions, matches!(opened, FenceOutcome::Applied(_)))
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let (admissions, opened) = count_admissions(&dir.path().join("raced.db"), 2);
         assert!(opened, "the open still succeeds once the race is over");
@@ -13835,7 +13834,7 @@ mod tests {
     /// commit is satisfied trivially by a commit that never happens.
     #[test]
     fn work_admitted_in_the_commit_window_survives_the_root_transition() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13933,7 +13932,7 @@ mod tests {
 
     #[test]
     fn cancelled_root_transition_publishes_nothing_and_retries_the_same_staging() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -13998,7 +13997,7 @@ mod tests {
 
     #[test]
     fn compatibility_root_replacement_keeps_serving_when_the_scan_is_incomplete() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         write_transition_module(&configuration, "Конфигурация");
@@ -14026,7 +14025,7 @@ mod tests {
 
     #[test]
     fn a_baseline_mode_change_supersedes_a_prepared_root_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -14058,7 +14057,7 @@ mod tests {
 
     #[test]
     fn a_manifest_change_supersedes_a_prepared_root_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -14126,7 +14125,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -14155,7 +14154,7 @@ mod tests {
 
     #[test]
     fn reference_collection_replace_is_atomic_stamped_and_idempotent() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let old = [Document {
             title: "Old".to_owned(),
@@ -14228,7 +14227,7 @@ mod tests {
     /// коллекции не появляется никогда, а семантический поиск по справке молча пуст.
     #[test]
     fn a_corpus_written_without_an_embedder_is_stamped_as_such() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let documents = [Document {
             title: "Массив".to_owned(),
@@ -14293,7 +14292,7 @@ mod tests {
     #[test]
     #[ignore = "недоступный эмбеддер ретраится ~160 с; запускать точечно"]
     fn an_unreachable_embedder_still_publishes_the_corpus_lexically() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let documents = [Document {
             title: "Массив".to_owned(),
@@ -14341,7 +14340,7 @@ mod tests {
     /// которого в коллекции уже нет, и следующая публикация молча не состоится.
     #[test]
     fn a_write_past_the_stamping_path_drops_the_stamp() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let documents = [Document {
             title: "Массив".to_owned(),
             body: "uniquemarker".to_owned(),
@@ -14395,7 +14394,7 @@ mod tests {
 
     #[test]
     fn concurrent_reference_writers_commit_one_generation() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (start_a_tx, start_a_rx) = std::sync::mpsc::channel();
@@ -14498,7 +14497,7 @@ mod tests {
         }
 
         for stale in [false, true] {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             if stale {
                 let mut engine = SearchEngine::fts_only(&root.join("reference-search.db")).unwrap();
@@ -14573,7 +14572,7 @@ mod indexing_pass_lifecycle {
 
     #[test]
     fn empty_owned_work_waits_for_publication_and_keeps_typed_terminal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("empty.db");
         let store = Store::open(&path).unwrap();
         let config = SearchConfig::default();
@@ -14618,7 +14617,7 @@ mod indexing_pass_lifecycle {
 
     #[test]
     fn best_effort_persistence_keeps_serving_but_never_reports_ready() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let mut store = Store::open(&path).unwrap();
         let chunk = crate::Chunk {
@@ -14653,7 +14652,7 @@ mod indexing_pass_lifecycle {
 
     #[test]
     fn failed_native_store_read_is_retained_after_guard_cleanup() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("missing.db");
         let progress = IndexProgress::new();
         let owner = progress.begin_pass();
@@ -14709,7 +14708,7 @@ mod indexing_local_qualification {
     }
     #[test]
     fn cold_empty_failed_counts_and_generation_qualified_publication() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let mut engine = SearchEngine::new(&path, config(3)).unwrap();
         observe(&engine);
@@ -14747,7 +14746,7 @@ mod indexing_local_qualification {
 
     #[test]
     fn blob_fallback_wrong_dimension_and_accepted_sidecar_have_distinct_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for (name, vector_dim) in [("valid", 3), ("wrong", 2)] {
             let path = dir.path().join(format!("{name}.db"));
             let mut store = Store::open(&path).unwrap();
@@ -14794,7 +14793,7 @@ mod indexing_local_qualification {
 
     #[test]
     fn successful_token_profile_publication_qualifies_a_partial_matching_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let tokenizer = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
         let tokenizer_path = dir.path().join("tokenizer.json");
         std::fs::write(&tokenizer_path, tokenizer).unwrap();
@@ -14967,7 +14966,7 @@ mod indexing_local_qualification {
         SearchEngine::observe_embedding_dimensions(&[vec![1.0, 0.0]], 3, Some(&pass.token()));
         pass.finish(IndexPassState::Ready);
         assert_eq!(progress.snapshot().unwrap().state, IndexPassState::Failed);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::new(&dir.path().join("search.db"), config(3)).unwrap();
         observe(&engine);
         let epoch = engine.semantic_index_qualification().epoch;
@@ -14979,7 +14978,7 @@ mod indexing_local_qualification {
 
     #[test]
     fn committed_drift_context_marks_revoke_readiness_without_clearing_base_proof() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::new(&dir.path().join("search.db"), config(3)).unwrap();
         seed(&mut engine.store, Some(vec![1.0, 0.0, 0.0]));
         engine.index =

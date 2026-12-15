@@ -436,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_connect_rejects_zero_and_submillisecond_budgets() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let key = SharedBackendKey::new(identity(&dir, 1));
         for timeout in [Duration::ZERO, Duration::from_micros(999)] {
             let result = connect_endpoint(shared_backend_name(&key).unwrap(), timeout).await;
@@ -446,7 +446,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rejects_identity_mismatch_before_attach() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let key = SharedBackendKey::new(identity(&dir, 1));
         let hello = Handshake { identity: identity(&dir, 2), adapter: AdapterKind::Lsp };
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -457,7 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rejects_oversized_record_before_allocation() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let key = SharedBackendKey::new(identity(&dir, 1));
         let (mut client, mut server) = tokio::io::duplex(16);
         let server_task = tokio::spawn(async move { server_handshake(&mut server, &key).await });
@@ -469,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rejects_old_protocol_or_wrong_build_even_with_an_equal_digest() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = identity(&dir, 1);
         let [scope, config, platform, build] = base.handshake_fingerprints();
         for (version, build) in
@@ -574,7 +574,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_rejects_malformed_payload() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let key = SharedBackendKey::new(identity(&dir, 1));
         let (mut client, mut server) = tokio::io::duplex(16);
         let server_task = tokio::spawn(async move { server_handshake(&mut server, &key).await });
@@ -586,7 +586,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_handshake_expires_at_its_deadline() {
-        let dir = TempDir::new().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let key = SharedBackendKey::new(identity(&dir, 1));
         let (_client, mut server) = tokio::io::duplex(16);
         let server_task = tokio::spawn(async move { server_handshake(&mut server, &key).await });

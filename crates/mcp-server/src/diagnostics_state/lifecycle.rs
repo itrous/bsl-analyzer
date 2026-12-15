@@ -2052,7 +2052,7 @@ mod tests {
         use std::panic::AssertUnwindSafe;
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         state.ensure_loading();
@@ -2103,7 +2103,7 @@ mod tests {
         use std::panic::AssertUnwindSafe;
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let path = module_path(dir.path(), "Сервер");
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
@@ -2258,7 +2258,7 @@ mod tests {
         use crate::workspace_handle::WorkspaceRead;
         use std::fs;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let body_path = module_path(root, "Сервер");
@@ -2339,7 +2339,7 @@ mod tests {
         use crate::diagnostics_state::drift::config_identity_probes;
 
         const CALLS: usize = 100;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf())
             .with_last_good_on_invalid(true);
@@ -2403,7 +2403,7 @@ mod tests {
         use crate::change_hub::test_support::eventually;
         use std::time::Instant;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         state.spawn_sweeper();
         assert!(
@@ -2450,7 +2450,7 @@ mod tests {
     /// the baseline never contained it, so no later drift scan could evict it.
     #[test]
     fn a_resident_build_walks_the_tree_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2476,7 +2476,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rebuild_walks_the_tree_the_workspace_points_at_now() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let served = dir.path().join("served");
         let moved_to = dir.path().join("moved-to");
         for (tree, module) in [(&served, "Альфа"), (&moved_to, "Бета")] {
@@ -2528,9 +2528,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_resident_rebuilt_after_a_retarget_answers_to_the_id_search_serves() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
-        let outside = tempfile::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         for root in [workspace.join("cf"), outside.path().join("one"), outside.path().join("two")] {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -2609,7 +2609,7 @@ mod tests {
     /// everything the failure left behind.
     #[test]
     fn a_failed_build_is_retried_after_its_backoff_and_then_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2661,7 +2661,7 @@ mod tests {
     /// polling into a build storm, and it does not have to guess the schedule.
     #[test]
     fn a_retry_before_its_backoff_starts_no_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2690,7 +2690,7 @@ mod tests {
     /// failures behind it are still counted, and no wait is owed — a build is in flight.
     #[test]
     fn a_running_retry_still_names_the_cause_it_answers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         state.fail_for_test("synthetic first failure");
 
@@ -2720,7 +2720,7 @@ mod tests {
     /// ever. A ready resident and an in-flight reload are not the deadline's business.
     #[test]
     fn a_loading_build_that_overruns_its_deadline_is_published_failed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2778,7 +2778,7 @@ mod tests {
     /// already past `eviction_after` and the sweeper drops it on its next tick.
     #[test]
     fn a_first_build_is_not_evicted_right_after_it_is_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
 
         let mut state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
@@ -2800,7 +2800,7 @@ mod tests {
     /// use that preceded the rebuild.
     #[test]
     fn a_reload_is_not_evicted_right_after_it_is_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
 
         let mut state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
@@ -2834,7 +2834,7 @@ mod tests {
     /// half a minute long.
     #[test]
     fn the_idle_sweeper_publishes_a_build_that_overran_its_deadline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2868,7 +2868,7 @@ mod tests {
     /// a real debt through a failed retry.
     #[test]
     fn a_retry_after_a_failure_resubscribes_the_hub_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2929,7 +2929,7 @@ mod tests {
     /// small enough to read as "no wait owed".
     #[test]
     fn a_deadline_the_clock_cannot_hold_saturates_instead_of_retrying_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         state.fail_for_test("synthetic failure");
         {
@@ -2966,7 +2966,7 @@ mod tests {
     /// shrink, which is the difference between a schedule and a number that never moves.
     #[test]
     fn the_retry_wait_counts_down() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         // An hour-long pause: no run of this test can outlast it, so the wait is still owed
         // at the second reading however slowly the machine gets there.
@@ -2989,7 +2989,7 @@ mod tests {
     /// built from a baseline the retry's own build already superseded.
     #[test]
     fn a_success_from_a_retired_attempt_is_discarded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3026,7 +3026,7 @@ mod tests {
     /// would refuse, eviction would stop and the hub cursor would never be released.
     #[test]
     fn a_failure_from_a_retired_attempt_cannot_take_the_resident_down() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // The first attempt's build fails on disk; the disk is repaired before the retry.
@@ -3069,7 +3069,7 @@ mod tests {
     /// both halves — the debt survives a retry that FAILS, and is settled by one that succeeds.
     #[test]
     fn a_retry_carries_the_hubs_window_across_a_failed_attempt_and_settles_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3125,7 +3125,7 @@ mod tests {
     /// "retired before it did anything" is a fact rather than a race.
     #[test]
     fn an_attempt_retired_before_it_starts_does_not_touch_the_hub_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 

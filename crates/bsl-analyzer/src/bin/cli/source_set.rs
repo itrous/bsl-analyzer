@@ -797,7 +797,7 @@ pub fn externals_provider(
 mod tests {
     #[test]
     fn an_external_flag_is_a_named_declaration_and_nothing_else() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let resolved = args(&["--external", "АРМ=src/epf/АРМ"]).resolve(dir.path()).unwrap();
         assert_eq!(
             resolved.externals,
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn the_same_directory_as_extension_and_external_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "shared");
         let err = args(&["--extension", "EXT=shared", "--external", "E=./shared"])
             .resolve(dir.path())
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn no_externals_is_an_explicit_empty_list() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let resolved = args(&["--no-externals"]).resolve(dir.path()).unwrap();
         assert_eq!(resolved.externals, Some(vec![]));
         assert_eq!(resolved.extensions, None, "the extension list is untouched");
@@ -872,7 +872,7 @@ mod tests {
 
     #[test]
     fn external_depends_on_narrows_a_declared_external_to_named_extensions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "a");
         extension_dir(dir.path(), "b");
         let resolve = |flags: &[&str]| args(flags).resolve(dir.path());
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn a_case_variant_configuration_xml_satisfies_root_probes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path().join("base");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("CONFIGURATION.XML"), "<x/>").unwrap();
@@ -961,7 +961,6 @@ mod tests {
     }
 
     use super::*;
-    use tempfile::tempdir;
 
     fn args(flags: &[&str]) -> SourceSetArgs {
         use clap::Parser;
@@ -1000,7 +999,7 @@ mod tests {
 
     #[test]
     fn cli_named_and_bare_extensions_resolve_in_legacy_mode() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "ext");
         extension_dir(dir.path(), "vendor/flag");
 
@@ -1033,8 +1032,8 @@ mod tests {
 
     #[test]
     fn scope_less_cli_toml_and_api_declarations_share_topology_and_cache_identity() {
-        let workspace = tempdir().unwrap();
-        let cache = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         extension_dir(workspace.path(), "src/cf");
         extension_dir(workspace.path(), "vendor/A");
         extension_dir(workspace.path(), "vendor/B");
@@ -1129,7 +1128,7 @@ extensions = [
 
     #[test]
     fn configuration_root_without_configuration_xml_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Present so that the model's own search would have found *something*:
         // the flag must not degrade into that search.
         extension_dir(dir.path(), "src/cf");
@@ -1141,7 +1140,7 @@ extensions = [
 
     #[test]
     fn configuration_root_that_exists_is_accepted() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "src/cf");
 
         let resolved = args(&["--configuration-root", "src/cf"]).resolve(dir.path()).unwrap();
@@ -1151,7 +1150,7 @@ extensions = [
 
     #[test]
     fn no_extensions_yields_the_explicit_opt_out() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let resolved = args(&["--no-extensions"]).resolve(dir.path()).unwrap();
 
@@ -1160,7 +1159,7 @@ extensions = [
 
     #[test]
     fn no_source_set_flags_leave_the_config_alone() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let resolved = args(&[]).resolve(dir.path()).unwrap();
 
@@ -1170,7 +1169,7 @@ extensions = [
 
     #[test]
     fn dependency_owner_is_matched_case_insensitively() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "b");
         extension_dir(dir.path(), "t");
 
@@ -1196,7 +1195,7 @@ extensions = [
 
     #[test]
     fn dependency_targets_survive_both_spellings() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for name in ["a", "b", "t"] {
             extension_dir(dir.path(), name);
         }
@@ -1223,7 +1222,7 @@ extensions = [
 
     #[test]
     fn dependency_on_a_bare_path_entry_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "t");
         extension_dir(dir.path(), "legacy");
 
@@ -1246,7 +1245,7 @@ extensions = [
 
     #[test]
     fn a_value_that_reads_both_ways_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "wanted=real");
         extension_dir(dir.path(), "real");
 
@@ -1259,7 +1258,7 @@ extensions = [
 
     #[test]
     fn named_values_split_at_the_first_equals() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "wanted=real");
         extension_dir(dir.path(), "real");
 
@@ -1275,7 +1274,7 @@ extensions = [
 
     #[test]
     fn only_one_live_reading_is_still_parsed_as_a_named_override() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "real");
 
         assert_eq!(
@@ -1289,7 +1288,7 @@ extensions = [
 
     #[test]
     fn a_directory_named_configuration_xml_is_not_a_configuration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("base/Configuration.xml")).unwrap();
 
         // Mere existence is satisfied by a directory or a fifo; the flag is
@@ -1301,7 +1300,7 @@ extensions = [
 
     #[test]
     fn a_named_glob_is_not_reinterpreted_as_a_bare_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "cfe/E");
 
         // Re-reading this value as a bare path would change its meaning and
@@ -1318,7 +1317,7 @@ extensions = [
     #[test]
     #[cfg_attr(windows, ignore = "Windows strips trailing blanks from a directory name")]
     fn surrounding_blanks_are_kept_in_paths_and_dropped_in_names() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), " ext ");
 
         let resolved =
@@ -1341,7 +1340,7 @@ extensions = [
 
     #[test]
     fn dependency_on_an_undeclared_owner_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "y");
 
         let err = args(&["--extension", "Y=y", "--extension-depends-on", "Q=Y"])
@@ -1353,7 +1352,7 @@ extensions = [
 
     #[test]
     fn dependency_without_any_named_extension_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let err = args(&["--extension-depends-on", "T=Y"]).resolve(dir.path()).unwrap_err();
 
@@ -1362,7 +1361,7 @@ extensions = [
 
     #[test]
     fn the_same_directory_named_twice_is_refused_in_either_order() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "ext");
 
         // The second order is the one the model itself accepts silently, so a
@@ -1382,7 +1381,7 @@ extensions = [
 
     #[test]
     fn duplicate_detection_sees_through_path_spellings() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "ext");
 
         let err = args(&["--extension", "Named=ext", "--extension", "./ext"])
@@ -1395,7 +1394,7 @@ extensions = [
     #[cfg(unix)]
     #[test]
     fn duplicate_detection_sees_through_symlinks() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "ext");
         std::os::unix::fs::symlink(dir.path().join("ext"), dir.path().join("alias")).unwrap();
 
@@ -1410,7 +1409,7 @@ extensions = [
 
     #[test]
     fn a_glob_may_overlap_an_explicit_entry() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "cfe/base");
 
         // A glob describes a set; overlapping it with a named entry is ordinary
@@ -1423,7 +1422,7 @@ extensions = [
 
     #[test]
     fn re_emitted_flags_survive_a_value_that_starts_with_a_hyphen() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "-cf");
         extension_dir(dir.path(), "-ext");
 
@@ -1441,7 +1440,7 @@ extensions = [
 
     #[test]
     fn providers_are_reported_per_field() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "src/cf");
         let config_extensions = vec![ExtensionDecl::Path("ext".to_string())];
 
@@ -1470,7 +1469,7 @@ extensions = [
 
     #[test]
     fn a_configured_root_that_does_not_resolve_is_reported_as_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         extension_dir(dir.path(), "src/cf");
 
         // The model warns and searches instead of using it, so naming the file

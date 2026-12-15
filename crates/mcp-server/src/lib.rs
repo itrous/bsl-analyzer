@@ -4431,7 +4431,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn all_status_requests_are_cached_under_held_lease() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -4655,7 +4655,7 @@ mod graph_supersession_contract {
     /// naming the directory and the way out, and the first owner's files are left alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directory_held_by_a_live_process_of_this_version_refuses_the_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -4699,7 +4699,7 @@ mod graph_supersession_contract {
 
     async fn assert_busy_graph_handler_returns_immediately(handler: BusyGraphHandler) {
         let _serialised = crate::walk_probe::WALK_GATE.lock().await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -4850,7 +4850,7 @@ mod graph_supersession_contract {
     /// background owner reading the lease beside the request is not mistaken for one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn request_paths_ask_the_lease_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -4919,7 +4919,7 @@ mod graph_supersession_contract {
     /// on the thread serving the request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_on_an_unbuilt_or_failed_graph_asks_the_lease_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5022,7 +5022,7 @@ mod graph_supersession_contract {
     /// present-when-known field in this envelope already has.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unestablished_ownership_verdict_is_not_published_as_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5113,7 +5113,7 @@ mod graph_supersession_contract {
     /// What a request may read is a published snapshot, and reading one takes no lock at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_status_answer_does_not_queue_behind_a_background_ownership_check() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5176,7 +5176,7 @@ mod graph_supersession_contract {
     /// the very thing the unknown window exists to avoid, restored by the first refresh.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refresh_that_answered_nothing_leaves_the_verdict_unknown() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5267,7 +5267,7 @@ mod graph_supersession_contract {
     /// own caches it is still maintaining, on the strength of a check that answered nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_refresh_keeps_publishing_the_verdict_a_check_established() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
         cache.ensure().unwrap();
@@ -5362,7 +5362,7 @@ mod graph_supersession_contract {
         newer.release();
         server.shutdown();
 
-        let released_dir = tempfile::tempdir().unwrap();
+        let released_dir = stdx::test_temp::tempdir().unwrap();
         let released_cache = crate::cache::WorkspaceCacheLayout::for_workspace(released_dir.path());
         released_cache.ensure().unwrap();
         let released =
@@ -5391,7 +5391,7 @@ mod graph_supersession_contract {
     /// wrapped around the future itself only fires at an await the handler may never reach.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_does_not_wait_on_a_held_lease_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5453,7 +5453,7 @@ mod graph_supersession_contract {
     async fn indexing_graph_responses() {
         let env = crate::state::test_support::env_lock();
         let _model = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_MODEL");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
@@ -5550,7 +5550,7 @@ mod graph_supersession_contract {
     async fn stale_snapshot_served_during_loading() {
         let env = crate::state::test_support::env_lock();
         let _model = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_MODEL");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(
@@ -5906,7 +5906,7 @@ mod graph_supersession_contract {
     /// graph: the client is told to open a new session rather than that the graph is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_superseded_process_with_an_unusable_graph_says_its_owner_changed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5938,7 +5938,7 @@ mod graph_supersession_contract {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn graph_actions_fail_when_superseded_snapshot_is_gone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6535,7 +6535,7 @@ mod resolve_envelope {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unconsulted_source_makes_the_resolve_envelope_partial() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6582,7 +6582,7 @@ mod resolve_envelope {
     )]
     async fn cold_loading_estimates_remaining_time_after_a_completed_build_interval() {
         let _env_lock = crate::state::test_support::env_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6631,7 +6631,7 @@ mod resolve_envelope {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_externally_claimed_graph_makes_the_resolve_envelope_partial() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6676,7 +6676,7 @@ mod rescan_hatch_consultations {
     const ABSENT: &str = "Сервер.НетТакогоИмени";
 
     fn stand() -> (tempfile::TempDir, McpServer, DiagnosticsState) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6800,7 +6800,7 @@ mod rescan_hatch_consultations {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../bsl-metadata/fixtures/extension_common_attributes");
@@ -6925,7 +6925,7 @@ mod module_members_warm_up {
     const ABSENT: &str = "Сервер.НетТакогоИмени";
 
     fn stand() -> (tempfile::TempDir, McpServer, DiagnosticsState) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -7079,7 +7079,7 @@ mod search_cancellation_matrix {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_workspace_search_cell_answers_a_cancelled_request_before_the_lock_frees() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -7158,7 +7158,7 @@ mod resident_failed_answers {
     /// below meets the FAILURE rather than the retry it would otherwise start. The pacing is
     /// stated instead of slept through: the subject is the answer a failed resident gives.
     fn failed_stand() -> (tempfile::TempDir, McpServer, DiagnosticsState) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();

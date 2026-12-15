@@ -490,7 +490,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            Self { dir: tempfile::tempdir().unwrap() }
+            Self { dir: stdx::test_temp::tempdir().unwrap() }
         }
 
         fn path(&self) -> &Path {
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn list_tells_an_existing_tree_from_a_gone_one() {
         let fixture = Fixture::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let present = fixture.entry("aa", 1024);
         fs::write(present.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
             .unwrap();
@@ -618,7 +618,7 @@ mod tests {
     fn a_dry_run_prints_the_plan_and_deletes_nothing() {
         let fixture = Fixture::new();
         fixture.entry("aa", 3 * 1024 * 1024);
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let kept = fixture.entry("bb", 1024);
         fs::write(kept.join("workspace.path"), tree.path().to_string_lossy().as_bytes()).unwrap();
         let before = fixture.snapshot();
@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn naming_a_directory_whose_tree_exists_selects_it() {
         let fixture = Fixture::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let dir = fixture.entry("aa", 1024);
         fs::write(dir.join("workspace.path"), tree.path().to_string_lossy().as_bytes()).unwrap();
         let rendered = render_prune(&fixture.read(&["aa"]), false, &[], &[], later());
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn json_of_a_family_under_a_non_utf8_base_is_still_written() {
         use std::os::unix::ffi::OsStringExt;
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let family = root
             .path()
             .join(std::ffi::OsString::from_vec(b"nonutf\xff".to_vec()))
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn a_family_that_was_never_created_reads_as_absent_rather_than_failing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let missing = dir.path().join("workspaces").join("v1");
         assert!(read(&missing, &[], later()).unwrap().is_none());
         let rendered = missing_family(&missing);
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_family_is_still_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let not_a_directory = dir.path().join("file");
         fs::write(&not_a_directory, b"x").unwrap();
         let error = read(&not_a_directory, &[], later()).unwrap_err();
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn an_explicit_cache_dir_names_the_family_under_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (resolved, sweep_applies) = family(Some(dir.path())).unwrap();
         assert_eq!(resolved, dir.path().join("workspaces").join("v1"));
         assert!(!sweep_applies, "the automatic sweep never runs on an explicit base");

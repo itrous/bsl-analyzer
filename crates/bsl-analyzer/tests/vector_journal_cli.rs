@@ -33,7 +33,7 @@ fn command(root: &std::path::Path, profile: &str) -> Command {
 
 #[test]
 fn vector_journal_failure_keeps_stdout_protocol_only() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     fs::create_dir(root.path().join("home")).unwrap();
     // State path is deliberately a file: the sink must fail without stopping MCP.
     fs::write(root.path().join("state"), b"preserve").unwrap();
@@ -114,7 +114,7 @@ fn vector_journal_failure_keeps_stdout_protocol_only() {
 
 #[test]
 fn invalid_serve_arguments_do_not_create_a_journal() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let output = command(root.path(), "reference").args(["--port", "10001"]).output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -123,7 +123,7 @@ fn invalid_serve_arguments_do_not_create_a_journal() {
 
 #[test]
 fn workspace_startup_journal_survives_real_cli_restart() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     fs::create_dir(root.path().join("home")).unwrap();
     let source = root.path().join("source");
     fs::create_dir(&source).unwrap();

@@ -124,8 +124,8 @@ async fn worktree_vector_consent_charges_only_the_connection_that_sent_documents
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
     let root = project.path();
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let endpoint = Endpoint::start();
     let mut env = clean_env(cache.path(), runtime.path());
     env.set("XDG_CACHE_HOME", runtime.path().join("xdg-cache"));

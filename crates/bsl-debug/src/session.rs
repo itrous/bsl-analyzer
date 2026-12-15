@@ -1500,7 +1500,7 @@ mod tests {
     }
 
     fn config_root() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let write = |rel: &str, text: &str| {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1917,7 +1917,7 @@ mod tests {
     fn disconnect_clears_breakpoints_then_resumes_what_is_still_halted() {
         let server = FakeServer::start(Box::new(halted_server));
         let root = config_root();
-        let leases = tempfile::tempdir().unwrap();
+        let leases = stdx::test_temp::tempdir().unwrap();
         let mut session = connect(&server, root.path(), Some(leases.path())).expect("attach");
         let lease = session.lease_path().expect("a lease is held").to_path_buf();
         session.set_breakpoint("ОбщийМодуль.ТестОтладки", 4, None).unwrap();
@@ -1948,7 +1948,7 @@ mod tests {
 
     #[test]
     fn an_infobase_held_by_a_dead_session_of_this_user_is_taken_over() {
-        let leases = tempfile::tempdir().unwrap();
+        let leases = stdx::test_temp::tempdir().unwrap();
         let server = FakeServer::start(Box::new(|cmd: &str, body: &str| {
             if cmd == "attachDebugUI" {
                 if body.contains("<idOfDebuggerUI>dead-session-id</idOfDebuggerUI>") {
@@ -1989,7 +1989,7 @@ mod tests {
             }
         }));
         let root = config_root();
-        let leases = tempfile::tempdir().unwrap();
+        let leases = stdx::test_temp::tempdir().unwrap();
         let err = match connect(&server, root.path(), Some(leases.path())) {
             Err(e) => e.to_string(),
             Ok(_) => panic!("ibInDebug must not produce a session"),
@@ -2013,7 +2013,7 @@ mod tests {
                 halted_server(cmd, body)
             }
         }));
-        let leases = tempfile::tempdir().unwrap();
+        let leases = stdx::test_temp::tempdir().unwrap();
         let name = Lease::file_name("127.0.0.1", server.port, "DefAlias");
         let _live = Lease::acquire(leases.path(), &name, "live-id").unwrap().expect("lease");
         let root = config_root();

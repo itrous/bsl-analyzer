@@ -1824,7 +1824,7 @@ mod tests {
     #[test]
     fn source_metadata_renders_each_union_variant_and_marks_unresolved_types() {
         fn config_with_union(type_entries: &str) -> bsl_metadata::Configuration {
-            let dir = tempfile::tempdir().expect("source fixture tempdir");
+            let dir = stdx::test_temp::tempdir().expect("source fixture tempdir");
             std::fs::create_dir_all(dir.path().join("Catalogs")).expect("Catalogs directory");
             std::fs::write(
                 dir.path().join("Configuration.xml"),
@@ -2101,7 +2101,7 @@ mod tests {
     /// The designer fixture with its registers left out — see the test above for why
     /// their absence is the point.
     fn objects_only_config() -> Configuration {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let fixture = std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../bsl-metadata/fixtures/designer"
@@ -2783,7 +2783,7 @@ mod tests {
         // when the configuration is nested under `src/cf` makes every form look missing — so the
         // caller must pass the configuration root. This locks that the function resolves forms
         // relative to whatever root it is handed (the config root in production).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let forms = tmp.path().join("Catalogs").join("Пользователи").join("Forms");
         std::fs::create_dir_all(forms.join("ФормаСписка")).unwrap();
         std::fs::create_dir_all(forms.join("ФормаЭлемента")).unwrap();
@@ -2807,7 +2807,7 @@ mod tests {
     fn get_form_structure_lists_common_forms_without_object_name() {
         // CommonForm is a top-level form: it lives under `CommonForms/<Form>`, has no parent
         // object, and so must resolve with object_name = None (the protocol's failing case).
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let common = tmp.path().join("CommonForms");
         std::fs::create_dir_all(common.join("ОтправкаSMS")).unwrap();
         std::fs::create_dir_all(common.join("Настройки")).unwrap();
@@ -2858,7 +2858,7 @@ mod tests {
 
     #[test]
     fn get_form_structure_requires_object_name_for_object_forms() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let err = get_form_structure(Some(tmp.path()), "Catalog", None, None).unwrap_err();
         assert!(
             format!("{err:?}").contains("object_name"),
@@ -3026,7 +3026,7 @@ mod tests {
 
     #[test]
     fn source_nested_subsystems_keep_qualified_addresses_and_parent() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         for parent in ["Operations", "Other"] {
             let children = directory.path().join("Subsystems").join(parent).join("Subsystems");
             std::fs::create_dir_all(&children).unwrap();
@@ -3078,7 +3078,7 @@ mod tests {
             (Some("FutureCompatibility"), Some("FutureModality")),
             (None, None),
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = stdx::test_temp::tempdir().unwrap();
             let property = |name: &str, value: Option<&str>| {
                 value.map(|value| format!("<{name}>{value}</{name}>")).unwrap_or_default()
             };
@@ -3131,7 +3131,7 @@ mod tests {
             (Some("<ExchangePlanContent/>"), serde_json::json!([])),
             (None, serde_json::Value::Null),
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = stdx::test_temp::tempdir().unwrap();
             std::fs::create_dir_all(directory.path().join("ExchangePlans/Sync/Ext")).unwrap();
             std::fs::write(directory.path().join("ExchangePlans/Sync.xml"), "<MetaDataObject><ExchangePlan><Properties><Name>Sync</Name></Properties></ExchangePlan></MetaDataObject>").unwrap();
             if let Some(content) = content {
@@ -3474,7 +3474,7 @@ mod tests {
 mod form_probe_case_tests {
     #[test]
     fn a_case_variant_form_xml_is_found_by_the_tool_probe() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let container = dir.path().join("Forms");
         std::fs::create_dir_all(container.join("Ф/EXT")).unwrap();
         std::fs::write(container.join("Ф/EXT/FORM.XML"), "<Form/>").unwrap();

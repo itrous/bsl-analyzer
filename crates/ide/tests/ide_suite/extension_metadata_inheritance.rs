@@ -552,7 +552,7 @@ fn extension_metadata_substrate_invalidates_module_diagnostics_and_added_columns
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn extension_metadata_filesystem_fallback_rereads_after_revision_bump() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let base = root.path().join("base");
     let extension = root.path().join("extension");
     for (target, source) in [

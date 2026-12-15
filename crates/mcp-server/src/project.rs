@@ -219,7 +219,7 @@ mod tests {
         const CHILD: &str = "BSL_BASELINE_CONFIG_CHILD";
         const DIR: &str = "BSL_BASELINE_CONFIG_CHILD_DIR";
         let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("external.toml"),
                 "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"first-host\"\ndbname = \"db\"\nschema = \"schema\"\nvault_role_base = \"role\"\n[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\n",

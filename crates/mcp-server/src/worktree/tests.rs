@@ -22,7 +22,7 @@ fn ready(handle: &WorkspaceHandle) -> bool {
 
 #[test]
 fn worktree_close_cancels_waiters_and_growth_failure_keeps_the_neighbor_live() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     for name in ["main", "original", "many", "small"] {
         let path = root.join(name);
@@ -37,7 +37,7 @@ fn worktree_close_cancels_waiters_and_growth_failure_keeps_the_neighbor_live() {
     )
     .unwrap();
     let project = project_model::Project::new(&root).unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
     let state =
@@ -150,8 +150,8 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     use bsl_search::{Chunker, Store};
     use tokio_util::sync::CancellationToken;
 
-    let dir = tempfile::tempdir().unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let common = "Procedure MainOnly() Export\nEndProcedure\n";
     let stale = "Procedure Outdated() Export\nEndProcedure\n";
@@ -270,8 +270,8 @@ fn with_saved_module(
     provider: Option<&str>,
     check: impl FnOnce(&SharedState, SharedState, &Pool, &Path),
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     for folder in ["main", "original", "replacement"] {
         let path = root.join(folder);

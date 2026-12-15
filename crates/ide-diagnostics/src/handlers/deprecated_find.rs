@@ -1,6 +1,6 @@
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
-use bsl_platform::deprecation::LifecycleGroup;
+use hir::platform_facts::LifecycleGroup;
 use hir::LocalRange;
 
 use super::deprecated_platform_api;

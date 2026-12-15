@@ -561,7 +561,7 @@ mod shared_owner_tests {
     #[test]
     fn workspace_disk_background_batch_plan_rebuilds_after_epoch_changes() {
         use base_db::{SourceDatabase, SourceRoot, BSL_SOURCE_ROOT};
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let path = root.path().join("Closed.bsl");
         let text = "Procedure Saved() EndProcedure";
         std::fs::write(&path, text).unwrap();
@@ -622,13 +622,13 @@ mod shared_owner_tests {
     /// and the session's fallback counts revisions of its own.
     #[test]
     fn a_shared_request_revision_reads_the_store_requests_run_on() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .expect("write project config");
         std::fs::write(root.path().join("Module.bsl"), "Процедура П() КонецПроцедуры\n")
             .expect("write source");
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -660,7 +660,7 @@ mod shared_owner_tests {
 
     #[test]
     fn shared_batch_reports_closed_disk_file_from_owner_without_session_vfs_copy() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\n\n[features]\nworkspaceDiagnostics = \"all\"\n",
@@ -674,7 +674,7 @@ mod shared_owner_tests {
         .expect("write closed source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -770,7 +770,7 @@ mod shared_owner_tests {
         ignore = "path-spelling: on Windows the snapshot still resolves the case alias after the buffer is removed"
     )]
     fn shared_admission_open_uri_case_alias_resolves_after_external_file_deletion() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\n[platform_help]\nsource = \"bundled\"\n",
@@ -781,7 +781,7 @@ mod shared_owner_tests {
         std::fs::write(&path, text).expect("write open source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),

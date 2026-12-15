@@ -1059,7 +1059,7 @@ include = ["main"]
     /// and break a consumer that joins the value with the project root.
     #[test]
     fn an_error_summary_reports_the_project_relative_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
         std::fs::write(
@@ -1077,7 +1077,7 @@ include = ["main"]
     }
 
     fn selective_stand() -> (tempfile::TempDir, project_model::Project) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::create_dir_all(dir.path().join("src/cfe/Ext")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
@@ -1292,7 +1292,7 @@ include = ["main"]
     /// answering from the same error for the life of the process.
     #[test]
     fn a_repaired_baseline_directory_moves_the_ground() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
         std::fs::write(
@@ -1319,7 +1319,7 @@ include = ["main"]
     /// a repair, and it has to reach the host: nothing else reports it.
     #[test]
     fn a_repaired_legacy_baseline_under_a_new_parent_moves_the_ground() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
         std::fs::write(
@@ -1355,8 +1355,8 @@ include = ["main"]
     /// directory is a repair the host has to see.
     #[test]
     fn a_repaired_baseline_behind_an_escaping_link_moves_the_ground() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
         std::fs::write(
@@ -1388,7 +1388,7 @@ include = ["main"]
     fn granting_access_to_the_baseline_moves_the_ground() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cf")).unwrap();
         std::fs::write(dir.path().join("src/cf/Configuration.xml"), "<xml/>").unwrap();
         std::fs::write(
@@ -1553,7 +1553,7 @@ include = ["main"]
 
     #[test]
     fn the_pre_read_stays_inside_the_managed_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("baselines")).unwrap();
         let directory =
             project_model::ManagedBaselineDirectory::open(dir.path(), "baselines", true).unwrap();
@@ -1580,8 +1580,8 @@ include = ["main"]
     /// name, which is exactly the traversal the capability handle exists to refuse.
     #[test]
     fn the_pre_read_does_not_follow_a_link_on_the_way_to_an_object() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("baselines/objects")).unwrap();
         std::fs::write(outside.path().join("stolen.json"), b"outside this project").unwrap();
         symlink(outside.path(), dir.path().join("baselines/objects/ab")).unwrap();
@@ -1625,7 +1625,7 @@ include = ["main"]
 
     #[test]
     fn partitioned_error_observation_rejects_manifest_path_escape() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("baselines")).unwrap();
         std::fs::write(
             dir.path().join("baselines/manifest.json"),
@@ -1640,8 +1640,8 @@ include = ["main"]
 
     #[test]
     fn partitioned_error_observation_never_enters_symlinked_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::write(outside.path().join("manifest.json"), b"secret").unwrap();
         symlink(outside.path(), dir.path().join("baselines")).unwrap();
         assert!(partitioned_error_observation(dir.path(), "baselines", &[]).paths.is_empty());
@@ -1649,7 +1649,7 @@ include = ["main"]
 
     #[test]
     fn partitioned_error_observation_hashes_manifest_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("baselines")).unwrap();
         let manifest = dir.path().join("baselines/manifest.json");
         std::fs::write(&manifest, b"broken-a").unwrap();
@@ -1687,7 +1687,7 @@ include = ["main"]
     /// to reach the host that refused it.
     #[test]
     fn a_broken_entry_is_still_ground_a_repair_moves() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(dir.path().join("real.json"), "{}").unwrap();
         symlink("real.json", dir.path().join("baseline.json")).unwrap();
         let config_path = dir.path().join("bsl-analyzer.json");

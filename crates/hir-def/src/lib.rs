@@ -91,13 +91,15 @@ pub use method_body::{lower_detached_method, method_body_query, method_lower_que
 pub use method_syntax::{method_syntax_query, MethodSyntax};
 pub use queries::{
     conditional_tree_query, file_dependencies_query, file_external_refs_query,
-    file_foreign_handler_bindings_query, foreign_handler_binding_scan_files, item_tree_query,
-    method_outbound_facts, module_bodies_query, module_call_summary_query, module_code_lower_query,
-    module_data_query, module_index_query, module_members_query,
-    prime_file_foreign_handler_bindings, region_tree_query, resolved_module_summary_query,
+    file_foreign_handler_bindings_query, file_notify_module_names_query,
+    foreign_handler_binding_scan_files, item_tree_query, method_outbound_facts,
+    module_bodies_query, module_call_summary_query, module_code_lower_query, module_data_query,
+    module_index_query, module_members_query, notify_module_name_index_query,
+    notify_module_spellings_query, prime_file_foreign_handler_bindings,
+    prime_file_notify_module_names, region_tree_query, resolved_module_summary_query,
     set_lowering_lru_sweep_mode, symbol_tree_query, workspace_call_graph_query,
-    workspace_foreign_handler_bindings_query, workspace_index_query, ManagerRef,
-    MethodOutboundFacts,
+    workspace_foreign_handler_bindings_query, workspace_index_query, FileNotifyModuleNames,
+    ManagerRef, MethodOutboundFacts, NotifyModuleNameIndex, NotifyModuleSpellings,
 };
 
 #[salsa::db]

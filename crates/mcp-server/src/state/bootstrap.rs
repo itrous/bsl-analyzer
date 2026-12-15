@@ -3169,7 +3169,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use tempfile::tempdir;
 
     /// A transient refusal means ANOTHER process holds the lease lock. Waiting that out is
     /// right; waiting it out under the engine mutex is not — every graph publication, every
@@ -3235,7 +3234,7 @@ mod tests {
         use super::super::test_support::{mock_semantic_config, spawn_mock_embedding_server};
         let _lock = env_lock();
         let server = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference.db");
         let documents = [Document {
             title: "Массив".to_owned(),
@@ -3296,7 +3295,7 @@ mod tests {
         let _url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _limit = EnvVarGuard::set("EMBEDDING_MAX_REQUEST_BYTES", "private-invalid-value");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference.db");
         let state = super::ReferenceSearchState::new(None);
         let initialization =
@@ -3344,7 +3343,7 @@ mod tests {
     fn invalid_token_profile_reference_fallback_keeps_structured_semantic_failure() {
         let _lock = env_lock();
         let _max_bytes = EnvVarGuard::unset("EMBEDDING_MAX_REQUEST_BYTES");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference.db");
         let prefixes = super::super::types::EmbeddingPrefixes {
             token_profile: Some(super::invalid_token_profile()),
@@ -3390,7 +3389,7 @@ mod tests {
                 4096
             );
         }
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("unopened.db");
         let lease = crate::workspace_lease::WorkspaceLease::unmanaged();
         for invalid in
@@ -3434,7 +3433,7 @@ mod tests {
         let _frozen_limit = EnvVarGuard::unset(crate::broker::EMBEDDING_MAX_INPUT_TOKENS_ENV);
         let _frozen_file = EnvVarGuard::unset(crate::broker::EMBEDDING_TOKENIZER_FILE_ENV);
         let _frozen_hash = EnvVarGuard::unset(crate::broker::EMBEDDING_TOKENIZER_SHA256_ENV);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let tokenizer = dir.path().join("tokenizer.json");
         fs::write(
             &tokenizer,
@@ -3472,7 +3471,7 @@ mod tests {
     fn invalid_token_profile_keeps_existing_local_fts_search_available() {
         let _lock = env_lock();
         let _max_bytes = EnvVarGuard::unset("EMBEDDING_MAX_REQUEST_BYTES");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let mut store = bsl_search::Store::open(&db_path).unwrap();
         let chunks = [bsl_search::Chunk {
@@ -3575,7 +3574,7 @@ mod tests {
         let _url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _max_bytes = EnvVarGuard::unset("EMBEDDING_MAX_REQUEST_BYTES");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("claimed-search.db");
         let source = "Procedure ExistingProcedure()\n    LayoutFallbackProbe = 1;\nEndProcedure";
         let chunks = [bsl_search::Chunk {
@@ -3682,7 +3681,7 @@ mod tests {
         let _url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _limit = EnvVarGuard::unset("EMBEDDING_MAX_REQUEST_BYTES");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("sensitive-local-tokenizer.json");
         std::fs::write(&path, "not a tokenizer").unwrap();
         let profile = super::super::types::EmbeddingPrefixes {
@@ -3746,7 +3745,7 @@ mod tests {
 
     #[test]
     fn startup_constructor_fence_distinguishes_retry_terminal_and_error() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         let held = lease.hold_file_lock_for_test();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -3785,7 +3784,7 @@ mod tests {
         assert!(old.is_superseded());
         assert_eq!(terminal_calls.load(Ordering::SeqCst), 0);
 
-        let released_dir = tempdir().unwrap();
+        let released_dir = stdx::test_temp::tempdir().unwrap();
         let released = crate::workspace_lease::WorkspaceLease::claim(released_dir.path());
         released.release();
         assert!(matches!(
@@ -3863,7 +3862,7 @@ mod tests {
     /// search stays offline for the life of the daemon.
     #[test]
     fn a_refused_checkpoint_does_not_poison_the_configured_engine() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let (roots, _) = bsl_search::WorkspaceRoots::build(dir.path(), dir.path(), &[]);
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
@@ -3888,7 +3887,7 @@ mod tests {
     /// twice. This drives the real production wiring, not a hand-built copy of it.
     #[test]
     fn checkpoint_refusal_retries_the_real_store_open() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         lease.fail_checkpoint_lock_after_for_test(1);
 
@@ -3907,7 +3906,7 @@ mod tests {
 
     #[test]
     fn checkpoint_refusal_retries_the_startup_transaction() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         lease.fail_next_checkpoint_lock_for_test();
         let mut attempts = 0_u8;
@@ -3931,7 +3930,7 @@ mod tests {
 
     #[test]
     fn startup_metadata_fence_stops_after_takeover() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
         engine
@@ -3960,7 +3959,7 @@ mod tests {
 
     #[test]
     fn startup_ingest_fence_does_not_repeat_preparation() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let source = workspace.join("CommonModule.bsl");
         fs::write(&source, "Процедура Первичная()\nКонецПроцедуры").unwrap();
@@ -3998,7 +3997,7 @@ mod tests {
         assert_eq!(engine.text_search("Первичная", 10, Some("code")).unwrap().len(), 1);
         assert!(engine.text_search("Измененная", 10, Some("code")).unwrap().is_empty());
 
-        let partial_dir = tempdir().unwrap();
+        let partial_dir = stdx::test_temp::tempdir().unwrap();
         for index in 0..=bsl_search::WORKSPACE_APPLY_BATCH_ROWS {
             fs::write(
                 partial_dir.path().join(format!("Module{index:02}.bsl")),
@@ -4062,7 +4061,7 @@ mod tests {
 
     #[test]
     fn superseded_bootstrap_stops_mutating() {
-        let prime_dir = tempdir().unwrap();
+        let prime_dir = stdx::test_temp::tempdir().unwrap();
         fs::write(prime_dir.path().join("Prime.bsl"), "Процедура Подготовленная()\nКонецПроцедуры")
             .unwrap();
         let mut prime = SearchEngine::fts_only(&prime_dir.path().join("search.db")).unwrap();
@@ -4085,7 +4084,7 @@ mod tests {
         assert!(!prime.workspace_overlay_retry_signals().unwrap().initialized);
         drop(newer);
 
-        let overlay_dir = tempdir().unwrap();
+        let overlay_dir = stdx::test_temp::tempdir().unwrap();
         let mut overlay = SearchEngine::fts_only(&overlay_dir.path().join("search.db")).unwrap();
         overlay
             .initialize_workspace_roots(
@@ -4101,7 +4100,7 @@ mod tests {
         .is_none());
         assert!(!overlay.workspace_overlay_retry_signals().unwrap().initialized);
 
-        let publish_dir = tempdir().unwrap();
+        let publish_dir = stdx::test_temp::tempdir().unwrap();
         let engine = SearchEngine::fts_only(&publish_dir.path().join("search.db")).unwrap();
         let old = crate::workspace_lease::WorkspaceLease::claim(publish_dir.path());
         let _newer = crate::workspace_lease::WorkspaceLease::claim(publish_dir.path());
@@ -4116,7 +4115,7 @@ mod tests {
         assert!(guard.is_none(), "terminal refusal publishes neither engine nor status");
         drop(guard);
 
-        let release_dir = tempdir().unwrap();
+        let release_dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(release_dir.path());
         let held = lease.hold_file_lock_for_test();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -4155,7 +4154,7 @@ mod tests {
     /// scan, because no edit to it ever arrives as drift.
     #[test]
     fn a_source_file_under_the_cache_enters_neither_the_walk_nor_the_watch() {
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         fs::write(
             workspace.path().join("Configuration.xml"),
             "<Configuration><Name>Conf</Name></Configuration>",
@@ -4198,7 +4197,7 @@ mod tests {
     /// silent hole, and a check named after one member of the class leaves the rest open.
     #[test]
     fn a_cache_that_contains_a_scanned_root_is_refused() {
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         fs::write(
             workspace.path().join("Configuration.xml"),
             "<Configuration><Name>Conf</Name></Configuration>",
@@ -4224,9 +4223,9 @@ mod tests {
         // a cache covering the project root covers the scan root too, and a check that
         // looks only at scan roots refuses the case anyway — the input would not tell
         // the two implementations apart.
-        let elsewhere = tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let sources = elsewhere.path().join("sources");
-        let nested = tempdir().unwrap();
+        let nested = stdx::test_temp::tempdir().unwrap();
         fs::create_dir_all(&sources).unwrap();
         fs::write(
             sources.join("Configuration.xml"),
@@ -4253,7 +4252,7 @@ mod tests {
         // Positive control: a cache beside the workspace is the ordinary case and must
         // still be accepted, or the assertion above would hold on a build that refuses
         // every cache it is given.
-        let beside = tempdir().unwrap();
+        let beside = stdx::test_temp::tempdir().unwrap();
         let ok = crate::cache::WorkspaceCacheLayout::from_root(beside.path().to_path_buf());
         SharedState::workspace_with_cache(workspace.path().to_path_buf(), ok)
             .expect("a cache outside every source root must be accepted");
@@ -4264,7 +4263,7 @@ mod tests {
     /// --cache-dir") would be wrong — the root is what moves.
     #[test]
     fn a_source_root_inside_a_service_directory_is_refused_as_such() {
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         fs::write(
             workspace.path().join("Configuration.xml"),
             "<Configuration><Name>Conf</Name></Configuration>",
@@ -4290,7 +4289,7 @@ mod tests {
     /// refused as the service directory: moving the cache would not free the root.
     #[test]
     fn a_cache_placed_at_the_service_directory_holding_the_root_is_refused_as_service() {
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         fs::write(
             workspace.path().join("Configuration.xml"),
             "<Configuration><Name>Conf</Name></Configuration>",
@@ -4315,13 +4314,13 @@ mod tests {
 
     #[test]
     fn a_user_exclusion_covering_the_source_root_is_not_mistaken_for_a_cache_hole() {
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         fs::write(
             workspace.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\nexclude = [\".\"]\n",
         )
         .unwrap();
-        let cache_dir = tempdir().unwrap();
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::from_root(cache_dir.path().to_path_buf());
 
         SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
@@ -4336,7 +4335,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let workspace_parent = tempdir().unwrap();
+        let workspace_parent = stdx::test_temp::tempdir().unwrap();
         let workspace = workspace_parent.path().join("исходники с пробелом");
         fs::create_dir(&workspace).unwrap();
         fs::write(
@@ -4350,7 +4349,7 @@ mod tests {
             "&НаСервере\nФункция Считать() Экспорт Возврат 1; КонецФункции\n",
         );
 
-        let cache_parent = tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache_root = cache_parent.path().join("внешний кеш");
         let cache = crate::cache::WorkspaceCacheLayout::from_root(cache_root);
         let state = SharedState::workspace_with_cache(workspace.clone(), cache.clone()).unwrap();
@@ -4413,7 +4412,7 @@ mod tests {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
-        let workspace = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let root = workspace.path();
         let main = root.join("src/cf");
         let extension = root.join("ext");
@@ -4458,7 +4457,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let workspace_dir = tempdir().unwrap();
+        let workspace_dir = stdx::test_temp::tempdir().unwrap();
         let workspace = workspace_dir.path();
         let main = workspace.join("src/cf");
         let neighbor = workspace.join(".derived/workspaces/v1-neighbor");
@@ -4583,7 +4582,7 @@ mod tests {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -4738,7 +4737,7 @@ mod tests {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         // The configuration sits in its own subdirectory and the extension beside it: an
         // extension nested inside the configuration root is rejected as an overlap, and the
@@ -4834,7 +4833,7 @@ mod tests {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (workspace, baseline) = local_workspace_for_boot(dir.path());
         // A store that cannot be opened: the init fails and publishes nothing.
         let cache = resolved_workspace_cache(&workspace);
@@ -4877,7 +4876,7 @@ mod tests {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (workspace, baseline) = local_workspace_for_boot(dir.path());
         let hub = WorkspaceChangeHub::start(vec![workspace.clone()]);
         assert!(hub.wait_until_watching(), "the watch must arm");
@@ -4929,7 +4928,7 @@ mod tests {
     fn workspace_external_failure_clears_local_baseline_rows_before_failing_closed() {
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("CommonModule.bsl"),
@@ -5042,7 +5041,7 @@ mod tests {
         // is what made this test pass locally but fail in CI.
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let cache = resolved_workspace_cache(workspace);
         cache.ensure().unwrap();
@@ -5108,7 +5107,7 @@ mod tests {
         // is what made this test pass locally but fail in CI.
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         crate::cache::ensure_workspace_cache_dir(workspace).unwrap();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура СделатьЧтоТо()\nКонецПроцедуры")
@@ -5166,7 +5165,7 @@ mod tests {
             GlobalFunction, PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest,
             PlatformHelpSourceKind, PlatformSnapshot,
         };
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("reference-search.db")).unwrap();
         let snapshot = PlatformSnapshot {
             global_functions: vec![GlobalFunction {
@@ -5198,7 +5197,7 @@ mod tests {
 
     #[test]
     fn local_platform_docs_follow_the_served_corpus_and_spare_other_documents() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("reference-search.db")).unwrap();
         engine
             .index_documents(
@@ -5265,7 +5264,7 @@ mod tests {
 
     #[test]
     fn clear_reference_docs_cache_removes_stale_local_and_external_docs() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut stale_engine = SearchEngine::fts_only(&db_path).unwrap();
         stale_engine
@@ -5317,7 +5316,7 @@ mod tests {
     #[test]
     fn reference_search_loading_is_single_flight_and_shutdown_joins_worker() {
         let _env = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let _cache = EnvVarGuard::set("XDG_CACHE_HOME", dir.path().to_str().unwrap());
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
@@ -5353,7 +5352,7 @@ mod tests {
     #[test]
     fn indexing_owner_lifecycles_reference_publication_failure() {
         let _env = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let _cache = EnvVarGuard::set("XDG_CACHE_HOME", dir.path().to_str().unwrap());
         let _url = EnvVarGuard::unset("EMBEDDING_URL");
         let _model = EnvVarGuard::unset("EMBEDDING_MODEL");
@@ -5389,7 +5388,7 @@ mod tests {
 
     #[test]
     fn reference_search_invalid_project_config_is_terminal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "invalid {{{{ toml").unwrap();
 
         let state = super::ReferenceSearchState::new(Some(dir.path()));
@@ -5404,7 +5403,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_reference_overlap_disables_optional_owner_without_creating_output() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let reference_cache = dir.path().join("reference-search.db");
         let state = super::ReferenceSearchState::new_with_reference_cache(
             Some(dir.path()),
@@ -5426,7 +5425,7 @@ mod tests {
     fn workspace_cache_scope_config_change_stops_owner_transport_but_body_drift_stays_hot() {
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         fs::write(root.join("Module.bsl"), "Процедура До() КонецПроцедуры").unwrap();
@@ -5501,8 +5500,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_change_invalidates_frozen_extension_scope() {
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let root = workspace.path().to_path_buf();
         let configuration = root.join("src/cf");
         let extension = root.join("ext");
@@ -5695,8 +5694,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_supplied_layout_rejects_project_drift_before_cache_creation() {
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let root = workspace.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let project = crate::project::at(root).expect("initial Project parses");
@@ -5770,7 +5769,7 @@ mod tests {
 
     #[test]
     fn reference_search_does_not_fall_back_for_unavailable_postgres_intent() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(
             dir.path().join("bsl-analyzer.toml"),
             "[search.baseline]\nbackend = \"postgres\"\n",
@@ -5817,8 +5816,8 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
 
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let source = workspace.path().join("src/cf");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -6014,7 +6013,7 @@ mod tests {
     }
     #[test]
     fn extension_only_workspace_does_not_expose_workspace_as_configuration_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let ws = dir.path();
         let extension = ws.join("Расширения").join("Feature");
         fs::create_dir_all(&extension).unwrap();
@@ -6049,7 +6048,7 @@ mod tests {
     /// `form` reads it directly and is the one metadata action with no substrate backing.
     #[test]
     fn metadata_form_resolves_under_nested_source_root_after_cache_removal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let ws = dir.path();
         let cf = ws.join("src").join("cf");
         fs::create_dir_all(cf.join("Catalogs").join("Товары").join("Forms").join("ФормаСписка"))
@@ -6087,7 +6086,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -6230,7 +6229,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -6313,7 +6312,7 @@ mod tests {
         let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _dimension = EnvVarGuard::set("EMBEDDING_DIM", "3");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -6408,7 +6407,7 @@ mod tests {
             None,
             "a released workspace lease must not wait for the graph"
         );
-        let idle_root = tempdir().unwrap();
+        let idle_root = stdx::test_temp::tempdir().unwrap();
         fs::write(
             idle_root.path().join("Configuration.xml"),
             "<Configuration><Name>ПустойГраф</Name></Configuration>",
@@ -6640,7 +6639,7 @@ mod tests {
         let _url = EnvVarGuard::set("EMBEDDING_URL", &server);
         let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _dimension = EnvVarGuard::set("EMBEDDING_DIM", "3");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         write_bulk_configuration(workspace, None);
         let inputs = || requests.lock().unwrap().inputs.len();
@@ -6792,7 +6791,7 @@ mod tests {
             return;
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         write_bulk_configuration(workspace, None);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -6858,7 +6857,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -6942,7 +6941,7 @@ mod tests {
         let _document_prefix =
             EnvVarGuard::set("EMBEDDING_DOCUMENT_PREFIX", "environment-document");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -6999,7 +6998,7 @@ mod tests {
     /// `continue`) leaves the stale chunk and fails this.
     #[test]
     fn boot_indexer_removes_stale_chunks_when_file_gutted_to_comments() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module_tree(
             &workspace,
@@ -7030,7 +7029,7 @@ mod tests {
     /// a table built on the configuration root and one built on the project root disagree about
     /// every extension's identifier.
     fn workspace_with_two_extensions() -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let configuration = workspace.join("src").join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -7124,7 +7123,7 @@ mod tests {
     #[test]
     fn the_graph_follows_edits_after_search_init_failed() {
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7179,7 +7178,7 @@ mod tests {
             }))
         });
         let _poll_off = PollOff;
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7239,7 +7238,7 @@ mod tests {
     fn the_search_and_the_graph_say_who_watches_them() {
         use crate::tools::location::DriftWatch;
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7274,7 +7273,7 @@ mod tests {
         use crate::tools::location::DriftWatch;
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7314,7 +7313,7 @@ mod tests {
         use crate::tools::location::DriftWatch;
         let _env_lock = env_lock();
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7409,7 +7408,7 @@ mod tests {
     fn a_search_init_that_publishes_nothing_leaves_the_index_unobserved() {
         use crate::tools::location::DriftWatch;
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let cf = workspace.join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -7554,7 +7553,7 @@ mod tests {
     #[test]
     fn overlapping_roots_keep_every_file_under_exactly_one_owner() {
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let configuration = workspace.join("src").join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -7651,7 +7650,7 @@ mod tests {
     #[test]
     fn a_cold_boot_indexes_every_root_and_keeps_same_named_paths_apart() {
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let configuration = workspace.join("src").join("cf");
         let extension = workspace.join("ext-a");
@@ -7725,7 +7724,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let configuration = workspace.join("src").join("cf");
         let extension = workspace.join("ext-a");
@@ -7880,7 +7879,7 @@ mod tests {
         const CHILD: &str = "BSL_REFERENCE_PATCH_CHILD";
         const DIR: &str = "BSL_REFERENCE_PATCH_DIR";
         let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             fs::write(
                 dir.path().join("external.toml"),
                 "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"patch-host\"\ndbname = \"db\"\nschema = \"schema\"\nvault_role_base = \"role\"\n[search.baseline.postgres.credential_helper]\nprogram = \"helper\"\n",

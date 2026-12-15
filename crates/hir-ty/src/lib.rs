@@ -83,10 +83,11 @@ pub use infer::{
 pub use lower::TyLoweringContext;
 pub use manager_lookup::{lookup_manager_field, ManagerMemberInfo};
 pub use method_environment::{
-    method_has_form_context, notify_handler_availability_for_method_bodies_in_registration,
-    notify_handler_availability_in_registration, notify_handler_methods,
+    method_has_form_context, notify_foreign_module_methods,
+    notify_handler_availability_for_method_bodies_in_registration,
+    notify_handler_availability_in_registration, notify_handler_methods, notify_handler_verdicts,
     notify_method_is_exported_in_registration, notify_methods_exported_in_registrations,
-    owner_body_env, owner_has_form_context, NotifyHandlerAvailability,
+    owner_body_env, owner_has_form_context, NotifyHandlerAvailability, NotifyHandlerVerdict,
 };
 pub use method_lookup::{lookup_method, MethodInfo};
 pub use method_resolution::{resolve_qualified_call, MethodResolution};

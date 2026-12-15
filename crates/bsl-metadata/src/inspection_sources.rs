@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn inspection_discovery_is_scoped_and_retains_stored_spelling() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let root = temporary.path();
         for file in [
             "documents/Order/forms/Dialog.xml",
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn reused_listings_keep_source_exclusions_on_missing_names() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let root = temporary.path();
         for name in [
             "Documents/Order/Forms/Card/Ext/Form.xml",
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn binary_fingerprint_changes_even_when_no_readable_form_exists() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Form.bin");
         std::fs::write(&path, b"first").unwrap();
         let first = binary_fingerprint(&path).unwrap();

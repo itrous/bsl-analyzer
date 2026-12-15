@@ -36,7 +36,7 @@ fn object_xml(element: &str, attribute: &str) -> String {
 /// EPF export of a namesake (attribute `Внешний`), both registered and listed.
 /// The XMLs live on disk too: a root's configuration is loaded from there.
 fn two_roots() -> (RootDatabaseImpl, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let base = dir.path().join("cf");
     let epf = dir.path().join("epf");
     std::fs::create_dir_all(base.join("DataProcessors")).unwrap();

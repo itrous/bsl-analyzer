@@ -14,6 +14,7 @@ impl GlobalState {
 
     pub fn update_diagnostics_config(&mut self) {
         let fold_was_read = self.foreign_bindings_readers_enabled();
+        let notify_module_names_were_read = self.notify_module_names_reader_enabled();
         let project_locale = self.project.as_ref().and_then(|p| Self::project_locale(&p.config));
         let locale = resolve_locale(project_locale, self.lsp_locale);
 
@@ -54,7 +55,10 @@ impl GlobalState {
 
         // The load's end skipped the priming while nothing read the fold; a reload that
         // switches a reader on would leave the whole scan to the first form module.
-        if self.vfs_done && !fold_was_read && self.foreign_bindings_readers_enabled() {
+        if self.vfs_done
+            && ((!fold_was_read && self.foreign_bindings_readers_enabled())
+                || (!notify_module_names_were_read && self.notify_module_names_reader_enabled()))
+        {
             self.prime_foreign_handler_bindings();
         }
     }
@@ -123,7 +127,7 @@ mod tests {
     /// author believes the warnings are off while they keep coming.
     #[test]
     fn stale_codes_in_the_project_config_are_reported_by_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -163,7 +167,7 @@ MagicNumber = false
     /// feature, and the valid names reach the configuration the server runs on.
     #[test]
     fn an_unknown_excluded_name_in_the_project_config_is_reported_by_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -205,7 +209,7 @@ exclude = ["ТекущаяДата", "ТекущаяДатта"]
     /// input, or the findings keep the default grade.
     #[test]
     fn metadata_override_in_the_project_config_reaches_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"

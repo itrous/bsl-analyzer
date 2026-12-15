@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn worktree_graph_uses_resolved_calls_and_session_scoped_method_ids() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let roots = bsl_search::WorkspaceRoots::build(dir.path(), dir.path(), &[]).0;
         let key = FileKey::configuration("CommonModules/ModuleA/Ext/Module.bsl");
         let text:Arc<str>=Arc::from("Procedure Helper()\nEndProcedure\n\nProcedure Caller() Export\n Helper();\nEndProcedure");
@@ -958,7 +958,7 @@ mod tests {
     }
     #[test]
     fn worktree_graph_only_links_visible_exported_cross_module_targets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let roots = bsl_search::WorkspaceRoots::build(root, root, &[]).0;
         let key_a = FileKey::configuration("CommonModules/ModuleA/Ext/Module.bsl");
@@ -1012,7 +1012,7 @@ EndProcedure";
 
     #[test]
     fn worktree_graph_masks_old_ids_before_caps_and_returns_session_addresses() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for folder in ["base", "main-ext", "session-ext"] {
             std::fs::create_dir(root.join(folder)).unwrap();

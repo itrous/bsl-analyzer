@@ -67,7 +67,7 @@ fn setup(
     extension_source: &str,
     document_source: &str,
 ) -> Fixture {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = stdx::test_temp::tempdir().unwrap();
     let base = directory.path().join("base");
     let extension = directory.path().join("extension");
     let unrelated = directory.path().join("unrelated");

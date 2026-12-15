@@ -10,9 +10,9 @@ async fn worktree_external_help_rejects_cache_overlap_before_fetch_cold_and_warm
 
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
-    let safe_help = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
+    let safe_help = stdx::test_temp::tempdir().unwrap();
     let mut env = clean_env(cache.path(), runtime.path());
     env.set(platform_help::installed::CACHE_DIR_ENV, safe_help.path());
     let root = project.path();

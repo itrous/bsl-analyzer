@@ -68,6 +68,12 @@ impl Reporter for ConsoleReporter {
     fn report(&self, results: &AnalysisResults, _output_dir: &Path) -> anyhow::Result<()> {
         println!("\n=== BSL Analyzer Results ===");
         println!("Files analyzed: {}", results.files_analyzed);
+        if !results.failed_files.is_empty() {
+            println!("Failed files: {}", results.failed_files.len());
+            for failed in &results.failed_files {
+                println!("  {}: {}", failed.relative_path.display(), failed.error);
+            }
+        }
         println!("Files with issues: {}", results.files_with_issues);
         println!("Total diagnostics: {}", results.total_diagnostics);
         for line in baseline_lines(&results.baseline) {

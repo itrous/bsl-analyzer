@@ -63,7 +63,7 @@ fn workspace_load_gate_stubs_whole_config_loading() {
 fn changing_only_source_exclusions_invalidates_the_whole_configuration_loader() {
     use crate::metadata::{intern_configuration_path, MetadataDb as _, WorkspaceConfigsSnapshot};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let write_module = |directory: &str, name: &str| {
         let module_root = root.join("CommonModules").join(directory);
@@ -1493,7 +1493,7 @@ fn role_links_to_object_rights_and_rls_condition_object_from_listed_substrate() 
     use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
     use hir::graph_index::{project_workspace_role_edges, GraphBuildState};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::create_dir_all(root.join("Roles/ТестоваяРоль/Ext")).unwrap();
@@ -2436,7 +2436,7 @@ fn metadata_xml_change_invalidates_only_its_config_root() {
         .unwrap();
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2499,7 +2499,7 @@ fn metadata_xml_change_invalidates_only_its_config_root() {
 /// which proves the inserted code is really inferred rather than silently dropped.
 #[test]
 fn infer_effective_resolves_base_sibling_in_insertion() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2573,7 +2573,7 @@ fn infer_effective_resolves_base_sibling_in_insertion() {
 /// type from its own body, and a name found in neither module stays unresolved.
 #[test]
 fn infer_effective_resolves_extension_method_in_insertion() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2638,7 +2638,7 @@ fn infer_effective_resolves_extension_method_in_insertion() {
 /// see a method only the extension declares.
 #[test]
 fn infer_effective_keeps_extension_names_out_of_base_module_code() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2699,7 +2699,7 @@ fn infer_effective_keeps_extension_names_out_of_base_module_code() {
 fn effective_resolver_falls_back_to_extension_symbols() {
     use hir::{ModuleId, Name, Resolver};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2772,7 +2772,7 @@ fn effective_resolver_falls_back_to_extension_symbols() {
 /// effective-return threading this would read the base string return.
 #[test]
 fn infer_effective_uses_changed_method_return_for_sibling_call() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -2873,7 +2873,7 @@ fn test_sdbl_hir_in_file_basic() {
 
 #[test]
 fn sdbl_hir_for_extension_file_uses_base_configuration_standard_attributes() {
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = stdx::test_temp::tempdir().unwrap();
     let main_root = temp_dir.path().join("src/cf");
     let extension_root = temp_dir.path().join("src/cfe/BMS_RU_UT");
     std::fs::create_dir_all(main_root.join("Catalogs")).unwrap();
@@ -3293,7 +3293,7 @@ fn test_workspace_call_graph_module_code_and_multiple_callers() {
 }
 
 fn managed_form_module_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().expect("managed form fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("managed form fixture directory");
     let forms_dir = dir.path().join("Catalogs/Товары/Forms");
     let module_path = forms_dir.join("Форма/Ext/Form/Module.bsl");
     let module_dir = module_path.parent().expect("form module directory");
@@ -3470,7 +3470,7 @@ fn client_common_module_named_thisobject_is_not_treated_as_form_self() {
     use hir::graph_index::{project_batch_method_call_pairs, GraphIndex};
     use hir::{MethodCallPair, MethodId};
 
-    let root = tempfile::tempdir().expect("common module fixture directory");
+    let root = stdx::test_temp::tempdir().expect("common module fixture directory");
     std::fs::write(
         root.path().join("Configuration.xml"),
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
@@ -3640,7 +3640,7 @@ fn test_workspace_call_graph_query_ref_links_method_to_mdo() {
     use hir::ConfigsDatabase;
 
     // The SDBL table must resolve against a configuration, so declare the catalog.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -3720,7 +3720,7 @@ fn test_workspace_call_graph_query_ref_follows_a_dereference_chain() {
 </MetaDataObject>"#
         )
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -3833,7 +3833,7 @@ fn test_workspace_call_graph_query_ref_dereference_chain_standard_and_defined_ty
 </MetaDataObject>"#
         )
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::create_dir_all(root.join("DefinedTypes")).unwrap();
@@ -3958,7 +3958,7 @@ fn test_workspace_call_graph_query_ref_links_value_and_cast_objects() {
     use hir::call_graph::{EdgeKind, GraphNode};
     use hir::ConfigsDatabase;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -4021,7 +4021,7 @@ fn test_workspace_call_graph_query_ref_links_value_and_cast_objects() {
 fn test_method_outbound_facts_query_reads_fold_case() {
     use bsl_metadata::MdoType;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5623,7 +5623,7 @@ fn event_subscription_links_to_its_exported_handler() {
     use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
     use hir::graph_index::{project_workspace_subscription_edges, GraphBuildState, GraphIndex};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("EventSubscriptions")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5790,7 +5790,7 @@ fn role_links_to_object_rights_and_rls_condition_object() {
     use hir::call_graph::{EdgeKind, EdgeProvenance, GraphNode};
     use hir::graph_index::{project_workspace_role_edges, GraphBuildState};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::create_dir_all(root.join("Roles/ТестоваяРоль/Ext")).unwrap();
@@ -5878,7 +5878,7 @@ fn event_subscription_with_missing_handler_yields_no_edge() {
     use hir::call_graph::EdgeKind;
     use hir::graph_index::{project_workspace_subscription_edges, GraphBuildState, GraphIndex};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("EventSubscriptions")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -5933,7 +5933,7 @@ fn infer_weaving_resolves_base_sibling() {
     use crate::weaving_target;
     use hir::HirDatabase;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -6003,7 +6003,7 @@ fn infer_weaving_resolves_base_sibling() {
 fn infer_weaving_types_proceed_with_call_return() {
     use crate::weaving_target;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -6058,7 +6058,7 @@ fn infer_weaving_types_proceed_with_call_return() {
 fn weaving_target_none_for_base_file() {
     use crate::weaving_target;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -6363,7 +6363,7 @@ fn module_metadata_http_service_late_module_file_registration_falls_back_to_whol
         )
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("cf");
     let service_name = "OrdersApi";
     let service_path = root.join(format!("HTTPServices/{service_name}.xml"));
@@ -6430,7 +6430,7 @@ fn module_metadata_web_service_late_module_file_registration_falls_back_to_whole
         )
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("cf");
     let service_name = "OrdersSoap";
     let service_path = root.join(format!("WebServices/{service_name}.xml"));
@@ -6622,7 +6622,7 @@ fn subsystem_membership_from_listed_substrate() {
         )
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("cf");
     let ext_root = temp.path().join("cfe/X");
     std::fs::create_dir_all(main_root.join("Subsystems")).unwrap();
@@ -6755,7 +6755,7 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
         )
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("cf");
     let ext_root = root.join("ext");
     let subsystem_path = root.join("Subsystems/МояПодсистема.xml");
@@ -7991,6 +7991,130 @@ fn source_module_metadata_keeps_complete_raw_owner_without_loading_inventory() {
 }
 
 #[test]
+fn graph_batches_share_cached_whole_configuration_without_reparsing() {
+    use bsl_metadata::MdoType;
+    use hir::ConfigsDatabase;
+
+    let fixture = extension_metadata_db_fixture_in(false, RootDatabaseImpl::new());
+    let consumer = fixture.consumer;
+    let mut db = fixture.db;
+    let cache = Arc::new(crate::GraphConfigCache::default());
+    db.set_graph_config_cache(Arc::clone(&cache));
+
+    assert!(db.source_module_metadata(consumer).is_none());
+    let metadata = db.module_metadata(ModuleId::new(consumer));
+    assert!(metadata.mdo.is_some());
+    assert!(!cache.is_empty(), "the batch loaded its configuration into the shared cache");
+    let raw = db.source_metadata_object(consumer, MdoType::Document, "Заказ").unwrap();
+    assert!(
+        raw.read_properties.members.is_empty(),
+        "the cached semantic configuration is reused instead of re-parsing inspection payloads"
+    );
+    assert!(!db.global_common_module_candidates(consumer).is_empty());
+    let first_config = db.get_configuration(consumer).unwrap();
+
+    let second_fixture =
+        extension_metadata_db_fixture_in(false, RootDatabaseImpl::new_with_salsa_events());
+    let second_consumer = second_fixture.consumer;
+    let mut second = second_fixture.db;
+    second.set_graph_config_cache(Arc::clone(&cache));
+    let second_metadata = second.module_metadata(ModuleId::new(second_consumer));
+    assert!(second_metadata.mdo.is_some());
+    let second_config = second.get_configuration(second_consumer).unwrap();
+    assert!(
+        Arc::ptr_eq(&first_config, &second_config),
+        "the next batch reuses the cached configuration instead of parsing it again"
+    );
+    assert!(
+        second
+            .salsa_event_report()
+            .unwrap()
+            .iter()
+            .all(|row| !row.name.contains("load_configuration")),
+        "the next batch does not run the tracked whole-configuration loader"
+    );
+}
+
+#[test]
+fn reference_snapshot_batch_keeps_prepared_listing_revision_checks() {
+    let fixture = extension_metadata_db_fixture(true);
+    let consumer = fixture.consumer;
+    let extension_document_xml = fixture.extension_document_xml;
+    let mut source_db = fixture.db;
+    source_db.set_file_revision_from_disk(
+        extension_document_xml,
+        base_db::content_revision("previous XML"),
+    );
+
+    let snapshot = source_db.reference_snapshot();
+    let batch = snapshot.open_batch();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        batch.module_metadata(ModuleId::new(consumer))
+    }));
+    assert!(
+        outcome.is_err(),
+        "a frozen XML revision that disagrees with disk must cancel the read instead of loading disk metadata"
+    );
+    assert_eq!(batch.disk_drift_count(), 1);
+}
+
+#[test]
+fn prepared_listings_do_not_load_whole_configuration_through_graph_cache() {
+    use bsl_metadata::MdoType;
+    use hir::ConfigsDatabase;
+
+    let fixture = extension_metadata_db_fixture(true);
+    let consumer = fixture.consumer;
+    let extension_common_module = fixture.extension_common_module;
+    let mut db = fixture.db;
+    db.use_prepared_metadata_inputs();
+
+    let snapshot = db.reference_snapshot();
+    let batch = snapshot.open_batch();
+    assert!(batch.source_module_metadata(consumer).is_some());
+    let raw = batch.source_metadata_object(consumer, MdoType::Document, "Заказ").unwrap();
+    assert!(
+        !raw.read_properties.members.is_empty(),
+        "the prepared owner keeps inspection properties instead of loading the whole project"
+    );
+    assert!(!batch.global_common_module_candidates(consumer).is_empty());
+    assert!(
+        !batch.module_metadata(ModuleId::new(extension_common_module)).common_module.is_none(),
+        "common-module metadata resolves from the prepared listings"
+    );
+    let batch_cache = batch
+        .graph_config_cache
+        .as_ref()
+        .expect("the opened batch shares the reference snapshot cache");
+    assert!(
+        batch_cache.is_empty(),
+        "prepared-listing batches must not populate the opened batch cache with whole configurations"
+    );
+}
+
+#[test]
+fn prepared_listing_metadata_mode_is_independent_of_graph_config_cache() {
+    let plain_fixture = extension_metadata_db_fixture(true);
+    let plain_consumer = plain_fixture.consumer;
+    let module = ModuleId::new(plain_consumer);
+    let without_cache = plain_fixture.db.module_metadata(module);
+
+    let cached_fixture = extension_metadata_db_fixture(true);
+    let cached_consumer = cached_fixture.consumer;
+    let mut cached_db = cached_fixture.db;
+    let cache = Arc::new(crate::GraphConfigCache::default());
+    cached_db.set_graph_config_cache(Arc::clone(&cache));
+    let with_cache = cached_db.module_metadata(ModuleId::new(cached_consumer));
+    assert_eq!(without_cache, with_cache);
+    assert!(
+        !with_cache.mdo.as_ref().expect("owner present").read_properties.members.is_empty(),
+        "prepared listings stay authoritative instead of switching to the whole-config compatibility path"
+    );
+    assert!(cached_db.source_module_metadata(cached_consumer).is_some());
+    assert!(cache.is_empty());
+}
+
+#[test]
 fn privileged_module_flags_keep_raw_visible_union_and_follow_content_edits() {
     let mut fixture =
         extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
@@ -8031,7 +8155,7 @@ fn privileged_module_flags_keep_raw_visible_union_and_follow_content_edits() {
 fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
     use bsl_metadata::{ExternalObjectKind, MdoType};
     use hir::ConfigsDatabase;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().join("DataProcessors");
     let module = root.join("АРМ/Ext/ObjectModule.bsl");
     let main = root.join("АРМ.xml");
@@ -8099,7 +8223,7 @@ fn source_owners_preserve_declared_name_aliases_without_fallback_for_absent_mana
         traits::{MdObject, Module},
         MdoType,
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     let rows = [
         (MdoType::Catalog, "Catalogs", "Catalog", "ManagerModule.bsl"),
@@ -8410,7 +8534,7 @@ fn extension_metadata_substrate_rejects_wrong_adoption_target_and_own_namesake()
 fn extension_metadata_filesystem_fallback_keeps_own_namesake_common_module_independent() {
     use bsl_metadata::traits::MdObject;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let base = root.path().join("base");
     let extension = root.path().join("extension");
     let configuration_xml = |uuid: &str, name: &str| {
@@ -8769,7 +8893,7 @@ fn configuration_for_root_reads_objects_and_rereads_after_bump() {
         )
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Catalogs/Товары.xml"), catalog_xml("Товары")).unwrap();
@@ -8986,7 +9110,7 @@ fn warming_loads_the_attributed_root_of_a_service_module() {
 fn warming_loads_every_root_the_representative_sees() {
     use hir::ConfigsDatabase as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let ws = dir.path().to_path_buf();
     let src = ws.join("src");
     let object_module = src.join("DataProcessors/Обработка/Ext/ObjectModule.bsl");
@@ -9027,7 +9151,7 @@ fn warming_loads_every_root_the_representative_sees() {
 
 #[test]
 fn a_case_variant_configuration_xml_names_the_configuration_root() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().join("cf");
     std::fs::create_dir_all(root.join("Catalogs/X/Ext")).unwrap();
     std::fs::write(root.join("CONFIGURATION.XML"), "<Configuration/>").unwrap();
@@ -9047,7 +9171,7 @@ fn a_case_variant_configuration_xml_names_the_configuration_root() {
 /// every configuration.
 #[test]
 fn the_pass_walk_answers_every_module_as_its_own_walk_does() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let cf = dir.path().join("src/cf");
     let nested = cf.join("Catalogs/Вложенная");
     let cfe = dir.path().join("src/cfe/Расширение");
@@ -9582,7 +9706,7 @@ fn borrowed_form_fixture_copy() -> (tempfile::TempDir, std::path::PathBuf, std::
             }
         }
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let base = temp.path().join("base");
     let extension = temp.path().join("extension");
     copy_dir(&borrowed_form_fixture_root().join("base"), &base);
@@ -10199,7 +10323,7 @@ fn body_flow_budget_refuses_cold_memo_queries_before_they_run() {
 
 #[test]
 fn effective_owner_inference_reuses_tracked_effective_returns() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -10300,7 +10424,7 @@ fn executable_reaching_defs_budget_stop_is_not_cached() {
 fn effective_body_has_its_own_flow() {
     use hir::HirDatabase;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -10378,7 +10502,7 @@ fn effective_and_weaving_notify_projections_resolve_base_siblings_for_receivers(
         semantic_notify_candidates_weaving_query, NotifyCandidateReceiver,
     };
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     for root in [&main_root, &ext_root] {

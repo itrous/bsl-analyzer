@@ -96,9 +96,8 @@ fn is_global_eval_call(node: &syntax::SyntaxNode) -> bool {
         }
     }
 
-    bsl_platform::security::registry().lookup_global(first_token.text()).is_some_and(|e| {
-        matches!(e.category, bsl_platform::security::Category::ExecuteExternalCode)
-    })
+    hir::platform_facts::security_category_of_global(first_token.text())
+        == Some(hir::SecurityCategory::ExecuteExternalCode)
 }
 
 #[cfg(test)]

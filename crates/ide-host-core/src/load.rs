@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn disk_backed_registration_and_unreadable_report() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let good = dir.path().join("a.bsl");
         std::fs::write(&good, "Процедура П() КонецПроцедуры").unwrap();
         let missing = dir.path().join("missing.bsl");
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn file_text_source_variants() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("a.bsl");
         std::fs::write(&path, "Текст").unwrap();
         let files = vec![(FileId(0), path)];

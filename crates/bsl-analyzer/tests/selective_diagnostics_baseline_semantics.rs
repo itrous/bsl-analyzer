@@ -55,7 +55,7 @@ fn write_configuration(
 
 #[test]
 fn selective_semantics_keeps_full_topology_for_unsuppressed_extensions() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     write_configuration(
         temp.path(),
         "src/cf",

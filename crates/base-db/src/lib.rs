@@ -1204,7 +1204,7 @@ mod tests {
 
     #[test]
     fn streamed_revision_checks_utf8_and_matches_editor_revision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("Template.xml");
         for prefix in [0, input::REVISION_CHUNK_BYTES - 1, input::REVISION_CHUNK_BYTES * 2 - 2] {
             let text = format!("{}💬Ж", "x".repeat(prefix));
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn frozen_file_content_lazily_reads_overlay_and_revision_pinned_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let open_path = dir.path().join("open.bsl");
         let closed_path = dir.path().join("closed.bsl");
         let drift_path = dir.path().join("drift.bsl");
@@ -1384,7 +1384,7 @@ mod tests {
 
     #[test]
     fn frozen_unreadable_files_stay_empty_and_are_marked_without_registration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("unreadable.bsl");
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
         let file_id = FileId(5);

@@ -85,7 +85,7 @@ fn findings(project: &Path) -> usize {
 
 #[test]
 fn the_parent_sets_the_source_root_and_leaves_the_rule_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (project, shared) = (dir.path().join("project"), dir.path().join("shared"));
     fixture(&project, &shared);
     child(&project, "");
@@ -94,7 +94,7 @@ fn the_parent_sets_the_source_root_and_leaves_the_rule_on() {
 
 #[test]
 fn the_child_switches_off_a_rule_the_parent_leaves_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (project, shared) = (dir.path().join("project"), dir.path().join("shared"));
     fixture(&project, &shared);
     child(&project, &format!("\n[diagnostics.parameters]\n{CODE} = false\n"));
@@ -103,7 +103,7 @@ fn the_child_switches_off_a_rule_the_parent_leaves_on() {
 
 #[test]
 fn a_missing_parent_fails_the_run_naming_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = dir.path().join("project");
     fixture(&project, &dir.path().join("elsewhere"));
     child(&project, "");

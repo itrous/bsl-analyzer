@@ -106,7 +106,7 @@ fn assert_same_common_fields(
 fn bootstrapped_overlay_matches_full_fallback_and_respects_owner_visibility() {
     let fixture = fixture_root();
     // Use separate physical roots for B and C so longest-prefix ownership is unambiguous.
-    let temp = tempfile::tempdir().expect("temporary fixture roots");
+    let temp = stdx::test_temp::tempdir().expect("temporary fixture roots");
     let a_root = temp.path().join("A");
     let b_root = temp.path().join("B");
     let c_root = temp.path().join("C");
@@ -444,7 +444,7 @@ fn extension_only_workspace_does_not_treat_its_first_root_as_the_base() {
 #[test]
 fn legacy_unknown_separator_uses_the_extension_roots_legacy_projection() {
     let fixture = fixture_root();
-    let temp = tempfile::tempdir().expect("temporary fixture root");
+    let temp = stdx::test_temp::tempdir().expect("temporary fixture root");
     let extension = temp.path().join("Extension");
     copy_tree(&fixture.join("extensions/no-common"), &extension);
     let attributes = extension.join("CommonAttributes");
@@ -498,7 +498,7 @@ fn legacy_unknown_separator_uses_the_extension_roots_legacy_projection() {
 #[test]
 fn partial_register_overlays_merge_by_kind_and_name_with_owner_scoped_metadata() {
     let fixture = fixture_root();
-    let temp = tempfile::tempdir().expect("temporary fixture roots");
+    let temp = stdx::test_temp::tempdir().expect("temporary fixture roots");
     let base = temp.path().join("base");
     let a = temp.path().join("A");
     let b = temp.path().join("B");
@@ -844,7 +844,7 @@ fn legacy_and_scoped_own_objects_use_their_owner_scope_for_base_area_separators(
         ("AreaScoped", Some(bsl_metadata::ExtensionScope::DataSeparation), true),
         ("InfoBaseScoped", Some(bsl_metadata::ExtensionScope::InfoBase), false),
     ] {
-        let temp = tempfile::tempdir().expect("temporary roots");
+        let temp = stdx::test_temp::tempdir().expect("temporary roots");
         let base = temp.path().join("base");
         let extension = temp.path().join(root_name);
         copy_tree(&base_fixture, &base);
@@ -926,7 +926,7 @@ fn legacy_and_scoped_own_objects_use_their_owner_scope_for_base_area_separators(
     // C reads the same visible base+A+B+C roots through the full fallback, incremental
     // file resolver, all-roots view, and designer-roots view. Distinct Own objects let each
     // declaration retain the scope of its owner: A=InfoBase, B=legacy None, C=DataSeparation.
-    let temp = tempfile::tempdir().expect("temporary mixed-scope roots");
+    let temp = stdx::test_temp::tempdir().expect("temporary mixed-scope roots");
     let base = temp.path().join("base");
     let a = temp.path().join("A");
     let b = temp.path().join("B");
@@ -1062,7 +1062,7 @@ fn legacy_and_scoped_own_objects_use_their_owner_scope_for_base_area_separators(
 fn register_overlay_controls_keep_own_unknown_and_other_kinds_separate() {
     let fixture = fixture_root();
     for (case, belonging) in [("own", "Own"), ("unknown", "Unexpected"), ("confirmed", "Adopted")] {
-        let temp = tempfile::tempdir().expect("temporary fixture roots");
+        let temp = stdx::test_temp::tempdir().expect("temporary fixture roots");
         let base = temp.path().join("base");
         let extension = temp.path().join("extension");
         copy_tree(&fixture.join("base"), &base);
@@ -1138,7 +1138,7 @@ fn register_overlay_controls_keep_own_unknown_and_other_kinds_separate() {
 
     // A different-kind namesake is independent. A later adopted information-register overlay
     // still folds into the base InfoRegister and becomes the effective same-name winner.
-    let temp = tempfile::tempdir().expect("temporary fixture roots");
+    let temp = stdx::test_temp::tempdir().expect("temporary fixture roots");
     let base = temp.path().join("base");
     let extension = temp.path().join("kind-extension");
     let later_extension = temp.path().join("later-extension");
@@ -1239,7 +1239,7 @@ fn register_overlay_controls_keep_own_unknown_and_other_kinds_separate() {
 
 #[test]
 fn refresh_matches_fresh_full_fallback_and_repairs_partial_common_metadata() {
-    let temp = tempfile::tempdir().expect("temporary fixture roots");
+    let temp = stdx::test_temp::tempdir().expect("temporary fixture roots");
     let base = temp.path().join("base");
     let extension = temp.path().join("extension");
     let fixture = fixture_root();
@@ -1435,7 +1435,7 @@ fn refresh_matches_fresh_full_fallback_and_repairs_partial_common_metadata() {
 
 #[test]
 fn source_property_origins_follow_actual_files_before_adopted_overlay() {
-    let temp = tempfile::tempdir().expect("source roots");
+    let temp = stdx::test_temp::tempdir().expect("source roots");
     let base = temp.path().join("base");
     let extension = temp.path().join("extension");
     for root in [&base, &extension] {

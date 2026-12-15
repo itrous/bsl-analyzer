@@ -24,7 +24,7 @@ fn json(root: &Path, args: &[&str]) -> serde_json::Value {
 }
 
 fn setup(directory: bool) -> TempDir {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     for root in ["src/cf", "src/cfe/Ext"] {
         fs::create_dir_all(temp.path().join(root)).unwrap();
         fs::write(temp.path().join(root).join("Configuration.xml"), "<Configuration/>").unwrap();

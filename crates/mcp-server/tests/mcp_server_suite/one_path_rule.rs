@@ -116,7 +116,7 @@ fn the_root_and_hole_rule_has_one_implementation() {
 /// actually use. A file that plainly contains the rule is counted as containing it.
 #[test]
 fn the_gate_sees_a_copy_written_either_way() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let copy = dir.path().join("copy.rs");
     std::fs::write(
         &copy,

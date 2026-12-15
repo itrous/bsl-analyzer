@@ -16,7 +16,7 @@ const RECORDS: usize = 1_600_000;
 #[test]
 #[ignore = "release-only 1.6M-entry selected-update gate"]
 fn large_selected_update_does_not_reserialize_unchanged_partitions() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     for source in ["src/cf", "src/cfe/Ext"] {
         std::fs::create_dir_all(root.join(source)).unwrap();
@@ -125,7 +125,7 @@ directory = "baselines"
 #[test]
 #[ignore = "release-only 1.6M-entry migration memory gate"]
 fn large_v1_migration_streams_with_bounded_rss() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     std::fs::create_dir_all(root.join("src/cf")).unwrap();
     std::fs::write(root.join("src/cf/Configuration.xml"), "<Configuration/>").unwrap();

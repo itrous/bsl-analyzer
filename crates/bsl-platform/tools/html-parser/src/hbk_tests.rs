@@ -21,7 +21,7 @@ fn chained_compressed_container_unpacks_to_the_written_files() {
         &[("Book", Some(b"{book}")), (FILE_STORAGE, Some(&zip)), ("PackBlock", None)],
         64,
     );
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let hbk = write_hbk(dir.path(), &container);
 
     let opened = HbkContainer::open(&hbk).unwrap();
@@ -40,7 +40,7 @@ fn chained_compressed_container_unpacks_to_the_written_files() {
 fn corrupt_containers_are_errors_not_hangs() {
     let zip = build_zip(FILES);
     let good = build_container(&[(FILE_STORAGE, Some(&zip))], 64);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let extract = |bytes: &[u8], tag: &str| {
         let hbk = dir.path().join(format!("{tag}.hbk"));
         fs::write(&hbk, bytes).unwrap();
@@ -84,7 +84,7 @@ fn corrupt_containers_are_errors_not_hangs() {
 
 #[test]
 fn entries_escaping_the_destination_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for (tag, name) in [("parent", "../evil.html"), ("absolute", "/tmp/evil.html")] {
         let zip = build_zip(&[("objects/ok.html", "ok"), (name, "evil")]);
         let hbk = dir.path().join(format!("{tag}.hbk"));

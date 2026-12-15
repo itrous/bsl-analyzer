@@ -6137,7 +6137,7 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub(crate) fn partly_blind_hub(
     ) -> (tempfile::TempDir, PathBuf, PathBuf, WorkspaceChangeHub, Arc<RefusedWatches>) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir(&a).unwrap();
@@ -6171,7 +6171,7 @@ pub(crate) mod test_support {
 mod tests {
     #[test]
     fn disk_transaction_coalesces_hints_without_classifying_intermediate_paths() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let path = directory.path().join("Module.bsl");
         std::fs::write(&path, "before").unwrap();
         let hub = WorkspaceChangeHub::start_manual(
@@ -6236,14 +6236,13 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
-    use tempfile::tempdir;
 
     /// A manual hub is armed on the coverage it was given, with no thread to wait for, and takes
     /// facts only from its caller: a named path arrives in a batch of its own, the sequence moves
     /// with it, and a path nobody delivered is in no batch.
     #[test]
     fn a_manual_hub_takes_only_the_facts_it_is_given() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let delivered = root.join("delivered.bsl");
         let silent = root.join("silent.bsl");
@@ -6275,7 +6274,7 @@ mod tests {
     /// A manual hub covers the declaration it stands on, and that declaration alone.
     #[test]
     fn a_manual_hub_covers_the_declaration_it_stands_on() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let targets = vec![WatchTarget::recursive(dir.path().to_path_buf())];
         let hub =
             WorkspaceChangeHub::start_manual(targets.clone(), Vec::new(), ExcludedPaths::default());
@@ -6288,8 +6287,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "a manual hub was asked to change its coverage")]
     fn a_manual_hub_refuses_a_declaration_that_changes_its_coverage() {
-        let dir = tempdir().unwrap();
-        let elsewhere = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_manual(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
             Vec::new(),
@@ -6320,7 +6319,7 @@ mod tests {
     }
 
     fn nested_project() -> NestedProject {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let scan_root = workspace.join("src");
         std::fs::create_dir_all(&scan_root).unwrap();
@@ -6363,7 +6362,7 @@ mod tests {
     /// never wrote down. A test about DELIVERY has no business being sensitive to that;
     /// the tests that ARE about spelling name both spellings themselves.
     fn resolved_tempdir() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
         (dir, path)
     }
@@ -6381,7 +6380,7 @@ mod tests {
 
     #[cfg(unix)]
     fn linked_root() -> LinkedRoot {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
         let first = workspace.join("first");
         let second = workspace.join("second");
@@ -6490,7 +6489,7 @@ mod tests {
     /// reason.
     #[test]
     fn a_target_that_stays_missing_costs_no_rearm_and_no_reconcile() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let live = dir.path().join("live");
         std::fs::create_dir_all(&live).unwrap();
         let hub = WorkspaceChangeHub::start_targets_with_period(
@@ -6516,7 +6515,7 @@ mod tests {
     /// consumer through a full walk every period for the life of the daemon.
     #[test]
     fn a_removed_target_is_noticed_once_and_not_again() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let live = dir.path().join("live");
         let doomed = dir.path().join("doomed");
         std::fs::create_dir_all(&live).unwrap();
@@ -6545,7 +6544,7 @@ mod tests {
     /// forever and re-walk the whole tree every period.
     #[test]
     fn a_flat_workspace_that_does_not_move_costs_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let hub = WorkspaceChangeHub::start_targets_with_period(
             watch_targets_for(&root, std::slice::from_ref(&root)),
@@ -6567,7 +6566,7 @@ mod tests {
     #[test]
     fn the_production_hub_ticks_every_thirty_seconds() {
         assert_eq!(COVERAGE_TICK_PERIOD, Duration::from_secs(30));
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         assert_eq!(hub.inner.tick_period, Duration::from_secs(30));
@@ -6584,7 +6583,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_target_whose_defensive_watch_failed_is_not_claimed_as_covered() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         for path in [&a, &b, &c] {
@@ -6754,7 +6753,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_declaration_that_re_arms_nothing_still_clears_a_dropped_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let a = root.join("a");
         std::fs::create_dir(&a).unwrap();
@@ -6788,7 +6787,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_blind_root_that_turns_out_to_be_gone_stops_costing_health() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let a = root.join("a");
         std::fs::create_dir(&a).unwrap();
@@ -6825,7 +6824,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_root_lost_in_the_defensive_pass_keeps_the_hub_unhealthy() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         for path in [&a, &b, &c] {
@@ -6870,7 +6869,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_root_lost_in_the_defensive_pass_is_armed_by_a_later_tick() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         for path in [&a, &b, &c] {
@@ -6959,7 +6958,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_root_that_cannot_even_be_stat_ed_is_blind_like_any_other() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let a = root.join("a");
         let loopy = root.join("loopy");
@@ -6995,7 +6994,7 @@ mod tests {
     /// entitled to immediately.
     #[test]
     fn a_hub_whose_thread_never_started_reports_failure_at_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_with_unstartable_thread(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -7017,7 +7016,7 @@ mod tests {
     /// has to choose between abandoning the first and hanging on the second.
     #[test]
     fn a_hub_still_starting_says_not_yet_and_arms_once_released() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -7036,7 +7035,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dropping_the_alias_the_watch_stands_on_re_arms() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let real = root.join("real");
         std::fs::create_dir(&real).unwrap();
@@ -7333,8 +7332,8 @@ mod tests {
     fn every_relative_target_is_placed_against_the_one_directory_given() {
         // Not a literal: `/base` carries no drive prefix, so Windows reads it as
         // RELATIVE and the resolver would rightly drop it.
-        let base = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         // Canonicalized, not merely temporary: the system temp directory is
         // whatever `TMPDIR` says, and a test that assumes it absolute would be
         // testing the environment instead of the resolver.
@@ -7381,7 +7380,7 @@ mod tests {
     fn a_relative_target_without_a_directory_is_dropped_and_the_set_says_so() {
         // A real temporary directory, not a `/base/src` literal: on Windows a path
         // without a drive prefix is relative, and the assertion would invert.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let absolute = dir.path().canonicalize().unwrap().join("src");
         let resolved = ResolvedTargets::resolve(
             vec![
@@ -7529,7 +7528,7 @@ mod tests {
     /// directory.
     #[test]
     fn a_config_named_directory_under_a_scan_root_is_walked() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let hub = WorkspaceChangeHub::start_targets(watch_targets_for(
             &root,
@@ -7679,7 +7678,7 @@ mod tests {
 
     #[test]
     fn create_then_delete_in_one_window_settles_on_removal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("Module.bsl");
         std::fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
 
@@ -7709,7 +7708,7 @@ mod tests {
         // A symlinked directory component makes the raw and canonical spellings
         // differ. The removal key must still match the create key (via the parent's
         // canonicalization) so the two coalesce instead of leaving a ghost entry.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("link");
@@ -7741,7 +7740,7 @@ mod tests {
 
     #[test]
     fn removed_extensionless_path_is_a_subtree_removal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let gone = dir.path().join("Catalogs");
         let (_canonical, kind) = classify_path(&gone).unwrap();
         assert_eq!(kind, ChangeKind::SubtreeRemoved);
@@ -8032,7 +8031,7 @@ mod tests {
     /// new event and paid for it again.
     #[test]
     fn a_resubscribed_debt_keeps_its_identity() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
@@ -8089,7 +8088,7 @@ mod tests {
     /// stand does not raise. This is the thread that never started.
     #[test]
     fn a_hub_that_never_started_is_unhealthy_for_every_cursor() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_with_unstartable_thread(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -8156,7 +8155,7 @@ mod tests {
     /// with a full reconcile of a loss that happened before it existed.
     #[test]
     fn a_window_nobody_is_left_to_acknowledge_does_not_outlive_them() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8180,7 +8179,7 @@ mod tests {
     /// events it was owed for long gone. The debt belongs to the consumer, not to the id.
     #[test]
     fn a_consumer_taking_a_fresh_cursor_carries_its_debt_with_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8203,7 +8202,7 @@ mod tests {
     /// dropped that entry in the rebuild's own window.
     #[test]
     fn settling_a_carried_debt_closes_it_without_swallowing_later_entries() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8233,7 +8232,7 @@ mod tests {
     /// before that loss existed.
     #[test]
     fn a_debt_replaced_after_resubscribing_is_not_settled_by_the_old_token() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8281,7 +8280,7 @@ mod tests {
         ignore = "необязательный тест: a pause places the worker past its first read; запуск: CARGO_TARGET_DIR=target-timing RUSTFLAGS='--cfg timing_contract' cargo test --workspace"
     )]
     fn resubscribing_captures_the_debt_it_carried_before_a_window_can_replace_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8330,7 +8329,7 @@ mod tests {
     /// token IS that loss; the pair then settles exactly the carried window.
     #[test]
     fn resubscribing_captures_the_debt_it_carried() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -8409,7 +8408,7 @@ mod tests {
     /// vanish with no debt left on the cursor.
     #[test]
     fn a_cut_during_a_carried_debt_is_not_settled_by_the_old_pair() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_with_capacity(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
             4,
@@ -8454,7 +8453,7 @@ mod tests {
     /// late-arrival half while the cursor that was already there loses the change for good.
     #[test]
     fn a_dropped_event_is_owed_by_cursors_present_and_future() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let present = hub.subscribe();
@@ -8511,7 +8510,7 @@ mod tests {
 
     #[test]
     fn start_arms_the_watch_asynchronously() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // `start` returns immediately; the watch arms on the hub thread. Poll for it
         // rather than asserting synchronously.
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
@@ -8522,7 +8521,7 @@ mod tests {
 
     #[test]
     fn health_flips_on_unknown_event_kind() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         assert_eq!(hub.health(), Health::Healthy);
@@ -8532,7 +8531,7 @@ mod tests {
 
     #[test]
     fn runtime_error_flips_health() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         hub.ingest_for_test(Err(notify::Error::generic("boom")));
@@ -8541,7 +8540,7 @@ mod tests {
 
     #[test]
     fn rewatch_failure_degrades_and_recovers_through_rescan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
@@ -8560,7 +8559,7 @@ mod tests {
     #[test]
     fn access_events_are_ignored_without_degrading() {
         use notify::event::AccessKind;
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         hub.ingest_for_test(change_event(
@@ -8572,7 +8571,7 @@ mod tests {
 
     #[test]
     fn config_file_paths_are_accumulated_not_filtered() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let toml = dir.path().join("bsl-analyzer.toml");
         std::fs::write(&toml, "[source]\nroot = \".\"\n").unwrap();
 
@@ -8610,7 +8609,7 @@ mod tests {
     /// edit is seen, and it was published as the second.
     #[test]
     fn the_published_poll_bound_covers_the_pass_in_flight_and_the_one_after_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("A.bsl"), vec![b'a'; 4096]).unwrap();
 
@@ -8631,7 +8630,7 @@ mod tests {
     /// records, with no further reconcile however many polls run.
     #[test]
     fn a_hub_without_a_watch_polls_after_one_reconcile() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Before.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let (hub, cursor) = polling_hub(root, VERIFY_BYTES);
@@ -8670,7 +8669,7 @@ mod tests {
     /// rebuild, and every rebuild declares its scan roots again.
     #[test]
     fn a_repeated_declaration_costs_the_fallback_poll_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Модуль.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let (hub, cursor) = polling_hub(root, VERIFY_BYTES);
@@ -8697,7 +8696,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_repeated_declaration_costs_a_blind_root_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let watched = dir.path().join("наблюдаемый");
         let blind = dir.path().join("слепой");
         std::fs::create_dir_all(&watched).unwrap();
@@ -8736,9 +8735,9 @@ mod tests {
     /// every rebuild into a reconcile.
     #[test]
     fn a_declaration_naming_a_missing_root_is_reported_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let elsewhere = tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let missing = elsewhere.path().join("нет-такого-каталога");
         let hub = WorkspaceChangeHub::start(vec![root.clone()]);
         assert!(hub.wait_until_watching());
@@ -8763,14 +8762,14 @@ mod tests {
     /// after their own rebuilds. The second declaration is a repeat like any other.
     #[test]
     fn two_owners_declaring_one_set_declare_it_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let hub = WorkspaceChangeHub::start(vec![root.clone()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
         // Outside the first root on purpose: a directory nested under a recursive watch is
         // already covered, and declaring it moves nothing.
-        let extension = tempdir().unwrap();
+        let extension = stdx::test_temp::tempdir().unwrap();
         let extension = extension.path().to_path_buf();
         let targets =
             vec![WatchTarget::recursive(root.clone()), WatchTarget::recursive(extension.clone())];
@@ -8793,7 +8792,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_blind_root_whose_poll_cannot_start_reads_overdue() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let watched = dir.path().join("наблюдаемый");
         let blind = dir.path().join("слепой");
         std::fs::create_dir_all(&watched).unwrap();
@@ -8821,7 +8820,7 @@ mod tests {
     /// alarm about a watch that works.
     #[test]
     fn the_first_declaration_waits_for_the_watch_it_asks_about() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
 
         // Asked immediately, without waiting for the watch: the answer must still be about
@@ -8841,7 +8840,7 @@ mod tests {
     /// reconcile, which is what this measures — so the cost is the round trip, paid for ever.
     #[test]
     fn a_declaration_in_another_order_is_the_same_declaration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let first = dir.path().join("первый");
         let second = dir.path().join("второй");
         std::fs::create_dir_all(&first).unwrap();
@@ -8870,7 +8869,7 @@ mod tests {
     /// schedule nobody owns any more.
     #[test]
     fn shutdown_stops_the_fallback_poll() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(dir.path().join("Модуль.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_polling(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
@@ -8895,7 +8894,7 @@ mod tests {
     /// content check finds it within one pass over the budget, and reports it once.
     #[test]
     fn a_same_stat_edit_is_found_by_the_content_check_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let file = root.join("Same.bsl");
         std::fs::write(&file, "Процедура А() КонецПроцедуры\n").unwrap();
@@ -8921,7 +8920,7 @@ mod tests {
     /// budget included: such a file is read across several ticks, and its change is still found.
     #[test]
     fn the_content_check_keeps_its_budget_for_a_large_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let big = root.join("Big.bsl");
         std::fs::write(&big, vec![b'a'; 10 * 1024]).unwrap();
@@ -8948,7 +8947,7 @@ mod tests {
     /// to the same key, so this asserts the cursor does not move past the file it suspended.
     #[test]
     fn a_large_file_resumes_across_ticks_with_other_files_beside_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("A.bsl"), "Процедура А() КонецПроцедуры\n").unwrap();
         let big = root.join("Big.bsl");
@@ -8982,7 +8981,7 @@ mod tests {
     /// stood for, so its first reading is reported — once.
     #[test]
     fn a_same_stat_edit_before_the_first_read_is_found() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("A.bsl"), "Процедура А() КонецПроцедуры\n").unwrap();
         let b = root.join("B.bsl");
@@ -9012,7 +9011,7 @@ mod tests {
     #[test]
     fn an_unreadable_directory_is_not_a_removal() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let sub = root.join("Модуль");
         std::fs::create_dir_all(&sub).unwrap();
@@ -9036,7 +9035,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_blind_root_is_polled_while_the_rest_is_watched() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir(&a).unwrap();
@@ -9102,7 +9101,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_record_unwatched_by_the_same_pass_does_not_spare_a_lost_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (kept, obsolete) = (root.join("a"), root.join("a").join("b"));
         std::fs::create_dir_all(&obsolete).unwrap();
@@ -9151,7 +9150,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_record_lost_later_in_the_same_pass_does_not_spare_a_lost_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (parent, child, other) = (root.join("a"), root.join("a").join("b"), root.join("c"));
         std::fs::create_dir_all(&child).unwrap();
@@ -9210,7 +9209,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_kept_target_lost_on_re_arm_is_also_unwatched() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
         std::fs::create_dir(&a).unwrap();
@@ -9280,8 +9279,8 @@ mod tests {
     /// confirmed when a build in between declares them again (github#184).
     #[test]
     fn an_unchanged_declaration_overtaken_before_it_arrives_still_applies() {
-        let first = tempdir().unwrap();
-        let second = tempdir().unwrap();
+        let first = stdx::test_temp::tempdir().unwrap();
+        let second = stdx::test_temp::tempdir().unwrap();
         let a = first.path().canonicalize().unwrap();
         let c = second.path().canonicalize().unwrap();
         let hub = WorkspaceChangeHub::start_targets(vec![WatchTarget::recursive(a.clone())]);
@@ -9314,8 +9313,8 @@ mod tests {
     /// so the thread can order the two however they arrive (github#184).
     #[test]
     fn a_declaration_older_than_the_applied_one_is_ignored() {
-        let first = tempdir().unwrap();
-        let second = tempdir().unwrap();
+        let first = stdx::test_temp::tempdir().unwrap();
+        let second = stdx::test_temp::tempdir().unwrap();
         let a = first.path().canonicalize().unwrap();
         let b = second.path().canonicalize().unwrap();
         let hub = WorkspaceChangeHub::start_targets(vec![WatchTarget::recursive(a.clone())]);
@@ -9366,8 +9365,8 @@ mod tests {
     /// refuse, in the one case where nothing but the age travels (github#184).
     #[test]
     fn an_unchanged_declaration_still_advances_the_mark() {
-        let first = tempdir().unwrap();
-        let second = tempdir().unwrap();
+        let first = stdx::test_temp::tempdir().unwrap();
+        let second = stdx::test_temp::tempdir().unwrap();
         let a = first.path().canonicalize().unwrap();
         let b = second.path().canonicalize().unwrap();
         let hub = WorkspaceChangeHub::start_targets(vec![WatchTarget::recursive(a.clone())]);
@@ -9462,7 +9461,7 @@ mod tests {
     /// bound is detection: a same-stat edit before the first hash is still found.
     #[test]
     fn an_untouched_file_is_reported_at_most_once_and_a_same_stat_edit_is_still_found() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("A.bsl"), "Процедура А() КонецПроцедуры\n").unwrap();
         let quiet = root.join("Quiet.bsl");
@@ -9586,7 +9585,7 @@ mod tests {
 
     #[cfg(unix)]
     fn blind_fixture(files: &[(&str, usize)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir(&a).unwrap();
@@ -10228,7 +10227,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_root_turning_blind_does_not_report_its_untouched_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir(&a).unwrap();
@@ -10270,7 +10269,7 @@ mod tests {
     /// owner right back.
     #[test]
     fn interrupted_waiters_return_at_once_and_stay_released() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         // Each wait below would sleep its whole budget. An ordinary run gives it one no run
         // reaches, so a wait that comes back at all was released; under `timing_contract` the
@@ -10312,7 +10311,7 @@ mod tests {
 
     #[test]
     fn events_seen_counts_every_raw_event() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         assert_eq!(hub.events_seen(), 0);
@@ -10331,7 +10330,7 @@ mod tests {
     /// server performs would otherwise be an event about the workspace it analyzed.
     #[test]
     fn writes_inside_the_excluded_cache_are_not_workspace_changes() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = dir.path().join(".build");
         std::fs::create_dir_all(&cache).unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
@@ -10357,9 +10356,9 @@ mod tests {
 
     #[test]
     fn editor_path_hints_use_bounded_ingress_and_current_disk_classification() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("Saved.bsl");
-        let outside = tempdir().unwrap().path().join("Outside.bsl");
+        let outside = stdx::test_temp::tempdir().unwrap().path().join("Outside.bsl");
         std::fs::write(&file, "Функция Сохраненная() КонецФункции").unwrap();
         let hub = WorkspaceChangeHub::start_targets(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
@@ -10400,8 +10399,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_excluded_root_is_recognised_under_either_spelling() {
-        let real = tempdir().unwrap();
-        let links = tempdir().unwrap();
+        let real = stdx::test_temp::tempdir().unwrap();
+        let links = stdx::test_temp::tempdir().unwrap();
         let link = links.path().join("link");
         std::os::unix::fs::symlink(real.path(), &link).unwrap();
         std::fs::create_dir_all(real.path().join(".build")).unwrap();
@@ -10431,7 +10430,7 @@ mod tests {
     /// whose name merely begins the same way.
     #[test]
     fn a_sibling_sharing_the_cache_name_prefix_is_not_excluded() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
             vec![dir.path().join(".build")],
@@ -10449,7 +10448,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_runtime_subtree_is_pruned_before_entering_its_excluded_child() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("runtime");
         let blocked = root.join("blocked");
         std::fs::create_dir_all(&blocked).unwrap();
@@ -10479,7 +10478,7 @@ mod tests {
     /// The same walk without the pattern collects the file, which is what tells the two apart.
     #[test]
     fn a_runtime_subtree_leaves_out_files_matched_by_an_exclusion_pattern() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("runtime");
         for relative in ["Allowed.bsl", "temp/Hidden.bsl", "Ext/Generated.bsl"] {
             let path = root.join(relative);
@@ -10511,7 +10510,7 @@ mod tests {
     /// still has to hold once the first index write creates it.
     #[test]
     fn a_cache_created_after_the_hub_started_is_still_excluded() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = dir.path().join(".build");
         let layout = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         assert!(!cache.exists(), "the fixture must start without the cache");
@@ -10539,7 +10538,7 @@ mod tests {
     /// universe.
     #[test]
     fn writes_inside_service_directories_are_not_workspace_changes() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for service in [".git", "target", "node_modules"] {
             std::fs::create_dir_all(dir.path().join(service)).unwrap();
         }
@@ -10585,8 +10584,8 @@ mod tests {
     /// the path that rebuilds the scope, not the early return that skips it.
     #[test]
     fn a_rearm_onto_new_roots_keeps_the_exclusion() {
-        let dir = tempdir().unwrap();
-        let extension = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let extension = stdx::test_temp::tempdir().unwrap();
         let cache = dir.path().join(".build");
         std::fs::create_dir_all(&cache).unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
@@ -10629,8 +10628,8 @@ mod tests {
     /// A cache outside the workspace changes nothing: the tree is watched as before.
     #[test]
     fn a_cache_outside_the_workspace_leaves_the_watch_untouched() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
             vec![outside.path().to_path_buf()],
@@ -10656,8 +10655,8 @@ mod tests {
     /// stays green on a hub that still disturbs everyone on every foreign event.
     #[test]
     fn an_event_filtered_to_nothing_wakes_nobody() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -10683,7 +10682,7 @@ mod tests {
     /// going quietly blind to the root it was just told to follow.
     #[test]
     fn a_scan_root_declared_under_the_excluded_cache_wins_over_it() {
-        let ws = tempdir().unwrap();
+        let ws = stdx::test_temp::tempdir().unwrap();
         let cache = ws.path().join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
@@ -10731,7 +10730,7 @@ mod tests {
     /// the sink its whole timeout with every change in that window unseen.
     #[test]
     fn a_rescan_notice_whose_path_is_filtered_still_wakes_the_sink() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = dir.path().join(".build");
         std::fs::create_dir_all(&cache).unwrap();
         let hub = WorkspaceChangeHub::start_targets_excluding(
@@ -10760,7 +10759,7 @@ mod tests {
     /// reports work that does not exist.
     #[test]
     fn wait_for_change_holds_until_the_generation_moves() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let generation = hub.wait_for_change(0, Duration::from_millis(1));
@@ -10789,7 +10788,7 @@ mod tests {
     /// freshly-created subtree on its create event.
     #[test]
     fn nested_directory_creation_is_observed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
@@ -10974,7 +10973,7 @@ mod tests {
     /// so calling it after EVERY rebuild is safe.
     #[test]
     fn ensure_roots_is_a_no_op_for_the_same_set() {
-        let a = tempdir().unwrap();
+        let a = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![a.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
@@ -11000,11 +10999,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_re_arm_does_not_touch_a_watch_the_backend_already_holds() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         // Disjoint, not nested: a root under a recursive one is absorbed by the minimal
         // cover and never reaches the watcher, so it could not be the control.
-        let elsewhere = tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let second = elsewhere.path().canonicalize().unwrap();
 
         let refusals = RefusedWatches::none();
@@ -11038,14 +11037,14 @@ mod tests {
     /// silently pretending the missing subtree is watched.
     #[test]
     fn rearm_onto_a_missing_root_degrades_but_still_acks() {
-        let a = tempdir().unwrap();
+        let a = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![a.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
         let cursor = hub.subscribe();
 
         // Disjoint from `a`: a missing path nested under a watched recursive root
         // is legitimately covered (the recursive watch sees it once created).
-        let elsewhere = tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let missing = elsewhere.path().join("нет-такого-каталога");
         assert!(
             !hub.rearm(
@@ -11066,7 +11065,7 @@ mod tests {
     /// fast and cursors keep draining the frozen stream.
     #[test]
     fn shutdown_joins_the_thread_and_freezes_the_stream() {
-        let a = tempdir().unwrap();
+        let a = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![a.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -11090,7 +11089,7 @@ mod tests {
     /// its own would silently lose every event.
     #[test]
     fn a_hub_lives_while_any_handle_still_holds_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let hub = WorkspaceChangeHub::start(vec![root.clone()]);
         assert!(hub.wait_until_watching());
@@ -11116,7 +11115,7 @@ mod tests {
     /// another thread so that a regression here is reported instead of hanging the binary.
     #[test]
     fn dropping_a_hub_whose_thread_cannot_answer_returns() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -11145,7 +11144,7 @@ mod tests {
     /// release out of the guard's `Drop` and this spends the budget it is asserting against.
     #[test]
     fn a_released_hold_lets_a_parked_hub_stop_at_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -11166,7 +11165,7 @@ mod tests {
     /// implementation that assumed a handle would still be there would panic here.
     #[test]
     fn an_explicit_shutdown_before_the_last_drop_is_harmless() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 
@@ -11194,7 +11193,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_directory_already_inside_a_recursive_watch_is_not_re_armed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let recursive = root.join("scan");
         let config_dir = root.join("conf");
@@ -11234,7 +11233,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn coverage_of_an_armed_root_is_read_in_both_spellings() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let real = root.join("real");
         std::fs::create_dir_all(real.join("sub")).unwrap();
@@ -11270,9 +11269,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_subtree_is_not_covered_by_the_root_it_hangs_in() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let outside = tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let outside = outside.path().canonicalize().unwrap();
         let link = root.join("linked");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
@@ -12492,7 +12491,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_target_that_does_not_exist_yet_is_still_placed_against_its_ancestor() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let real = base.join("real");
         let elsewhere = base.join("elsewhere");
@@ -12535,7 +12534,7 @@ mod tests {
     /// path wins over a non-recursive one.
     #[test]
     fn dedup_targets_drops_subtrees_of_recursive_ancestors_only() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let parent = dir.path().join("parent");
         let child = parent.join("sub");
         let sibling = dir.path().join("sibling");

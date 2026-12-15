@@ -48,7 +48,7 @@ fn run_git_as(dir: &Path, name: &str, email: &str, args: &[&str]) {
 
 /// `Vendor.bsl` committed by the vendor author, `Own.bsl` by the developer.
 fn setup_repo() -> TempDir {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let root = temp.path();
 
     // Distinct content: identical files share one git blob, and corrupting it in
@@ -198,7 +198,7 @@ fn shallow_clone_is_a_hard_error() {
     let temp = setup_repo();
 
     // A file:// clone honours --depth and produces a real shallow repository.
-    let clones = TempDir::new().expect("clone dir");
+    let clones = stdx::test_temp::tempdir().expect("clone dir");
     let clone_dir = clones.path().join("shallow");
     run_git_as(
         temp.path(),
@@ -367,7 +367,7 @@ fn code_quality_findings(root: &Path, extra_args: &[&str]) -> Vec<((String, u64)
 /// widget diffs it against the wrong entry.
 #[test]
 fn author_filtered_survivors_keep_their_code_quality_fingerprint() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let root = temp.path();
 
     // The vendor's self-assignment sits on its own source line, so it opens the

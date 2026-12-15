@@ -685,7 +685,7 @@ fn run_deps_bench_index(
 mod deps_walk_tests {
     #[test]
     fn the_dependency_walk_takes_a_case_variant_module_body() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("CommonModules/X/Ext")).unwrap();
         std::fs::write(dir.path().join("CommonModules/X/Ext/Module.BSL"), "").unwrap();
         std::fs::write(dir.path().join("CommonModules/X.xml"), "<x/>").unwrap();

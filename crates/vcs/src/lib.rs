@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn missing_repo_and_missing_ref_yield_descriptive_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let err = generate_diff_report(dir.path(), "vendor", "HEAD", true).unwrap_err();
         assert!(err.to_string().contains("git repository not found"), "{err}");
 

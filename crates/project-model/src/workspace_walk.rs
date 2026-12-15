@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_healthy_walk_reports_no_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("CommonModules/M/Ext/Module.bsl"), "Процедура П() КонецПроцедуры");
         write(&dir.path().join("Configuration.xml"), "<x/>");
 
@@ -401,7 +401,7 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Visible.bsl"), "");
         let closed = dir.path().join("closed");
         write(&closed.join("Hidden.bsl"), "");
@@ -421,7 +421,7 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         write(&root.join("M.bsl"), "");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
@@ -436,7 +436,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_loop_leaves_coverage_complete() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let a = dir.path().join("a");
         write(&a.join("b/M.bsl"), "");
         std::os::unix::fs::symlink(&a, a.join("b/loop")).unwrap();
@@ -451,7 +451,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_loop_does_not_hang_and_yields_each_file_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let a = dir.path().join("a");
         write(&a.join("b/M.bsl"), "");
         write(&a.join("b/N.bsl"), "");
@@ -465,7 +465,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_leaves_coverage_complete() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink(
             dir.path().join("missing/Target.bsl"),
@@ -487,7 +487,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_that_points_at_itself_leaves_coverage_complete() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink("Loop.bsl", dir.path().join("Loop.bsl")).unwrap();
 
@@ -508,7 +508,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_under_a_cycled_directory_crosses_a_link_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink("D", dir.path().join("D")).unwrap();
 
@@ -531,7 +531,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_long_finite_chain_does_not_cross_a_link_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut target = dir.path().join("Target.bsl");
         write(&target, "");
         for hop in (0..64).rev() {
@@ -548,7 +548,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cycle_spelled_through_parent_components_is_still_a_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::create_dir(dir.path().join("sub")).unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink("sub/../Loop.bsl", dir.path().join("Loop.bsl")).unwrap();
@@ -566,7 +566,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_long_but_acyclic_link_chain_is_incomplete_coverage_not_a_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
         let mut target = dir.path().join("outside/Target.bsl");
@@ -590,7 +590,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_links_pointing_at_each_other_are_a_cycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink("B.bsl", dir.path().join("A.bsl")).unwrap();
         std::os::unix::fs::symlink("A.bsl", dir.path().join("B.bsl")).unwrap();
@@ -605,7 +605,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_through_a_non_directory_is_a_dead_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("blocker"), "");
         std::os::unix::fs::symlink("blocker/Target.bsl", dir.path().join("Dead.bsl")).unwrap();
 
@@ -621,7 +621,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_root_link_whose_target_vanished_is_an_unreadable_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("target");
         fs::create_dir(&target).unwrap();
         write(&target.join("M.bsl"), "");
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn a_plain_file_passed_as_a_root_gets_its_physical_spelling() {
         let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("M.bsl"), "");
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir.path()).unwrap();
@@ -664,7 +664,7 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let private = dir.path().join("private");
         write(&private.join("Target.bsl"), "");
         std::os::unix::fs::symlink(private.join("Target.bsl"), dir.path().join("Alias.bsl"))
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn a_directory_named_like_a_source_file_is_not_a_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("Foo.bsl")).unwrap();
         write(&dir.path().join("Real.bsl"), "");
 
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn both_roles_come_out_of_one_pass() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("M.bsl"), "");
         write(&dir.path().join("M.xml"), "");
         write(&dir.path().join("M.txt"), "");
@@ -718,7 +718,7 @@ mod tests {
 
     #[test]
     fn extension_matching_ignores_case() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Upper.BSL"), "");
         write(&dir.path().join("Upper.XML"), "");
 
@@ -732,7 +732,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_is_taken_only_when_both_spellings_agree_on_its_role() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let outside = dir.path().join("outside");
         write(&outside.join("Target.bsl"), "");
         write(&outside.join("Target.txt"), "");
@@ -757,7 +757,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_aliases_in_one_root_both_come_through() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("outside/Target.bsl");
         write(&target, "");
         let root = dir.path().join("root");
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn a_file_under_two_nested_roots_comes_through_for_each() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let outer = dir.path().join("ws");
         let inner = outer.join("src/cf");
         write(&inner.join("M.bsl"), "");
@@ -791,7 +791,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_plain_file_under_a_directory_link_keeps_both_spellings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let tree = dir.path().join("tree");
         write(&tree.join("M.bsl"), "");
         let root = dir.path().join("root");
@@ -809,7 +809,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_directory_links_to_one_tree_keep_their_own_walked_spellings() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let tree = dir.path().join("tree");
         write(&tree.join("M.bsl"), "");
         let root = dir.path().join("root");
@@ -830,7 +830,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn metadata_describes_the_target_of_a_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("outside/Target.bsl");
         write(&target, &"x".repeat(4096));
         let root = dir.path().join("root");
@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn metadata_of_a_plain_file_is_its_own() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("M.bsl"), &"x".repeat(17));
 
         let outcome = walk(dir.path());
@@ -862,7 +862,7 @@ mod tests {
     /// policy, this keeps the mechanism.
     #[test]
     fn a_stated_exclusion_is_not_descended_into() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join(".build/vendor/CommonModules/X/Ext/Module.bsl"), "");
         write(&dir.path().join("CommonModules/Y/Ext/Module.bsl"), "");
         // A sibling whose name merely begins the same way: the match is on whole
@@ -889,7 +889,7 @@ mod tests {
     /// walked but unwatched.
     #[test]
     fn a_root_inside_a_hole_wins_only_for_itself() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join(".build/newext/CommonModules/E/Ext/Module.bsl"), "");
         write(&dir.path().join(".build/vendor/CommonModules/V/Ext/Module.bsl"), "");
         write(&dir.path().join("CommonModules/W/Ext/Module.bsl"), "");
@@ -916,7 +916,7 @@ mod tests {
     /// assertion is on the OUTCOME, because that is the value the destructive path reads.
     #[test]
     fn a_hole_covering_a_root_cannot_empty_the_walk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("CommonModules/W/Ext/Module.bsl"), "");
         let root = dir.path().to_path_buf();
 
@@ -941,7 +941,7 @@ mod tests {
     /// cache back in as sources.
     #[test]
     fn a_hole_under_a_root_reached_through_dot_dot_is_still_skipped() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let sources = outer.path().join("elsewhere").join("sources");
         fs::create_dir_all(outer.path().join("ws")).unwrap();
         write(&sources.join("CommonModules/W/Ext/Module.bsl"), "");
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn skipping_a_hole_costs_no_canonicalisation_per_entry() {
         let measure = |directories: usize| {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             for i in 0..directories {
                 write(&dir.path().join(format!("d{i}/M.bsl")), "");
             }
@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn no_directory_is_excluded_from_the_walk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for excluded in [".git", "target", ".build"] {
             write(&dir.path().join(excluded).join("M.bsl"), "");
         }
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn canonicalisation_is_paid_per_directory_not_per_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let dirs = 3;
         let files_per_dir = 20;
         for d in 0..dirs {
@@ -1056,7 +1056,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonicalisation_is_paid_per_file_when_every_file_is_a_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("outside/Target.bsl");
         write(&target, "");
         let root = dir.path().join("root");

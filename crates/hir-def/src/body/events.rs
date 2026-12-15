@@ -196,13 +196,13 @@ pub fn has_unresolved_jump(body: &Body) -> bool {
     for (_, stmt) in body.stmts_iter() {
         match stmt {
             Stmt::Label(label) => {
-                labels.insert(label);
+                labels.insert(crate::normalize_match_name(label));
             }
             Stmt::Goto(label) => gotos.push(label),
             _ => {}
         }
     }
-    gotos.into_iter().any(|label| !labels.contains(label))
+    gotos.into_iter().any(|label| !labels.contains(&crate::normalize_match_name(label)))
 }
 
 fn stmt_roots(body: &Body, stmt_id: StmtId, stmt: &Stmt) -> Vec<(EvalPoint, ExprIdx)> {

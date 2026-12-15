@@ -123,7 +123,7 @@ fn quiet_server(cmd: &str, _body: &str) -> (u16, String) {
 }
 
 fn config_root() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let write = |rel: &str, text: &str| {
         let path = dir.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

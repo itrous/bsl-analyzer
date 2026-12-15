@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn external_baseline_leaf_merge_replaces_only_present_leaves() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = merged(
             dir.path(),
             r#"
@@ -431,7 +431,7 @@ queryPrefix = ""
 
     #[test]
     fn external_baseline_allowed_keys_reject_source_and_unknown_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for body in [
             "[search.baseline]\nsource = 1\n",
             "[search]\nbaseline = { backend = \"postgres\" }\nsource = { root = \"x\" }\n",
@@ -451,7 +451,7 @@ queryPrefix = ""
 
     #[test]
     fn external_baseline_file_errors_name_the_missing_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for body in ["", "# only a comment\n", "[search]\n"] {
             let error = load(dir.path(), body).unwrap_err();
             assert_eq!(error.message, missing_baseline_table(), "{body}: {error}");
@@ -462,7 +462,7 @@ queryPrefix = ""
 
     #[test]
     fn external_baseline_complete_target_checks_required_fields() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let external =
             "[search.baseline]\nbackend = \"postgres\"\n[search.baseline.postgres]\nhost = \"h\"\n";
         let config_path = write(dir.path(), "bsl-analyzer.toml", "");
@@ -495,7 +495,7 @@ program = "helper"
 
     #[test]
     fn external_baseline_embedding_origins_rebase_the_external_tokenizer_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let external_dir = dir.path().join("deploy");
         std::fs::create_dir_all(&external_dir).unwrap();
         let config_path = write(
@@ -530,7 +530,7 @@ program = "helper"
 
     #[test]
     fn external_baseline_compatibility_keeps_project_source_when_patch_sets_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = merged(
             dir.path(),
             "[source]\nroot = \"src/cf\"\n",
@@ -548,7 +548,7 @@ program = "helper"
 
     #[test]
     fn external_baseline_schema_precedence_takes_the_external_leaf() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = merged(
             dir.path(),
             "[search.baseline.postgres]\nschema = \"repo-schema\"\n",

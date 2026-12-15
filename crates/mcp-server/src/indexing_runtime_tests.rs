@@ -153,7 +153,7 @@ struct Workspace {
 
 impl Workspace {
     fn new(empty: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("Configuration.xml"),
             "<Configuration><Name>Fixture</Name></Configuration>",

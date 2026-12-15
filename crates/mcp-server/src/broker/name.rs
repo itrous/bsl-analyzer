@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_runtime_endpoint_and_log_overlap_fails_before_creation() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let key = BackendKey::new(
             root.path(),
             root.path().join("cache"),
@@ -1108,7 +1108,7 @@ mod tests {
     fn launchers_creating_the_runtime_dir_together_both_get_it() {
         use std::os::unix::fs::PermissionsExt;
         for round in 0..64 {
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let dir = root.path().join(SOCKET_DIR_LEAF);
             let start = std::sync::Arc::new(std::sync::Barrier::new(2));
             let launchers: Vec<_> = (0..2)
@@ -1135,7 +1135,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_at_the_runtime_dir_is_reported_as_existing() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let dir = root.path().join(SOCKET_DIR_LEAF);
         std::os::unix::fs::symlink(root.path().join("missing"), &dir).unwrap();
         let error = create_private_dir(&dir).unwrap_err();
@@ -1150,7 +1150,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_trailing_separator_does_not_let_a_link_stand_in_for_the_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("t");
         std::fs::create_dir(&target).unwrap();
         let link = dir.path().join("l");

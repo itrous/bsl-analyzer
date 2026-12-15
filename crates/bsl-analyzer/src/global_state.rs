@@ -1363,6 +1363,13 @@ impl GlobalState {
             .any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS)
     }
 
+    /// The lexical reverse index is needed only by `UnusedParameters`; enabling other
+    /// form readers alone must not warm it.
+    pub(crate) fn notify_module_names_reader_enabled(&self) -> bool {
+        ide::DiagnosticsConfig::from_input(&self.diagnostics_config)
+            .any_enabled(&[ide::DiagnosticCode::UnusedParameters])
+    }
+
     pub(crate) fn start_foreign_handler_bindings_priming(&mut self) {
         use salsa::Database as _;
         let priming = &self.foreign_bindings_priming;
@@ -1377,7 +1384,9 @@ impl GlobalState {
         {
             return;
         }
-        if !self.foreign_bindings_readers_enabled() {
+        let prime_bindings = self.foreign_bindings_readers_enabled();
+        let prime_notify_module_names = self.notify_module_names_reader_enabled();
+        if !prime_bindings && !prime_notify_module_names {
             tracing::debug!("foreign handler bindings: every consumer disabled, priming skipped");
             self.foreign_bindings_priming.pending = false;
             return;
@@ -1390,7 +1399,12 @@ impl GlobalState {
         let spawned = self.task_pool.pool.try_spawn(move || {
             let _analysis_guard = analysis_guard;
             let task = foreign_handler_bindings_priming(move || {
-                db.prime_foreign_handler_bindings(base_db::BSL_SOURCE_ROOT)
+                if prime_bindings {
+                    db.prime_foreign_handler_bindings(base_db::BSL_SOURCE_ROOT)
+                }
+                if prime_notify_module_names {
+                    db.prime_notify_module_names(base_db::BSL_SOURCE_ROOT)
+                }
             });
             Task::DiskReadCompleted {
                 epoch: disk_read.epoch(),
@@ -1678,7 +1692,7 @@ mod vfs_race_tests {
         let mut state = GlobalState::new(sender);
         state.init_empty_source_root();
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let shared = tmp.path().join("shared");
         let project = tmp.path().join("project");
         std::fs::create_dir_all(&shared).unwrap();
@@ -1703,7 +1717,7 @@ mod vfs_race_tests {
         let mut state = GlobalState::new(sender);
         state.init_empty_source_root();
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let shared = tmp.path().join("shared");
         let project = tmp.path().join("project");
         std::fs::create_dir_all(&shared).unwrap();
@@ -1744,7 +1758,7 @@ mod vfs_race_tests {
             }
         }
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let root = tmp.path();
         let base = root.join("base");
         std::fs::create_dir_all(base.join("generated")).unwrap();
@@ -1836,7 +1850,7 @@ mod vfs_race_tests {
         state.init_empty_source_root();
         assert!(state.analysis_host.raw_database().workspace_load_complete());
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
 
         // Initial load (vfs_done = false): the gate closes until the finalize.
         state.set_workspace_root(tmp.path().to_path_buf()).expect("valid test workspace");
@@ -1877,7 +1891,7 @@ mod vfs_race_tests {
             }
         }
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
@@ -2100,9 +2114,9 @@ mod vfs_race_tests {
                 .collect()
         }
 
-        let ext = tempfile::tempdir().expect("tempdir");
+        let ext = stdx::test_temp::tempdir().expect("tempdir");
         configuration(ext.path(), true);
-        let main = tempfile::tempdir().expect("tempdir");
+        let main = stdx::test_temp::tempdir().expect("tempdir");
         configuration(main.path(), false);
 
         let warned = warnings(ext.path());
@@ -2151,7 +2165,7 @@ mod vfs_race_tests {
                 .collect()
         }
 
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let root = workspace.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let extension = root.join("ext");
@@ -2251,7 +2265,7 @@ mod vfs_race_tests {
                 None
             }
         }
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let root = tmp.path();
         for relative in [
             "Allowed.bsl",
@@ -2371,12 +2385,12 @@ mod vfs_race_tests {
                 .collect()
         };
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let root = tmp.path();
         // The extension lives OUTSIDE the workspace tree, so its presence in the
         // loader config can only come from the declared topology — never from the
         // source-root scan covering it incidentally.
-        let ext_tmp = tempfile::tempdir().expect("tempdir");
+        let ext_tmp = stdx::test_temp::tempdir().expect("tempdir");
         let ext = ext_tmp.path();
         std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::create_dir_all(root.join("generated")).unwrap();
@@ -2577,7 +2591,7 @@ mod vfs_race_tests {
             state.process_changes(false).config_file_changed
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let root = tmp.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
@@ -2644,7 +2658,7 @@ mod vfs_race_tests {
             "unset {} to run this test",
             project_model::SHARED_CONFIGURATIONS_ROOT_ENV
         );
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let store = tmp.path().join("configurations");
         shared(&store, "1.0.0");
         shared(&store, "2.0.0");
@@ -2800,7 +2814,7 @@ mod vfs_race_tests {
         let mut state = GlobalState::new(sender);
         state.vfs_done = true;
         state.init_empty_source_root();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         state.set_workspace_root(tmp.path().to_path_buf()).expect("valid empty workspace");
         let module_path = vfs::VfsPath::new("/cf/CommonModules/М/Ext/Module.bsl");
         state.vfs.write().set_file_contents(
@@ -3907,7 +3921,7 @@ mod vfs_race_tests {
     fn remove_directories_invalidates_open_origin_but_keeps_editor_buffer() {
         use base_db::SourceDatabase;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let editor_dir = root.path().join("Editor");
         std::fs::create_dir_all(&editor_dir).unwrap();
         let caller = editor_dir.join("Caller.bsl");
@@ -3978,7 +3992,7 @@ mod vfs_race_tests {
     fn closed_file_disk_backed_and_overlay_to_disk_transition() {
         use base_db::SourceDatabase;
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, "Процедура А() КонецПроцедуры").expect("write");
 
@@ -4655,7 +4669,7 @@ mod vfs_race_tests {
             )
         }
 
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = stdx::test_temp::tempdir().expect("tempdir");
         let main_root = root.path().join("src/cf");
         let services_dir = main_root.join("HTTPServices");
         let service_a_module_path = services_dir.join("СервисА/Ext/Module.bsl");
@@ -4752,7 +4766,7 @@ mod vfs_race_tests {
             )
         }
 
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = stdx::test_temp::tempdir().expect("tempdir");
         let main_root = root.path().join("src/cf");
         let services_dir = main_root.join("WebServices");
         let service_a_module_path = services_dir.join("СервисА/Ext/Module.bsl");

@@ -550,6 +550,21 @@ fn has_error_node(node: &SyntaxNode) -> bool {
     node.descendants().any(|n| n.kind() == SyntaxKind::ERROR)
 }
 
+// A module directive can wrap entire methods. Their errors belong to separate bodies,
+// just as their statements are excluded from the module's preprocessor branches.
+fn module_directive_has_error(node: &SyntaxNode) -> bool {
+    let mut walk = node.preorder();
+    while let Some(event) = walk.next() {
+        let syntax::WalkEvent::Enter(child) = event else { continue };
+        match child.kind() {
+            SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => walk.skip_subtree(),
+            SyntaxKind::ERROR => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
@@ -575,7 +590,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             ctx.body.lowering_incomplete = true;
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
-            if has_error_node(&node) {
+            if module_directive_has_error(&node) {
                 ctx.body.lowering_incomplete = true;
             }
             if let Some(stmt) = preproc::lower_preproc_if(&mut ctx, &node) {

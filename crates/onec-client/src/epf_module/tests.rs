@@ -41,6 +41,34 @@ fn serve_response(
     delay: Duration,
     chunked: bool,
 ) -> (String, std::thread::JoinHandle<(Vec<u8>, usize)>) {
+    serve_with_gate(status, body, chunked, move || std::thread::sleep(delay))
+}
+
+struct HeldServer {
+    url: String,
+    release: std::sync::mpsc::Sender<()>,
+    server: std::thread::JoinHandle<(Vec<u8>, usize)>,
+}
+
+fn serve_held(status: &str, body: String) -> HeldServer {
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (url, server) = serve_with_gate(status, body, false, move || {
+        // Still well below the 30 s default HTTP timeout, so dropping or raising the
+        // per-request budget cannot pass by waiting for the default to expire.
+        let _ = release_rx.recv_timeout(Duration::from_secs(20));
+    });
+    HeldServer { url, release: release_tx, server }
+}
+
+fn serve_with_gate<F>(
+    status: &str,
+    body: String,
+    chunked: bool,
+    gate: F,
+) -> (String, std::thread::JoinHandle<(Vec<u8>, usize)>)
+where
+    F: FnOnce() + Send + 'static,
+{
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let status = status.to_owned();
@@ -73,7 +101,7 @@ fn serve_response(
             assert!(count > 0);
             bytes.extend_from_slice(&chunk[..count]);
         }
-        std::thread::sleep(delay);
+        gate();
         let response = if chunked {
             format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len())
         } else {
@@ -161,18 +189,28 @@ async fn cancellation_deadline_and_bad_id_stop_before_http() {
 async fn finite_http_budget_has_one_attempt() {
     let request = module_request();
     let module = epf_carrier::admit(&request).unwrap();
-    let (url, server) = serve("200 OK", acknowledgement().to_string(), Duration::from_millis(150));
-    let error = Client::new(&url, "", "")
-        .check_epf_module(
+    let held = serve_held("200 OK", acknowledgement().to_string());
+    let start = Instant::now();
+    // Freeze the deadline clock so pre-request scheduling cannot turn the expected
+    // HTTP timeout into a local epf_deadline_exceeded rejection. The 500 ms budget
+    // leaves wide margin for loopback transmission, and the server holds its response
+    // until released, so the deadline, not the fixture, always ends the attempt.
+    let error = Client::new(&held.url, "", "")
+        .check_epf_module_with_clock(
             "epf-test",
             &module,
-            Instant::now() + Duration::from_millis(70),
+            start + Duration::from_millis(500),
             &CancellationToken::new(),
+            || start,
         )
         .await
         .unwrap_err();
+    let _ = held.release.send(());
     assert!(matches!(error, Error::Request(ref inner) if inner.is_timeout()));
-    assert_eq!(server.join().unwrap().1, 1);
+    let (body, count) = held.server.join().unwrap();
+    assert_eq!(count, 1);
+    let frame: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(frame["timeout_ms"], 500);
 }
 
 #[tokio::test]

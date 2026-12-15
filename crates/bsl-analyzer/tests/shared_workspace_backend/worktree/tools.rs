@@ -4,8 +4,8 @@ use super::*;
 async fn worktree_outline_and_query_use_the_session_roots() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let executable = OwnedExecutable::copy();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();

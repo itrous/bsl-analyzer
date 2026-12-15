@@ -722,7 +722,7 @@ mod tests {
     /// reader finds out which happened. Every exit arriving at one word threw that away.
     #[test]
     fn terminal_lease_exit_preserves_its_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         let lease = crate::workspace_lease::WorkspaceLease::claim(root);
@@ -953,7 +953,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let handle = OverlayBacklog::default();
         let clock = Arc::new(test_probe::TestClock::default());
@@ -1058,7 +1058,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let handle = OverlayBacklog::default();
         let clock = Arc::new(test_probe::TestClock::default());
@@ -1164,7 +1164,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let handle = OverlayBacklog::default();
         let clock = Arc::new(test_probe::TestClock::default());
@@ -1328,7 +1328,7 @@ mod tests {
 
     #[test]
     fn the_owner_reads_back_a_mark_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let (handle, stop) = start(&shared, &WorkspaceLease::unmanaged(), None, FAST);
         edit(&shared, &dir.path().join("M0.bsl"), "Процедура Новая() Экспорт\nКонецПроцедуры\n");
@@ -1339,7 +1339,7 @@ mod tests {
 
     #[test]
     fn a_terminal_lease_stops_the_owner() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let lease = WorkspaceLease::claim(dir.path());
         let (handle, stop) = start(&shared, &lease, None, FAST);
@@ -1378,7 +1378,7 @@ mod tests {
     /// and still left because it was stopped, which is what its status has to say.
     #[test]
     fn an_owner_stopped_before_the_lease_is_handed_back_reports_an_ordinary_stop() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (handle, stop, lease, go) = owner_held_at_its_wait(dir.path());
         stop.stop();
         lease.release();
@@ -1396,7 +1396,7 @@ mod tests {
     /// time it says so.
     #[test]
     fn a_stop_landing_after_the_exit_decision_does_not_rename_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (handle, stop, lease, go) = owner_held_at_its_wait(dir.path());
         let (at_exit, reached) = std::sync::mpsc::channel();
         let (leave, allowed) = std::sync::mpsc::channel::<()>();
@@ -1424,7 +1424,7 @@ mod tests {
     /// owner was stopped, keep their own words.
     #[test]
     fn an_owner_leaving_for_its_lease_keeps_the_lease_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (handle, stop, lease, go) = owner_held_at_its_wait(dir.path());
         lease.release();
         go.send(()).unwrap();
@@ -1432,7 +1432,7 @@ mod tests {
         assert!(eventually(|| stop.live() == 0), "the owner stayed");
         assert_eq!(handle.state(), BacklogState::Stopped { reason: "the lease went terminal" });
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (handle, stop, lease, go) = owner_held_at_its_wait(dir.path());
         let newer = WorkspaceLease::claim(dir.path());
         assert!(eventually(|| lease.is_superseded()), "the stand needs the takeover observed",);
@@ -1450,7 +1450,7 @@ mod tests {
     /// straight on to the next: no idle tick, no pause, between them.
     #[test]
     fn a_large_backlog_drains_without_pauses_between_batches() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let files = 3 * bsl_search::POINT_BATCH_KEYS + 5;
         let shared = engine_over(dir.path(), files);
         // An idle tick no ordinary run reaches: an owner that pauses on one between batches
@@ -1487,7 +1487,7 @@ mod tests {
     /// inside it is not.
     #[test]
     fn a_publication_past_its_bound_is_counted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 2);
         for (slow_hold, counted) in [(Duration::ZERO, true), (Duration::from_secs(30), false)] {
             let (handle, stop) =
@@ -1510,7 +1510,7 @@ mod tests {
     /// driver does; an owner with nothing left to do does not.
     #[test]
     fn a_backlog_in_progress_counts_as_background_work() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 3);
         let (handle, stop) = start(&shared, &WorkspaceLease::unmanaged(), None, FAST);
         let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1542,7 +1542,7 @@ mod tests {
     /// not hold the process for an idle tick after the work is done.
     #[test]
     fn a_drained_backlog_stops_counting_as_work_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let pacing = Pacing { idle_tick: Duration::from_secs(30), ..FAST };
         let (handle, stop) = start(&shared, &WorkspaceLease::unmanaged(), None, pacing);
@@ -1560,7 +1560,7 @@ mod tests {
     /// owner reads no further file, publishes nothing, and leaves.
     #[test]
     fn a_stop_during_preparation_is_answered_between_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let files = 20;
         let shared = engine_over(dir.path(), files);
         let (handle, stop) = start(&shared, &WorkspaceLease::unmanaged(), None, FAST);
@@ -1590,7 +1590,7 @@ mod tests {
     /// lock: no capture, no publication — however many idle ticks and request wakes pass.
     #[test]
     fn an_empty_backlog_never_takes_the_interprocess_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let lease = WorkspaceLease::claim(dir.path());
         let (handle, stop) = start(&shared, &lease, None, FAST);
@@ -1609,7 +1609,7 @@ mod tests {
     /// over a mark it was told about.
     #[test]
     fn a_signal_before_the_wait_is_not_lost() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 2);
         let pacing = Pacing { idle_tick: Duration::from_secs(30), ..FAST };
         let handle = OverlayBacklog::default();
@@ -1648,7 +1648,7 @@ mod tests {
     /// a real writer lock refuses.
     #[test]
     fn wakes_do_not_step_around_the_backoff() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over_held_writer(dir.path(), 1);
         let holder = rusqlite::Connection::open(dir.path().join("search.db")).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1720,7 +1720,7 @@ mod tests {
     /// comes back to the batch it kept, and settles it once the writer lets go.
     #[test]
     fn a_refused_commit_is_backed_off_and_returned_to_on_the_system_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over_held_writer(dir.path(), 1);
         let holder = rusqlite::Connection::open(dir.path().join("search.db")).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1751,7 +1751,7 @@ mod tests {
     /// stay. A fresh fact does.
     #[test]
     fn an_exhausted_owner_is_revived_by_a_fresh_fact_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over_held_writer(dir.path(), 1);
         let holder = rusqlite::Connection::open(dir.path().join("search.db")).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1789,7 +1789,7 @@ mod tests {
     /// a fresh fact, however often it is woken.
     #[test]
     fn a_failing_batch_waits_for_a_fresh_fact() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         rusqlite::Connection::open(dir.path().join("search.db"))
             .unwrap()
@@ -1815,7 +1815,7 @@ mod tests {
     /// come from an owner that skipped its schedule.
     #[test]
     fn a_key_that_keeps_failing_is_retried_on_the_schedule() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let handle = OverlayBacklog::default();
         *handle.probe.clock.lock().unwrap() = Some(Arc::new(test_probe::TestClock::default()));
@@ -1863,7 +1863,7 @@ mod tests {
                 bsl_search::SnapshotFetch::Unavailable
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
@@ -1913,7 +1913,7 @@ mod tests {
     /// during that backoff is answered at once.
     #[test]
     fn a_held_writer_lock_refuses_the_commit_and_a_stop_is_answered_during_the_backoff() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let lease = WorkspaceLease::claim(dir.path());
         let held = lease.hold_file_lock_for_test();
@@ -1939,7 +1939,7 @@ mod tests {
     /// gets: the lock is someone else's and usually brief, and the changed files are ready.
     #[test]
     fn a_busy_commit_is_offered_again_soon() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over_held_writer(dir.path(), 1);
         let held = rusqlite::Connection::open(dir.path().join("search.db")).unwrap();
         held.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1961,7 +1961,7 @@ mod tests {
     /// not where the spent obligation's doubling left off.
     #[test]
     fn a_revived_owner_starts_its_busy_schedule_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over_held_writer(dir.path(), 1);
         let holder = rusqlite::Connection::open(dir.path().join("search.db")).unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1985,7 +1985,7 @@ mod tests {
     /// driver is woken but not revived: a driver waiting for a fresh signal keeps waiting.
     #[test]
     fn batches_wake_the_embedding_driver_without_reviving_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = engine_over(dir.path(), 1);
         let retry =
             super::super::overlay_retry::OverlayRetry::unstarted_for_test(Arc::clone(&shared));
@@ -2011,7 +2011,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура Первая() Экспорт\nКонецПроцедуры\n").unwrap();
         let mut engine =

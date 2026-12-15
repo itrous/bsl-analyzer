@@ -42,7 +42,7 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     pub(crate) fn new(form: Form) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Resolved, because the temp directory may sit behind a link (`/var` on macOS), and in
         // the spelling the rest of the server uses: `canonicalize` alone answers with the
         // Windows verbatim prefix, which a `file:` URL round-trip drops — the scope key and the

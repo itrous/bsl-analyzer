@@ -2224,7 +2224,7 @@ mod tests {
     fn rejects_graph_from_b0_projection_schema_version() {
         const B0_SCHEMA_VERSION: u32 = 25;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         GraphDbWriter::create(&path)
             .unwrap()
@@ -2258,7 +2258,7 @@ mod tests {
 
     #[test]
     fn graph_context_does_not_build_method_locations() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = "CommonModules/Контракт/Ext/Module.bsl";
         let source = "Процедура Метод() Экспорт\nКонецПроцедуры\n";
         let source_path = dir.path().join(module);
@@ -2360,7 +2360,7 @@ mod tests {
     /// identity: it is rebuilt. One of a newer format is refused as newer, not as broken.
     #[test]
     fn a_database_without_identity_or_of_a_newer_format_is_not_served() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let create = || {
             let _ = std::fs::remove_file(&path);
@@ -2403,7 +2403,7 @@ mod tests {
     /// before any lookup) keeps the open failure alone.
     #[test]
     fn an_open_failure_names_the_file_missing_only_when_it_is_known_to_be_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let absent = dir.path().join("bsl-graph.db");
         let error = format!("{:#}", GraphDb::open(&absent).err().expect("nothing to open"));
@@ -2438,7 +2438,7 @@ mod tests {
     /// `contains` edge would otherwise hand back.
     #[test]
     fn an_objects_own_file_is_not_a_file_that_references_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db");
         let mut writer = GraphDbWriter::create(&path).unwrap();
         writer
@@ -2602,7 +2602,7 @@ mod tests {
     /// object's `attribute/…` ids is included, and an unrelated object's edges are excluded.
     #[test]
     fn referencing_files_returns_readers_of_mdo_and_its_attributes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE nodes (id TEXT NOT NULL, kind TEXT NOT NULL, file_root_id TEXT, file_path TEXT);\
@@ -2686,7 +2686,7 @@ mod tests {
 
     #[test]
     fn qualified_method_resolution_keeps_the_callers_of_the_durable_id() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let path = directory.path().join("graph.db");
         let target = "method/common/УчетЗарплаты/ДанныеФизическихЛиц";
         let caller = "method/common/Потребитель/Прочитать";

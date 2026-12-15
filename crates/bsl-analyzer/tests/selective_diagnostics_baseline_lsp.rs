@@ -11,7 +11,7 @@ const UNSUPPRESSED: &str =
     "Процедура Тест()\n    // bsl-analyzer:off NoSuchRule\n    А = А;\nКонецПроцедуры\n";
 
 fn selective_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for source in ["src/cf", "src/cfe/Ext"] {
         std::fs::create_dir_all(dir.path().join(source)).unwrap();
         std::fs::write(dir.path().join(source).join("Configuration.xml"), "<Configuration/>")
@@ -40,7 +40,7 @@ include = ["main"]
 }
 
 fn full_manifest_selective_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for source in ["src/cf", "src/cfe/Ext"] {
         std::fs::create_dir_all(dir.path().join(source)).unwrap();
         std::fs::write(dir.path().join(source).join("Configuration.xml"), "<Configuration/>")

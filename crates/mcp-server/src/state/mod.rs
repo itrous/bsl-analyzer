@@ -1643,7 +1643,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_shutdown_waits_for_owners_before_releasing_lease() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut state = SharedState::shared();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         state.workspace_lease = lease.clone();
@@ -1778,7 +1778,7 @@ mod tests {
 
     #[test]
     fn workspace_search_flattens_callback_error_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = bsl_search::SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
         let shared: SharedSearchEngine = crate::state::shared_engine(Some(engine));
         let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -1803,7 +1803,7 @@ mod tests {
 
     #[test]
     fn terminal_supersession_is_not_transient_nonownership() {
-        let transient_dir = tempfile::tempdir().unwrap();
+        let transient_dir = stdx::test_temp::tempdir().unwrap();
         let transient_cache =
             crate::cache::WorkspaceCacheLayout::for_workspace(transient_dir.path());
         let holder = crate::workspace_lease::WorkspaceLease::hold_cache_lock_for(
@@ -1817,14 +1817,14 @@ mod tests {
         assert!(!transient.is_superseded());
         crate::test_wait::join(holder, "cache lock holder exits").unwrap();
 
-        let released_dir = tempfile::tempdir().unwrap();
+        let released_dir = stdx::test_temp::tempdir().unwrap();
         let released = crate::workspace_lease::WorkspaceLease::claim(released_dir.path());
         state.workspace_lease = released.clone();
         released.release();
         assert!(!state.superseded(), "normal release is not supersession");
         assert!(!state.owns_caches());
 
-        let terminal_dir = tempfile::tempdir().unwrap();
+        let terminal_dir = stdx::test_temp::tempdir().unwrap();
         let old = crate::workspace_lease::WorkspaceLease::claim(terminal_dir.path());
         state.workspace_lease = old.clone();
         // The lease's own heartbeat refreshes ownership every second under this lock; holding it
@@ -1843,7 +1843,7 @@ mod tests {
 
     #[test]
     fn superseded_check_never_waits_for_the_lease_lifecycle_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         let mut state = SharedState::shared();
         state.workspace_lease = lease.clone();
@@ -1920,7 +1920,7 @@ mod standalone_extension_tests {
     #[test]
     fn the_advisory_is_seeded_at_boot_and_scope_drift_stops_the_session() {
         let _env = super::test_support::env_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         configuration(root, "cf", false);
         configuration(root, "ext", true);
@@ -1953,7 +1953,7 @@ mod standalone_extension_tests {
     #[test]
     fn a_status_read_never_reads_the_project_from_disk() {
         let _env = super::test_support::env_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         configuration(root, "cf", false);
         configuration(root, "ext", true);
@@ -2015,7 +2015,7 @@ mod consumer_phase_tests {
     /// polling) nothing does, so the consumer still reads as starting.
     #[test]
     fn an_attached_consumer_on_a_hub_still_arming_is_starting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -2042,7 +2042,7 @@ mod background_lifetime_tests {
         use std::time::Duration;
 
         let _env = super::test_support::env_lock();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("cf");
         std::fs::create_dir_all(cf.join("CommonModules").join("Общий").join("Ext")).unwrap();
         std::fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -2079,7 +2079,7 @@ mod background_lifetime_tests {
 
         let _env = super::test_support::env_lock();
         let _embedding_url = super::test_support::EnvVarGuard::unset("EMBEDDING_URL");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("cf");
         let module = cf.join("CommonModules").join("Общий").join("Ext").join("Module.bsl");
         std::fs::create_dir_all(module.parent().unwrap()).unwrap();
@@ -2114,7 +2114,7 @@ mod background_lifetime_tests {
         use std::time::Duration;
 
         const PERIOD: Duration = Duration::from_millis(20);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(dir.path().join("Модуль.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_polling(
             vec![WatchTarget::recursive(dir.path().to_path_buf())],
@@ -2160,7 +2160,7 @@ mod background_lifetime_tests {
         use std::time::Duration;
 
         const PERIOD: Duration = Duration::from_millis(20);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let watched = dir.path().join("наблюдаемый");
         let blind = dir.path().join("слепой");
         std::fs::create_dir_all(&watched).unwrap();
@@ -2208,7 +2208,7 @@ mod background_lifetime_tests {
         // Under `timing_contract` a minute, and half of it is the bound below; ordinary runs
         // retain a ten-minute hang guard in case an owner sleeps through its stop.
         const HUB_WAIT: Duration = test_utils::wait::hang_guard(Duration::from_secs(60));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
 

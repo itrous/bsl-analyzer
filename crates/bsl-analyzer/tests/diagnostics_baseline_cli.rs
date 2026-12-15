@@ -22,7 +22,7 @@ fn assert_success(output: &std::process::Output) {
 }
 
 fn setup() -> TempDir {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     for root in ["src/cf", "src/cfe/ext"] {
         fs::create_dir_all(temp.path().join(root)).unwrap();
         fs::write(temp.path().join(root).join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -287,7 +287,7 @@ const FINALITY_MODULE: &str = "src/cf/CommonModules/М/Ext/Module.bsl";
 /// A project whose module holds the recorded self-assignments a and b on 1-based lines 2
 /// and 3, with `SelfAssign` named explicitly so the fixture does not rest on its default.
 fn finality_project(baseline: &str) -> TempDir {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     for root in ["src/cf", "src/cfe/ext"] {
         fs::create_dir_all(temp.path().join(root)).unwrap();
         fs::write(temp.path().join(root).join("Configuration.xml"), "<Configuration/>").unwrap();

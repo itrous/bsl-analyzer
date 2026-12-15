@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn the_scan_universe_is_every_root_the_project_declares() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         workspace_with_an_extension(root);
         let project = project_model::Project::new(root).expect("valid test project");
@@ -574,7 +574,7 @@ mod tests {
     /// the extension yields no module from it, which is the defect itself.
     #[test]
     fn a_module_in_an_extension_reaches_the_graph_universe() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         workspace_with_an_extension(root);
         let project = project_model::Project::new(root).expect("valid test project");
@@ -592,7 +592,7 @@ mod tests {
     /// and for the search roots, and a project without patterns keeps its scope stamp.
     #[test]
     fn exclude_globs_narrow_the_graph_universe_and_the_search_roots() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         for relative in [
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn a_fully_excluded_root_is_not_restored_by_the_graph_scanner() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         workspace_with_an_extension(root);
         let ordinary = project_model::Project::new(root).unwrap();
@@ -681,7 +681,7 @@ mod tests {
         ignore = "the scanned path is spelled differently from the fixture path on Windows"
     )]
     fn user_exclusions_change_portable_identity_and_the_scanned_universe() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         workspace_with_an_extension(root);
         let hidden = root.join("src/cf/CommonModules/Hidden/Ext/Module.bsl");
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn graph_batches_share_revisions_without_registering_the_whole_source_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let files: Vec<_> = (0..128)
             .map(|index| {
                 let file_id = vfs::FileId(index);
@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn graph_batch_snapshot_marks_unreadable_and_detects_drift_on_lazy_load() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let caller = (vfs::FileId(0), dir.path().join("caller.bsl"));
         let unreadable = (vfs::FileId(1), dir.path().join("unreadable.bsl"));
         let drifted = (vfs::FileId(2), dir.path().join("drifted.bsl"));
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_batch_load_detects_drift_from_its_frozen_revision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = (vfs::FileId(0), dir.path().join("module.bsl"));
         fs::write(&file.1, "Процедура ДоСнимка() КонецПроцедуры").unwrap();
         let snapshot = GraphBatchSnapshot::capture(std::slice::from_ref(&file));
@@ -839,7 +839,7 @@ mod tests {
 
     #[test]
     fn capture_from_universe_reuses_scanned_revisions_and_marks_invalid_utf8_unreadable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let valid_path = dir.path().join("valid.bsl");
         let bad_utf8_path = dir.path().join("bad.bsl");
         fs::write(&valid_path, "Процедура Тест() КонецПроцедуры").unwrap();
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn an_owned_cache_directory_created_during_the_first_build_keeps_topology() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
 
@@ -909,7 +909,7 @@ mod external_owner_inputs_tests {
 
     #[test]
     fn external_owner_dependency_freshness_survives_reopen_and_unchanged_probes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         fixture(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);

@@ -56,7 +56,7 @@ fn setup() -> Fixture {
 }
 
 fn setup_with(base: &str, ext: &str) -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -293,7 +293,7 @@ fn write_common_module(root: &std::path::Path, name: &str, uuid_tail: &str, body
 }
 
 fn setup_adopted() -> AdoptedFixture {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_x_root = temp.path().join("src/cfe/X");
     let ext_y_root = temp.path().join("src/cfe/Y");
@@ -442,7 +442,7 @@ fn sibling_extension_caller_sees_base_but_not_foreign_added_method() {
 /// Пара base/расширение, где написание конвенционных сегментов у расширения
 /// отличается регистром: связывание обязано найти нижнерегистровую базу.
 fn setup_with_rel_paths(base_rel: &str, ext_rel: &str) -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();

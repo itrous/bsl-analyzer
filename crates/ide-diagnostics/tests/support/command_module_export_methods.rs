@@ -182,7 +182,7 @@ fn command_module_diagnostics(
     source: &str,
     run: impl FnOnce(&DiagnosticsContext<'_>) -> Vec<Diagnostic>,
 ) -> (Vec<Diagnostic>, String) {
-    let dir = tempfile::tempdir().expect("temporary command configuration");
+    let dir = stdx::test_temp::tempdir().expect("temporary command configuration");
     let root = dir.path();
     let command_dir = root.join("CommonCommands/ПроверкаЭкспортов");
     fs::create_dir_all(command_dir.join("Ext")).unwrap();

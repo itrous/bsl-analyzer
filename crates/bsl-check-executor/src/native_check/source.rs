@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn configuration_script_variant_is_read_from_the_dump_not_assumed() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             directory.path().join("Configuration.xml"),
             "<Configuration><Properties><ScriptVariant>English</ScriptVariant></Properties></Configuration>",
@@ -925,7 +925,7 @@ mod tests {
         use super::super::types::ModuleType;
         use std::os::unix::fs::symlink;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let target = directory.path().join("Документ.Заказ.МодульОбъекта.txt");
         std::fs::write(&target, "old module").unwrap();
         assert_eq!(
@@ -956,7 +956,7 @@ mod tests {
 
     #[test]
     fn form_context_uses_metadata_owner_xml_not_form_body_xml() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let common_forms = directory.path().join("CommonForms");
         std::fs::create_dir_all(common_forms.join("Форма/Ext")).unwrap();
         std::fs::write(

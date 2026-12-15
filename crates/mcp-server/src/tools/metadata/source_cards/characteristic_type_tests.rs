@@ -12,7 +12,7 @@ fn resident(
     properties: &str,
     include_extension: bool,
 ) -> (ide::RootDatabaseImpl, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = stdx::test_temp::tempdir().unwrap();
     let mut db = ide::RootDatabaseImpl::new();
     let base = directory.path().join("base");
     let visible = directory.path().join("visible");

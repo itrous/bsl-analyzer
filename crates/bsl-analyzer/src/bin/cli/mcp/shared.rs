@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn shared_identity_changes_for_resolved_config_fields_outside_cache_scope() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         let config_path = workspace.path().join("bsl-analyzer.toml");
         std::fs::write(&config_path, "[diagnostics.baseline]\npath = \"one.json\"\n").unwrap();
@@ -1090,8 +1090,8 @@ mod tests {
 
     #[test]
     fn safe_config_identity_excludes_credentials_and_embedding_url_userinfo() {
-        let first_dir = tempfile::tempdir().unwrap();
-        let second_dir = tempfile::tempdir().unwrap();
+        let first_dir = stdx::test_temp::tempdir().unwrap();
+        let second_dir = stdx::test_temp::tempdir().unwrap();
         let first = first_dir.path().join("bsl-analyzer.toml");
         let second = second_dir.path().join("bsl-analyzer.toml");
         std::fs::write(
@@ -1114,7 +1114,7 @@ mod tests {
 
     #[test]
     fn the_map_key_types_flag_alone_forks_the_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let load = |body: &str| {
             let path = dir.path().join("bsl-analyzer.toml");
             std::fs::write(&path, body).unwrap();
@@ -1139,8 +1139,8 @@ mod tests {
 
     #[test]
     fn embedding_url_query_forks_the_identity() {
-        let first_dir = tempfile::tempdir().unwrap();
-        let second_dir = tempfile::tempdir().unwrap();
+        let first_dir = stdx::test_temp::tempdir().unwrap();
+        let second_dir = stdx::test_temp::tempdir().unwrap();
         let first = first_dir.path().join("bsl-analyzer.toml");
         let second = second_dir.path().join("bsl-analyzer.toml");
         std::fs::write(
@@ -1161,7 +1161,7 @@ mod tests {
 
     #[test]
     fn platform_identity_tracks_external_manifest_changes_at_the_same_path() {
-        let package = tempfile::tempdir().unwrap();
+        let package = stdx::test_temp::tempdir().unwrap();
         let manifest = package.path().join("manifest.json");
         std::fs::write(&manifest, "{\"platform_version\":\"8.3.1\",\"sha256\":\"one\"}").unwrap();
         let request = bsl_platform::PlatformHelpRequest::ExternalPath(package.path().to_path_buf());
@@ -1331,7 +1331,7 @@ mod tests {
         const CHILD: &str = "BSL_BASELINE_IDENTITY_CHILD";
         const DIR: &str = "BSL_BASELINE_IDENTITY_DIR";
         let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let config = dir.path().join("bsl-analyzer.toml");
             let write_helper = |args: &str| {
                 std::fs::write(

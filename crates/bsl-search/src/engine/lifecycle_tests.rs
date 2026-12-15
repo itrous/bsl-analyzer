@@ -7,7 +7,7 @@ const HANG_WATCHDOG: std::time::Duration =
 
 #[test]
 fn profiled_constructor_blocks_unproven_vectors_but_keeps_lexical_search() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let db_path = dir.path().join("search.db");
     let mut store = crate::Store::open(&db_path).unwrap();
     let chunks = code_chunk::Chunker::chunk("Процедура Needle()\nКонецПроцедуры");
@@ -40,7 +40,7 @@ fn profiled_constructor_blocks_unproven_vectors_but_keeps_lexical_search() {
 
 #[test]
 fn profiled_embedding_pass_refuses_unproven_vectors_without_claiming_coverage() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let db_path = dir.path().join("search.db");
     let mut store = crate::Store::open(&db_path).unwrap();
     let chunks = code_chunk::Chunker::chunk("Процедура Needle()\nКонецПроцедуры");
@@ -243,7 +243,7 @@ fn seed(path: &Path, complete: usize, pending: usize) -> Store {
 
 #[test]
 fn vector_lifecycle_artifact_publish_refuses_changed_generation_without_installing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     let store = seed(&path, 1, 0);
     let (generation, data) = store.load_all_embeddings_with_generation(3).unwrap();
@@ -283,7 +283,7 @@ fn terminal(records: &[Value]) -> &Value {
 #[test]
 #[ignore = "нестабилен под параллельной нагрузкой: изредка committed_totals.embeddings_written терминальной записи равно 0 при двух записанных векторах; запуск: cargo test -p bsl-search engine::lifecycle_tests::vector_lifecycle_partial_resume_only_submits_pending_then_warm_skip -- --exact --ignored"]
 fn vector_lifecycle_partial_resume_only_submits_pending_then_warm_skip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     let store = seed(&path, 1, 2);
     let preserved = store.load_all_embeddings(3).unwrap()[0].clone();
@@ -341,7 +341,7 @@ fn vector_lifecycle_partial_resume_only_submits_pending_then_warm_skip() {
 
 #[test]
 fn interactive_query_embedding_is_not_counted_as_document_ingest() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     let (embedder, requests) = server(1, || {});
     let batch = Batch::new(&path, Reason::Embedding);
@@ -361,7 +361,7 @@ fn interactive_query_embedding_is_not_counted_as_document_ingest() {
 #[test]
 fn vector_lifecycle_refusal_and_failure_retain_earlier_committed_batch() {
     for failed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seed(&dir.path().join("search.db"), 0, 2);
         let (embedder, requests) = server(2, || {});
         let mut commits = 0;
@@ -406,7 +406,7 @@ fn vector_lifecycle_refusal_and_failure_retain_earlier_committed_batch() {
 
 #[test]
 fn late_embedding_response_cannot_write_after_rowid_reuse_for_new_payload() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     let mut store = Store::open(&path).unwrap();
     let old = crate::Chunk {
@@ -508,7 +508,7 @@ fn sampling_batches(
 fn payload_pending_publication_retains_commits_and_recovers_in_both_paths() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
     for fenced in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let store = seed(&path, 1, 3);
         let preserved = store.load_all_embeddings(3).unwrap()[0].clone();
@@ -595,7 +595,7 @@ fn payload_pending_publication_owner_and_cancel_win_after_failed_request() {
     use std::sync::atomic::AtomicBool;
     for fenced in [false, true] {
         for outcome in 0..4 {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             let store = seed(&path, 0, 1);
             let completed_request = Arc::new(AtomicBool::new(false));
@@ -663,7 +663,7 @@ fn payload_documents() -> (String, Vec<crate::IndexedDocument>, usize) {
 fn index_directory_reuses_vectors_for_unchanged_semantic_payloads() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let (content, documents, limit) = payload_documents();
     let source = dir.path().join("Module.bsl");
     std::fs::write(&source, &content).unwrap();
@@ -784,7 +784,7 @@ fn index_directory_reuses_vectors_for_unchanged_semantic_payloads() {
 fn payload_file_collection_mapping_cached_gaps_and_batch_totals() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
     for collection_sync in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (content, mut docs, limit) = payload_documents();
         std::fs::write(dir.path().join("Module.bsl"), content).unwrap();
         let progress = IndexProgress::new();
@@ -839,7 +839,7 @@ fn payload_file_collection_mapping_cached_gaps_and_batch_totals() {
 #[test]
 fn payload_overlay_prime_installs_the_lexical_overlay_before_reporting_embedding_failure() {
     use crate::embedder::payload_tests::PayloadServer;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("Module.bsl"), "Процедура Тест()\nКонецПроцедуры").unwrap();
     let server = PayloadServer::new(|_, _| (401, "refused".into()));
     let config = SearchConfig {
@@ -879,7 +879,7 @@ fn payload_overlay_prime_installs_the_lexical_overlay_before_reporting_embedding
 fn payload_file_collection_failed_file_keeps_its_previous_atomic_version() {
     use crate::embedder::payload_tests::{success, PayloadServer};
     for collection_sync in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let (content, docs, limit) = payload_documents();
         std::fs::write(dir.path().join("Module.bsl"), content).unwrap();
@@ -924,7 +924,7 @@ fn payload_file_collection_failed_file_keeps_its_previous_atomic_version() {
 #[test]
 fn payload_reference_publication_preserves_lexical_failure_then_retries_in_order() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let documents: Vec<_> = (0..5)
         .map(|i| Document {
             title: format!("Справка{i}"),
@@ -1017,7 +1017,7 @@ fn payload_configuration_standalone_rejects_zero_for_empty_or_cached_work() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
     let server = PayloadServer::new(success);
     for cached in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         if cached {
             std::fs::write(dir.path().join("Cached.bsl"), "Процедура Кэш()\nКонецПроцедуры")
                 .unwrap();
@@ -1067,7 +1067,7 @@ fn payload_configuration_standalone_rejects_zero_for_empty_or_cached_work() {
 #[test]
 fn payload_overlay_offlock_preserves_paid_cache_and_checks_between_requests() {
     use crate::embedder::payload_tests::{success, vector, PayloadServer};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let store = Store::open(&dir.path().join("overlay.db")).unwrap();
     let missing: HashMap<_, _> =
         (0..4).map(|i| (format!("key{i}"), format!("Текст запроса {i}"))).collect();
@@ -1147,7 +1147,7 @@ fn payload_overlay_offlock_preserves_paid_cache_and_checks_between_requests() {
 #[test]
 fn payload_overlay_offlock_drops_a_response_that_arrives_after_ownership_is_lost() {
     use crate::embedder::payload_tests::{success, PayloadServer};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let store = Store::open(&dir.path().join("overlay.db")).unwrap();
     let missing: HashMap<_, _> = [("key0".to_owned(), "Текст запроса".to_owned())].into();
     let server = PayloadServer::new(success);
@@ -1170,7 +1170,7 @@ fn payload_overlay_offlock_drops_a_response_that_arrives_after_ownership_is_lost
 
 #[test]
 fn vector_lifecycle_startup_snapshot_precedes_fence_with_root_mode_metadata() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     drop(seed(&path, 1, 1));
     let records = capture(|| {
@@ -1198,7 +1198,7 @@ fn vector_lifecycle_startup_snapshot_precedes_fence_with_root_mode_metadata() {
 #[test]
 fn vector_lifecycle_each_open_snapshots_once_before_schema_reset() {
     for fenced in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         drop(seed(&path, 1, 1));
         rusqlite::Connection::open(&path)
@@ -1247,7 +1247,7 @@ fn vector_lifecycle_context_and_mode_decisions_preserve_exact_loss() {
             Some("fixture context".into())
         }
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     drop(seed(&path, 1, 1));
     let mut engine = SearchEngine::fts_only(&path).unwrap();
@@ -1292,7 +1292,7 @@ fn vector_lifecycle_context_and_mode_decisions_preserve_exact_loss() {
 #[test]
 fn vector_lifecycle_bulk_removal_bounds_info_and_retains_commits_before_refusal() {
     for reconcile in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         drop(seed(&path, 257, 0));
         let mut engine = SearchEngine::fts_only(&path).unwrap();
@@ -1372,7 +1372,7 @@ fn vector_lifecycle_full_index_that_skipped_a_rejected_file_is_failed() {
         let body = r#"{"error":"rejected"}"#;
         write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
     });
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().join("src");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("M.bsl"), "Процедура A()\nКонецПроцедуры\n").unwrap();
@@ -1412,7 +1412,7 @@ fn vector_lifecycle_full_index_that_skipped_a_rejected_file_is_failed() {
 
 #[test]
 fn indexing_pass_lifecycle_sync_counts_batches_per_file() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let progress = IndexProgress::new();
     let observer = Arc::clone(&progress);
     let (embedder, requests) = server(3, move || {
@@ -1448,7 +1448,7 @@ fn indexing_pass_lifecycle_sync_counts_batches_per_file() {
 
 #[test]
 fn indexing_pass_lifecycle_directory_and_documents_own_complete_attempts() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("M.bsl"), "Процедура One()\nКонецПроцедуры").unwrap();
     let progress = IndexProgress::new();
     let observer = Arc::clone(&progress);

@@ -1486,7 +1486,7 @@ mod metadata_warmup_tests {
     }
 
     fn warmup_log(build: impl FnOnce(&Path)) -> String {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         build(root);
         let (sender, _receiver) = crossbeam_channel::unbounded();
@@ -1575,7 +1575,7 @@ mod diagnostics_baseline_tests {
             partition_object_path, DiagnosticsBaselineManifestEntry,
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         for source in ["src/cf", "src/cfe/Ext", "src/cfe/Dormant"] {
             std::fs::create_dir_all(root.join(source)).unwrap();
@@ -1707,7 +1707,7 @@ directory = "baselines"
 
     #[test]
     fn lsp_diagnostics_baseline_reload_handles_write_replace_and_delete_without_replacing_salsa() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let baseline_path = root.join("baseline.json");
         std::fs::write(
@@ -1770,7 +1770,7 @@ directory = "baselines"
 
     #[test]
     fn lsp_diagnostics_baseline_error_notifies_once_per_fingerprint_and_recovers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let baseline_path = root.join("baseline.json");
         std::fs::write(
@@ -1823,7 +1823,7 @@ directory = "baselines"
     fn healthy_baseline_stand(
     ) -> (tempfile::TempDir, PathBuf, GlobalState, crossbeam_channel::Receiver<lsp_server::Message>)
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let baseline_path = root.join("baseline.json");
         std::fs::write(
@@ -1992,7 +1992,7 @@ mod compatibility_mode_tests {
     /// mode the session started with until the next reload.
     #[test]
     fn a_configuration_xml_edit_rereads_the_compatibility_mode() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let cf = root.join("src/cf");
         std::fs::create_dir_all(&cf).unwrap();
@@ -2028,7 +2028,7 @@ mod compatibility_mode_tests {
     /// `UseOrdinaryFormInManagedApplication` lives there too and is reread the same way.
     #[test]
     fn a_configuration_xml_edit_rereads_the_ordinary_form_setting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let cf = root.join("src/cf");
         std::fs::create_dir_all(&cf).unwrap();
@@ -2062,7 +2062,7 @@ mod compatibility_mode_tests {
     /// reread; the end-of-load metadata bootstrap reads the file the load ended with.
     #[test]
     fn a_configuration_xml_edit_during_the_initial_load_is_read_when_it_ends() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let cf = root.join("src/cf");
         std::fs::create_dir_all(&cf).unwrap();
@@ -2105,7 +2105,7 @@ mod compatibility_mode_tests {
     /// an edit flips both the diagnostics config and the execution model.
     #[test]
     fn a_configuration_xml_edit_rederives_ordinary_app_support() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let cf = root.join("src/cf");
         std::fs::create_dir_all(&cf).unwrap();
@@ -2142,7 +2142,7 @@ mod compatibility_mode_tests {
     /// for the diagnostics config as well as for the execution model.
     #[test]
     fn a_default_run_mode_edit_during_the_initial_load_reaches_both_when_it_ends() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         let cf = root.join("src/cf");
         std::fs::create_dir_all(&cf).unwrap();

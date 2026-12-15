@@ -1004,8 +1004,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_absolute_base_does_not_require_cwd() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let base = cache_parent.path().join("cache");
         let missing_cwd = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -1029,8 +1029,8 @@ mod tests {
     fn workspace_cache_resolves_symlink_before_parent_components() {
         use std::os::unix::fs::symlink;
 
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let target = cache_parent.path().join("target");
         std::fs::create_dir(&target).unwrap();
         let link = workspace.path().join("link");
@@ -1055,8 +1055,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_layout_is_lazy_private_and_namespaces_topology() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let layout =
             WorkspaceCacheLayout::for_project(&project, Some(Path::new("cache")), cwd.path(), None)
@@ -1079,8 +1079,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_ignores_bodies_but_hashes_declared_exclusions() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         let source = workspace.path().join("module.bsl");
         std::fs::write(&source, "Function A() EndFunction").unwrap();
         let first = project(workspace.path());
@@ -1164,8 +1164,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_normalizes_toml_and_api_source_declarations() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(workspace.path().join("src/cf")).unwrap();
         std::fs::create_dir_all(workspace.path().join("src/cfe/A")).unwrap();
         std::fs::write(workspace.path().join("src/cf/Configuration.xml"), "<Configuration/>")
@@ -1218,8 +1218,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_leaf_tracks_individual_topology_dimensions() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         for path in ["src/cf", "src/cfe/A", "src/cfe/B"] {
             std::fs::create_dir_all(workspace.path().join(path)).unwrap();
             std::fs::write(
@@ -1286,9 +1286,9 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_leaf_tracks_workspace_and_external_scope() {
-        let first_root = tempfile::tempdir().unwrap();
-        let second_root = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let first_root = stdx::test_temp::tempdir().unwrap();
+        let second_root = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         for root in [first_root.path(), second_root.path()] {
             std::fs::create_dir_all(root.join("src/cf")).unwrap();
             std::fs::write(root.join("src/cf/Configuration.xml"), "<Configuration/>").unwrap();
@@ -1331,9 +1331,9 @@ mod tests {
     fn workspace_cache_scope_normalizes_workspace_aliases() {
         use std::os::unix::fs::symlink;
 
-        let workspace = tempfile::tempdir().unwrap();
-        let alias_parent = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let alias_parent = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         let alias = alias_parent.path().join("workspace-link");
         symlink(workspace.path(), &alias).unwrap();
         let first = project(workspace.path());
@@ -1354,10 +1354,10 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_normalizes_exclusions_across_root_spellings() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         #[cfg(unix)]
-        let alias_parent = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+        let alias_parent = stdx::test_temp::tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             workspace.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\nexclude = [\"excluded\"]\n",
@@ -1449,8 +1449,8 @@ mod tests {
         )
         .is_ok());
         assert!(validate_scope_stamp("default:AAAA").is_err());
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cwd = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let err = WorkspaceCacheLayout::for_project(
             &project,
@@ -1480,7 +1480,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_admission_rejects_a_namespace_that_contains_the_project() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = stdx::test_temp::tempdir().unwrap();
         let base = parent.path().join("cache-base");
         let workspace = base.join("workspaces/v1/project");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -1495,8 +1495,8 @@ mod tests {
     fn workspace_cache_scope_ensure_rejects_symlink_drift_before_creating_target() {
         use std::os::unix::fs::symlink;
 
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let missing = cache_parent.path().join("missing");
         let base = missing.join("cache");
@@ -1513,8 +1513,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_resolver_rejects_file_ancestor_without_creation() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let file = cache_parent.path().join("cache-file");
         std::fs::write(&file, b"preserve").unwrap();
@@ -1530,8 +1530,8 @@ mod tests {
     #[test]
     fn workspace_cache_scope_default_type_collision_degrades_but_explicit_fails() {
         let _env_lock = crate::state::test_support::env_lock();
-        let workspace = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let base_file = cache_parent.path().join("cache-file");
         std::fs::write(&base_file, b"preserve").unwrap();
@@ -1565,7 +1565,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_automatic_output_overlap_is_detected_before_creation() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let output = workspace.path().join("runtime/process-record.jsonl");
         assert_eq!(
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_default_base_inside_nested_workspace_is_rejected_before_creation() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let configuration = workspace.path().join("src/cf");
         std::fs::create_dir_all(&configuration).unwrap();
         std::fs::write(configuration.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -1609,7 +1609,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_default_base_for_temp_workspace_stays_in_temp() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let project = project(workspace.path());
         let layout =
             WorkspaceCacheLayout::for_project(&project, None, workspace.path(), None).unwrap();
@@ -1628,22 +1628,22 @@ mod tests {
 
     #[test]
     fn workspace_cache_default_base_control_non_temp_workspace_uses_os_cache() {
-        let claimed_temp = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
+        let claimed_temp = stdx::test_temp::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let base = default_base(claimed_temp.path(), workspace.path()).unwrap();
         assert_eq!(base, dirs::cache_dir().unwrap().join("bsl-analyzer"));
     }
 
     #[test]
     fn workspace_cache_default_base_declines_when_workspace_is_the_temp_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = default_base(dir.path(), dir.path()).unwrap();
         assert_eq!(base, dirs::cache_dir().unwrap().join("bsl-analyzer"));
     }
 
     #[test]
     fn workspace_cache_default_base_declines_a_workspace_inside_the_cache_family() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let inside = temp.path().join(temp_workspace_cache_dir()).join("ws");
         std::fs::create_dir_all(&inside).unwrap();
         let base = default_base(temp.path(), &inside).unwrap();
@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn workspace_cache_default_base_declines_a_temp_family_that_is_not_private() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let workspace = temp.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
         let family = temp.path().join(temp_workspace_cache_dir());
@@ -1716,7 +1716,7 @@ mod tests {
 
     #[test]
     fn default_base_reports_a_workspace_inside_the_cache_family() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let inside = temp.path().join(temp_workspace_cache_dir()).join("ws");
         std::fs::create_dir_all(&inside).unwrap();
         let candidate = temp.path().canonicalize().unwrap().join(temp_workspace_cache_dir());
@@ -1747,7 +1747,7 @@ mod tests {
 
     #[test]
     fn default_base_control_usable_family_and_non_temp_workspace_do_not_warn() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let workspace = temp.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
         let candidate = temp.path().canonicalize().unwrap().join(temp_workspace_cache_dir());
@@ -1761,7 +1761,7 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
 
         // A workspace outside the temp dir is routine OS-cache placement, not a substitution.
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let (base, warnings) =
             capture_warnings(|| default_base(temp.path(), elsewhere.path()).unwrap());
         assert_eq!(base, dirs::cache_dir().unwrap().join("bsl-analyzer"));
@@ -1772,7 +1772,7 @@ mod tests {
     #[test]
     fn default_base_reports_a_rejected_family_with_the_reason() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let workspace = temp.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
         let family = temp.path().join(temp_workspace_cache_dir());
@@ -1800,7 +1800,7 @@ mod tests {
     #[test]
     fn workspace_cache_temp_family_is_created_private() {
         use std::os::unix::fs::PermissionsExt;
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let layout = WorkspaceCacheLayout::for_project(
             &project(workspace.path()),
             None,
@@ -1825,7 +1825,7 @@ mod tests {
         }
 
         fn new_family(origin: CacheOrigin) -> Family {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path().join("current");
             std::fs::create_dir(&root).unwrap();
             let layout = WorkspaceCacheLayout {
@@ -1910,8 +1910,8 @@ mod tests {
 
         #[test]
         fn ensure_writes_the_workspace_marker() {
-            let workspace = tempfile::tempdir().unwrap();
-            let cache = tempfile::tempdir().unwrap();
+            let workspace = stdx::test_temp::tempdir().unwrap();
+            let cache = stdx::test_temp::tempdir().unwrap();
             let project = project(workspace.path());
             let layout = WorkspaceCacheLayout::for_project(
                 &project,
@@ -1949,7 +1949,7 @@ mod tests {
         #[test]
         fn leaseless_sibling_whose_marker_names_an_existing_tree_is_kept() {
             let family = new_family(CacheOrigin::Default);
-            let tree = tempfile::tempdir().unwrap();
+            let tree = stdx::test_temp::tempdir().unwrap();
             let dir = leaseless(&family, "a", Some(&tree.path().to_string_lossy()));
             family.layout.sweep_family();
             assert!(dir.exists());
@@ -2034,7 +2034,7 @@ mod tests {
         #[test]
         fn stale_lease_of_an_existing_tree_is_kept() {
             let family = new_family(CacheOrigin::Default);
-            let tree = tempfile::tempdir().unwrap();
+            let tree = stdx::test_temp::tempdir().unwrap();
             let dir = sibling(&family, "a", 1, Some(tree.path()));
             family.layout.sweep_family();
             assert!(dir.exists());
@@ -2083,7 +2083,7 @@ mod tests {
 
         #[test]
         fn rewriting_the_marker_leaves_no_staging_file() {
-            let workspace = tempfile::tempdir().unwrap();
+            let workspace = stdx::test_temp::tempdir().unwrap();
             let family = new_family(CacheOrigin::Default);
             let layout = family.layout.clone().with_workspace(workspace.path().to_path_buf());
             std::fs::write(layout.root.join(WORKSPACE_MARKER_FILE), b"/stale/path").unwrap();

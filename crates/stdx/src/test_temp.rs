@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -16,20 +16,119 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// its files survive, and the 24-hour sweep of sibling roots bounds the disk use.
 pub fn root() -> &'static Path {
     ROOT.get_or_init(|| {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "the run root is created in the system temp dir, which is the one place this helper is meant to read it"
-        )]
-        let temp = std::env::temp_dir();
+        let temp = absolute_system_temp().expect("resolve system test temp directory");
         let root = create_root(&temp, std::process::id());
-        sweep_stale(&temp, &root, SystemTime::now(), STALE_AFTER);
+        sweep_stale(&temp, &root, PREFIX, SystemTime::now(), STALE_AFTER);
         root
     })
+}
+
+fn absolute_system_temp() -> io::Result<PathBuf> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the normal test root belongs in the configured system temp dir"
+    )]
+    let temp = std::env::temp_dir();
+    // Capture a relative TMPDIR against the initial working directory, not each caller's cwd.
+    if temp.is_absolute() {
+        Ok(temp)
+    } else if temp.as_os_str().is_empty() {
+        std::env::current_dir()
+    } else {
+        std::path::absolute(temp)
+    }
 }
 
 /// Fresh empty directory inside [`root`]; `name` stays in the path to show which test made it.
 pub fn unique_dir(name: &str) -> PathBuf {
     claim_dir(root(), name, &COUNTER)
+}
+
+/// Fresh temporary directory for a test, created inside [`root`].
+pub fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix(PREFIX).tempdir_in(root())
+}
+
+/// Test scratch for pathname sockets that must fit in `sockaddr_un::sun_path`.
+/// On Unix, use the configured temp directory if it is short enough, otherwise `/tmp`.
+/// Socket runs are swept only inside their own private namespace. Other platforms use [`tempdir`].
+pub fn socket_tempdir() -> io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        // Static storage keeps the run root until the age-based sweep even if a test is killed.
+        static SOCKET_ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let root = match SOCKET_ROOT.get() {
+            Some(root) => root,
+            None => {
+                let uid = unsafe { libc::geteuid() };
+                let namespace = socket_namespace(&absolute_system_temp()?, uid);
+                let candidate = socket_run_root(&namespace, uid)?;
+                // A failed attempt leaves the cell empty; a concurrent loser drops its guard.
+                SOCKET_ROOT.get_or_init(|| candidate)
+            }
+        };
+        private_socket_dir(root.path(), SOCKET_DIR_PREFIX)
+    }
+    #[cfg(not(unix))]
+    tempdir()
+}
+
+#[cfg(unix)]
+const SOCKET_RUN_PREFIX: &str = "r";
+#[cfg(unix)]
+const SOCKET_DIR_PREFIX: &str = "s";
+#[cfg(unix)]
+const SOCKET_RANDOM_BYTES: usize = 6;
+// Leave 60 bytes for `/state/runtime/bsl-mcp/<32 hex digits>.sock` and one for the NUL.
+#[cfg(unix)]
+const SOCKET_SCRATCH_MAX: usize = if cfg!(target_os = "linux") { 108 - 61 } else { 104 - 61 };
+
+#[cfg(unix)]
+fn socket_namespace(configured: &Path, uid: u32) -> PathBuf {
+    let leaf = format!("bsl{uid:x}");
+    let preferred = configured.join(&leaf);
+    let run_and_child =
+        2 * (1 + SOCKET_RANDOM_BYTES) + SOCKET_RUN_PREFIX.len() + SOCKET_DIR_PREFIX.len();
+    if preferred.as_os_str().as_encoded_bytes().len() + run_and_child <= SOCKET_SCRATCH_MAX {
+        preferred
+    } else {
+        Path::new("/tmp").join(leaf)
+    }
+}
+
+#[cfg(unix)]
+fn socket_run_root(namespace: &Path, uid: u32) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    match std::fs::DirBuilder::new().mode(0o700).create(namespace) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    // Never follow a pre-existing link or sweep a directory another user could populate.
+    let meta = std::fs::symlink_metadata(namespace)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("not a private test socket namespace: {}", namespace.display()),
+        ));
+    }
+    let root = private_socket_dir(namespace, SOCKET_RUN_PREFIX)?;
+    sweep_stale(namespace, root.path(), SOCKET_RUN_PREFIX, SystemTime::now(), STALE_AFTER);
+    Ok(root)
+}
+
+#[cfg(unix)]
+fn private_socket_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .rand_bytes(SOCKET_RANDOM_BYTES)
+        .tempdir_in(parent)?;
+    // The parent has already been checked; no other user can replace this freshly claimed child.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
 }
 
 // Only a directory made by this call is handed out. `create_dir_all` would accept one that
@@ -71,11 +170,11 @@ fn create_root(temp: &Path, pid: u32) -> PathBuf {
 
 // Every error is ignored: a sibling may belong to a live run, be locked, or be owned by another
 // user, and cleanup of foreign leftovers must never fail a test.
-fn sweep_stale(temp: &Path, own_root: &Path, now: SystemTime, max_age: Duration) {
+fn sweep_stale(temp: &Path, own_root: &Path, prefix: &str, now: SystemTime, max_age: Duration) {
     let Ok(entries) = std::fs::read_dir(temp) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path == own_root || !entry.file_name().to_string_lossy().starts_with(PREFIX) {
+        if path == own_root || !entry.file_name().to_string_lossy().starts_with(prefix) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else { continue };
@@ -104,6 +203,76 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.is_dir() && b.is_dir());
         assert!(a.starts_with(root()));
+    }
+
+    #[test]
+    fn tempdir_lands_under_the_run_root() {
+        let dir = tempdir().unwrap();
+        assert!(dir.path().starts_with(root()));
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(PREFIX), "the name shows where it came from, and is not .tmp*");
+
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "positive control: the banned call is exactly what this test compares the wrapper against"
+        )]
+        let plain = tempfile::tempdir().unwrap();
+        assert!(!plain.path().starts_with(root()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_tempdirs_share_a_short_private_run_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let first = socket_tempdir().unwrap();
+        let second = socket_tempdir().unwrap();
+        let root = first.path().parent().unwrap();
+        let namespace =
+            socket_namespace(&absolute_system_temp().unwrap(), unsafe { libc::geteuid() });
+        assert_eq!(root.parent(), Some(namespace.as_path()));
+        assert_eq!(second.path().parent(), Some(root));
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().as_os_str().as_encoded_bytes().len() <= SOCKET_SCRATCH_MAX);
+        for path in [namespace.as_path(), root, first.path(), second.path()] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_namespace_uses_configured_temp_if_it_fits() {
+        assert_eq!(
+            socket_namespace(Path::new("/var/tmp"), u32::MAX).parent(),
+            Some(Path::new("/var/tmp"))
+        );
+        let configured = Path::new("/var/tmp/fit913longx");
+        assert_eq!(socket_namespace(configured, 1000).parent(), Some(configured));
+        let long = Path::new("/tmp").join("x".repeat(48));
+        assert_eq!(socket_namespace(&long, u32::MAX).parent(), Some(Path::new("/tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_sweep_stays_inside_its_namespace() {
+        let base = tempdir().unwrap();
+        let namespace = base.path().join("socket-namespace");
+        let uid = unsafe { libc::geteuid() };
+        let stale = socket_run_root(&namespace, uid).unwrap();
+        let unrelated = base.path().join("bsl-tests-unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        let old = SystemTime::now() - 2 * STALE_AFTER;
+        for path in [stale.path(), unrelated.as_path()] {
+            std::fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        let own = socket_run_root(&namespace, uid).unwrap();
+        assert!(!stale.path().exists());
+        assert!(own.path().is_dir() && unrelated.is_dir());
+
+        let link = base.path().join("linked-namespace");
+        std::os::unix::fs::symlink(&namespace, &link).unwrap();
+        assert_eq!(socket_run_root(&link, uid).unwrap_err().kind(), ErrorKind::PermissionDenied);
     }
 
     // A name already on disk is never handed out a second time. This is what keeps two callers
@@ -171,10 +340,10 @@ mod tests {
         }
 
         let now = SystemTime::now();
-        sweep_stale(&temp, &own, now, STALE_AFTER);
+        sweep_stale(&temp, &own, PREFIX, now, STALE_AFTER);
         assert!(sibling.exists(), "a sibling younger than the limit stays");
 
-        sweep_stale(&temp, &own, now + 2 * STALE_AFTER, STALE_AFTER);
+        sweep_stale(&temp, &own, PREFIX, now + 2 * STALE_AFTER, STALE_AFTER);
         assert!(!sibling.exists(), "a sibling older than the limit goes");
         assert!(own.exists() && other.exists());
     }

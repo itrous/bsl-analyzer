@@ -19,7 +19,7 @@ fn partial_callback_facts_conservatively_suppress_implicit_context_assignments()
         Ok(InstallOutcome::Installed)
     );
 
-    let dir = tempfile::tempdir().expect("temporary catalog configuration");
+    let dir = stdx::test_temp::tempdir().expect("temporary catalog configuration");
     let root = dir.path();
     let module_dir = root.join("Catalogs/Товары/Ext");
     fs::create_dir_all(&module_dir).unwrap();

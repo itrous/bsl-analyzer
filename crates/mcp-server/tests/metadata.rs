@@ -34,7 +34,7 @@ type Client = RunningService<RoleClient, ()>;
 /// A minimal but valid configuration in a scratch dir, so the resident's on-disk caches never
 /// land in the repo tree and every run starts cold.
 fn stage_workspace() -> TempDir {
-    let dir = TempDir::new().expect("scratch workspace");
+    let dir = stdx::test_temp::tempdir().expect("scratch workspace");
     let root = dir.path();
     std::fs::write(
         root.join("Configuration.xml"),

@@ -62,10 +62,19 @@ impl Serialize for Run<'_> {
         let mut run = serializer.serialize_struct("run", 3)?;
         run.serialize_field("tool", &Tool { results: self.results })?;
         run.serialize_field("results", &ResultsSeq { results: self.results })?;
-        run.serialize_field(
-            "properties",
-            &serde_json::json!({ "baseline": self.results.baseline }),
-        )?;
+        let mut properties = serde_json::json!({ "baseline": self.results.baseline });
+        if !self.results.failed_files.is_empty() {
+            let mut failed: Vec<_> = self.results.failed_files.iter().collect();
+            failed.sort_by_key(|failed| sarif_uri(&failed.relative_path));
+            properties["failed_files"] = serde_json::json!(failed
+                .into_iter()
+                .map(|failed| serde_json::json!({
+                    "file": sarif_uri(&failed.relative_path),
+                    "error": failed.error,
+                }))
+                .collect::<Vec<_>>());
+        }
+        run.serialize_field("properties", &properties)?;
         run.end()
     }
 }
@@ -359,14 +368,13 @@ mod tests {
 
     use ide::DiagnosticOutput;
     use serde_json::Value;
-    use tempfile::TempDir;
 
     use super::*;
     use crate::reporters::{AnalysisResults, FileAnalysis, Reporter};
 
     #[test]
     fn writes_sarif_document_with_rules_results_and_locations() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = sample_results();
 
         SarifReporter.report(&results, temp.path()).expect("write sarif");
@@ -399,8 +407,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_files_are_sorted_and_use_uri_paths() {
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
+        let mut results = sample_results();
+        results.failed_files = vec![
+            super::super::FailedFile {
+                relative_path: PathBuf::from(r"b\m.bsl"),
+                error: "second".to_owned(),
+                kind: super::super::FailedFileKind::Read,
+            },
+            super::super::FailedFile {
+                relative_path: PathBuf::from(r"a\m.bsl"),
+                error: "first".to_owned(),
+                kind: super::super::FailedFileKind::Read,
+            },
+        ];
+
+        SarifReporter.report(&results, temp.path()).expect("write sarif");
+        let sarif: Value = serde_json::from_str(
+            &std::fs::read_to_string(temp.path().join("bsl-analyzer.sarif")).expect("sarif report"),
+        )
+        .expect("valid json");
+
+        let failed =
+            sarif["runs"][0]["properties"]["failed_files"].as_array().expect("failed files");
+        assert_eq!(failed[0]["file"], "a/m.bsl");
+        assert_eq!(failed[1]["file"], "b/m.bsl");
+    }
+
+    #[test]
     fn rule_carries_help_uri_only_when_a_standard_backs_it() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         // Два входа в одном документе: без второго реализация «писать helpUri
         // всегда» проходит, без первого — «не писать вовсе».
         let mut results = sample_results();
@@ -434,7 +471,7 @@ mod tests {
 
     #[test]
     fn deduplicates_rules_and_streams_every_result() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = AnalysisResults {
             files_analyzed: 2,
             files_with_issues: 2,
@@ -461,6 +498,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -479,7 +517,7 @@ mod tests {
 
     #[test]
     fn orders_results_canonically_regardless_of_input_order() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = AnalysisResults {
             files_analyzed: 2,
             files_with_issues: 2,
@@ -507,6 +545,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -552,7 +591,7 @@ mod tests {
 
     #[test]
     fn sarif_baseline_summary_lives_in_run_properties_only() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let mut results = sample_results();
         for state in [
             ide::diagnostics_baseline::DiagnosticsBaselineState::Disabled,
@@ -651,6 +690,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         }
     }

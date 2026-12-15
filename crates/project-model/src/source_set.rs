@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn two_scans_of_an_unchanged_tree_agree_on_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for name in ["z", "m", "a"] {
             write(&dir.path().join(format!("{name}/inner/M.bsl")), "");
             write(&dir.path().join(format!("{name}.bsl")), "");
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn the_order_is_the_sorted_order_not_the_file_systems() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Created in anti-lexicographic order on purpose: a file system that
         // replays insertion order would expose an unsorted walk here.
         for name in ["zz", "yy", "cc", "bb", "aa"] {
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn roots_keep_the_callers_order_even_when_unsorted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let b = dir.path().join("b");
         let a = dir.path().join("a");
         write(&b.join("M.bsl"), "");
@@ -302,7 +302,7 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         write(&root.join("M.bsl"), "");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_file_root_is_in_the_universe_and_clean() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let standalone = dir.path().join("Standalone.bsl");
         write(&standalone, "");
 
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_healthy_directory_root_is_clean() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("CommonModules/M/Ext/Module.bsl"), "");
         write(&dir.path().join("Configuration.xml"), "<x/>");
 
@@ -345,7 +345,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_top_level_dangling_link_stays_dangling_after_partitioning() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Live.bsl"), "");
         std::os::unix::fs::symlink(
             dir.path().join("missing/Target.bsl"),
@@ -372,7 +372,7 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Visible.bsl"), "");
         let closed = dir.path().join("closed");
         write(&closed.join("Hidden.bsl"), "");
@@ -388,7 +388,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_loop_is_benign_through_the_partitioned_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let a = dir.path().join("a");
         write(&a.join("b/M.bsl"), "");
         std::os::unix::fs::symlink(&a, a.join("b/loop")).unwrap();
@@ -403,7 +403,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_an_ancestor_above_the_unit_root_never_duplicates_a_canonical_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("A")).unwrap();
         write(&root.join("B/M.bsl"), "");
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn hard_exclusions_prune_both_scan_phases_and_may_remove_the_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         write(&root.join("Allowed.bsl"), "");
         write(&root.join(".tmp/Hidden.bsl"), "");
@@ -457,7 +457,7 @@ mod tests {
     /// finds the file, which is what tells an honoured pattern from one never consulted.
     #[test]
     fn a_pattern_leaves_out_a_file_at_the_top_of_a_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("root");
         write(&root.join("Allowed.bsl"), "");
         write(&root.join("Hidden.Generated.bsl"), "");
@@ -483,7 +483,7 @@ mod tests {
         }
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("root");
         write(&root.join("Allowed.bsl"), "");
         let hidden = root.join("hidden");
@@ -505,7 +505,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_walk_through_a_symlink_cannot_reenter_an_excluded_subtree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         write(&real.join("Visible.bsl"), "");
         write(&real.join(".tmp/Hidden.bsl"), "");

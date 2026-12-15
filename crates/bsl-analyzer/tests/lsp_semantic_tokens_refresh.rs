@@ -23,7 +23,7 @@ fn refresh_capable() -> serde_json::Value {
 
 /// A project of two modules, `Main.bsl` to open and `Other.bsl` to change on disk.
 fn two_module_project() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();

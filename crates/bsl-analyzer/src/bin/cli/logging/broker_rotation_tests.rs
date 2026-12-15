@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_shared_broker_keeps_its_sdk_client_across_bounded_log_rotations() {
-    let source = tempfile::tempdir().unwrap();
-    let logs = tempfile::tempdir().unwrap();
+    let source = stdx::test_temp::tempdir().unwrap();
+    let logs = stdx::test_temp::tempdir().unwrap();
     let path = logs.path().join("daemon.log");
     let previous = logs.path().join("daemon.log.prev");
     let mut writer = bounded::BoundedLog::open(&path, true).unwrap();

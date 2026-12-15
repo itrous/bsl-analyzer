@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn startup_snapshot_is_read_only_and_distinguishes_absent_unavailable_and_legacy() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let path = temp.path().join("index.db");
         let absent = observe(&path, "fts").snapshot.unwrap();
         assert_eq!(absent.state, "absent");
@@ -199,7 +199,7 @@ mod tests {
     }
     #[test]
     fn startup_snapshot_counts_all_legacy_cache_entries() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let path = temp.path().join("index.db");
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TABLE overlay_embedding_cache(legacy_value BLOB); INSERT INTO overlay_embedding_cache VALUES(NULL),(x'00');").unwrap();
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn startup_snapshot_distinguishes_replaced_file_from_stable_store_path() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let path = temp.path().join("index.db");
         let replacement = temp.path().join("replacement.db");
         for (path, rows) in [(&path, 1), (&replacement, 3)] {

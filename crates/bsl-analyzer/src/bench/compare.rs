@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn reports_load_from_directory_and_policy_validates() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         for (i, r) in latency("hover/01", &[100, 110]).iter().enumerate() {
             std::fs::write(
                 tmp.path().join(format!("r{i}.json")),

@@ -22,8 +22,8 @@ async fn ready_status(client: &Client, unread: u64, after: u64) -> Value {
 async fn worktree_graph_reports_unread_then_recovers_and_serves_demo_callers() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let path = root.join("extensions/provider-b").join(MODULE);

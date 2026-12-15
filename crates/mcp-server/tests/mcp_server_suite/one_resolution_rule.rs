@@ -136,7 +136,7 @@ fn a_watch_target_is_placed_by_one_rule() {
 /// The gate must be able to fail, and it must not fail on the things it promises to skip.
 #[test]
 fn the_gate_sees_a_second_rule_and_skips_what_is_not_the_daemon() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let copy = dir.path().join("copy.rs");
     std::fs::write(
         &copy,

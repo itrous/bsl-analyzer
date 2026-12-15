@@ -476,7 +476,6 @@ mod postgres_lexical_first_tests {
         CONFIGURATION_ROOT_ID,
     };
     use std::fs;
-    use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
     pub(super) fn workspace_cache(
@@ -629,7 +628,7 @@ mod postgres_lexical_first_tests {
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
         let _embedding_dim = EnvVarGuard::unset("EMBEDDING_DIM");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -697,7 +696,7 @@ mod postgres_lexical_first_tests {
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -771,7 +770,7 @@ mod postgres_lexical_first_tests {
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -891,7 +890,7 @@ mod postgres_lexical_first_tests {
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
         let _embedding_dim = EnvVarGuard::unset("EMBEDDING_DIM");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("Configuration.xml"),
@@ -952,7 +951,6 @@ mod warm_boot_tests {
         OverlayWarmupState, SharedState, WorkspaceSearchApply, WorkspaceSearchMode,
     };
     use std::sync::{Arc, Mutex};
-    use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
     /// I5: a full warm vector cache reaches `Synced` in the startup Phase A itself — no retry pass
@@ -967,7 +965,7 @@ mod warm_boot_tests {
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
         let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "3");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(
             workspace.join("Configuration.xml"),

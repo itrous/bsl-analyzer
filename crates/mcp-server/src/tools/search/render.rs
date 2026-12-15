@@ -1411,7 +1411,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hit_is_bridged_against_the_roots_its_index_was_registered_with() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let served = dir.path().join("served");
         let elsewhere = dir.path().join("elsewhere");
         let form = "CommonForms/Форма/Ext/Form/Module.bsl";

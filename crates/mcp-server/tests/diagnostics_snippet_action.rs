@@ -96,7 +96,7 @@ fn codes(body: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_method_the_module_lacks_is_reported_relative_to_the_snippet() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
 
@@ -126,7 +126,7 @@ async fn a_method_the_module_lacks_is_reported_relative_to_the_snippet() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_correct_snippet_has_no_findings() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
 
@@ -148,7 +148,7 @@ async fn a_correct_snippet_has_no_findings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_host_module_resolves_its_own_procedures() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
     let code = "Служебная();";
@@ -171,7 +171,7 @@ async fn the_host_module_resolves_its_own_procedures() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snippet_leaves_the_host_file_diagnostics_unchanged() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
     let file = json!({"action": "file", "path": HOST, "min_severity": "hint"});
@@ -204,7 +204,7 @@ async fn a_snippet_leaves_the_host_file_diagnostics_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unclosed_method_in_module_code_is_a_parse_error_of_the_snippet() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
     let code = "Процедура Незакрытая()\n    А = 1;";
@@ -227,7 +227,7 @@ async fn an_unclosed_method_in_module_code_is_a_parse_error_of_the_snippet() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parse_error_of_the_host_tail_is_not_the_snippets() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let broken = "CommonModules/Сосед/Ext/Module.bsl";
     write(dir.path(), broken, "Процедура Пусто() Экспорт\nКонецПроцедуры\n\nА = ;\n");
@@ -255,7 +255,7 @@ async fn a_parse_error_of_the_host_tail_is_not_the_snippets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unclosed_method_is_reported_in_a_host_whose_tail_does_not_parse() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let broken = "CommonModules/Сосед/Ext/Module.bsl";
     write(dir.path(), broken, "Процедура Пусто() Экспорт\nКонецПроцедуры\n\nА = ;\n");
@@ -280,7 +280,7 @@ async fn an_unclosed_method_is_reported_in_a_host_whose_tail_does_not_parse() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_module_structure_rule_is_named_in_the_answer() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
 
@@ -316,7 +316,7 @@ async fn a_dropped_module_structure_rule_is_named_in_the_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_says_which_fix_may_be_applied_unattended() {
     let _guard = TEST_LOCK.lock().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path());
     let client = client(dir.path()).await;
 

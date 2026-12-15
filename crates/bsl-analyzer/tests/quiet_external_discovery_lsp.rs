@@ -5,7 +5,7 @@ use serde_json::json;
 
 #[test]
 fn initial_lsp_load_reports_invalid_discovery_once_across_internal_requests() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let source = root.path().join("src");
     std::fs::create_dir_all(source.join("epf/not-an-export")).unwrap();
     let module = source.join("Main.bsl");

@@ -179,7 +179,7 @@ fn this_object_is_named_by_its_own_type() {
 }
 
 fn method_misses(relative: &str, source: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().join("cf");
     write_configuration(&root);
     write(&root, relative, source);

@@ -27,7 +27,7 @@ fn start_line(pid: u32) -> String {
 }
 
 fn fixture() -> (TempDir, std::path::PathBuf) {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let module = temp.path().join("Module.bsl");
     fs::write(&module, "Процедура Т()\nКонецПроцедуры\n").expect("write module");
     (temp, module)

@@ -80,7 +80,7 @@ pub fn definition_targets_file(result: &Value, expected_uri: &lsp_types::Url) ->
 }
 
 pub fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src/Main.bsl"), BROKEN).unwrap();
     std::fs::write(

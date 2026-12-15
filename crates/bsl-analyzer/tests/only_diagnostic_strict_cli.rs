@@ -53,7 +53,7 @@ fn assert_rejected(output: &Output) -> String {
 
 #[test]
 fn an_unknown_name_fails_the_run_and_is_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     let output = analyze(dir.path(), "NoSuchDiagnosticCode");
     let text = assert_rejected(&output);
@@ -63,7 +63,7 @@ fn an_unknown_name_fails_the_run_and_is_named() {
 
 #[test]
 fn a_comma_list_is_one_unknown_name_and_fails_the_run() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     let output = analyze(dir.path(), "LineLength,UnusedLocalVariable");
     let text = assert_rejected(&output);
@@ -72,7 +72,7 @@ fn a_comma_list_is_one_unknown_name_and_fails_the_run() {
 
 #[test]
 fn a_known_code_still_runs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     let output = analyze(dir.path(), "LineLength");
     assert!(output.status.success(), "{}", output_text(&output));

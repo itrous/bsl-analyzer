@@ -83,8 +83,8 @@ impl<'a> DiagnosticsContext<'a> {
         self.query(|p| p.notify_candidates(self.file_id))
     }
 
-    pub(crate) fn notify_handler_methods(&self, name: &hir::Name) -> Vec<hir::MethodId> {
-        self.query(|p| p.notify_handler_methods(self.file_id, name))
+    pub(crate) fn notify_handler_verdicts(&self) -> Vec<hir::NotifyHandlerVerdict> {
+        self.query(|p| p.notify_handler_verdicts(self.file_id))
     }
 
     /// Propagate cancellation while traversing facts already returned by a semantic query.
@@ -258,14 +258,14 @@ impl<'a> AnalysisContext<'a> {
 
     /// The project's minimum platform release, parsed; `None` when unset or not a
     /// version.
-    pub fn min_platform_version(&self) -> Option<bsl_platform::PlatformVersion> {
+    pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {
         let value = self.provider.min_platform_version()?;
-        bsl_platform::PlatformVersion::parse_release(&value)
+        hir::PlatformVersion::parse_release(&value)
     }
 
     /// The compatibility mode the code compiles under; `None` when it hides
     /// nothing (unknown, `DontUse`, or not a mode).
-    pub fn compatibility_mode(&self) -> Option<bsl_platform::PlatformVersion> {
+    pub fn compatibility_mode(&self) -> Option<hir::PlatformVersion> {
         let raw = self.file_compilation_context().map_or_else(
             || self.provider.compatibility_mode(),
             |context| context.compatibility_mode.clone(),
@@ -419,44 +419,10 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.module_metadata(module_id))
     }
 
-    pub(crate) fn qualified_method_declarations(
-        &self,
-        module_name: &hir::Name,
-        method_name: &hir::Name,
-    ) -> Option<Result<hir::QualifiedMethodDeclarations, hir::QualifiedMethodError>> {
-        self.query(|p| p.qualified_method_declarations(self.file_id, module_name, method_name))
-    }
-
     pub(crate) fn command_module_export_protection(
         &self,
     ) -> Option<hir::CommandModuleExportProtection> {
         self.query(|p| p.command_module_export_protection(self.file_id))
-    }
-
-    pub(crate) fn notify_handler_availability_in_registration(
-        &self,
-        registration: &hir::call_graph::NotifyReg,
-        methods: &[hir::MethodId],
-    ) -> hir::NotifyHandlerAvailability {
-        self.query(|p| {
-            p.notify_handler_availability_in_registration(self.file_id, registration, methods)
-        })
-    }
-
-    pub(crate) fn notify_handler_availability_for_method_bodies_in_registration(
-        &self,
-        registration: &hir::call_graph::NotifyReg,
-        method_bodies: &[Vec<hir::MethodId>],
-        incomplete_tail: bool,
-    ) -> hir::NotifyHandlerAvailability {
-        self.query(|p| {
-            p.notify_handler_availability_for_method_bodies_in_registration(
-                self.file_id,
-                registration,
-                method_bodies,
-                incomplete_tail,
-            )
-        })
     }
 
     pub fn module_implicit_field_names(&self) -> Vec<String> {
@@ -493,6 +459,12 @@ impl<'a> AnalysisContext<'a> {
     pub fn workspace_foreign_handler_bindings(&self) -> Arc<hir::ForeignHandlerBindings> {
         let source_root_id = self.source_root_id();
         self.query(|p| p.workspace_foreign_handler_bindings(source_root_id))
+    }
+
+    /// Methods of this common-module file whose signatures a proven registration from
+    /// another module fixes.
+    pub fn notify_foreign_protected_methods(&self) -> Arc<ide_db::NotifyForeignProtectedMethods> {
+        self.query(|p| p.notify_foreign_protected_methods(self.file_id))
     }
 
     pub fn method_cfg(&self, method_id: hir::MethodId) -> Arc<hir::cfg::ControlFlowGraph> {
@@ -604,15 +576,6 @@ impl<'a> AnalysisContext<'a> {
             module_name.clone(),
             method_name.clone(),
         ]))
-    }
-
-    pub fn resolve_platform_global_member(
-        &self,
-        module_name: &hir::Name,
-        method_name: &hir::Name,
-    ) -> Option<bsl_platform::PlatformMethod> {
-        let data = bsl_platform::PlatformDataInner::instance();
-        data.resolve_global_member(module_name.as_str(), method_name.as_str()).cloned()
     }
 
     pub fn find_common_module_file(

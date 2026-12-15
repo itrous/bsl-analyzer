@@ -114,7 +114,7 @@ fn a_module_that_may_add_controls_is_not_judged() {
 
 #[test]
 fn generated_table_columns_leave_the_controls_open() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let form = "Catalogs/Справочник1/Forms/ФормаОбычнаяСОписанием";
     for relative in [
         "Configuration.xml".to_string(),
@@ -160,7 +160,7 @@ fn generated_table_columns_leave_the_controls_open() {
 
 #[test]
 fn extension_bodies_can_add_controls_to_the_base_dialog() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let base = "Процедура ПриОткрытии()\nКонецПроцедуры\n";
     let mut db = RootDatabaseImpl::new();
     let main_file = FileId(0);

@@ -230,11 +230,10 @@ pub(super) mod tests {
     use std::fs;
     use std::sync::{Arc, Mutex};
 
-    use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
     pub(in crate::tools::search) fn assert_all_search_modes_are_resident_only_under_held_lease() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура Базовая()\nКонецПроцедуры").unwrap();
@@ -329,7 +328,7 @@ pub(super) mod tests {
 
     #[test]
     fn hybrid_serves_lexical_while_semantic_indexing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура ПроверитьИНН()\nКонецПроцедуры")
             .unwrap();
@@ -358,7 +357,7 @@ pub(super) mod tests {
 
     #[test]
     fn hybrid_degrades_to_lexical_with_note_when_semantic_runtime_failed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура ПроверитьИНН()\nКонецПроцедуры")
             .unwrap();
@@ -387,7 +386,7 @@ pub(super) mod tests {
 
     #[test]
     fn hybrid_degrade_note_follows_hit_lines_and_empty_results_suppress_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("CommonModule.bsl"), "Процедура ПроверитьИНН()\nКонецПроцедуры")
             .unwrap();
@@ -490,7 +489,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_whole_response_stays_within_the_budget_it_was_given() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         for i in 1..=6 {
             fs::write(
@@ -548,7 +547,7 @@ pub(super) mod tests {
 
     #[test]
     fn hybrid_hits_carry_the_structured_listing_beside_the_text() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(
             workspace.join("CommonModule.bsl"),
@@ -664,7 +663,7 @@ pub(super) mod tests {
 
     #[test]
     fn code_search_returns_structured_error_when_workspace_branch_is_expired() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("workspace-search.db");
         let engine = crate::state::shared_engine(Some(SearchEngine::fts_only(&db_path).unwrap()));
         let configured = ConfiguredBaselineStatus {
@@ -701,7 +700,7 @@ pub(super) mod tests {
 
     #[test]
     fn code_search_rejects_local_fallback_when_postgres_baseline_is_unavailable() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура ТестоваПроцедура()\nКонецПроцедуры").unwrap();
@@ -744,7 +743,7 @@ pub(super) mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "posix-fixture: the credential helper is an sh script")]
     fn code_search_surfaces_retry_exhausted_external_baseline_errors() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура ТестоваПроцедура()\nКонецПроцедуры").unwrap();
@@ -787,7 +786,7 @@ pub(super) mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "posix-fixture: the credential helper is an sh script")]
     fn code_search_surfaces_retry_exhausted_errors_for_empty_queries() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("workspace-search.db");
         let engine = crate::state::shared_engine(Some(SearchEngine::fts_only(&db_path).unwrap()));
 

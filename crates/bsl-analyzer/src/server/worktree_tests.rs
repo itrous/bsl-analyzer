@@ -64,7 +64,7 @@ fn wait_for_seed(state: &mut GlobalState) {
 
 #[test]
 fn worktree_editor_reads_its_saved_disk_and_only_its_own_open_buffers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     module(root, "base", "Procedure Shared()\nEndProcedure");
     let old = module(root, "original", "Procedure Original()\nEndProcedure");
@@ -82,7 +82,7 @@ extensions = [{ name="Extra", path="original" }]
     let project = project_model::Project::new(root).unwrap();
     let replacement =
         project.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         mcp_server::WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), root, None)
             .unwrap();

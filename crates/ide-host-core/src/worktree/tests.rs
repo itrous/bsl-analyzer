@@ -14,7 +14,7 @@ fn write(path: &Path, contents: impl AsRef<[u8]>) {
 }
 
 fn fixture() -> Stand {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     for config in ["base", "old", "new"] {
         write(

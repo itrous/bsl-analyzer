@@ -159,7 +159,7 @@ fn large_selective_v1_migration_streams_skipped_entries_with_bounded_rss() {
         return;
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     let mut writer = BufWriter::new(std::fs::File::create(root.join("legacy.json")).unwrap());
     writer

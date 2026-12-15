@@ -3396,7 +3396,7 @@ mod tests {
         use crate::embedder::payload_tests::{success, PayloadServer};
         for manifest in [false, true] {
             for dirty in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = stdx::test_temp::tempdir().unwrap();
                 let content = "Процедура Тест()\nКонецПроцедуры";
                 for file in ["A.bsl", "B.bsl"] {
                     std::fs::write(dir.path().join(file), content).unwrap();
@@ -3464,7 +3464,6 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use tempfile::tempdir;
 
     /// A workspace whose only source root is the workspace directory itself —
     /// the shape every test here works in unless it says otherwise.
@@ -3522,7 +3521,7 @@ mod tests {
     /// `refresh_dirty_paths_from_manifest` makes this assertion fail.
     #[test]
     fn dirty_path_survives_a_read_failure() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
 
@@ -3554,7 +3553,7 @@ mod tests {
     /// makes the drop never happen; removing the reset makes the fresh mark not restore it.
     #[test]
     fn dirty_path_dropped_after_max_consecutive_failures_and_reset_by_fresh_mark() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
 
@@ -3610,7 +3609,7 @@ mod tests {
         // lexically searchable immediately, but with nothing cached it gets NO semantic vector
         // this turn (and crucially never calls an embedder). The background warmup is what fills
         // vectors later.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура ТолькоЛексика()\nКонецПроцедуры").unwrap();
@@ -3635,7 +3634,7 @@ mod tests {
     fn plan_and_publish_attach_only_embedded_vectors() {
         // Phase A plans the refresh and reports the chunk that needs embedding; Phase C publishes
         // a (test-supplied) embedding for it and the snapshot then carries exactly one vector.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура НужноВложить()\nКонецПроцедуры").unwrap();
@@ -3689,7 +3688,7 @@ mod tests {
         // text (and thus the legacy `content_hash`) is the same, but the embedded text differs (it
         // folds in the module path), so the overlay must key the embedding cache by the embedding
         // input. Keying by raw-text identity would collapse them onto one shared vector.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let body = "Процедура Делать()\nКонецПроцедуры";
         let dir_a = workspace.join("CommonModules").join("МодульА").join("Ext");
@@ -3761,7 +3760,7 @@ mod tests {
         // The dirty snapshot is taken before the lock-free embed pass. Publish must clear only
         // those paths; a path the watcher marks DURING the embed window is absent from the
         // snapshot and must survive so a later refresh re-embeds it (a blanket clear would drop it).
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         let manifest = HashMap::new();
@@ -3798,7 +3797,7 @@ mod tests {
 
     #[test]
     fn overlay_detects_changed_and_deleted_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file_a = workspace.join("A.bsl");
         let file_b = workspace.join("B.bsl");
@@ -3847,7 +3846,7 @@ mod tests {
     #[test]
     fn the_same_relative_path_under_two_roots_stays_two_overlay_entries() {
         const MODULE: &str = "CommonModules/М/Ext/Module.bsl";
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -3892,7 +3891,7 @@ mod tests {
     #[test]
     fn two_roots_with_one_relative_path_give_two_hits() {
         const MODULE: &str = "CommonModules/М/Ext/Module.bsl";
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -3927,8 +3926,8 @@ mod tests {
     #[test]
     fn a_root_declared_through_an_alias_keeps_its_own_files() {
         const MODULE: &str = "CommonModules/М/Ext/Module.bsl";
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -3965,7 +3964,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_file_belongs_to_the_root_it_lives_in() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let extension = workspace.join("cfe/one");
@@ -3997,8 +3996,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editing_a_symlink_target_is_seen_through_the_link() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let target = outside.path().join("Настоящий.bsl");
         fs::write(&target, "Процедура Старая()\nКонецПроцедуры").unwrap();
@@ -4023,7 +4022,7 @@ mod tests {
 
     #[test]
     fn lexical_hits_rank_overlay_matches() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура НоваяПроцедура123()\nКонецПроцедуры").unwrap();
@@ -4050,7 +4049,7 @@ mod tests {
 
     #[test]
     fn refresh_updates_only_changed_overlay_state() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура ВерсияОдин111()\nКонецПроцедуры").unwrap();
@@ -4101,7 +4100,7 @@ mod tests {
 
     #[test]
     fn stats_report_overlay_shape() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file_a = workspace.join("A.bsl");
         let file_b = workspace.join("B.bsl");
@@ -4153,7 +4152,7 @@ mod tests {
 
     #[test]
     fn watcher_mode_refreshes_only_marked_paths() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Базовая()\nКонецПроцедуры").unwrap();
@@ -4200,7 +4199,7 @@ mod tests {
 
     #[test]
     fn manifest_refresh_treats_all_files_as_new_without_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Новая()\nКонецПроцедуры").unwrap();
@@ -4220,7 +4219,7 @@ mod tests {
 
     #[test]
     fn manifest_refresh_detects_unchanged_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let content = "Процедура Базовая()\nКонецПроцедуры";
         let file = workspace.join("A.bsl");
@@ -4243,7 +4242,7 @@ mod tests {
 
     #[test]
     fn manifest_refresh_detects_modified_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Старая()\nКонецПроцедуры").unwrap();
@@ -4265,7 +4264,7 @@ mod tests {
 
     #[test]
     fn manifest_refresh_detects_deleted_baseline_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
 
         let mut manifest = HashMap::new();
@@ -4292,7 +4291,7 @@ mod tests {
         // the divergent file would surface as an overlay entry. So the snapshot stays empty and the
         // cache stays uninitialized — the warmup/watcher is what builds it. The SAME cache with
         // allow_cold_scan=true then DOES scan and populate, proving the gate is the only difference.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Локальная()\nКонецПроцедуры").unwrap();
@@ -4328,7 +4327,7 @@ mod tests {
         // must NOT re-run the full scan just because it is polling: with no dirty paths the overlay
         // is unchanged, even after a new on-disk file appears that a cold scan would have picked up.
         // A marked dirty path IS still applied (the cheap incremental arm).
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file_a = workspace.join("A.bsl");
         fs::write(&file_a, "Процедура ИзменённаяА()\nКонецПроцедуры").unwrap();
@@ -4381,7 +4380,7 @@ mod tests {
     /// expected to pass both before and after the fix.
     #[test]
     fn a_cold_refresh_without_a_feed_rescans_the_tree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура А()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -4424,8 +4423,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_module_behind_a_directory_link_reaches_the_overlay() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let real = outside.path().join("shared");
         fs::create_dir_all(&real).unwrap();
@@ -4506,7 +4505,7 @@ mod tests {
     /// file does not become hidden — absence is not evidence of deletion.
     #[test]
     fn an_unclean_scan_keeps_the_unseen_entry_and_hides_nothing_new() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (mut cache, baseline) = cache_with_edited_and_clean(workspace);
 
@@ -4533,7 +4532,7 @@ mod tests {
     /// implementation of the same reconciliation.
     #[test]
     fn an_unclean_scan_keeps_the_unseen_entry_on_the_manifest_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         fs::write(workspace.join("Edited.bsl"), "Процедура Изменённая()\nКонецПроцедуры").unwrap();
@@ -4574,7 +4573,7 @@ mod tests {
     /// plan proved baseline-equal is removed and un-hidden.
     #[test]
     fn an_unclean_plan_merges_instead_of_replacing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         fs::write(workspace.join("Edited.bsl"), "Процедура Изменённая()\nКонецПроцедуры").unwrap();
@@ -4663,7 +4662,7 @@ mod tests {
     /// for the tree" verdict as an unreadable subtree.
     #[test]
     fn canonical_fallbacks_also_withhold_removals() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (mut cache, baseline) = cache_with_edited_and_clean(workspace);
 
@@ -4685,7 +4684,7 @@ mod tests {
     /// exactly as before.
     #[test]
     fn loops_and_dangling_links_do_not_withhold_removals() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (mut cache, baseline) = cache_with_edited_and_clean(workspace);
 
@@ -4717,7 +4716,7 @@ mod tests {
     /// re-chunked.
     #[test]
     fn an_unclean_scan_still_applies_what_it_saw() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let returned = workspace.join("Returned.bsl");
         let changed = workspace.join("Changed.bsl");
@@ -4781,7 +4780,7 @@ mod tests {
     /// stale ones.
     #[test]
     fn an_unclean_full_refresh_clears_exactly_the_processed_dirty_keys() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let processed = workspace.join("Processed.bsl");
         fs::write(&processed, "Процедура Обработана()\nКонецПроцедуры").unwrap();
@@ -4819,7 +4818,7 @@ mod tests {
     /// The same exactness on the manifest-driven full refresh.
     #[test]
     fn an_unclean_manifest_refresh_clears_exactly_the_processed_dirty_keys() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         let processed = workspace.join("Processed.bsl");
@@ -4854,7 +4853,7 @@ mod tests {
     /// only for keys the plan actually processed.
     #[test]
     fn an_unclean_published_plan_clears_exactly_the_processed_dirty_keys() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         let processed = workspace.join("Processed.bsl");
@@ -4892,7 +4891,7 @@ mod tests {
     /// dropped counter would otherwise be invisible.
     #[test]
     fn the_mapping_carries_every_walk_counter() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("M.bsl");
         fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
         let set = project_model::SourceSet {
@@ -4923,7 +4922,7 @@ mod tests {
     /// flag down, watcher mode keeps not rescanning.
     #[test]
     fn a_pending_rescan_forces_the_full_arm_of_the_raw_dispatcher() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура П()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -4963,7 +4962,7 @@ mod tests {
     /// it too.
     #[test]
     fn a_pending_rescan_forces_the_full_arm_of_the_manifest_dispatcher() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура П()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -5001,7 +5000,7 @@ mod tests {
     /// its callers blind.
     #[test]
     fn every_unclean_full_publication_raises_the_rescan_flag() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let store = Store::open(&workspace.join("search.db")).unwrap();
         let roots = single_root(workspace);
@@ -5150,7 +5149,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_failure_during_full_refresh_keeps_the_entry_and_warns() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let edited = workspace.join("Edited.bsl");
         fs::write(&edited, "Процедура Изменённая()\nКонецПроцедуры").unwrap();
@@ -5200,7 +5199,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_failure_during_manifest_refresh_keeps_the_entry_and_warns() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let edited = workspace.join("Edited.bsl");
         fs::write(&edited, "Процедура Изменённая()\nКонецПроцедуры").unwrap();
@@ -5234,7 +5233,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_failure_survives_a_published_plan_with_one_warn() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let edited = workspace.join("Edited.bsl");
         fs::write(&edited, "Процедура Изменённая()\nКонецПроцедуры").unwrap();
@@ -5323,7 +5322,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_failure_drops_its_fingerprint_row_on_the_manifest_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         fs::write(&broken, "Процедура Ломкая()\nКонецПроцедуры").unwrap();
@@ -5353,7 +5352,7 @@ mod tests {
 
         // Single-row leg: with the only file failing, the update map is empty and a guarded
         // save would silently keep the stale row.
-        let solo_dir = tempdir().unwrap();
+        let solo_dir = stdx::test_temp::tempdir().unwrap();
         let solo_ws = solo_dir.path();
         let solo = solo_ws.join("Solo.bsl");
         fs::write(&solo, "Процедура Одна()\nКонецПроцедуры").unwrap();
@@ -5421,7 +5420,7 @@ mod tests {
                 .unwrap();
         };
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         fs::write(&broken, "Процедура Ломкая()\nКонецПроцедуры").unwrap();
@@ -5450,7 +5449,7 @@ mod tests {
         assert!(!rows.contains_key(&key("Broken.bsl")), "the failed read retracts its row");
         assert!(rows.contains_key(&key("Alive.bsl")), "the verified neighbour keeps its row");
 
-        let solo_dir = tempdir().unwrap();
+        let solo_dir = stdx::test_temp::tempdir().unwrap();
         let solo_ws = solo_dir.path();
         let solo = solo_ws.join("Solo.bsl");
         fs::write(&solo, "Процедура Одна()\nКонецПроцедуры").unwrap();
@@ -5477,7 +5476,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_point_read_failure_retracts_its_fingerprint_row_across_restart() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let swapped = workspace.join("Swapped.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -5540,7 +5539,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_point_stat_failure_retracts_its_fingerprint_row_across_restart() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let closed = workspace.join("closed");
         fs::create_dir(&closed).unwrap();
@@ -5595,7 +5594,7 @@ mod tests {
     /// lost edit — the replace-save keeps only what this pass actually verified.
     #[test]
     fn an_unclean_manifest_publication_drops_unseen_fingerprint_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let unseen = workspace.join("Unseen.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -5636,7 +5635,7 @@ mod tests {
 
         // Single-row leg: an unclean scan that saw NOTHING leaves an empty update map, and a
         // guarded save would keep the whole stale table.
-        let solo_dir = tempdir().unwrap();
+        let solo_dir = stdx::test_temp::tempdir().unwrap();
         let solo_ws = solo_dir.path();
         let solo = solo_ws.join("Solo.bsl");
         let solo_content = "Процедура Одна()\nКонецПроцедуры";
@@ -5677,7 +5676,7 @@ mod tests {
     /// The same unseen-row policy through the planned publication.
     #[test]
     fn an_unclean_published_plan_drops_unseen_fingerprint_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let unseen = workspace.join("Unseen.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -5747,7 +5746,7 @@ mod tests {
         assert!(!rows.contains_key(&key("Unseen.bsl")), "the unverified row is dropped");
         assert!(rows.contains_key(&key("Seen.bsl")), "the verified row survives");
 
-        let solo_dir = tempdir().unwrap();
+        let solo_dir = stdx::test_temp::tempdir().unwrap();
         let solo_ws = solo_dir.path();
         let solo = solo_ws.join("Solo.bsl");
         let solo_content = "Процедура Одна()\nКонецПроцедуры";
@@ -5833,8 +5832,8 @@ mod tests {
 
     #[cfg(unix)]
     fn point_absence_matrix(use_manifest: bool) {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let body = |name: &str| format!("Процедура {name}()\nКонецПроцедуры");
 
@@ -5961,7 +5960,7 @@ mod tests {
     /// and mtime, the surviving row would make the next full plan skip reading it.
     #[test]
     fn a_point_removal_retracts_its_fingerprint_row() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let solo = workspace.join("Solo.bsl");
         let content = "Процедура Одна()\nКонецПроцедуры";
@@ -5994,7 +5993,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stale_plan_does_not_resurrect_retracted_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let swapped = workspace.join("Swapped.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6063,7 +6062,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failure_earlier_in_a_batch_survives_a_later_batch_error() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         let content = "Процедура Ломкая()\nКонецПроцедуры";
@@ -6128,7 +6127,7 @@ mod tests {
     /// read the same situation as the file's deletion.
     #[test]
     fn a_missing_root_keeps_the_point_entry() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir(&configuration).unwrap();
@@ -6162,7 +6161,7 @@ mod tests {
     /// resets it, so unrelated failures spread over time never add up to a drop.
     #[test]
     fn a_successful_full_publication_resets_the_read_failure_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         let manifest = HashMap::from([(key("Broken.bsl"), "manifest-differs".to_owned())]);
@@ -6189,7 +6188,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_plan_reports_its_scan_counters_and_read_failures() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         fs::write(&broken, "Процедура Ломкая()\nКонецПроцедуры").unwrap();
@@ -6241,8 +6240,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_retargeted_link_at_equal_stat_is_reread_by_a_full_refresh() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (first, second) = equal_stat_targets(outside.path());
         let alias = workspace.join("Alias.bsl");
@@ -6270,8 +6269,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_retargeted_link_at_equal_stat_misses_both_fingerprint_gates() {
-        let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (first, second) = equal_stat_targets(outside.path());
         let alias = workspace.join("Alias.bsl");
@@ -6354,8 +6353,8 @@ mod tests {
     #[test]
     fn a_retargeted_link_at_equal_stat_is_reread_by_point_refreshes() {
         for use_manifest in [false, true] {
-            let dir = tempdir().unwrap();
-            let outside = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let (first, second) = equal_stat_targets(outside.path());
             let alias = workspace.join("Alias.bsl");
@@ -6398,7 +6397,7 @@ mod tests {
     /// re-save fills the spelling in — old rows heal, they are not trusted.
     #[test]
     fn an_empty_canonical_row_is_never_a_gate_hit() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Solo.bsl");
         fs::write(&file, "Процедура Настоящая()\nКонецПроцедуры").unwrap();
@@ -6462,8 +6461,8 @@ mod tests {
     #[test]
     fn a_link_to_a_non_source_target_is_not_indexed_by_point_refreshes() {
         for use_manifest in [false, true] {
-            let dir = tempdir().unwrap();
-            let outside = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let target = outside.path().join("Target.txt");
             fs::write(&target, "Процедура ТолькоЧерезСсылку()\nКонецПроцедуры").unwrap();
@@ -6505,8 +6504,8 @@ mod tests {
     #[test]
     fn a_retarget_onto_a_non_source_file_removes_the_point_entry() {
         for use_manifest in [false, true] {
-            let dir = tempdir().unwrap();
-            let outside = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let source = outside.path().join("Настоящий.bsl");
             fs::write(&source, "Процедура Настоящая()\nКонецПроцедуры").unwrap();
@@ -6553,7 +6552,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dangling_root_link_keeps_the_point_entry() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let target = workspace.join("target");
         fs::create_dir(&target).unwrap();
@@ -6587,7 +6586,7 @@ mod tests {
     /// spin its retry budget on `read_to_string` (a FIFO there would even block it).
     #[test]
     fn a_file_replaced_by_a_directory_is_removed_by_the_point_refresh() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Живая()\nКонецПроцедуры").unwrap();
@@ -6619,7 +6618,7 @@ mod tests {
     /// still be retracted: a skipped save would keep exactly the row the filter rejected.
     #[test]
     fn a_filtered_out_last_fingerprint_row_is_still_retracted() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6667,7 +6666,7 @@ mod tests {
     /// the published edit after a restart.
     #[test]
     fn a_successful_point_reread_retracts_the_old_fingerprint_row() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6713,7 +6712,7 @@ mod tests {
     /// outliving the process.
     #[test]
     fn a_failed_row_retraction_keeps_the_dirty_mark() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Живая()\nКонецПроцедуры").unwrap();
@@ -6767,7 +6766,7 @@ mod tests {
     /// (marked keys have no fast path) and settles the retraction before consuming the mark.
     #[test]
     fn a_failed_retraction_is_retried_on_the_next_pass() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6828,7 +6827,7 @@ mod tests {
     #[test]
     fn a_marked_key_at_equal_stat_is_reread_by_point_refreshes() {
         for use_manifest in [false, true] {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let file = workspace.join("A.bsl");
             let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6874,7 +6873,7 @@ mod tests {
     #[test]
     fn a_marked_key_at_equal_stat_is_reread_by_full_refreshes() {
         // Raw arm: the equal in-memory entry must not shadow the marked edit.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6914,7 +6913,7 @@ mod tests {
         );
 
         // Manifest arm: the persisted-row gate must not shadow the marked edit either.
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, original).unwrap();
@@ -6943,7 +6942,7 @@ mod tests {
     /// the retracted row stay, and the next point pass delivers the edit.
     #[test]
     fn a_published_plan_leaves_gate_skipped_marked_keys_dirty() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -6991,7 +6990,7 @@ mod tests {
     /// file as a baseline hit the moment the local entry is gone.
     #[test]
     fn a_proven_removal_hides_the_baseline_copy() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Локальная()\nКонецПроцедуры").unwrap();
@@ -7018,7 +7017,7 @@ mod tests {
     /// flag records that only a future complete pass settles the debt.
     #[test]
     fn a_failed_fingerprint_save_keeps_the_marks_alive() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7073,7 +7072,7 @@ mod tests {
     /// abort the refresh that keeps the overlay current.
     #[test]
     fn an_unreadable_manifest_leaves_identity_unknown_and_refreshes() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let original = "Процедура Первая()\nКонецПроцедуры";
         fs::write(workspace.join("A.bsl"), original).unwrap();
@@ -7110,7 +7109,7 @@ mod tests {
     /// stale row outlive every retry.
     #[test]
     fn failed_retractions_do_not_charge_the_dirty_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7162,7 +7161,7 @@ mod tests {
     /// stale row proves nothing about the working tree.
     #[test]
     fn publish_plan_reports_gate_deferred_marked_keys() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7257,7 +7256,7 @@ mod tests {
     /// such passes drop the mark while the stale row still needs its retry.
     #[test]
     fn a_combined_file_and_store_fault_does_not_charge_the_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7294,7 +7293,7 @@ mod tests {
     /// unreadable-root branch is the last one where it used to charge.
     #[test]
     fn a_stat_fault_under_a_dead_root_with_a_store_fault_keeps_the_mark() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir(&configuration).unwrap();
@@ -7329,7 +7328,7 @@ mod tests {
     /// survives unbudgeted, and the rest of the batch still settles instead of dying on `?`.
     #[test]
     fn a_build_fault_keeps_the_mark_and_settles_the_rest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let changed = workspace.join("A.bsl");
         let reverted = workspace.join("B.bsl");
@@ -7399,7 +7398,7 @@ mod tests {
     /// deleted-files stat inflated forever.
     #[test]
     fn a_delete_outside_the_baseline_hides_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir(&configuration).unwrap();
@@ -7429,7 +7428,7 @@ mod tests {
     /// the processed mark that tells the next externally-triggered pass not to trust the row.
     #[test]
     fn a_failed_planned_save_keeps_the_marks_alive() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7476,7 +7475,7 @@ mod tests {
     /// the file AND the store refusing, the mark must survive every in-place full pass.
     #[test]
     fn a_failed_persist_never_charges_the_read_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let original = "Процедура Первая()\nКонецПроцедуры";
@@ -7513,7 +7512,7 @@ mod tests {
     /// stale overlay version would serve at once.
     #[test]
     fn a_full_pass_build_fault_still_reaches_the_tail() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let unreadable = workspace.join("A.bsl");
         let faulted = workspace.join("B.bsl");
@@ -7571,7 +7570,7 @@ mod tests {
     /// vouch for a same-stat namesake later.
     #[test]
     fn a_clean_empty_plan_retracts_unseen_rows() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("Gone.bsl");
         let first = "Процедура Первая()\nКонецПроцедуры";
@@ -7626,7 +7625,7 @@ mod tests {
     /// an unseen, unmarked key (a deleted file) has no other retraction channel.
     #[test]
     fn a_publish_whose_rows_were_all_filtered_still_saves() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let kept = workspace.join("A.bsl");
         let gone = workspace.join("U.bsl");
@@ -7672,7 +7671,7 @@ mod tests {
     /// a deleted-after-fault file would keep the retry condition true forever.
     #[test]
     fn a_clean_pass_extinguishes_unread_keys_of_deleted_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, [0xff, 0xfe]).unwrap();
@@ -7696,7 +7695,7 @@ mod tests {
     /// intact. The retained mark distrusts that old row on the retry.
     #[test]
     fn a_failed_replace_save_rolls_back_and_retains_the_retry_mark() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let first = "Процедура Первая()\nКонецПроцедуры";
@@ -7763,7 +7762,7 @@ mod tests {
     /// the point budget gives up on the dead root.
     #[test]
     fn a_planned_publish_does_not_resurrect_a_proven_delete() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         fs::create_dir(&configuration).unwrap();
@@ -7822,7 +7821,7 @@ mod tests {
     /// same store) nothing suppresses the re-read.
     #[test]
     fn a_point_reindex_between_phases_survives_the_publish() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -7879,7 +7878,7 @@ mod tests {
     /// here a BaselineEqual settling a key S never held. The proof itself is fresh knowledge.
     #[test]
     fn an_idempotent_baseline_equal_settles_the_fence() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let base = "Процедура Базовая()\nКонецПроцедуры";
@@ -7943,7 +7942,7 @@ mod tests {
 
         // In-place full refresh between the phases.
         {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             fs::write(workspace.join("A.bsl"), "Процедура Первая()\nКонецПроцедуры").unwrap();
             let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -7966,7 +7965,7 @@ mod tests {
         }
         // clear() between the phases.
         {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             fs::write(workspace.join("A.bsl"), "Процедура Первая()\nКонецПроцедуры").unwrap();
             let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -7980,7 +7979,7 @@ mod tests {
         }
         // mark_initialized_clean() between the phases.
         {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             fs::write(workspace.join("A.bsl"), "Процедура Первая()\nКонецПроцедуры").unwrap();
             let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -8005,7 +8004,7 @@ mod tests {
                     None
                 }
             }
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             fs::write(workspace.join("A.bsl"), "Процедура Первая()\nКонецПроцедуры").unwrap();
             let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -8031,7 +8030,7 @@ mod tests {
     /// protect it (the settlement predates the fence), the live mark must.
     #[test]
     fn a_gate_skipped_key_with_a_live_mark_keeps_its_point_state() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let base = "Процедура Первая()\nКонецПроцедуры";
@@ -8103,7 +8102,7 @@ mod tests {
     fn a_point_fault_between_phases_still_fences_the_publish() {
         // FileFault leg: the budget-exhausted unreadable file keeps its unread signal.
         {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let file = workspace.join("A.bsl");
             fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8142,7 +8141,7 @@ mod tests {
         }
         // ProvenGone leg: the point-proven deletion is not resurrected.
         {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path();
             let file = workspace.join("A.bsl");
             fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8188,7 +8187,7 @@ mod tests {
     /// file from the retry driver.
     #[test]
     fn indexing_overlay_identity_follows_full_publication_not_new_manifest() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = Store::open(&dir.path().join("search.db")).unwrap();
         let roots = single_root(dir.path());
         let mut cache = WorkspaceOverlayCache::default();
@@ -8225,7 +8224,7 @@ mod tests {
 
     #[test]
     fn indexing_local_qualification_tracks_partial_full_dirty_delete_and_clear() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let two_chunks = "Процедура Первая()\nКонецПроцедуры\nПроцедура Вторая()\nКонецПроцедуры";
         fs::write(workspace.join("A.bsl"), two_chunks).unwrap();
@@ -8299,7 +8298,7 @@ mod tests {
     /// key without ever reading it — publishing yesterday's content forever.
     #[test]
     fn the_unread_debt_forces_the_full_pass_to_reread() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let first = "Процедура Первая()\nКонецПроцедуры";
@@ -8352,7 +8351,7 @@ mod tests {
     /// does not enforce the driver's single-flight.
     #[test]
     fn an_overlapping_newer_publish_keeps_the_fence_for_the_older_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8406,7 +8405,7 @@ mod tests {
     /// already resolved: the fenced key keeps its settled state on the marks and the debt.
     #[test]
     fn a_stale_read_failure_does_not_reopen_a_fresh_settlement() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, [0xff, 0xfe]).unwrap();
@@ -8454,7 +8453,7 @@ mod tests {
     /// CURRENT content.
     #[test]
     fn a_fenced_unread_debt_survives_an_unclean_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8501,7 +8500,7 @@ mod tests {
     /// says cannot be believed, so Phase A must read the file.
     #[test]
     fn the_unread_debt_distrusts_a_repopulated_row() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let base = "Процедура Первая()\nКонецПроцедуры";
@@ -8562,7 +8561,7 @@ mod tests {
     /// hidden baseline file is being filtered out.
     #[test]
     fn a_deletion_only_publish_reports_the_deletion() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8603,7 +8602,7 @@ mod tests {
     /// still carries state survive (the overlapping-plans protection).
     #[test]
     fn a_publish_prunes_carrierless_settlements() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let manifest: HashMap<FileKey, String> = HashMap::new();
         let roots = single_root(workspace);
@@ -8639,7 +8638,7 @@ mod tests {
     /// settlement recorded: the budget belongs to the newest knowledge.
     #[test]
     fn a_stale_success_preserves_a_fresher_failure_budget() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         fs::write(&file, "Процедура Первая()\nКонецПроцедуры").unwrap();
@@ -8679,7 +8678,7 @@ mod tests {
     /// freshly unread must not be counted twice by the publish result.
     #[test]
     fn a_deferred_key_that_went_unread_is_counted_once() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("A.bsl");
         let base = "Процедура Первая()\nКонецПроцедуры";
@@ -8726,7 +8725,7 @@ mod tests {
 
     #[test]
     fn a_root_transition_supersedes_an_old_lock_free_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("Module.bsl"), "Процедура Старая()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -8895,7 +8894,6 @@ mod lexical_first_tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::Path;
-    use tempfile::tempdir;
 
     fn root(workspace: &Path) -> WorkspaceRoots {
         WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -8926,7 +8924,7 @@ mod lexical_first_tests {
     /// default chunking and the typed failure is reported separately.
     #[test]
     fn a_semantic_preparation_refusal_keeps_the_lexical_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("Changed.bsl"), "Процедура Изменённая()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -8956,7 +8954,7 @@ mod lexical_first_tests {
     /// visible as one unembedded entry.
     #[test]
     fn a_lexical_publication_leaves_the_semantic_claim_and_vectors_alone() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         // A large existing overlay chunk makes the old combined transaction's token-layout match
         // fire first, which is exactly what a lexical publication must not depend on.
@@ -9031,7 +9029,7 @@ mod lexical_first_tests {
     /// committed and the serving cache keeps the plan's predecessor.
     #[test]
     fn a_lost_ownership_checkpoint_publishes_no_lexical_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("Changed.bsl"), "Процедура Правка()\nКонецПроцедуры").unwrap();
         let db = workspace.join("search.db");
@@ -9088,7 +9086,7 @@ mod lexical_first_tests {
     /// Phase C attaches a paid batch to the serving entries and changes nothing lexical.
     #[test]
     fn attaching_a_batch_changes_only_the_vectors() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура Вложить()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -9139,7 +9137,7 @@ mod lexical_first_tests {
     /// never prepared never becomes a batch member.
     #[test]
     fn phase_b_inputs_exclude_fenced_entries_and_unprepared_inputs() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура Вложить()\nКонецПроцедуры").unwrap();
         let store = Store::open(&workspace.join("search.db")).unwrap();
@@ -9185,7 +9183,6 @@ mod roots_and_profile_tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::Path;
-    use tempfile::tempdir;
 
     fn baseline_snapshot(store: &Store) {
         store
@@ -9218,7 +9215,7 @@ mod roots_and_profile_tests {
     /// still attaches when the file is planned again by matching roots.
     #[test]
     fn a_roots_change_between_phases_keeps_the_new_state_and_attaches_no_old_vector() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let module = workspace.join("Nested").join("Module.bsl");
         fs::create_dir_all(module.parent().unwrap()).unwrap();
@@ -9293,7 +9290,7 @@ mod roots_and_profile_tests {
     /// control is the profile's own row, which is a hit.
     #[test]
     fn a_disk_vector_of_another_profile_or_length_is_a_miss() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         fs::write(workspace.join("A.bsl"), "Процедура Цель()\nКонецПроцедуры").unwrap();
         let roots = WorkspaceRoots::build(workspace, workspace, &[]).0;

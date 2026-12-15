@@ -66,7 +66,7 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn copy_fixture(name: &str) -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("disposable source workspace");
+    let root = stdx::test_temp::tempdir().expect("disposable source workspace");
     let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     for entry in walkdir::WalkDir::new(&fixture_root)
         .into_iter()
@@ -413,7 +413,7 @@ impl OwnedExecutable {
     }
 
     fn copy_from(source: &Path) -> Self {
-        let dir = tempfile::tempdir().expect("directory for the owned server executable");
+        let dir = stdx::test_temp::tempdir().expect("directory for the owned server executable");
         let path = dir.path().join(source.file_name().expect("server executable file name"));
         // `fs::copy` carries the permission bits over, the executable bit included.
         std::fs::copy(source, &path).expect("copy the server executable");
@@ -649,8 +649,8 @@ fn backend_markers(runtime: &Path) -> Vec<String> {
 
 #[test]
 fn failure_artifact_copy_finds_nested_shared_logs_and_skips_unrelated_files() {
-    let runtime = tempfile::tempdir().expect("disposable runtime tree");
-    let destination = tempfile::tempdir().expect("disposable artifact destination");
+    let runtime = stdx::test_temp::tempdir().expect("disposable runtime tree");
+    let destination = stdx::test_temp::tempdir().expect("disposable artifact destination");
     let private = runtime.path().join("private/nested");
     std::fs::create_dir_all(&private).unwrap();
     std::fs::write(private.join("shared-example.log"), "synthetic daemon log\n").unwrap();
@@ -753,8 +753,8 @@ fn marker_observation_fails_with_the_phase_and_markers_when_the_editor_exits() {
     // The scenarios that hold this lock point TMPDIR and the backend variables at their own
     // runtime; the temporary directories and the child here must not inherit those.
     let _environment = PROTOCOL_ENV_LOCK.blocking_lock();
-    let root = tempfile::tempdir().expect("disposable workspace");
-    let runtime = tempfile::tempdir().expect("disposable runtime without a daemon log");
+    let root = stdx::test_temp::tempdir().expect("disposable workspace");
+    let runtime = stdx::test_temp::tempdir().expect("disposable runtime without a daemon log");
     // A stdio server starts no daemon, so it needs no owned executable.
     let mut editor = Lsp::start_unbounded(root.path(), Some("stdio"), json!({}));
     // `exit` without `shutdown` ends the server at once, before any marker can appear.
@@ -775,7 +775,7 @@ fn finished_output_counts_each_observed_message_once() {
     // The scenarios that hold this lock point TMPDIR and the backend variables at their own
     // runtime; the temporary directories and the child here must not inherit those.
     let _environment = PROTOCOL_ENV_LOCK.blocking_lock();
-    let root = tempfile::tempdir().expect("disposable workspace");
+    let root = stdx::test_temp::tempdir().expect("disposable workspace");
     // A stdio server starts no daemon, so it needs no owned executable.
     let mut editor = Lsp::start_unbounded(root.path(), Some("stdio"), json!({}));
     editor.send(json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null}));
@@ -1055,8 +1055,8 @@ fn hover_type(
 
 async fn run_attach_order(mcp_first: bool, race: bool) {
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable workspace cache");
-    let runtime = tempfile::tempdir().expect("disposable broker runtime directory");
+    let cache = stdx::test_temp::tempdir().expect("disposable workspace cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable broker runtime directory");
     let attach_order = if race {
         "concurrent"
     } else if mcp_first {
@@ -1319,8 +1319,8 @@ async fn real_lsp_and_mcp_subprocesses_keep_disk_and_editor_views_in_both_attach
 async fn concurrent_broker_sessions_keep_tools_and_native_context_local_with_lsp() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable workspace cache");
-    let runtime = tempfile::tempdir().expect("disposable broker runtime directory");
+    let cache = stdx::test_temp::tempdir().expect("disposable workspace cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable broker runtime directory");
     let _env = isolated_backend_env(cache.path(), runtime.path());
     let (url_a, request_a, worker_a) = onec_validation_mock(true);
     let (url_b, request_b, worker_b) = onec_validation_mock(false);
@@ -1421,8 +1421,8 @@ async fn concurrent_broker_sessions_keep_tools_and_native_context_local_with_lsp
 async fn lsp_only_defers_search_activation_and_mcp_schema_answers_while_credentials_are_held() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable workspace cache");
-    let runtime = tempfile::tempdir().expect("disposable broker runtime directory");
+    let cache = stdx::test_temp::tempdir().expect("disposable workspace cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable broker runtime directory");
     let mut _env = isolated_backend_env(cache.path(), runtime.path());
     for key in [
         "BSL_ONEC_PASSWORD",
@@ -1605,8 +1605,8 @@ async fn lsp_only_defers_search_activation_and_mcp_schema_answers_while_credenti
 async fn scope_rebind_rechecks_open_buffers_and_preserves_public_lsp_state() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -1871,9 +1871,9 @@ async fn scope_rebind_rechecks_open_buffers_and_preserves_public_lsp_state() {
 async fn dotenv_configuration_root_change_rebinds_shared_lsp_and_retires_mcp() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
-    let stores = tempfile::tempdir().expect("disposable synthetic configuration roots");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
+    let stores = stdx::test_temp::tempdir().expect("disposable synthetic configuration roots");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2034,8 +2034,8 @@ async fn dotenv_configuration_root_change_rebinds_shared_lsp_and_retires_mcp() {
 async fn invalid_project_config_reports_error_and_keeps_last_good_shared_view() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2261,8 +2261,8 @@ async fn invalid_project_config_reports_error_and_keeps_last_good_shared_view() 
 async fn shared_lsp_rebind_does_not_depend_on_the_file_its_executable_was_copied_from() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2341,8 +2341,8 @@ async fn shared_lsp_rebind_does_not_depend_on_the_file_its_executable_was_copied
 async fn daemon_crash_ends_inflight_sessions_and_next_lsp_start_uses_a_new_epoch() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2483,8 +2483,8 @@ async fn daemon_crash_ends_inflight_sessions_and_next_lsp_start_uses_a_new_epoch
 async fn explicit_stdio_lsp_and_mcp_use_the_core_without_starting_a_shared_daemon() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2531,8 +2531,8 @@ async fn explicit_stdio_lsp_and_mcp_use_the_core_without_starting_a_shared_daemo
 async fn shared_lsp_preserves_case_alias_uri_after_open_file_is_deleted() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2594,8 +2594,8 @@ async fn shared_lsp_preserves_case_alias_uri_after_open_file_is_deleted() {
 async fn auto_lsp_falls_back_before_initialize_forwarding_without_replaying_public_frames() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable cache");
-    let runtime = tempfile::tempdir().expect("disposable runtime");
+    let cache = stdx::test_temp::tempdir().expect("disposable cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable runtime");
     let mut artifacts = FailureArtifacts {
         root: root.path().to_path_buf(),
         runtime: runtime.path().to_path_buf(),
@@ -2678,9 +2678,9 @@ async fn wait_for_broker_markers(
 async fn external_baseline_broker_identity_reuses_only_matching_daemons() {
     let _environment = PROTOCOL_ENV_LOCK.lock().await;
     let root = fixture();
-    let cache = tempfile::tempdir().expect("disposable workspace cache");
-    let runtime = tempfile::tempdir().expect("disposable broker runtime");
-    let externals = tempfile::tempdir().expect("disposable external configs");
+    let cache = stdx::test_temp::tempdir().expect("disposable workspace cache");
+    let runtime = stdx::test_temp::socket_tempdir().expect("disposable broker runtime");
+    let externals = stdx::test_temp::tempdir().expect("disposable external configs");
     let mut env = isolated_backend_env(cache.path(), runtime.path());
     for key in [
         "EMBEDDING_API_KEY",

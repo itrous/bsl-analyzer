@@ -16,7 +16,7 @@ const FILES: [&str; 6] = [
 ];
 
 fn project(config: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for relative in FILES {
         let path = dir.path().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

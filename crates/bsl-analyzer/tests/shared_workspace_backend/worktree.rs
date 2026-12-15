@@ -101,8 +101,8 @@ async fn worktree_sessions_keep_private_modules_on_one_owner() {
 
 async fn attach(order: &str) {
     let root = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = root.path();
     let caller = root.join(CALLER_PATH);
@@ -188,7 +188,7 @@ fn link_directory(target: &Path, link: &Path) {
 #[test]
 fn worktree_junction_accepts_mixed_separators_in_both_paths() {
     let _lock = PROTOCOL_ENV_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let target = dir.path().join("extensions/Мой модуль");
     let alias = dir.path().join("links/Тестовая замена");
     std::fs::create_dir_all(&target).unwrap();
@@ -219,8 +219,8 @@ fn expect_rejection(cmd: &mut StdCommand, reason: &str) {
 async fn worktree_junction_and_pid_fail_closed_without_another_owner() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let root = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = root.path();
     let alias = root.join("alias");
@@ -421,8 +421,8 @@ fn edit_and_rebind(lsp: &mut Lsp, target: &Path, text: &str, config: &Path, rule
 async fn worktree_rebind_retains_an_explicitly_opened_excluded_tab_without_disk_access() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let config = root.join("bsl-analyzer.toml");
@@ -455,8 +455,8 @@ async fn worktree_rebind_retains_an_explicitly_opened_excluded_tab_without_disk_
 async fn worktree_rebind_keeps_a_deleted_tilde_name_open_under_a_short_parent() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let config = root.join("bsl-analyzer.toml");
@@ -484,8 +484,8 @@ async fn worktree_rebind_keeps_a_deleted_tilde_name_open_under_a_short_parent() 
 async fn worktree_rebind_withdraws_newly_excluded_tab_and_keeps_its_latest_edit() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let config = root.join("bsl-analyzer.toml");
@@ -549,8 +549,8 @@ async fn worktree_rebind_withdraws_newly_excluded_tab_and_keeps_its_latest_edit(
 async fn worktree_rebind_replays_checked_buffers_and_crash_does_not_repeat_requests() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let config = root.join("bsl-analyzer.toml");
@@ -691,8 +691,8 @@ async fn scoped_modules(client: &Client) -> String {
 async fn worktree_two_roots_project_metadata_references_and_graph_addresses() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let (a, pa) = mcp_client(root).await;
@@ -822,8 +822,8 @@ async fn worktree_two_roots_project_metadata_references_and_graph_addresses() {
 async fn worktree_alias_loss_requires_reconnect_even_when_the_link_is_restored() {
     let _lock = PROTOCOL_ENV_LOCK.lock().await;
     let project = copy_fixture("shared_workspace_analysis_s6");
-    let cache = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let runtime = stdx::test_temp::socket_tempdir().unwrap();
     let _env = clean_env(cache.path(), runtime.path());
     let root = project.path();
     let alias = root.join("alias");

@@ -23,6 +23,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 html-parser = { workspace = true, features = ["test-support"] }
+stdx.workspace = true
 tempfile.workspace = true
 
 [lints]
