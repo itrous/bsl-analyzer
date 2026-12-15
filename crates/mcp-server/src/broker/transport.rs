@@ -192,12 +192,26 @@ impl LspChannel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::observed(stream, on_first_data, None)
+    }
+
+    /// [`Self::new`] that also reports the session's traffic: every LSP byte either way, and a
+    /// private control frame as activity.
+    pub(crate) fn observed<S>(
+        stream: S,
+        on_first_data: impl FnOnce() + Send + 'static,
+        traffic: Option<std::sync::Arc<super::traffic::SessionTraffic>>,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (io, pump) = tokio::io::duplex(64 * 1024);
         let (app_read, app_write) = tokio::io::split(pump);
         let (wire_read, wire_write) = tokio::io::split(stream);
         let (control_tx, control_rx) = mpsc::channel(16);
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel(16);
 
+        let outbound_traffic = traffic.clone();
         tokio::spawn(async move {
             let mut app_read = app_read;
             let mut wire_write = wire_write;
@@ -213,7 +227,12 @@ impl LspChannel {
                     },
                     read = app_read.read(&mut buf) => match read {
                         Ok(0) => { let _ = write_frame(&mut wire_write, 6, &[]).await; break; },
-                        Ok(len) => if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; },
+                        Ok(len) => {
+                            if let Some(traffic) = &outbound_traffic {
+                                traffic.outbound(&buf[..len]);
+                            }
+                            if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
+                        },
                         Err(_) => break,
                     },
                 }
@@ -227,6 +246,12 @@ impl LspChannel {
             let mut first_data = Some(on_first_data);
             loop {
                 let Ok((kind, payload)) = read_frame(&mut wire_read).await else { break };
+                if let Some(traffic) = &traffic {
+                    match kind {
+                        1 => traffic.inbound(&payload),
+                        _ => traffic.touch(),
+                    }
+                }
                 match kind {
                     1 => {
                         if let Some(callback) = first_data.take() {

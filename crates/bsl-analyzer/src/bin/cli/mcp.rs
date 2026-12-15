@@ -1265,6 +1265,18 @@ fn broker_idle_ttl() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// How long the clients of a SUPERSEDED backend (one whose executable has since been replaced
+/// by a newer build) must send nothing, with no request in flight, before the backend leaves
+/// with them still attached. It measures quiet traffic on a superseded backend only; a backend
+/// of the current build keeps [`broker_idle_ttl`] and [`broker_orphan_grace`], counted from
+/// the absence of connections. Default 1800s (30min); override via
+/// `BSL_MCP_SUPERSEDED_QUIET_SECS`.
+fn broker_superseded_quiet() -> Duration {
+    let secs =
+        env::var("BSL_MCP_SUPERSEDED_QUIET_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
+    Duration::from_secs(secs)
+}
+
 /// The `mcp serve` flags an install records to shape the workspace its server will serve.
 ///
 /// `--cache-dir` is made absolute against the project directory: the installed config is

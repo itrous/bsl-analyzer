@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use super::{broker_idle_ttl, broker_orphan_grace, resolve_embedding_prefixes, ServerInputs};
+use super::{
+    broker_idle_ttl, broker_orphan_grace, broker_superseded_quiet, resolve_embedding_prefixes,
+    ServerInputs,
+};
 
 pub(crate) const AUTO_DAEMON_ENV: &str = "BSL_SHARED_AUTO_DAEMON";
 
@@ -629,7 +632,19 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
             Err(error) => tracing::warn!(%error, "waiting for a stop signal failed"),
         }
     });
-    daemon::run_shared(
+    // Without a readable executable there is nothing to compare: the backend keeps today's
+    // lifetime rather than guess.
+    let supersede = match mcp_server::broker::supersede::ExeWatch::for_current_exe() {
+        Ok(watch) => Some(mcp_server::broker::supersede::SupersedePolicy {
+            quiet: broker_superseded_quiet(),
+            superseded: Box::new(move || watch.superseded()),
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "executable not readable; a newer build will not retire this backend");
+            None
+        }
+    };
+    daemon::run_shared_with_supersede(
         key,
         on_session,
         retired,
@@ -646,6 +661,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                 server.shutdown();
             }
         },
+        supersede,
     )
     .await
 }

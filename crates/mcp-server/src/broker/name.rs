@@ -192,8 +192,19 @@ impl SharedBackendIdentity {
     /// Callers that ask while the hash is being computed wait for it rather than hash
     /// again. Only a hash is kept: a failed read is tried again by the next caller.
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
-        static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
         remembered(&BUILD, || file_fingerprint(&std::env::current_exe()?))
+    }
+
+    /// Hash the executable the launcher resolves NOW and keep that as this process's build
+    /// identity from here on.
+    ///
+    /// For a long-lived client that must follow its backend to a newer build: a backend that
+    /// retires itself because its executable was replaced is reached again only under the
+    /// identity of the replacement, and the replacement is what `current_exe` names today.
+    pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
+        let hashed = file_fingerprint(&std::env::current_exe()?)?;
+        *BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hashed);
+        Ok(hashed)
     }
 
     /// Start hashing the running executable on a thread of its own, so the hash is ready,
@@ -656,6 +667,8 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
     }
 }
 
+static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
 /// The hash in `slot`, or the one `hash` computes, kept in `slot` if it succeeds.
 fn remembered(
     slot: &std::sync::Mutex<Option<[u8; 32]>>,
@@ -675,11 +688,17 @@ fn remembered(
 /// depends on the content alone and not on how many threads hashed it: a proxy and the
 /// daemon it launched agree.
 fn file_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
+    #[cfg(test)]
+    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    hash_file(path)
+}
+
+/// [`file_fingerprint`] without the test counter of the launch's own reads: a caller that
+/// hashes a file of its own must not count against the "read the executable once" contract.
+pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     use std::io::{Read, Seek, SeekFrom};
 
     const CHUNK: u64 = 4 << 20;
-    #[cfg(test)]
-    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let len = std::fs::metadata(path)?.len();
     let chunks = len.div_ceil(CHUNK).max(1) as usize;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(chunks);
