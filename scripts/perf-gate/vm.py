@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -258,7 +259,7 @@ class Settings:
             secret = self.env.get(name)
             if secret:
                 text = text.replace(secret, "***")
-        return text
+        return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/?#\s]*@", r"\1***@", text)
 
     @property
     def ssh_key(self) -> str:
@@ -416,8 +417,36 @@ def message(reply: Reply) -> str:
 class Shell:
     """Local executables: git, rsync, ssh. Tests replace it and record argv."""
 
-    def run(self, argv: list[str], timeout: float | None = None, input: bytes | None = None):
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=input)
+    def run(self, argv: list[str], timeout: float | None = None, input: str | None = None,
+            env: dict | None = None, start_new_session: bool = False):
+        if not start_new_session:
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                  input=input, env=env)
+        with subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env=env, start_new_session=True) as process:
+            try:
+                stdout, stderr = process.communicate(input=input, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._kill_group(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                raise subprocess.TimeoutExpired(argv, timeout or 0.0,
+                                                output=stdout, stderr=stderr) from None
+            except BaseException:
+                self._kill_group(process)
+                process.wait()
+                raise
+            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    @staticmethod
+    def _kill_group(process) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            process.kill()
 
 
 def server_ip(server: dict) -> str | None:
@@ -518,6 +547,19 @@ class Controller:
     def git(self, argv: list[str]):
         return self.shell.run(["git", "-C", REPO] + argv, timeout=120)
 
+    def fetch_origin(self):
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_ASKPASS"] = "/bin/false"
+        env["SSH_ASKPASS"] = "/bin/false"
+        env["SSH_ASKPASS_REQUIRE"] = "never"
+        # No controlling terminal: an SSH passphrase or host-key prompt cannot
+        # block the fetch, while GIT_SSH_COMMAND/GIT_SSH/core.sshCommand stay intact.
+        # Explicit heads refspec ignores a narrowed remote.origin.fetch.
+        return self.shell.run(["git", "-C", REPO, "fetch", "--quiet", "--prune", "origin",
+                               "+refs/heads/*:refs/remotes/origin/*"],
+                              timeout=120, input="", env=env, start_new_session=True)
+
     # ------------------------------------------------------------------ ssh
 
     def ssh_options(self) -> list[str]:
@@ -566,20 +608,32 @@ class Controller:
             raise Failure("missing PERF_GATE_SSH_KEY", self.settings.ssh_key)
         if not TAG_RE.fullmatch(base or ""):
             raise Failure("input_invalid", f"base {base!r}: a vX.Y.Z release tag")
-        if self.git(["rev-parse", "--verify", f"refs/tags/{base}^{{commit}}"]).returncode != 0:
-            raise Failure("input_invalid", f"base {base!r}: no such tag, fetch it first")
         if not SHA_RE.fullmatch(candidate or ""):
             raise Failure("input_invalid", f"candidate {candidate!r}: a full 40-hex commit SHA")
-        if self.git(["rev-parse", "--verify", f"{candidate}^{{commit}}"]).returncode != 0:
-            raise Failure("input_invalid", f"candidate {candidate!r}: unknown commit, fetch it first")
-        ancestor = self.git(["merge-base", "--is-ancestor", candidate, "origin/develop"]).returncode == 0
-        tagged = bool(self.git(["tag", "--points-at", candidate]).stdout.strip())
-        if not (ancestor or tagged):
-            raise Failure("input_invalid", f"candidate {candidate!r}: not on origin/develop and not tagged")
         if not LABEL_RE.fullmatch(label or ""):
             raise Failure("input_invalid", f"label {label!r}: letters, digits, `.`, `_`, `-`")
         if os.path.exists(self.attempt_dir(label)):
             raise Failure("input_invalid", f"{self.attempt_dir(label)} exists; pass a new --label")
+        # A release branch is measured before its merge, so any commit reachable
+        # from an origin ref is a valid candidate, not only origin/develop.
+        # Prune stale remote-tracking refs and stay non-interactive: a failed or
+        # hanging fetch must refuse the attempt before any resource exists.
+        try:
+            fetch = self.fetch_origin()
+        except subprocess.TimeoutExpired:
+            raise Failure("fetch_failed", f"candidate {candidate!r}: git fetch origin timed out") from None
+        if fetch.returncode != 0:
+            detail = self.settings.scrub((fetch.stderr or "").strip())[:400]
+            raise Failure("fetch_failed", f"candidate {candidate!r}: git fetch origin failed: {detail}")
+        if self.git(["rev-parse", "--verify", f"refs/tags/{base}^{{commit}}"]).returncode != 0:
+            raise Failure("input_invalid", f"base {base!r}: no such tag, fetch it first")
+        if self.git(["rev-parse", "--verify", f"{candidate}^{{commit}}"]).returncode != 0:
+            raise Failure("input_invalid", f"candidate {candidate!r}: unknown commit")
+        reachable = bool(self.git(["for-each-ref", "--contains", candidate,
+                                   "refs/remotes/origin"]).stdout.strip())
+        tagged = bool(self.git(["tag", "--points-at", candidate]).stdout.strip())
+        if not (reachable or tagged):
+            raise Failure("input_invalid", f"candidate {candidate!r}: not reachable from origin refs and not tagged")
 
     # ------------------------------------------------------------------- up
 
