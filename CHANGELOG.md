@@ -266,9 +266,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   централизованного baseline (`backend`, `postgres`, `embedding`) вместо серверных адресов в каждом
   репозитории; конфиг применяется и к search baseline, и к PostgreSQL Graph Baseline. Размер пула
   соединений задаёт отдельная переменная `BSL_SEARCH_PG_POOL_MAX` (`1..=16`), а не ключ TOML.
-- mcp, cli: `bsl-analyzer graph baseline` публикует и выбирает снапшот графа в PostgreSQL: схема `graph_snapshots`,
-  `graph_nodes`, `graph_edges`, `graph_in_degree`, `graph_files`, `graph_unresolved_calls`, миграции через
-  роль `migrator`, публикация через `writer`, чтение — резолв снапшота плюс локальный оверлей.
+- mcp, cli: PostgreSQL Graph Baseline хранит снапшот графа в схеме `graph_snapshots`,
+  `graph_nodes`, `graph_edges`, `graph_in_degree`, `graph_files`, `graph_unresolved_calls`: миграции через
+  роль `migrator`, публикация через `writer`. CLI `bsl-analyzer graph baseline` публикует снапшот и
+  обслуживает публикации (`inspect`, `admin migrate`, `admin prune`), а выбор снапшота по ветке и коммиту
+  плюс локальный оверлей для чтения выполняет MCP-сборка графа.
 
 - diagnostics: `MissingCodeTryCatchEx` считает исходом обработчика только доказанное значение: возврат
   описания текущего исключения (`ОписаниеОшибки()`, `ИнформацияОбОшибке()`, их поле, `КраткоеПредставлениеОшибки(ИнформацияОбОшибке())`)
@@ -310,9 +312,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
 - graph-baseline: отпечатки снапшота совпадают с `mcp serve` — публикация вызывает
   `help_bootstrap::bootstrap_for_root`, а сборка в CLI использует `WorkspaceCacheLayout::exclusions`, иначе
   `platform_help_fp` и `topology_fp` расходились и снапшот не подхватывался.
-- search-baseline: семантический поиск по общему PostgreSQL baseline идёт по ANN-индексу HNSW (pgvector)
-  вместо последовательного скана всех чанков снапшота; DDL остаётся в `admin`-контуре через
-  `SCHEMA_VERSION`, `writer` и `publish` остаются DML-only.
+- search-baseline: семантический поиск по общему PostgreSQL baseline использует ANN-индекс HNSW (pgvector)
+  вместо последовательного скана всех чанков снапшота, когда управляемый индекс построен администратором
+  (`admin migrate`, по умолчанию `--semantic-hnsw on`, при известной identity модели и размерности не выше
+  2000 — предела pgvector); без индекса, без identity до первой публикации и при размерности выше 2000
+  запрос идёт прежним точным планом. DDL остаётся в `admin`-контуре через `SCHEMA_VERSION`, `writer` и
+  `publish` остаются DML-only.
 - search overlay: в режиме `PostgresRemoteOverlay` фаза A (скан рабочих корней, diff, `hidden_paths`,
   `WorkspaceOverlayCache`) выполняется и публикуется сразу, независимо от embedder, а фаза B (remote
   embeddings) идёт фоном и подключает векторы по готовности, деградируя в `-- semantic skipped --`: локальные
@@ -367,8 +372,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   `bsl-platform/html-parser` больше не делят один временный каталог; тест барьера HTML-парсера делит один тег
   между слотами; ошибка запуска брокера mcp читается по цепочке, а не через `Display`; закреплены находки
   `UnresolvedMethodCall` на получателе, построенном конструктором с аргументами, и вердикт замены в обычной
-  форме вместе с рационсом аттестаций; предел `UnresolvedField` для `РеквизитФормы` заявлен открытым прямо в
-  тесте, а не прикрыт аттестацией; комментарий и документация локали сообщений приведены к русскому тексту.
+  форме вместе с рационсом аттестаций; промах свойства `РеквизитФормы` отмечается при аттестованной
+  поверхности полей и остаётся молчащим без известной версии корпуса; комментарий и документация локали
+  сообщений приведены к русскому тексту.
 - attestation: добавлен скрипт `scripts/attestation-oracle.py`, сверяющий аттестации по нескольким архивам
   справки; `bsl-conventions` допускает имя платформенного типа `Форма` явной записью allowlist.
 - perf-gate: добавлен облачный контроллер `scripts/perf-gate/vm.py` — замер nightly вынесен на
