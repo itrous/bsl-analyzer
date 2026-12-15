@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  schedule:
+    - cron: "37 20 * * *"
+
+concurrency:
+  group: ${{ github.event_name == 'schedule' && format('release-nightly-{0}', github.sha) || format('release-push-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -11,8 +17,95 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - name: Decide nightly build
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/develop" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          S="$GITHUB_SHA"
+          T="nightly-$S"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/tags?per_page=100" > "$tmp/tags.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$tmp/releases.json"
+          decision="$(jq -nr --arg S "$S" --arg T "$T" \
+            --slurpfile tags "$tmp/tags.json" \
+            --slurpfile releases "$tmp/releases.json" '
+            def items($f):
+              if ($f | type) != "array" or ($f | length) != 1
+                 or ($f[0] | type) != "array"
+                 or any($f[0][]; type != "array")
+                 or any($f[0][][]; type != "object")
+              then error("unexpected paginated API response")
+              else [$f[0][][]]
+              end;
+            def tags:
+              items($tags)
+              | if all(.[]; (.name | type) == "string"
+                          and (.name | length) > 0
+                          and (.commit | type) == "object"
+                          and (.commit.sha | type) == "string"
+                          and (.commit.sha | test("\\A[0-9a-f]{40}\\z")))
+                then . else error("unexpected tag record") end;
+            def releases:
+              items($releases)
+              | if all(.[]; (.tag_name | type) == "string"
+                          and (.tag_name | length) > 0
+                          and (.draft | type) == "boolean"
+                          and (.prerelease | type) == "boolean")
+                then . else error("unexpected release record") end;
+            def stable_name: startswith("v") and (contains("/") | not);
+            def published_stable($name):
+              any(releases[]; .tag_name == $name and .draft == false and .prerelease == false);
+            ([tags[] | select(.name == $T)]) as $tag_t
+            | ([releases[] | select(.tag_name == $T)]) as $rel_t
+            | if (($tag_t | length) > 0) or (($rel_t | length) > 0) then
+                if ($tag_t | length) == 1
+                   and $tag_t[0].commit.sha == $S
+                   and ($rel_t | length) == 1
+                   and $rel_t[0].draft == false
+                   and $rel_t[0].prerelease == true
+                then "skip"
+                else error("release name \($T) is occupied differently")
+                end
+              elif any(tags[] | select(.name | stable_name) | select(.commit.sha == $S);
+                       .name as $name | published_stable($name)) then
+                "skip"
+              else
+                "build"
+              end
+          ')"
+          case "$decision" in
+            skip) echo "build=false" >> "$GITHUB_OUTPUT" ;;
+            build) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::unexpected decision: $decision" >&2
+              exit 1
+              ;;
+          esac
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: prepare
+    if: ${{ success() && needs.prepare.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
     # Пустая строка для не-linux платформ = джоба идёт прямо на раннере.
     container: ${{ matrix.container }}
@@ -57,6 +150,18 @@ jobs:
           echo "CXX=g++-12" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && github.sha || '' }}
+      - name: Verify scheduled checkout
+        if: ${{ github.event_name == 'schedule' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git -c safe.directory="$PWD" rev-parse HEAD)"
+          if [ "$actual" != "$GITHUB_SHA" ]; then
+            echo "::error::checked out $actual, expected $GITHUB_SHA"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -174,6 +279,117 @@ jobs:
             artifacts/bsl-native-check-*
 
       - uses: softprops/action-gh-release@v3
+        if: ${{ github.event_name == 'push' }}
         with:
           files: artifacts/*
           generate_release_notes: true
+
+      - name: Publish nightly prerelease
+        if: ${{ success() && github.event_name == 'schedule' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          T="nightly-$GITHUB_SHA"
+          expected=(
+            bsl-analyzer-linux-amd64
+            bsl-analyzer-windows-amd64.exe
+            bsl-analyzer-darwin-arm64
+            bsl-analyzer-app-linux-amd64
+            bsl-analyzer-app-windows-amd64.exe
+            bsl-analyzer-app-darwin-arm64
+            bsl-native-check-linux-amd64
+            bsl-native-check-windows-amd64.exe
+            checksums.txt
+          )
+          for name in "${expected[@]}"; do
+            if [ ! -f "artifacts/$name" ]; then
+              echo "::error::missing artifact: artifacts/$name" >&2
+              exit 1
+            fi
+          done
+          actual="$(cd artifacts && printf '%s\n' * | LC_ALL=C sort)"
+          wanted="$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+          if [ "$actual" != "$wanted" ]; then
+            echo "::error::unexpected artifact set in artifacts/" >&2
+            exit 1
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/state.jq" <<'JQ'
+          def items($f):
+            if ($f | type) != "array" or ($f | length) != 1
+               or ($f[0] | type) != "array"
+               or any($f[0][]; type != "array")
+               or any($f[0][][]; type != "object")
+            then error("unexpected paginated API response")
+            else [$f[0][][]]
+            end;
+          def tags:
+            items($tags)
+            | if all(.[]; (.name | type) == "string"
+                        and (.name | length) > 0
+                        and (.commit | type) == "object"
+                        and (.commit.sha | type) == "string"
+                        and (.commit.sha | test("\\A[0-9a-f]{40}\\z")))
+              then . else error("unexpected tag record") end;
+          def releases:
+            items($releases)
+            | if all(.[]; (.tag_name | type) == "string"
+                        and (.tag_name | length) > 0
+                        and (.draft | type) == "boolean"
+                        and (.prerelease | type) == "boolean")
+              then . else error("unexpected release record") end;
+          if $mode == "pre" then
+            tags as $t | releases as $r
+            | if any($t[]; .name == $T) or any($r[]; .tag_name == $T)
+              then "occupied"
+              else "free"
+              end
+          elif $mode == "published" then
+            ([tags[] | select(.name == $T)]) as $tag_t
+            | ([releases[] | select(.tag_name == $T)]) as $rel_t
+            | if ($tag_t | length) == 1 and $tag_t[0].commit.sha == $S
+                 and ($rel_t | length) == 1
+                 and $rel_t[0].draft == false and $rel_t[0].prerelease == true
+              then "ok"
+              else "mismatch"
+              end
+          else error("unknown mode") end
+          JQ
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/tags?per_page=100" > "$tmp/tags_pre.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$tmp/releases_pre.json"
+          state="$(jq -nr --arg mode pre --arg S "$GITHUB_SHA" --arg T "$T" \
+            --slurpfile tags "$tmp/tags_pre.json" \
+            --slurpfile releases "$tmp/releases_pre.json" \
+            -f "$tmp/state.jq")"
+          if [ "$state" != "free" ]; then
+            echo "::error::release name $T is already occupied" >&2
+            exit 1
+          fi
+          notes="$(printf '%s\n' \
+            "Nightly snapshot \`$T\` of commit $GITHUB_SHA." \
+            "" \
+            "Commit: https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA" \
+            "" \
+            "Это не stable-выпуск: снимок develop, перф-гейт не гарантирован. Версия CLI — базовая из Cargo.toml снимка." \
+            "Скачивайте приложение \`bsl-analyzer-app-…\` напрямую с проверкой SHA-256." \
+            "Инструкция: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#nightly")"
+          gh release create "$T" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --latest=false \
+            --title "Nightly $GITHUB_SHA" \
+            --notes "$notes"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/tags?per_page=100" > "$tmp/tags_post.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$tmp/releases_post.json"
+          state="$(jq -nr --arg mode published --arg S "$GITHUB_SHA" --arg T "$T" \
+            --slurpfile tags "$tmp/tags_post.json" \
+            --slurpfile releases "$tmp/releases_post.json" \
+            -f "$tmp/state.jq")"
+          if [ "$state" != "ok" ]; then
+            echo "::error::nightly $T does not point to $GITHUB_SHA after publication" >&2
+            exit 1
+          fi

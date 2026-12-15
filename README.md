@@ -116,6 +116,46 @@ irm https://raw.githubusercontent.com/itrous/bsl-analyzer/develop/scripts/instal
 Инсталлятор кладёт `bsl-analyzer.exe` в `%LOCALAPPDATA%\Programs\bsl-analyzer` и
 добавляет каталог в пользовательский `PATH` (отключается ключом `-NoPathUpdate`).
 
+### Nightly
+
+Для свежих изменений `develop`, не дожидаясь стабильного выпуска, в
+[Releases](https://github.com/itrous/bsl-analyzer/releases) публикуются
+pre-release снимки с тегом `nightly-<полный SHA>`. Это не стабильный выпуск:
+перф-гейт для него не гарантирован, а `--version` показывает базовую версию из
+`Cargo.toml` снимка. Идентифицируйте снимок по точному тегу и SHA-256 файла и
+берите опубликованный prerelease, а не черновик.
+
+Скачивайте приложение `bsl-analyzer-app-…` напрямую по точному тегу и сохраняйте
+тег вместе с хешем:
+
+- Linux: `bsl-analyzer-app-linux-amd64`;
+- macOS: `bsl-analyzer-app-darwin-arm64`;
+- Windows: `bsl-analyzer-app-windows-amd64.exe`.
+
+`bsl-analyzer` — лаунчер: его установка, обновления через `latest`, self-update и
+явный выбор версии (`--launcher-use`, `BSL_ANALYZER_VERSION`) работают только со
+стабильными тегами `v…` и не принимают nightly. Закрепить nightly можно только
+прямой загрузкой и запуском `bsl-analyzer-app` по точному тегу `T`, а не через
+лаунчер. Проверка SHA-256 подтверждает целостность файла из `checksums.txt`
+этого тега; сохраняйте тег и хеш, чтобы воспроизвести установку.
+
+Linux — в пустом каталоге задайте `T` точным тегом из Releases и выполните:
+
+```bash
+set -euo pipefail
+app=bsl-analyzer-app-linux-amd64
+gh release download "$T" -R itrous/bsl-analyzer -p "$app" -p checksums.txt
+awk -v app="$app" '$2 == app' checksums.txt | sha256sum -c -
+chmod +x "$app"
+"./$app" --version
+```
+
+Для macOS задайте `app=bsl-analyzer-app-darwin-arm64` и сверяйте выбранную строку
+`checksums.txt` через `awk -v app="$app" '$2 == app' checksums.txt | shasum -a 256 -c -`
+перед запуском. Для Windows скачайте `bsl-analyzer-app-windows-amd64.exe` вместе с
+`checksums.txt` и сверьте `Get-FileHash -Algorithm SHA256` с его строкой перед
+запуском.
+
 ## Использование
 
 > **Запуск из интеграций — прямой вызов бинарника, без shell-обёрток.**

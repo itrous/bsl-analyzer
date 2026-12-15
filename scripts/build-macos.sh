@@ -32,7 +32,7 @@ check_env() {
 
 get_latest_tag() {
     git fetch --tags --quiet
-    git describe --tags --abbrev=0 2>/dev/null || echo ""
+    git describe --tags --abbrev=0 --exclude='nightly-*' 2>/dev/null || echo ""
 }
 
 get_last_built_tag() {
