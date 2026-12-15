@@ -25,6 +25,13 @@ pub(crate) const LEASE_LOCK_FILE: &str = "writer.lease.lock";
 pub(crate) const STALL_REPORT_FILE: &str = "bsl-graph-stall-report.txt";
 /// Records which workspace a cache directory was derived for; see `write_workspace_marker`.
 pub(crate) const WORKSPACE_MARKER_FILE: &str = "workspace.path";
+/// Suffix of the registration file a backend leaves in the family for the scope it serves
+/// (`<digest>.scope`, a plain file next to the digest directory). See `register_live_scope`.
+pub(crate) const SCOPE_REGISTRATION_SUFFIX: &str = ".scope";
+/// How long a registration counts as live without being renewed by a start. Also the time a
+/// superseded directory has to stay unwritten before `cache prune` may take it: a directory in
+/// use is written to far more often than this.
+pub const SCOPE_REGISTRATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const WORKSPACE_CACHE_SCOPE_ENV: &str = "BSL_MCP_CACHE_SCOPE";
 pub const WORKSPACE_CACHE_BASE_ENV: &str = "BSL_CACHE_DIR";
 const SCOPE_DOMAIN: &[u8] = b"bsl-analyzer/workspace-derived-cache/v1";
@@ -306,6 +313,7 @@ impl WorkspaceCacheLayout {
             return Err(invalid("workspace cache path changed during startup"));
         }
         self.write_workspace_marker();
+        self.register_live_scope();
         self.cover_sources_with_pause_gate();
         self.sweep_abandoned_siblings();
         Ok(())
@@ -334,6 +342,35 @@ impl WorkspaceCacheLayout {
         // marker without a lock, and a torn read would name a shorter path that does not exist.
         let staged = self.root.join(format!("{WORKSPACE_MARKER_FILE}.{}.tmp", std::process::id()));
         if std::fs::write(&staged, content).is_err() || std::fs::rename(&staged, &marker).is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+
+    /// Record that a backend serves this scope NOW, in `<family>/<digest>.scope`.
+    ///
+    /// The digest directory cannot say which of several digests of one living tree is current:
+    /// the scope changes with the extension topology and the exclusions, and an old digest looks
+    /// exactly like a new one that nobody has started yet. A start renews this record, so
+    /// "registered" means a backend came up under that digest within
+    /// [`SCOPE_REGISTRATION_TTL`], and `cache prune` can tell a digest somebody still starts from
+    /// one nobody does. Content: epoch seconds, a newline, the workspace path. A workspace path
+    /// that is not UTF-8 is not registered, which only means its directories are never judged
+    /// superseded.
+    ///
+    /// Best effort and replaced by a rename, like the marker.
+    pub(crate) fn register_live_scope(&self) {
+        let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
+        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let target = self.family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}"));
+        let staged = self
+            .family
+            .join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}.{}.tmp", std::process::id()));
+        if std::fs::write(&staged, format!("{secs}\n{workspace}")).is_err()
+            || std::fs::rename(&staged, &target).is_err()
+        {
             let _ = std::fs::remove_file(&staged);
         }
     }
@@ -397,6 +434,7 @@ impl WorkspaceCacheLayout {
             if name.as_encoded_bytes().starts_with(SWEPT_DIR_PREFIX.as_bytes()) {
                 // An earlier sweep claimed it and was stopped mid-removal.
                 let _ = std::fs::remove_dir_all(&path);
+                forget_registration(&self.family, &name.to_string_lossy());
             } else if is_abandoned(&path) {
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
                 // half-removed directory may no longer hold what named its tree, so it would stay
@@ -406,6 +444,7 @@ impl WorkspaceCacheLayout {
                 let claimed = self.family.join(claimed);
                 if std::fs::rename(&path, &claimed).is_ok() {
                     let _ = std::fs::remove_dir_all(&claimed);
+                    forget_registration(&self.family, &name.to_string_lossy());
                 }
             }
         }
@@ -481,6 +520,14 @@ impl WorkspaceCacheLayout {
 
 /// Liveness comes from the lease (a fresh one always wins); identity comes from the lease's
 /// workspace and, failing that, from the marker `ensure` leaves in every directory.
+/// Drop the registration of a digest directory that has been removed. `name` may be a
+/// `.swept-` claim. Best effort: an orphaned registration names a directory that no longer
+/// exists and is ignored by every reader.
+pub(crate) fn forget_registration(family: &Path, name: &str) {
+    let digest = name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(name);
+    let _ = std::fs::remove_file(family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}")));
+}
+
 pub(crate) fn is_abandoned(dir: &Path) -> bool {
     match inspect_lease_dir(dir) {
         LeaseSnapshot::Fresh => false,
