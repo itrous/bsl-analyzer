@@ -330,6 +330,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
 - mcp-server: выбор базы кеша по умолчанию больше не подменяется молча, когда семейство во временном каталоге
   не прошло проверку приватности: решение несёт причину, а `default_base` пишет предупреждение с отвергнутым
   кандидатом, выбранной базой и причиной. Сам выбор каталога не изменился.
+- cli: `analyze` больше не прерывает прогон из-за нечитаемого BSL-файла (не в UTF-8): файл пропускается,
+  его ошибка попадает в `file`-событие `--format jsonl` (поле `error`) и в `done.failed_files`, остальные файлы
+  проверяются как обычно, а процесс завершается с кодом 0; не-JSONL отчёты получают список пропущенных файлов
+  (`file_errors` в JSON, `properties.failed_files` в SARIF, skipped-запись в JUnit, запись `FileReadError`
+  в Code Quality), `files_analyzed` считает только проанализированные файлы (#1007).
 
 ### Internal
 
@@ -370,6 +375,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
 - perf-gate: для облачного прогона на VK Cloud проверка шума (ν и вердикт `noisy`) убрана решением
   владельца, калибровка шума и `gate-noise.json` больше не нужны; добавлен начальный облачный ряд рекордов
   `scripts/perf-nightly/baseline-vkcloud.json` от v0.4.8. Домашний ряд и пороги не меняются.
+- perf-gate: критерий ввода облачного контроллера `vm.py check` принимает кандидата, достижимого из ссылок
+  `origin`, а не только предка `origin/develop` или помеченного тегом: релизная ветка до вливания снова
+  проходит проверку кандидата (MR:!1015); остальные проверки (база, метка, креды) не меняются.
 - diagnostics: чтение платформенных фактов переведено на семантический фасад `hir::platform_facts`,
   прямая зависимость `ide-diagnostics` от `bsl-platform` убрана и закреплена тестом границы слоёв.
 - tests: флак `startup_cleanup_recovers_a_leaderless_group_owned_by_the_private_attempt` (`bsl-check-executor`)
