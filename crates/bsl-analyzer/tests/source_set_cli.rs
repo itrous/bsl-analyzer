@@ -298,6 +298,162 @@ fn write_configuration(root: &Path, rel: &str, name: &str, module: &str, body: &
     std::fs::write(module_dir.join("Module.bsl"), body).unwrap();
 }
 
+fn write_common_modules(root: &Path, modules: &[(&str, &[u8])]) {
+    let declarations: String = modules
+        .iter()
+        .map(|(module, _)| format!("<CommonModule>{module}</CommonModule>"))
+        .collect();
+    std::fs::write(
+        root.join("Configuration.xml"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+	<Configuration uuid="11111111-0000-0000-0000-000000000001">
+		<Properties><Name>ОсновнаяКонфигурация</Name><Synonym/><Comment/><NamePrefix/><DefaultRunMode>ManagedApplication</DefaultRunMode></Properties>
+		<ChildObjects>{declarations}</ChildObjects>
+	</Configuration>
+</MetaDataObject>"#
+        ),
+    )
+    .unwrap();
+    for (module, body) in modules {
+        let module_dir = root.join("CommonModules").join(module).join("Ext");
+        std::fs::create_dir_all(&module_dir).unwrap();
+        std::fs::write(
+            root.join("CommonModules").join(format!("{module}.xml")),
+            common_module_xml(module),
+        )
+        .unwrap();
+        std::fs::write(module_dir.join("Module.bsl"), body).unwrap();
+    }
+}
+
+const UNREADABLE_MODULE_BYTES: &[u8] = &[0xFF, 0xFE, 0x00, 0x01];
+
+#[test]
+fn an_unreadable_module_is_reported_without_aborting_the_run() {
+    let dir = workspace();
+    let good_body = format!("Процедура Проверка()\n\t{MISSING_CALL}\nКонецПроцедуры\n");
+    write_common_modules(
+        dir.path(),
+        &[("ЧитаемыйМодуль", good_body.as_bytes()), ("НечитаемыйМодуль", UNREADABLE_MODULE_BYTES)],
+    );
+
+    let run = analyze(dir.path(), &[]);
+    assert_eq!(run.start["type"], "start", "{}", run.start);
+    assert_eq!(run.start["total_files"], 2);
+    assert_eq!(run.done["failed_files"], 1, "{}", run.done);
+
+    let good = run.file_event("ЧитаемыйМодуль").expect("readable module event");
+    assert_eq!(good["error"], Value::Null, "{good}");
+    assert!(!good["diagnostics"].as_array().unwrap().is_empty(), "{good}");
+
+    let bad = run.file_event("НечитаемыйМодуль").expect("unreadable module event");
+    let error = bad["error"].as_str().expect("unreadable module must report an error");
+    assert!(error.contains("failed to read BSL file"), "{error}");
+    assert!(bad["diagnostics"].as_array().unwrap().is_empty(), "{bad}");
+    assert!(bad.get("metrics").is_none(), "{bad}");
+    assert!(bad.get("completeness").is_none(), "{bad}");
+    assert_eq!(run.stderr.matches("resident load: read failed").count(), 1, "{}", run.stderr);
+    assert_eq!(run.stderr.matches("warning: failed to read BSL file").count(), 1, "{}", run.stderr);
+}
+
+#[test]
+fn every_unreadable_module_is_counted_and_warned() {
+    let dir = workspace();
+    let good_body = format!("Процедура Проверка()\n\t{MISSING_CALL}\nКонецПроцедуры\n");
+    write_common_modules(
+        dir.path(),
+        &[
+            ("ЧитаемыйМодуль", good_body.as_bytes()),
+            ("НечитаемыйПервый", UNREADABLE_MODULE_BYTES),
+            ("НечитаемыйВторой", UNREADABLE_MODULE_BYTES),
+        ],
+    );
+
+    let run = analyze(dir.path(), &[]);
+    assert_eq!(run.done["failed_files"], 2, "{}", run.done);
+    for module in ["НечитаемыйПервый", "НечитаемыйВторой"] {
+        let event = run.file_event(module).expect(module);
+        assert!(event["error"].as_str().is_some_and(|e| !e.is_empty()), "{event}");
+        assert!(event.get("metrics").is_none(), "{event}");
+        assert!(event.get("completeness").is_none(), "{event}");
+    }
+    let good = run.file_event("ЧитаемыйМодуль").expect("readable module event");
+    assert_eq!(good["error"], Value::Null, "{good}");
+    assert!(!good["diagnostics"].as_array().unwrap().is_empty(), "{good}");
+    assert_eq!(run.stderr.matches("resident load: read failed").count(), 2, "{}", run.stderr);
+    assert_eq!(run.stderr.matches("warning: failed to read BSL file").count(), 2, "{}", run.stderr);
+}
+
+#[test]
+fn non_jsonl_reporters_record_unreadable_files_without_counting_them_as_analyzed() {
+    let dir = workspace();
+    let output_dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_common_modules(
+        dir.path(),
+        &[("ЧитаемыйМодуль", &[]), ("НечитаемыйМодуль", UNREADABLE_MODULE_BYTES)],
+    );
+
+    let output = Command::new(common::qualified_app())
+        .arg("analyze")
+        .arg("-s")
+        .arg(dir.path())
+        .args(["-r", "console,json,sarif,codequality,junit", "-o"])
+        .arg(output_dir.path())
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .env_remove("BSL_LOG_FILE")
+        .env("BSL_LOG", "error")
+        .env("BSL_CACHE_DIR", cache.path())
+        .output()
+        .expect("failed to run the analyzer");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("Files analyzed: 1"), "{stdout}");
+    assert!(stdout.contains("Failed files: 1"), "{stdout}");
+    assert!(stdout.contains("НечитаемыйМодуль"), "{stdout}");
+    assert!(stderr.contains("warning: failed to read BSL file"), "{stderr}");
+
+    let json: Value =
+        serde_json::from_slice(&std::fs::read(output_dir.path().join("bsl-json.json")).unwrap())
+            .unwrap();
+    assert_eq!(json["summary"]["files_analyzed"], 1, "{json}");
+    assert_eq!(json["summary"]["failed_files"], 1, "{json}");
+    assert!(
+        json["file_errors"][0]["file"].as_str().unwrap().contains("НечитаемыйМодуль"),
+        "{json}"
+    );
+    assert!(json["file_errors"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{json}");
+
+    let sarif: Value = serde_json::from_slice(
+        &std::fs::read(output_dir.path().join("bsl-analyzer.sarif")).unwrap(),
+    )
+    .unwrap();
+    let sarif_failed = &sarif["runs"][0]["properties"]["failed_files"][0];
+    assert!(sarif_failed["file"].as_str().unwrap().contains("НечитаемыйМодуль"), "{sarif}");
+    assert!(sarif_failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{sarif}");
+
+    let codequality: Value = serde_json::from_slice(
+        &std::fs::read(output_dir.path().join("gl-code-quality-report.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        codequality.as_array().unwrap().iter().any(|issue| {
+            issue["check_name"] == "FileReadError"
+                && issue["location"]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.contains("НечитаемыйМодуль"))
+        }),
+        "{codequality}"
+    );
+
+    let junit = std::fs::read_to_string(output_dir.path().join("bsl-analyzer.junit.xml")).unwrap();
+    assert!(junit.contains("НечитаемыйМодуль"), "{junit}");
+    assert!(junit.contains("<skipped message="), "{junit}");
+}
+
 /// Main configuration plus an extension whose module calls the main
 /// configuration's exported common-module method.
 fn workspace_calling_main_configuration(root: &Path) {
@@ -322,6 +478,7 @@ fn workspace_calling_main_configuration(root: &Path) {
 }
 
 struct Run {
+    start: Value,
     files: Vec<Value>,
     done: Value,
     stderr: String,
@@ -417,6 +574,8 @@ fn analyze(source_dir: &Path, flags: &[&str]) -> Run {
         .args(flags)
         .args(["--format", "jsonl"])
         .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .env_remove("BSL_LOG_FILE")
+        .env("BSL_LOG", "warn")
         .env("BSL_CACHE_DIR", cache.path())
         .output()
         .expect("failed to run the analyzer");
@@ -436,6 +595,11 @@ fn analyze(source_dir: &Path, flags: &[&str]) -> Run {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     Run {
+        start: events
+            .iter()
+            .find(|e| e["type"] == "start")
+            .cloned()
+            .unwrap_or_else(|| panic!("no start event; stdout: {stdout}")),
         files: events.iter().filter(|e| e["type"] == "file").cloned().collect(),
         done: events
             .iter()

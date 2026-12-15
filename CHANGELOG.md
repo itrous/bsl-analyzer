@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
 
 ## [Unreleased]
 
+- `analyze`: нечитаемый BSL-файл (не в UTF-8) больше не прерывает прогон. Файл пропускается,
+  его ошибка чтения попадает в `file`-событие `--format jsonl` (поле `error`) и учитывается
+  в `done.failed_files`, остальные файлы проверяются как обычно, а процесс завершается с кодом 0;
+  не-JSONL отчёты получают список пропущенных файлов (`file_errors` в JSON, `properties.failed_files`
+  в SARIF, skipped-запись в JUnit, запись `FileReadError` в Code Quality), `files_analyzed` считает
+  только проанализированные файлы, а по каждому нечитаемому файлу печатается предупреждение.
 - `--format jsonl`: находка несёт `start_line_platform` - номер её строки в счёте платформы 1С,
   когда он отличается от `start_line`. Расходятся счёты только на `\r\r\n`: платформа читает
   эту последовательность как ОДИН перевод строки, а LSP-клиент и анализатор - как два;

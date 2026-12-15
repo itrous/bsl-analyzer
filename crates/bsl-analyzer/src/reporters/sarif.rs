@@ -62,10 +62,19 @@ impl Serialize for Run<'_> {
         let mut run = serializer.serialize_struct("run", 3)?;
         run.serialize_field("tool", &Tool { results: self.results })?;
         run.serialize_field("results", &ResultsSeq { results: self.results })?;
-        run.serialize_field(
-            "properties",
-            &serde_json::json!({ "baseline": self.results.baseline }),
-        )?;
+        let mut properties = serde_json::json!({ "baseline": self.results.baseline });
+        if !self.results.failed_files.is_empty() {
+            let mut failed: Vec<_> = self.results.failed_files.iter().collect();
+            failed.sort_by_key(|failed| sarif_uri(&failed.relative_path));
+            properties["failed_files"] = serde_json::json!(failed
+                .into_iter()
+                .map(|failed| serde_json::json!({
+                    "file": sarif_uri(&failed.relative_path),
+                    "error": failed.error,
+                }))
+                .collect::<Vec<_>>());
+        }
+        run.serialize_field("properties", &properties)?;
         run.end()
     }
 }
@@ -399,6 +408,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_files_are_sorted_and_use_uri_paths() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut results = sample_results();
+        results.failed_files = vec![
+            super::super::FailedFile {
+                relative_path: PathBuf::from(r"b\m.bsl"),
+                error: "second".to_owned(),
+                kind: super::super::FailedFileKind::Read,
+            },
+            super::super::FailedFile {
+                relative_path: PathBuf::from(r"a\m.bsl"),
+                error: "first".to_owned(),
+                kind: super::super::FailedFileKind::Read,
+            },
+        ];
+
+        SarifReporter.report(&results, temp.path()).expect("write sarif");
+        let sarif: Value = serde_json::from_str(
+            &std::fs::read_to_string(temp.path().join("bsl-analyzer.sarif")).expect("sarif report"),
+        )
+        .expect("valid json");
+
+        let failed =
+            sarif["runs"][0]["properties"]["failed_files"].as_array().expect("failed files");
+        assert_eq!(failed[0]["file"], "a/m.bsl");
+        assert_eq!(failed[1]["file"], "b/m.bsl");
+    }
+
+    #[test]
     fn rule_carries_help_uri_only_when_a_standard_backs_it() {
         let temp = TempDir::new().expect("tempdir");
         // Два входа в одном документе: без второго реализация «писать helpUri
@@ -461,6 +499,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -507,6 +546,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -651,6 +691,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         }
     }

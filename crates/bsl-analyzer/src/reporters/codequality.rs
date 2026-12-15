@@ -6,7 +6,7 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 use ide::diagnostics_baseline::{diagnostic_fingerprint, diagnostic_line_snippet};
 
-use super::{AnalysisResults, FileAnalysis, Reporter};
+use super::{AnalysisResults, FailedFileKind, FileAnalysis, Reporter};
 
 /// GitLab Code Quality reporter (CodeClimate JSON schema).
 ///
@@ -44,75 +44,122 @@ struct CodeQualitySeq<'a> {
 
 impl Serialize for CodeQualitySeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut files: Vec<&FileAnalysis> = self.results.diagnostics.iter().collect();
-        files.sort_by_key(|f| cq_path(&f.relative_path));
+        enum Entry<'a> {
+            File(&'a FileAnalysis),
+            Failed(&'a super::FailedFile),
+        }
+
+        let mut entries: Vec<Entry<'_>> = self
+            .results
+            .diagnostics
+            .iter()
+            .map(Entry::File)
+            .chain(self.results.failed_files.iter().map(Entry::Failed))
+            .collect();
+        entries.sort_by_key(|entry| match entry {
+            Entry::File(file) => cq_path(&file.relative_path),
+            Entry::Failed(file) => cq_path(&file.relative_path),
+        });
 
         let mut seq = serializer.serialize_seq(None)?;
-        for file in files {
-            // Producers that carry the analyzed text (the Salsa pipeline) supply a
-            // snippet per finding up front. When they don't (the legacy streaming
-            // path leaves `line_snippets` empty), fall back to reading the file
-            // once and normalizing its lines here, so the fingerprint keeps the
-            // same source-line identity instead of silently degrading to
-            // path+code+occurrence only.
-            let fallback_snippets: Option<Vec<String>> =
-                if file.line_snippets.is_empty() && !file.diagnostics.is_empty() {
-                    std::fs::read_to_string(&file.path).ok().map(|text| {
-                        let lines: Vec<_> = text.lines().collect();
-                        let index = line_index::LineIndex::new(&text);
-                        file.diagnostics
-                            .iter()
-                            .map(|d| diagnostic_line_snippet(&lines, &index, d.start_line))
-                            .collect()
-                    })
-                } else {
-                    None
-                };
-            let snippets = fallback_snippets.as_ref().unwrap_or(&file.line_snippets);
+        for entry in entries {
+            match entry {
+                Entry::File(file) => {
+                    // Producers that carry the analyzed text (the Salsa pipeline) supply a
+                    // snippet per finding up front. When they don't (the legacy streaming
+                    // path leaves `line_snippets` empty), fall back to reading the file
+                    // once and normalizing its lines here, so the fingerprint keeps the
+                    // same source-line identity instead of silently degrading to
+                    // path+code+occurrence only.
+                    let fallback_snippets: Option<Vec<String>> =
+                        if file.line_snippets.is_empty() && !file.diagnostics.is_empty() {
+                            std::fs::read_to_string(&file.path).ok().map(|text| {
+                                let lines: Vec<_> = text.lines().collect();
+                                let index = line_index::LineIndex::new(&text);
+                                file.diagnostics
+                                    .iter()
+                                    .map(|d| diagnostic_line_snippet(&lines, &index, d.start_line))
+                                    .collect()
+                            })
+                        } else {
+                            None
+                        };
+                    let snippets = fallback_snippets.as_ref().unwrap_or(&file.line_snippets);
 
-            // Pair each finding with its source line, then sort the pairs together
-            // so the snippet stays aligned with its finding through the canonical
-            // ordering.
-            let mut rows: Vec<(&_, &str)> = file
-                .diagnostics
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (d, snippets.get(i).map(String::as_str).unwrap_or("")))
-                .collect();
-            rows.sort_by(|(a, _), (b, _)| {
-                (a.start_line, a.start_column, a.end_line, a.end_column, &a.code, &a.message).cmp(
-                    &(b.start_line, b.start_column, b.end_line, b.end_column, &b.code, &b.message),
-                )
-            });
+                    // Pair each finding with its source line, then sort the pairs together
+                    // so the snippet stays aligned with its finding through the canonical
+                    // ordering.
+                    let mut rows: Vec<(&_, &str)> = file
+                        .diagnostics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| (d, snippets.get(i).map(String::as_str).unwrap_or("")))
+                        .collect();
+                    rows.sort_by(|(a, _), (b, _)| {
+                        (
+                            a.start_line,
+                            a.start_column,
+                            a.end_line,
+                            a.end_column,
+                            &a.code,
+                            &a.message,
+                        )
+                            .cmp(&(
+                                b.start_line,
+                                b.start_column,
+                                b.end_line,
+                                b.end_column,
+                                &b.code,
+                                &b.message,
+                            ))
+                    });
 
-            // Disambiguates findings that share the same (code, source line): the
-            // Nth occurrence folds its index into the fingerprint so identical
-            // findings do not collapse to one entry in the widget. Reset per file
-            // because the fingerprint is already scoped by path.
-            let mut occurrences: HashMap<(&str, &str), u32> = HashMap::new();
+                    // Disambiguates findings that share the same (code, source line): the
+                    // Nth occurrence folds its index into the fingerprint so identical
+                    // findings do not collapse to one entry in the widget. Reset per file
+                    // because the fingerprint is already scoped by path.
+                    let mut occurrences: HashMap<(&str, &str), u32> = HashMap::new();
 
-            for (index, (diagnostic, snippet)) in rows.into_iter().enumerate() {
-                // The producer's ordinal wins when it is there: it was counted before
-                // the baseline suppressed anything, and counting again here would give
-                // an active finding the fingerprint of a suppressed one.
-                let counted = occurrences.entry((&diagnostic.code, snippet)).or_insert(0);
-                let occurrence = file.occurrences.get(index).copied().unwrap_or(*counted);
-                *counted += 1;
-                let fingerprint = diagnostic_fingerprint(
-                    &cq_path(&file.relative_path),
-                    &diagnostic.code,
-                    snippet,
-                    occurrence,
-                );
+                    for (index, (diagnostic, snippet)) in rows.into_iter().enumerate() {
+                        // The producer's ordinal wins when it is there: it was counted before
+                        // the baseline suppressed anything, and counting again here would give
+                        // an active finding the fingerprint of a suppressed one.
+                        let counted = occurrences.entry((&diagnostic.code, snippet)).or_insert(0);
+                        let occurrence = file.occurrences.get(index).copied().unwrap_or(*counted);
+                        *counted += 1;
+                        let fingerprint = diagnostic_fingerprint(
+                            &cq_path(&file.relative_path),
+                            &diagnostic.code,
+                            snippet,
+                            occurrence,
+                        );
 
-                seq.serialize_element(&Issue {
-                    description: &diagnostic.message,
-                    check_name: &diagnostic.code,
-                    fingerprint: &fingerprint,
-                    severity: cq_severity(&diagnostic.severity),
-                    path: cq_path(&file.relative_path),
-                    begin: diagnostic.start_line + 1,
-                })?;
+                        seq.serialize_element(&Issue {
+                            description: &diagnostic.message,
+                            check_name: &diagnostic.code,
+                            fingerprint: &fingerprint,
+                            severity: cq_severity(&diagnostic.severity),
+                            path: cq_path(&file.relative_path),
+                            begin: diagnostic.start_line + 1,
+                        })?;
+                    }
+                }
+                Entry::Failed(file) => {
+                    let path = cq_path(&file.relative_path);
+                    let check_name = match file.kind {
+                        FailedFileKind::Read => "FileReadError",
+                        FailedFileKind::Analysis => "FileAnalysisError",
+                    };
+                    let fingerprint = diagnostic_fingerprint(&path, check_name, "", 0);
+                    seq.serialize_element(&Issue {
+                        description: &file.error,
+                        check_name,
+                        fingerprint: &fingerprint,
+                        severity: "major",
+                        path,
+                        begin: 1,
+                    })?;
+                }
             }
         }
         seq.end()
@@ -242,6 +289,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         }
     }
@@ -268,6 +316,7 @@ mod tests {
                 diagnostics: vec![analysis],
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
+                failed_files: Vec::new(),
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             serde_json::to_value(CodeQualitySeq { results: &results }).unwrap()
@@ -307,6 +356,7 @@ mod tests {
                 diagnostics: vec![analysis],
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
+                failed_files: Vec::new(),
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             serde_json::to_value(CodeQualitySeq { results: &results }).unwrap()
@@ -416,6 +466,7 @@ mod tests {
                 }],
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
+                failed_files: Vec::new(),
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             CodeQualityReporter.report(&results, temp.path()).unwrap();
@@ -470,6 +521,7 @@ mod tests {
             ],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            failed_files: Vec::new(),
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         CodeQualityReporter.report(&results, temp.path()).unwrap();
@@ -492,6 +544,90 @@ mod tests {
                 ("a.bsl".to_string(), "A".to_string()),
                 ("a.bsl".to_string(), "Z".to_string()),
                 ("b.bsl".to_string(), "R".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_file_fingerprint_is_stable_across_checkout_paths_and_reports_kind() {
+        let failed = |kind, error: &str| AnalysisResults {
+            files_analyzed: 0,
+            files_with_issues: 0,
+            total_diagnostics: 0,
+            elapsed_secs: 0.1,
+            diagnostics: Vec::new(),
+            failed_files: vec![super::super::FailedFile {
+                relative_path: PathBuf::from("CommonModules/M/Ext/Module.bsl"),
+                error: error.to_owned(),
+                kind,
+            }],
+            source_dir: PathBuf::from("."),
+            workspace_dir: PathBuf::from("."),
+            baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
+        };
+        let report_for = |results: &AnalysisResults| {
+            let temp = TempDir::new().unwrap();
+            CodeQualityReporter.report(results, temp.path()).unwrap();
+            read_report(&temp)
+        };
+
+        let first = report_for(&failed(
+            FailedFileKind::Read,
+            "failed to read BSL file /builds/a/CommonModules/M/Ext/Module.bsl: bad utf-8",
+        ));
+        let second = report_for(&failed(
+            FailedFileKind::Read,
+            "failed to read BSL file /builds/b/CommonModules/M/Ext/Module.bsl: bad utf-8",
+        ));
+        assert_eq!(first[0]["check_name"], "FileReadError");
+        assert_eq!(first[0]["fingerprint"], second[0]["fingerprint"]);
+
+        let analysis = report_for(&failed(FailedFileKind::Analysis, "panic during analysis"));
+        assert_eq!(analysis[0]["check_name"], "FileAnalysisError");
+    }
+
+    #[test]
+    fn failed_file_entries_follow_the_canonical_path_order() {
+        let temp = TempDir::new().unwrap();
+        let results = AnalysisResults {
+            files_analyzed: 1,
+            files_with_issues: 1,
+            total_diagnostics: 1,
+            elapsed_secs: 0.1,
+            diagnostics: vec![FileAnalysis {
+                path: PathBuf::from("B.bsl"),
+                relative_path: PathBuf::from("B.bsl"),
+                diagnostics: vec![diag_at("Rule", "Warning", 0)],
+                line_snippets: vec!["исходник".to_owned()],
+                occurrences: vec![0],
+            }],
+            failed_files: vec![super::super::FailedFile {
+                relative_path: PathBuf::from("A.bsl"),
+                error: "failed to read BSL file /tmp/A.bsl: bad utf-8".to_owned(),
+                kind: FailedFileKind::Read,
+            }],
+            source_dir: PathBuf::from("."),
+            workspace_dir: PathBuf::from("."),
+            baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
+        };
+        CodeQualityReporter.report(&results, temp.path()).unwrap();
+        let report = read_report(&temp);
+        let order: Vec<_> = report
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| {
+                (
+                    issue["location"]["path"].as_str().unwrap().to_owned(),
+                    issue["check_name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("A.bsl".to_owned(), "FileReadError".to_owned()),
+                ("B.bsl".to_owned(), "Rule".to_owned())
             ]
         );
     }

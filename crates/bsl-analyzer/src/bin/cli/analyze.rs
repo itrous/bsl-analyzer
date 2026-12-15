@@ -81,6 +81,27 @@ impl ProfilingStats {
 /// so this is what bounds the peak when a run of giant modules shares a chunk.
 const CHUNK_BYTES: u64 = 32 << 20;
 
+#[derive(Clone, Copy)]
+enum FileErrorKind {
+    Read,
+    Analysis,
+}
+
+struct FileError {
+    message: String,
+    kind: FileErrorKind,
+}
+
+impl FileError {
+    fn read(message: impl Into<String>) -> Self {
+        Self { message: message.into(), kind: FileErrorKind::Read }
+    }
+
+    fn analysis(message: impl Into<String>) -> Self {
+        Self { message: message.into(), kind: FileErrorKind::Analysis }
+    }
+}
+
 /// Best-effort human-readable message from a caught panic payload.
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -398,7 +419,9 @@ fn analyze_salsa(
     use rayon::prelude::*;
     use vfs::FileId;
 
-    use bsl_analyzer::reporters::{AnalysisResults, FileAnalysis, ReporterRegistry};
+    use bsl_analyzer::reporters::{
+        AnalysisResults, FailedFile, FailedFileKind, FileAnalysis, ReporterRegistry,
+    };
 
     let _span = tracing::info_span!("cli_analyze").entered();
 
@@ -613,12 +636,22 @@ fn analyze_salsa(
 
     // Disk-backed: record each file's content revision and drop the text (re-read on
     // demand by `file_text_query` under the salsa LRU, verified against the revision),
-    // via the shared resident-load primitive. A file that cannot be read aborts the
-    // run, preserving the previous `?` behaviour.
+    // via the shared resident-load primitive. An unreadable file is registered as an
+    // unreadable input and its error is carried on that file's own event, so the rest of
+    // the project is still analyzed instead of aborting the run.
     let unreadable =
         ide_host_core::register_files_disk_backed(&mut db, source_root_id, &all_file_ids);
-    if let Some((path, err)) = unreadable.into_iter().next() {
-        return Err(format!("failed to read BSL file {}: {err}", path.display()).into());
+    let unreadable_errors: std::collections::HashMap<PathBuf, String> = unreadable
+        .into_iter()
+        .map(|(path, error)| {
+            let message = format!("failed to read BSL file {}: {error}", path.display());
+            (path, message)
+        })
+        .collect();
+    for (_, path) in &file_ids {
+        if let Some(message) = unreadable_errors.get(path) {
+            eprintln!("warning: {message}");
+        }
     }
     // Owner headers and semantic dependency bodies must use the subjects' FileId space.
     ide_host_core::bootstrap_metadata_substrate(&mut db, &vfs);
@@ -732,7 +765,7 @@ fn analyze_salsa(
         Option<FileAnalysis>,
         Option<FileTiming>,
         Option<FileMetrics>,
-        Option<String>,
+        Option<FileError>,
         Option<Vec<bool>>,
         Option<ide::DiagnosticsCompleteness>,
     );
@@ -792,6 +825,24 @@ fn analyze_salsa(
             chunk
                 .par_iter()
                 .map_with(db.clone(), |db_snapshot, (file_id, path)| {
+                    if let Some(error) = unreadable_errors.get(path) {
+                        let count = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(ref pb) = &*progress_arc {
+                            pb.set_position(count as u64);
+                            pb.set_message(format!(
+                                "{:.0} files/sec",
+                                count as f64 / start.elapsed().as_secs_f64()
+                            ));
+                        }
+                        return (
+                            None,
+                            None,
+                            None,
+                            Some(FileError::read(error.clone())),
+                            None,
+                            None,
+                        );
+                    }
                     if let Some(min) = prime_giants {
                         db_snapshot.prime_module_inference(*file_id, min);
                     }
@@ -827,7 +878,14 @@ fn analyze_salsa(
                         Err(e) => {
                             let message = panic_message(e.as_ref());
                             tracing::error!("Panic analyzing {:?}: {}", path, message);
-                            return (None, None, None, Some(message), None, None);
+                            return (
+                                None,
+                                None,
+                                None,
+                                Some(FileError::analysis(message)),
+                                None,
+                                None,
+                            );
                         }
                     };
 
@@ -888,9 +946,9 @@ fn analyze_salsa(
                                     None,
                                     timing,
                                     metrics,
-                                    Some(format!(
+                                    Some(FileError::read(format!(
                                         "failed to read file for diagnostic conversion: {e}"
-                                    )),
+                                    ))),
                                     None,
                                     Some(completeness),
                                 );
@@ -1047,16 +1105,19 @@ fn analyze_salsa(
     let mut file_analyses: Vec<Option<FileAnalysis>> = Vec::with_capacity(results.len());
     let mut all_timings: Vec<FileTiming> = Vec::new();
     let mut metrics_list: Vec<Option<FileMetrics>> = Vec::with_capacity(results.len());
-    let mut errors_list: Vec<Option<String>> = Vec::with_capacity(results.len());
+    let mut errors_list: Vec<Option<FileError>> = Vec::with_capacity(results.len());
     let mut scope_masks: Vec<Option<Vec<bool>>> = Vec::with_capacity(results.len());
     let mut completeness_list = Vec::with_capacity(results.len());
-    for (analysis, timing, metrics, error, scope_mask, completeness) in results {
+    for ((analysis, timing, metrics, error, scope_mask, completeness), (_, path)) in
+        results.into_iter().zip(&file_ids)
+    {
         file_analyses.push(analysis);
         if let Some(timing) = timing {
             all_timings.push(timing);
         }
         metrics_list.push(metrics);
-        errors_list.push(error);
+        errors_list
+            .push(error.or_else(|| unreadable_errors.get(path).cloned().map(FileError::read)));
         scope_masks.push(scope_mask);
         completeness_list.push(completeness);
     }
@@ -1146,7 +1207,7 @@ fn analyze_salsa(
                         let message =
                             format!("author filter: cannot read {}: {error}", path.display());
                         *analysis = None;
-                        *error_slot = Some(message.clone());
+                        *error_slot = Some(FileError::read(message.clone()));
                         let mut fatal = author_fatal.lock().unwrap();
                         if fatal.is_none() {
                             *fatal = Some(message);
@@ -1160,7 +1221,7 @@ fn analyze_salsa(
                     Err(error) => {
                         let message = format!("author filter: {error}");
                         *analysis = None;
-                        *error_slot = Some(message.clone());
+                        *error_slot = Some(FileError::analysis(message.clone()));
                         let mut fatal = author_fatal.lock().unwrap();
                         if fatal.is_none() {
                             *fatal = Some(message);
@@ -1231,7 +1292,7 @@ fn analyze_salsa(
         for (i, (_, path)) in file_ids.iter().enumerate() {
             let diagnostics =
                 file_analyses[i].as_ref().map(|f| f.diagnostics.clone()).unwrap_or_default();
-            let error = errors_list[i].clone();
+            let error = errors_list[i].as_ref().map(|error| error.message.clone());
             if error.is_some() {
                 failed_files += 1;
             }
@@ -1272,15 +1333,16 @@ fn analyze_salsa(
     }
 
     let all_diagnostics: Vec<FileAnalysis> = file_analyses.into_iter().flatten().collect();
+    let failed_file_count = errors_list.iter().filter(|error| error.is_some()).count();
 
     if let Some(command) = baseline_command {
         let output_format = command.output_format();
         let proof = CoverageProof {
             total: all_file_ids.len(),
-            analyzed: file_ids.len(),
+            analyzed: file_ids.len().saturating_sub(failed_file_count),
             failed: errors_list.iter().any(Option::is_some),
             incomplete: !incomplete_files.is_empty(),
-            unreadable: false,
+            unreadable: !unreadable_errors.is_empty(),
             cancelled: false,
             truncated: false,
             out_of_scope: scope.is_some(),
@@ -1305,12 +1367,29 @@ fn analyze_salsa(
         return Ok(());
     }
 
+    let failed_files: Vec<FailedFile> = file_ids
+        .iter()
+        .zip(&errors_list)
+        .filter_map(|((_, path), error)| {
+            let error = error.as_ref()?;
+            Some(FailedFile {
+                relative_path: path.strip_prefix(&workspace_dir).unwrap_or(path).to_path_buf(),
+                error: error.message.clone(),
+                kind: match error.kind {
+                    FileErrorKind::Read => FailedFileKind::Read,
+                    FileErrorKind::Analysis => FailedFileKind::Analysis,
+                },
+            })
+        })
+        .collect();
+    let files_analyzed = file_ids.len().saturating_sub(failed_file_count);
     let analysis_results = AnalysisResults {
-        files_analyzed: bsl_files.len(),
+        files_analyzed,
         files_with_issues: all_diagnostics.len(),
         total_diagnostics,
         elapsed_secs: elapsed.as_secs_f64(),
         diagnostics: all_diagnostics,
+        failed_files,
         source_dir: source_dir.clone(),
         workspace_dir: workspace_dir.clone(),
         baseline: baseline_summary

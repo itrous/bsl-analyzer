@@ -15,9 +15,23 @@ pub struct AnalysisResults {
     pub total_diagnostics: usize,
     pub elapsed_secs: f64,
     pub diagnostics: Vec<FileAnalysis>,
+    pub failed_files: Vec<FailedFile>,
     pub source_dir: PathBuf,
     pub workspace_dir: PathBuf,
     pub baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedFileKind {
+    Read,
+    Analysis,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailedFile {
+    pub relative_path: PathBuf,
+    pub error: String,
+    pub kind: FailedFileKind,
 }
 
 #[derive(Debug, Clone)]
