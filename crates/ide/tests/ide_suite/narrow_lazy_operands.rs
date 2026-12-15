@@ -205,5 +205,5 @@ fn a_guard_on_another_variable_does_not_guard_the_use() {
 
 #[test]
 fn a_use_outside_any_logical_expression_still_reports() {
-    assert_eq!(count(&format!("    ПервыйОбщийМодуль.Удалить(Индекс);\n")), 1);
+    assert_eq!(count("    ПервыйОбщийМодуль.Удалить(Индекс);\n"), 1);
 }
