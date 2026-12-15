@@ -260,10 +260,11 @@ impl CfgBuilder {
         self.add_to_current_block_hir(stmt_id);
 
         if let (Some(block_idx), Stmt::Goto(name)) = (self.current_block, body.stmt_idx(stmt_id)) {
-            if let Some(&target) = self.label_table.get(name) {
+            let key = hir_def::normalize_match_name(name);
+            if let Some(&target) = self.label_table.get(&key) {
                 self.cfg.add_edge(block_idx, target, CfgEdgeType::Unconditional);
             } else {
-                self.pending_gotos.push((block_idx, name.clone()));
+                self.pending_gotos.push((block_idx, key));
             }
         }
         self.seal_jump();
@@ -282,15 +283,16 @@ impl CfgBuilder {
                 self.cfg.add_edge(current, label_block, CfgEdgeType::Unconditional);
             }
 
+            let key = hir_def::normalize_match_name(name);
             let pending = std::mem::take(&mut self.pending_gotos);
             let (matched, leftover): (Vec<_>, Vec<_>) =
-                pending.into_iter().partition(|(_, n)| n == name);
+                pending.into_iter().partition(|(_, n)| n == &key);
             for (source, _) in matched {
                 self.cfg.add_edge(source, label_block, CfgEdgeType::Unconditional);
             }
             self.pending_gotos = leftover;
 
-            self.label_table.insert(name.clone(), label_block);
+            self.label_table.insert(key, label_block);
 
             self.current_block = Some(label_block);
             self.add_to_current_block_hir(stmt_id);
@@ -872,7 +874,7 @@ mod tests {
 
         let mut body = Body::default();
         let label = body.stmts_mut().alloc(Stmt::Label(Name::new("М")));
-        let goto = body.stmts_mut().alloc(Stmt::Goto(Name::new("М")));
+        let goto = body.stmts_mut().alloc(Stmt::Goto(Name::new("м")));
         body.set_body_stmts(vec![label, goto].into());
 
         let cfg = CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body);
@@ -894,7 +896,7 @@ mod tests {
 
         let mut body = Body::default();
         let goto = body.stmts_mut().alloc(Stmt::Goto(Name::new("М")));
-        let label = body.stmts_mut().alloc(Stmt::Label(Name::new("М")));
+        let label = body.stmts_mut().alloc(Stmt::Label(Name::new("м")));
         body.set_body_stmts(vec![goto, label].into());
 
         let cfg = CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body);

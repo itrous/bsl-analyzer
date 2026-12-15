@@ -3,8 +3,7 @@ use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 #[cfg(test)]
 use hir::ModuleId;
-use hir::Name;
-use rustc_hash::{FxHashMap, FxHashSet};
+use hir::NotifyHandlerAvailability;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: crate::metadata::DiagnosticType::Error,
@@ -31,159 +30,36 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         return Vec::new();
     }
 
-    let notify_candidates = ctx.notify_candidates();
-    if notify_candidates.is_empty() {
-        return Vec::new();
-    }
-
     let mut diagnostics = Vec::new();
-    let mut reported_slots = FxHashSet::default();
-    let mut module_verdicts = FxHashMap::default();
-    // Same-name same-environment local registrations share one semantic verdict, so repeated
-    // registrations never repeat the declaration-environment work per candidate.
-    let mut local_verdicts = FxHashMap::default();
-    for (candidate_index, candidate) in notify_candidates.iter().enumerate() {
-        if candidate_index & 0xff == 0 {
+    for (index, verdict) in ctx.notify_handler_verdicts().into_iter().enumerate() {
+        if index & 0xff == 0 {
             ctx.check_cancellation();
         }
-        let Some(reg) = candidate.registration.as_ref() else { continue };
-        // Weaving can normalize a current module receiver to ThisObject; keep the
-        // registration target's module identity for base/extension lookup.
-        let verdict = match &candidate.receiver {
-            hir::NotifyCandidateReceiver::ThisObject
-                if let hir::call_graph::NotifyTarget::Module(module_name) = &reg.target =>
-            {
-                let key = (
-                    hir::normalize_match_name(module_name),
-                    hir::normalize_match_name(&reg.callback_name),
-                    reg.environments,
-                );
-                let verdict = *module_verdicts
-                    .entry(key)
-                    .or_insert_with(|| module_verdict(ctx, module_name, &reg.callback_name, reg));
-                verdict.map(|v| {
-                    (v, format!("{}.{}", module_name.as_str(), reg.callback_name.as_str()))
-                })
-            }
-            hir::NotifyCandidateReceiver::ThisObject => {
-                let key = (hir::normalize_match_name(&reg.callback_name), reg.environments);
-                let verdict = *local_verdicts
-                    .entry(key)
-                    .or_insert_with(|| local_verdict(ctx, &reg.callback_name, reg));
-                verdict.map(|v| (v, reg.callback_name.to_string()))
-            }
-            hir::NotifyCandidateReceiver::ForeignModule(module_name) => {
-                let key = (
-                    hir::normalize_match_name(module_name),
-                    hir::normalize_match_name(&reg.callback_name),
-                    reg.environments,
-                );
-                let verdict = *module_verdicts
-                    .entry(key)
-                    .or_insert_with(|| module_verdict(ctx, module_name, &reg.callback_name, reg));
-                verdict.map(|v| {
-                    (v, format!("{}.{}", module_name.as_str(), reg.callback_name.as_str()))
-                })
-            }
-            hir::NotifyCandidateReceiver::Unknown
-            | hir::NotifyCandidateReceiver::LocalBinding
-            | hir::NotifyCandidateReceiver::NotCompiled => None,
+        let detail = || match &verdict.module {
+            Some(module) => format!("{module}.{}", verdict.callback_name),
+            None => verdict.callback_name.to_string(),
         };
-        let Some((verdict, detail)) = verdict else { continue };
-        let message = message(verdict, &detail);
-        let module = match (&candidate.receiver, &reg.target) {
-            (
-                hir::NotifyCandidateReceiver::ThisObject
-                | hir::NotifyCandidateReceiver::ForeignModule(_),
-                hir::call_graph::NotifyTarget::Module(module),
-            ) => Some(module.clone()),
-            _ => None,
+        let message = match verdict.availability {
+            NotifyHandlerAvailability::NotExported => format!(
+                "Добавьте \"Экспорт\" процедуре \"{}\" - обработчик оповещения вызывается платформой только как экспортный",
+                detail()
+            ),
+            NotifyHandlerAvailability::NotFound => format!(
+                "Создайте экспортную процедуру \"{}\" или исправьте имя обработчика оповещения",
+                detail()
+            ),
+            NotifyHandlerAvailability::Exported | NotifyHandlerAvailability::Unknown => continue,
         };
-        let slot = (
-            reg.range,
-            module.as_ref().map(hir::normalize_match_name),
-            hir::normalize_match_name(&reg.callback_name),
-        );
-        if !reported_slots.insert(slot) {
-            continue;
-        }
         diagnostics.push(Diagnostic {
             code,
             message,
             severity: ctx.severity(code),
-            range: reg.range,
+            range: verdict.range,
             tags: ctx.tags(code),
             fixes: vec![],
         });
     }
     diagnostics
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Verdict {
-    NotExported,
-    NotFound,
-}
-
-fn message(verdict: Verdict, detail: &str) -> String {
-    match verdict {
-        Verdict::NotExported => format!(
-            "Добавьте \"Экспорт\" процедуре \"{}\" - обработчик оповещения вызывается платформой только как экспортный",
-            detail
-        ),
-        Verdict::NotFound => format!(
-            "Создайте экспортную процедуру \"{}\" или исправьте имя обработчика оповещения",
-            detail
-        ),
-    }
-}
-
-/// Handler named on `ЭтотОбъект`: only declarations available in the registration's
-/// execution environments can satisfy the string reference.
-fn local_verdict(
-    ctx: &DiagnosticsContext,
-    name: &Name,
-    registration: &hir::call_graph::NotifyReg,
-) -> Option<Verdict> {
-    let methods = ctx.notify_handler_methods(name);
-
-    match ctx.notify_handler_availability_in_registration(registration, &methods) {
-        hir::NotifyHandlerAvailability::Exported | hir::NotifyHandlerAvailability::Unknown => None,
-        hir::NotifyHandlerAvailability::NotExported => Some(Verdict::NotExported),
-        hir::NotifyHandlerAvailability::NotFound => Some(Verdict::NotFound),
-    }
-}
-
-/// Handler named on a bare identifier. Only a receiver that is a known common module is
-/// judged: any other identifier (a local variable, a module the analysis cannot see) says
-/// nothing about where the handler lives. Registration and declaration environments are
-/// compared by the semantic provider; incomplete expected bodies remain unknown.
-fn module_verdict(
-    ctx: &DiagnosticsContext,
-    module_name: &Name,
-    name: &Name,
-    registration: &hir::call_graph::NotifyReg,
-) -> Option<Verdict> {
-    ctx.resolve_common_module(module_name.as_str())?;
-    let (method_bodies, incomplete_tail) = match ctx
-        .qualified_method_declarations(module_name, name)?
-    {
-        Ok(declarations) => (declarations.bodies, declarations.incomplete_tail),
-        Err(hir::QualifiedMethodError::NotFound) => (Vec::new(), false),
-        Err(
-            hir::QualifiedMethodError::BodyUnread | hir::QualifiedMethodError::NotVisibleInConfigs,
-        ) => return None,
-    };
-    let availability = ctx.notify_handler_availability_for_method_bodies_in_registration(
-        registration,
-        &method_bodies,
-        incomplete_tail,
-    );
-    match availability {
-        hir::NotifyHandlerAvailability::Exported | hir::NotifyHandlerAvailability::Unknown => None,
-        hir::NotifyHandlerAvailability::NotExported => Some(Verdict::NotExported),
-        hir::NotifyHandlerAvailability::NotFound => Some(Verdict::NotFound),
-    }
 }
 
 #[cfg(test)]
@@ -444,6 +320,20 @@ mod tests {
               message: Добавьте "Экспорт" процедуре "МойМодульКлиент.Готово" - обработчик оповещения вызывается платформой только как экспортный
               severity: Blocker"#]]
         .assert_eq(&format_diags(&client_context_source(module_source()), &diagnostics));
+    }
+
+    #[test]
+    fn a_resolved_jump_preserves_qualified_callbacks_regardless_of_label_case() {
+        let source = "Процедура Тест()\nО = Новый ОписаниеОповещения(\"НетМетода\", МойМодульКлиент);\nПерейти ~Выход;\n~выход:\nВозврат;\nКонецПроцедуры\n";
+        assert_eq!(with_module(&source.replace("~выход:", "~Выход:"), "").len(), 1);
+        assert_eq!(with_module(source, "").len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_conditional_method_does_not_suppress_module_code_callbacks() {
+        let source = "#Если Сервер Тогда\n&НаСервере\nПроцедура Другая()\nА.Свойство\nКонецПроцедуры\n#КонецЕсли\n#Если Клиент Тогда\nО = Новый ОписаниеОповещения(\"НетМетода\", МойМодульКлиент);\n#КонецЕсли\n";
+        assert_eq!(with_module(&source.replace("А.Свойство", "А.Свойство();"), "").len(), 1);
+        assert_eq!(with_module(source, "").len(), 1);
     }
 
     #[test]
@@ -990,24 +880,20 @@ mod tests {
                     std::fs::write(path, form_xml).unwrap();
                 },
                 |_, ctx| {
-                    let candidates = ctx.notify_candidates();
-                    assert_eq!(candidates.len(), 3);
-                    for candidate in candidates.iter() {
-                        let registration = candidate.registration.as_ref().unwrap();
-                        let methods = ctx.notify_handler_methods(&registration.callback_name);
-                        let verdict =
-                            ctx.notify_handler_availability_in_registration(registration, &methods);
+                    let verdicts = ctx.notify_handler_verdicts();
+                    assert_eq!(verdicts.len(), 3);
+                    for verdict in verdicts {
                         let expected = if has_base {
                             Availability::Unknown
                         } else {
-                            match registration.callback_name.as_str() {
+                            match verdict.callback_name.as_str() {
                                 "Отсутствует" => Availability::NotFound,
                                 "Локальный" => Availability::NotExported,
                                 "Экспортный" => Availability::Exported,
                                 name => panic!("unexpected handler {name}"),
                             }
                         };
-                        assert_eq!(verdict, expected, "{registration:?}");
+                        assert_eq!(verdict.availability, expected, "{verdict:?}");
                     }
                     check(ctx)
                 },

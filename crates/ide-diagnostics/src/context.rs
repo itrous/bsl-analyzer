@@ -83,8 +83,8 @@ impl<'a> DiagnosticsContext<'a> {
         self.query(|p| p.notify_candidates(self.file_id))
     }
 
-    pub(crate) fn notify_handler_methods(&self, name: &hir::Name) -> Vec<hir::MethodId> {
-        self.query(|p| p.notify_handler_methods(self.file_id, name))
+    pub(crate) fn notify_handler_verdicts(&self) -> Vec<hir::NotifyHandlerVerdict> {
+        self.query(|p| p.notify_handler_verdicts(self.file_id))
     }
 
     /// Propagate cancellation while traversing facts already returned by a semantic query.
@@ -419,44 +419,10 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.module_metadata(module_id))
     }
 
-    pub(crate) fn qualified_method_declarations(
-        &self,
-        module_name: &hir::Name,
-        method_name: &hir::Name,
-    ) -> Option<Result<hir::QualifiedMethodDeclarations, hir::QualifiedMethodError>> {
-        self.query(|p| p.qualified_method_declarations(self.file_id, module_name, method_name))
-    }
-
     pub(crate) fn command_module_export_protection(
         &self,
     ) -> Option<hir::CommandModuleExportProtection> {
         self.query(|p| p.command_module_export_protection(self.file_id))
-    }
-
-    pub(crate) fn notify_handler_availability_in_registration(
-        &self,
-        registration: &hir::call_graph::NotifyReg,
-        methods: &[hir::MethodId],
-    ) -> hir::NotifyHandlerAvailability {
-        self.query(|p| {
-            p.notify_handler_availability_in_registration(self.file_id, registration, methods)
-        })
-    }
-
-    pub(crate) fn notify_handler_availability_for_method_bodies_in_registration(
-        &self,
-        registration: &hir::call_graph::NotifyReg,
-        method_bodies: &[Vec<hir::MethodId>],
-        incomplete_tail: bool,
-    ) -> hir::NotifyHandlerAvailability {
-        self.query(|p| {
-            p.notify_handler_availability_for_method_bodies_in_registration(
-                self.file_id,
-                registration,
-                method_bodies,
-                incomplete_tail,
-            )
-        })
     }
 
     pub fn module_implicit_field_names(&self) -> Vec<String> {

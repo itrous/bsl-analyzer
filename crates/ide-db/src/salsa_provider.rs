@@ -3,9 +3,9 @@ use std::sync::Arc;
 use base_db::{FileIdInput, SourceRootId};
 use bsl_metadata::Configuration;
 use hir::{
-    call_graph::NotifyReg, AssignmentResolution, DefWithBodyId, HirDatabase, InferenceDiagnostic,
-    InferenceResult, ItemTree, MethodId, ModuleBodies, ModuleId, ModuleIndex, ModuleMetadata, Name,
-    Resolver, SymbolTree,
+    AssignmentResolution, DefWithBodyId, HirDatabase, InferenceDiagnostic, InferenceResult,
+    ItemTree, MethodId, ModuleBodies, ModuleId, ModuleIndex, ModuleMetadata, Name, Resolver,
+    SymbolTree,
 };
 use syntax::{Parse, SyntaxNode};
 use vfs::FileId;
@@ -200,55 +200,13 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.resolve_common_module(file_id, name)
     }
 
-    fn qualified_method_declarations(
-        &self,
-        file_id: FileId,
-        module_name: &Name,
-        method_name: &Name,
-    ) -> Option<Result<hir::QualifiedMethodDeclarations, hir::QualifiedMethodError>> {
-        Some(
-            Resolver::with_workspace_scope(ModuleId::new(file_id))
-                .resolve_qualified_method_declarations(self.db, module_name, method_name),
-        )
-    }
-
-    fn notify_handler_methods(&self, file_id: FileId, name: &Name) -> Vec<MethodId> {
-        hir::notify_handler_methods(
+    fn notify_handler_verdicts(&self, file_id: FileId) -> Vec<hir::NotifyHandlerVerdict> {
+        hir::notify_handler_verdicts(
             self.db,
             file_id,
-            name,
+            &self.notify_candidates(file_id),
             self.effective_for(file_id),
             self.weaving_for(file_id),
-        )
-    }
-
-    fn notify_handler_availability_in_registration(
-        &self,
-        file_id: FileId,
-        registration: &NotifyReg,
-        methods: &[MethodId],
-    ) -> hir::NotifyHandlerAvailability {
-        hir::notify_handler_availability_in_registration(
-            self.db,
-            ModuleId::new(file_id),
-            registration,
-            methods,
-        )
-    }
-
-    fn notify_handler_availability_for_method_bodies_in_registration(
-        &self,
-        file_id: FileId,
-        registration: &NotifyReg,
-        method_bodies: &[Vec<MethodId>],
-        incomplete_tail: bool,
-    ) -> hir::NotifyHandlerAvailability {
-        hir::notify_handler_availability_for_method_bodies_in_registration(
-            self.db,
-            ModuleId::new(file_id),
-            registration,
-            method_bodies,
-            incomplete_tail,
         )
     }
 
