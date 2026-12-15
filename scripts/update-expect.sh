@@ -23,11 +23,11 @@ if [ "${#files[@]}" -eq 0 ] || [ "${1-}" != -- ] || [ "$#" -lt 2 ]; then
 fi
 shift
 
-# grep -U everywhere: Git for Windows' grep otherwise treats CRLF as the line ending and
-# never sees the CR, so a CRLF file looks like an LF one.
-is_crlf() { # every line ends in CR LF and there is at least one
-    [ "$(grep -Uc '' "$1")" -gt 0 ] && [ "$(grep -Uvc $'\r$' "$1")" -eq 0 ]
-}
+# Do not detect CR with grep or awk here: with -U, Git for Windows' grep matches CR on EVERY
+# line of a pure-LF file, and its gawk strips CR so `/\r$/` matches nothing even in a CRLF file.
+# tr and cmp see the bytes.
+has_cr() { [ "$(tr -dc '\r' < "$1" | wc -c | tr -d ' ')" -gt 0 ]; }
+is_crlf() { tr -d '\r' < "$1" | sed 's/$/\r/' | cmp -s - "$1"; } # CR LF on every line, no lone CR
 
 converted=()
 restore() {
@@ -42,13 +42,13 @@ trap restore EXIT
 
 for f in "${files[@]}"; do
     [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }
-    if grep -Uq $'\r' "$f"; then
-        if ! is_crlf "$f"; then
-            echo "refusing $f: mixed line endings, convert it by hand first" >&2
-            exit 2
-        fi
+    if has_cr "$f"; then
         if [ -n "$(tail -c1 "$f")" ]; then
             echo "refusing $f: no newline at end of file" >&2
+            exit 2
+        fi
+        if ! is_crlf "$f"; then
+            echo "refusing $f: mixed line endings, convert it by hand first" >&2
             exit 2
         fi
         sed -i 's/\r$//' "$f"
@@ -68,7 +68,7 @@ restore
 trap - EXIT
 
 for f in "${files[@]}"; do
-    if grep -Uq $'\r' "$f" && ! is_crlf "$f"; then
+    if has_cr "$f" && ! is_crlf "$f"; then
         echo "error: $f ended with mixed line endings" >&2
         status=1
     fi
