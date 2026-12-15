@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const SHARED_CONFIGURATIONS_ROOT_ENV: &str = "ONEC_CONFIGURATIONS_ROOT";
 
 mod external_owner;
+#[cfg(test)]
+mod gated_readers_tests;
 mod search_baseline_config;
 pub use external_owner::{
     resolve_external_configuration_owner, ExternalConfigurationOwner, ExternalOwnerError,
@@ -2076,7 +2078,7 @@ fn dotenv_value(path: &Path, requested: &str) -> Result<Option<String>, String> 
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
+    let text = stdx::read_gate::read_to_string(path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     // Several editors write a BOM in front of a file saved as UTF-8. It is not
     // whitespace, so it would otherwise glue itself to the first key and hide it —
@@ -2363,7 +2365,7 @@ fn classify_external_root(dir: &Path) -> Result<(ExternalObjectKind, String), Ex
         _ => return Err(ExternalRootProblem::AmbiguousObjectXml),
     };
 
-    let Ok(file) = std::fs::File::open(main) else {
+    let Ok(file) = stdx::read_gate::open(main) else {
         return Err(ExternalRootProblem::NoObjectXml);
     };
     let mut head = Vec::new();
@@ -2422,7 +2424,7 @@ pub fn configuration_kind(root: &Path) -> ConfigurationKind {
     let Some(path) = configuration_xml_in(root) else {
         return ConfigurationKind::Unknown;
     };
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Ok(file) = stdx::read_gate::open(&path) else {
         return ConfigurationKind::Unknown;
     };
 
@@ -2525,7 +2527,7 @@ fn configuration_xml_head(root: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
 
     let path = configuration_xml_in(root)?;
-    let file = std::fs::File::open(&path).ok()?;
+    let file = stdx::read_gate::open(&path).ok()?;
     let mut head = Vec::new();
     file.take(CONFIGURATION_KIND_SCAN_CAP).read_to_end(&mut head).ok()?;
     Some(head)
@@ -3006,7 +3008,7 @@ fn resolve_extends(
     }
     visited.push(identity);
     chain.push(parent.clone());
-    let content = std::fs::read_to_string(&parent).map_err(|e| {
+    let content = stdx::read_gate::read_to_string(&parent).map_err(|e| {
         err(format!("`{EXTENDS_KEY}` parent config {} cannot be read: {e}", parent.display()))
     })?;
     let parent_table = toml::from_str::<toml::Table>(&content).map_err(|e| ConfigLoadError {
@@ -3077,7 +3079,7 @@ pub fn workspace_config_extends_paths(root: &Path) -> Vec<PathBuf> {
     let mut current = std::path::absolute(&file).unwrap_or(file);
     let mut visited = vec![config_file_identity(&current)];
     loop {
-        let Some(target) = std::fs::read_to_string(&current)
+        let Some(target) = stdx::read_gate::read_to_string(&current)
             .ok()
             .and_then(|content| toml::from_str::<toml::Table>(&content).ok())
             .and_then(|table| table.get(EXTENDS_KEY).and_then(|v| v.as_str()).map(str::to_owned))
@@ -3185,7 +3187,7 @@ impl ProjectConfig {
             return Err(err("file not found".to_string()));
         }
         let path = std::path::absolute(path).map_err(|error| err(error.to_string()))?;
-        let content = std::fs::read_to_string(&path).map_err(|e| err(e.to_string()))?;
+        let content = stdx::read_gate::read_to_string(&path).map_err(|e| err(e.to_string()))?;
         if path.extension().is_some_and(|ext| ext == "toml") {
             let (toml_config, extends_chain) = load_toml_config(&path, &content)?;
             let mut config = ProjectConfig::from(toml_config);
@@ -3973,6 +3975,7 @@ pub fn branch_pattern_matches(pattern: &str, branch: Option<&str>) -> bool {
 
 pub fn current_git_branch(start_dir: &Path) -> Option<String> {
     let git_dir = discover_git_dir(start_dir)?;
+    // gate-exempt: git metadata under .git, never rewritten by a configuration dump
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let ref_path = head.trim().strip_prefix("ref: ")?;
     ref_path.strip_prefix("refs/heads/").map(ToOwned::to_owned)
@@ -3980,9 +3983,11 @@ pub fn current_git_branch(start_dir: &Path) -> Option<String> {
 
 pub fn current_git_commit(start_dir: &Path) -> Option<String> {
     let git_dir = discover_git_dir(start_dir)?;
+    // gate-exempt: git metadata under .git, never rewritten by a configuration dump
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     if let Some(ref_path) = head.strip_prefix("ref: ") {
+        // gate-exempt: git metadata under .git, never rewritten by a configuration dump
         return std::fs::read_to_string(git_dir.join(ref_path))
             .ok()
             .map(|value| value.trim().to_owned())
@@ -4103,6 +4108,7 @@ fn discover_git_dir(start_dir: &Path) -> Option<PathBuf> {
             return Some(dot_git);
         }
         if dot_git.is_file() {
+            // gate-exempt: the `.git` pointer file of a worktree, never rewritten by a dump
             let content = std::fs::read_to_string(&dot_git).ok()?;
             let path = content.trim().strip_prefix("gitdir: ")?;
             let git_dir = candidate.join(path);

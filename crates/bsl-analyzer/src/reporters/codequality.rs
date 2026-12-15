@@ -73,6 +73,7 @@ impl Serialize for CodeQualitySeq<'_> {
                     // path+code+occurrence only.
                     let fallback_snippets: Option<Vec<String>> =
                         if file.line_snippets.is_empty() && !file.diagnostics.is_empty() {
+                            // gate-exempt: report writer of the one-shot `analyze` command, which registers no root
                             std::fs::read_to_string(&file.path).ok().map(|text| {
                                 let lines: Vec<_> = text.lines().collect();
                                 let index = line_index::LineIndex::new(&text);

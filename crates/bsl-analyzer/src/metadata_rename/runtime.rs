@@ -190,7 +190,13 @@ pub(crate) fn refresh_loader(mut message: vfs::loader::Message) -> vfs::loader::
         Message::Loaded { files } | Message::Changed { files } => {
             // Watcher payloads collected during commit may contain an intermediate version.
             for (path, bytes) in files {
-                *bytes = std::fs::read(path.as_path()).ok();
+                // Under a pause the payload stays as the watcher delivered it: this runs on the
+                // main loop, which must not wait, and the payload itself came from a gated read.
+                match stdx::read_gate::read_unless_paused(path.as_path()) {
+                    Ok(Some(fresh)) => *bytes = Some(fresh),
+                    Ok(None) => {}
+                    Err(_) => *bytes = None,
+                }
             }
         }
         Message::RemovedRecursive { paths } => paths.retain(|path| {
@@ -2064,6 +2070,36 @@ mod tests {
             panic!("expected changed file")
         };
         assert_eq!(files[0].1.as_deref(), Some(b"final".as_slice()));
+    }
+
+    #[test]
+    fn a_delayed_payload_keeps_its_bytes_under_a_source_pause_and_never_waits() {
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let file = temporary.path().join("Module.bsl");
+        std::fs::write(&file, "final").unwrap();
+        let path = paths::AbsPathBuf::try_from(file.to_str().unwrap()).unwrap();
+        let reload = |path: &paths::AbsPathBuf| {
+            let vfs::loader::Message::Changed { files } =
+                refresh_loader(vfs::loader::Message::Changed {
+                    files: vec![(path.clone(), Some(b"delivered".to_vec()))],
+                })
+            else {
+                panic!("expected changed file")
+            };
+            files.into_iter().next().unwrap().1
+        };
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            temporary.path(),
+            std::time::Duration::ZERO,
+        ));
+        assert_eq!(reload(&path).as_deref(), Some(b"final".as_slice()), "control: no pause");
+
+        stdx::read_gate::pause(temporary.path(), std::time::Duration::from_secs(60)).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(reload(&path).as_deref(), Some(b"delivered".as_slice()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "the main loop never waits");
+        stdx::read_gate::resume(temporary.path()).unwrap();
+        stdx::read_gate::unregister(temporary.path());
     }
 
     #[test]
