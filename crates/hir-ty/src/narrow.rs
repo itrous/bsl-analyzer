@@ -25,13 +25,28 @@ type StmtIdx = Idx<Stmt>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Guard {
-    TypeCheck { var: Name, type_name: String },
+    TypeCheck {
+        var: Name,
+        type_name: String,
+    },
 
-    IsUndefined { var: Name },
+    /// `ТипЗнч(Х) <> Тип("Т")`: the same fact as [`Guard::TypeCheck`] with the branches swapped.
+    NotTypeCheck {
+        var: Name,
+        type_name: String,
+    },
 
-    IsNotUndefined { var: Name },
+    IsUndefined {
+        var: Name,
+    },
 
-    ValueFilled { var: Name },
+    IsNotUndefined {
+        var: Name,
+    },
+
+    ValueFilled {
+        var: Name,
+    },
 }
 
 pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
@@ -77,12 +92,13 @@ fn recognize_eq_guard(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) ->
 }
 
 fn try_type_check(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) -> Option<Guard> {
-    if negated {
-        return None;
-    }
     let var = type_of_arg(lhs, body)?;
     let type_name = type_literal_arg(rhs, body)?;
-    Some(Guard::TypeCheck { var, type_name })
+    Some(if negated {
+        Guard::NotTypeCheck { var, type_name }
+    } else {
+        Guard::TypeCheck { var, type_name }
+    })
 }
 
 fn try_undefined_compare(lhs: ExprIdx, rhs: ExprIdx, body: &Body) -> Option<Name> {
@@ -213,13 +229,10 @@ impl<'db> NarrowingTransfer<'db> {
     fn apply_guard(&self, state: &mut NarrowState, guard: &Guard, on_true: bool) {
         match guard {
             Guard::TypeCheck { var, type_name } => {
-                let matched = bare_name_to_typeid(self.db, type_name);
-                let arms = if on_true {
-                    self.refine_matched_with_base(matched, var)
-                } else {
-                    self.complement_of(state, var, matched)
-                };
-                insert_if_informative(state, var, arms);
+                self.apply_type_check(state, var, type_name, on_true);
+            }
+            Guard::NotTypeCheck { var, type_name } => {
+                self.apply_type_check(state, var, type_name, !on_true);
             }
             Guard::IsUndefined { var } => {
                 let arms = if on_true {
@@ -251,6 +264,26 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
 
+    /// `holds`: the branch is the one where `ТипЗнч(var)` IS the named type.
+    fn apply_type_check(&self, state: &mut NarrowState, var: &Name, type_name: &str, holds: bool) {
+        let Some(matched) = checked_type_by_name(self.db, type_name) else {
+            // A name nothing resolves is a gap, and a gap must never surface as the stale type
+            // the variable carried before the check. Where the value IS that type it is of no
+            // known type; where it is NOT, the excluded type is unknown too, so nothing can be
+            // subtracted and the type before the check is what is left.
+            if holds {
+                state.narrowed.insert(fold_name(var), unknown_arms());
+            }
+            return;
+        };
+        let arms = if holds {
+            self.refine_matched_with_base(matched, var)
+        } else {
+            self.complement_of(state, var, matched)
+        };
+        insert_if_informative(state, var, arms);
+    }
+
     fn refine_matched_with_base(&self, matched: TypeId, var: &Name) -> Box<[TypeId]> {
         if !is_array_kind(self.db, matched) {
             return arm_set_from_type_id(self.db, matched);
@@ -278,6 +311,11 @@ impl<'db> NarrowingTransfer<'db> {
         // subtract from it when it actually carries the matched arm (the
         // first-occurrence base below may be a single assignment's type and
         // miss arms that joined in later).
+        if let Some(arms) = state.narrowed.get(&fold_name(var)) {
+            if is_unknown_arms(arms) {
+                return unknown_arms();
+            }
+        }
         if !is_array_kind(self.db, matched) {
             if let Some(arms) = state.narrowed.get(&fold_name(var)) {
                 if arms.contains(&matched) {
@@ -335,7 +373,14 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             if let Expr::Path(name) = body.expr_idx(*target) {
                 let new_arms = self.infer_rhs_type(*value, &new_state, body);
                 let folded = fold_name(name);
-                if new_arms.is_empty() {
+                let copies_unknown = matches!(
+                    body.expr_idx(*value),
+                    Expr::Path(source)
+                        if new_state.narrowed.get(&fold_name(source)).is_some_and(|arms| is_unknown_arms(arms))
+                );
+                if copies_unknown {
+                    new_state.narrowed.insert(folded, unknown_arms());
+                } else if new_arms.is_empty() {
                     new_state.narrowed.remove(&folded);
                 } else {
                     new_state.narrowed.insert(folded, new_arms);
@@ -368,6 +413,36 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
     }
 }
 
+/// The arm set of a variable known to be of no known type here.
+///
+/// A tracked variable with no arm at all is not "no information" (that is an absent key): the
+/// branch fixed its type to one the analysis cannot name, and the type it carried before the
+/// check must not be read as its type any more.
+fn unknown_arms() -> Box<[TypeId]> {
+    Box::new([])
+}
+
+fn is_unknown_arms(arms: &[TypeId]) -> bool {
+    arms.is_empty()
+}
+
+/// The type a `Тип("Имя")` literal names, or `None` when the name is a gap in resolution.
+///
+/// A name the platform, the configuration and the curated tables do not recognise lowers to
+/// `Unknown`, and a bare metadata-kind spelling lowers to `Any`; neither names one type a value
+/// could be checked to have, so both are gaps rather than types.
+pub(crate) fn checked_type_by_name(db: &dyn TypeKernelDb, name: &str) -> Option<TypeId> {
+    let name = name.trim();
+    let builtin = bare_name_to_typeid(db, name);
+    let id = if builtin != db.unknown() {
+        builtin
+    } else {
+        crate::lower::type_string::lower_constructed_type_name_typeid(db, name)
+    };
+    (!matches!(db.lookup_type(id), TypeKind::Unknown | TypeKind::Never | TypeKind::Any))
+        .then_some(id)
+}
+
 fn insert_if_informative(state: &mut NarrowState, var: &Name, arms: Box<[TypeId]>) {
     if !arms.is_empty() {
         state.narrowed.insert(fold_name(var), arms);
@@ -396,6 +471,11 @@ fn normalize_arms(db: &dyn TypeKernelDb, arms: Vec<TypeId>) -> Box<[TypeId]> {
 }
 
 fn merge_arm_sets(a: &[TypeId], b: &[TypeId]) -> Box<[TypeId]> {
+    // A path on which the variable is of no known type leaves the join unknown: the arms of the
+    // other path would read as a precise type the first path never promised.
+    if is_unknown_arms(a) || is_unknown_arms(b) {
+        return unknown_arms();
+    }
     let mut merged: Vec<TypeId> = Vec::with_capacity(a.len() + b.len());
     merged.extend_from_slice(a);
     merged.extend_from_slice(b);
@@ -579,9 +659,6 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     let cfg = result.cfg();
     let node = containing_vertex(body, cfg, expr_idx)?;
     let arms = result.block_in(node)?.get(name)?;
-    if arms.is_empty() {
-        return None;
-    }
     // A CFG vertex spans the whole condition: its input still holds the value from
     // before an output write on the left of a short-circuit expression.
     if body.exprs_iter().any(|(_, expr)| {
@@ -593,7 +670,16 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     }) {
         return None;
     }
-    Some(db.union(arms.to_vec()))
+    Some(narrowed_arms_type(db, arms))
+}
+
+/// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
+fn narrowed_arms_type<DB: TypeKernelDb + ?Sized>(db: &DB, arms: &[TypeId]) -> TypeId {
+    if is_unknown_arms(arms) {
+        db.unknown()
+    } else {
+        db.union(arms.to_vec())
+    }
 }
 
 fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) -> bool {
@@ -649,24 +735,123 @@ pub fn refine_by_ternary_guard(
             continue;
         }
 
-        let mut base_types = FxHashMap::default();
-        base_types.insert(fold_name(name), refined);
-        let transfer = NarrowingTransfer::new(db, base_types);
-        let mut state = NarrowState::new();
-        transfer.apply_guard(&mut state, &guard, on_true);
-        if let Some(arms) = state.get(name) {
-            if !arms.is_empty() {
-                refined = db.union(arms.to_vec());
+        refined = refine_type_by_guard(db, &guard, on_true, name, refined);
+    }
+    refined
+}
+
+/// `ty`, the type of `name`, after the branch of `guard` that `on_true` names.
+fn refine_type_by_guard(
+    db: &dyn TypeKernelDb,
+    guard: &Guard,
+    on_true: bool,
+    name: &Name,
+    ty: TypeId,
+) -> TypeId {
+    let mut base_types = FxHashMap::default();
+    base_types.insert(fold_name(name), ty);
+    let transfer = NarrowingTransfer::new(db, base_types);
+    let mut state = NarrowState::new();
+    transfer.apply_guard(&mut state, guard, on_true);
+    state.get(name).map_or(ty, |arms| narrowed_arms_type(db, arms))
+}
+
+/// A lazy `И` / `ИЛИ`: left operand, right operand, and whether it is `И`.
+type ShortCircuit = (ExprIdx, ExprIdx, bool);
+
+/// Applies the guards the operands to the left prove for an expression sitting in the right
+/// operand of a lazy `И` / `ИЛИ`.
+///
+/// 1C evaluates logical expressions lazily: `А И Б` reaches `Б` only when `А` is true, and
+/// `А ИЛИ Б` only when `А` is false. Narrowing is a dataflow over the CFG, and the CFG does not
+/// branch inside an expression, so the operands of one condition share a vertex and a guard
+/// written in an earlier operand never reaches a later one. The enclosing operators are walked
+/// lexically here, the way [`refine_by_ternary_guard`] walks the arms of a ternary.
+///
+/// What an operand proves is read off its own shape, not off the operator joining it to the
+/// next one: `А И Б` proves both true when it is true and nothing when it is false, `А ИЛИ Б`
+/// proves both false when it is false and nothing when it is true. `И` binds tighter than `ИЛИ`
+/// in the tree the parser builds, so mixed chains need no precedence of their own.
+pub fn refine_by_short_circuit_guard(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    expr_idx: ExprIdx,
+    name: &Name,
+    base: TypeId,
+) -> TypeId {
+    let ops: Vec<ShortCircuit> = body
+        .exprs_iter()
+        .filter_map(|(_, expr)| match expr {
+            Expr::BinaryOp { lhs, rhs, op: BinaryOp::And } => Some((*lhs, *rhs, true)),
+            Expr::BinaryOp { lhs, rhs, op: BinaryOp::Or } => Some((*lhs, *rhs, false)),
+            _ => None,
+        })
+        .collect();
+    refine_through_short_circuits(db, body, &ops, expr_idx, name, base)
+}
+
+fn refine_through_short_circuits(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    ops: &[ShortCircuit],
+    expr_idx: ExprIdx,
+    name: &Name,
+    base: TypeId,
+) -> TypeId {
+    let mut refined = base;
+    for &(lhs, rhs, is_and) in ops {
+        if !expr_covers_expr(body, rhs, expr_idx) {
+            continue;
+        }
+        // The left operand may have rewritten the variable (`Свойство("К", Х)`), and then what it
+        // proved is about the value before the write.
+        if expression_writes_property_output(body, lhs, name) {
+            continue;
+        }
+        let mut facts = Vec::new();
+        collect_operand_guards(body, lhs, is_and, &mut facts);
+        for (guard, holds) in facts {
+            if !guard_var(&guard).eq_ignore_case(name) {
+                continue;
             }
+            // Only a union can lose an arm, the way the ternary reads it; a type check also
+            // fixes the type of a value that carries one, and a check on a name nothing
+            // resolves must not leave the type from before it standing.
+            let is_type_check =
+                matches!(guard, Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. });
+            if !is_type_check && !matches!(db.lookup_type(refined), TypeKind::Union(_)) {
+                continue;
+            }
+            refined = refine_type_by_guard(db, &guard, holds, name, refined);
         }
     }
     refined
+}
+
+/// The guards `cond` proves when it evaluates to `truth`, each with the polarity it has then.
+fn collect_operand_guards(body: &Body, cond: ExprIdx, truth: bool, out: &mut Vec<(Guard, bool)>) {
+    if let Some(guard) = recognize_guard(cond, body) {
+        out.push((guard, truth));
+        return;
+    }
+    if let Expr::BinaryOp { lhs, rhs, op } = body.expr_idx(cond) {
+        let both = match op {
+            BinaryOp::And => truth,
+            BinaryOp::Or => !truth,
+            _ => return,
+        };
+        if both {
+            collect_operand_guards(body, *lhs, truth, out);
+            collect_operand_guards(body, *rhs, truth, out);
+        }
+    }
 }
 
 /// The variable a guard talks about.
 pub fn guard_var(guard: &Guard) -> &Name {
     match guard {
         Guard::TypeCheck { var, .. }
+        | Guard::NotTypeCheck { var, .. }
         | Guard::IsUndefined { var }
         | Guard::IsNotUndefined { var }
         | Guard::ValueFilled { var } => var,
@@ -682,6 +867,18 @@ pub struct BranchGuard {
     /// The `Если` that proves it. A definition made inside this statement is
     /// not the value the condition tested, so the guard says nothing about it.
     pub if_stmt: StmtIdx,
+}
+
+impl BranchGuard {
+    /// The type name the branch proves the guarded variable has exactly: the branch where
+    /// `ТипЗнч(Х) = Тип("Т")` holds, or where `ТипЗнч(Х) <> Тип("Т")` does not.
+    pub fn exact_type_name(&self) -> Option<&str> {
+        match (&self.guard, self.on_true) {
+            (Guard::TypeCheck { type_name, .. }, true)
+            | (Guard::NotTypeCheck { type_name, .. }, false) => Some(type_name),
+            _ => None,
+        }
+    }
 }
 
 /// What a branch guard proves about a candidate type of the variable it guards.
@@ -859,6 +1056,56 @@ fn push_branch_guards(
     }
 }
 
+/// Whether the branches of the `Если` `root` may rewrite the variable `name`: an assignment to
+/// it, a call taking it bare as an argument (which may write it back), a loop, `Выполнить`, or a
+/// label a jump could land on. When none does, the value `name` holds anywhere inside the
+/// branches is the one the condition tested.
+pub fn name_may_change_within(body: &Body, root: StmtIdx, name: &Name) -> bool {
+    body.stmts_iter().any(|(stmt_id, stmt)| {
+        let idx = stmt_id.to_idx();
+        if idx == root || !stmt_covers_stmt(body, root, idx) {
+            return false;
+        }
+        let rewrites = match stmt {
+            Stmt::Assign { target, .. } => {
+                matches!(body.expr_idx(*target), Expr::Path(n) if n.eq_ignore_case(name))
+            }
+            Stmt::For { .. }
+            | Stmt::ForEach { .. }
+            | Stmt::Execute { .. }
+            | Stmt::Goto(_)
+            | Stmt::Label(_) => true,
+            _ => false,
+        };
+        if rewrites {
+            return true;
+        }
+        let mut passed = false;
+        for_each_stmt_expr_root(body, idx, &mut |expr| {
+            passed |= passes_name_as_argument(body, expr, name);
+        });
+        passed
+    })
+}
+
+fn passes_name_as_argument(body: &Body, expr: ExprIdx, name: &Name) -> bool {
+    let takes_it = |args: &[ExprIdx]| {
+        args.iter()
+            .any(|arg| matches!(body.expr_idx(*arg), Expr::Path(n) if n.eq_ignore_case(name)))
+    };
+    let direct = match body.expr_idx(expr) {
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::New { args, .. } => {
+            takes_it(args)
+        }
+        _ => false,
+    };
+    let mut nested = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        nested |= passes_name_as_argument(body, child, name);
+    });
+    direct || nested
+}
+
 /// Whether `target` is `root` itself or one of the statements nested in it.
 pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     if root == target {
@@ -912,7 +1159,8 @@ pub fn apply_branch_guard(
         (Guard::ValueFilled { .. }, true) => {
             arms.iter().copied().filter(|id| !is_unfilled_witness(db, *id)).collect()
         }
-        (Guard::ValueFilled { .. }, false) | (Guard::TypeCheck { .. }, _) => {
+        (Guard::ValueFilled { .. }, false)
+        | (Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. }, _) => {
             return GuardVerdict::NoInformation
         }
     };
@@ -961,10 +1209,7 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     let narrowed = || -> Option<TypeId> {
         let node = index.vertex_of(expr_id.to_idx())?;
         let arms = result.block_in(node)?.get(name)?;
-        if arms.is_empty() {
-            return None;
-        }
-        Some(db.union(arms.to_vec()))
+        Some(narrowed_arms_type(db, arms))
     };
     narrowed().unwrap_or(base)
 }
@@ -1030,7 +1275,7 @@ fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
 /// highlighting).
 pub struct NarrowExprIndex {
     expr_to_vertex: FxHashMap<ExprIdx, cfg::NodeIndex>,
-    short_circuit_ops: Vec<(ExprIdx, ExprIdx)>,
+    short_circuit_ops: Vec<ShortCircuit>,
     ternaries: Vec<(ExprIdx, ExprIdx, ExprIdx)>,
 }
 
@@ -1069,8 +1314,8 @@ impl NarrowExprIndex {
         let mut ternaries = Vec::new();
         for (_, expr) in body.exprs_iter() {
             match expr {
-                Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
-                    short_circuit_ops.push((*lhs, *rhs));
+                Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } => {
+                    short_circuit_ops.push((*lhs, *rhs, *op == BinaryOp::And));
                 }
                 Expr::Ternary { condition, then_expr, else_expr } => {
                     ternaries.push((*condition, *then_expr, *else_expr));
@@ -1097,16 +1342,28 @@ impl NarrowExprIndex {
     ) -> Option<TypeId> {
         let node = self.vertex_of(expr_idx)?;
         let arms = result.block_in(node)?.get(name)?;
-        if arms.is_empty() {
-            return None;
-        }
-        if self.short_circuit_ops.iter().any(|(lhs, rhs)| {
+        if self.short_circuit_ops.iter().any(|(lhs, rhs, _)| {
             expr_covers_expr(body, *rhs, expr_idx)
                 && expression_writes_property_output(body, *lhs, name)
         }) {
             return None;
         }
-        Some(db.union(arms.to_vec()))
+        Some(narrowed_arms_type(db, arms))
+    }
+
+    /// Indexed equivalent of [`refine_by_short_circuit_guard`].
+    pub fn refine_by_short_circuit_guard(
+        &self,
+        db: &dyn TypeKernelDb,
+        body: &Body,
+        expr_idx: ExprIdx,
+        name: &Name,
+        base: TypeId,
+    ) -> TypeId {
+        if self.short_circuit_ops.is_empty() {
+            return base;
+        }
+        refine_through_short_circuits(db, body, &self.short_circuit_ops, expr_idx, name, base)
     }
 
     /// Indexed equivalent of [`refine_by_ternary_guard`].
@@ -1136,16 +1393,7 @@ impl NarrowExprIndex {
             if !guard_var(&guard).eq_ignore_case(name) {
                 continue;
             }
-            let mut base_types = FxHashMap::default();
-            base_types.insert(fold_name(name), refined);
-            let transfer = NarrowingTransfer::new(db, base_types);
-            let mut state = NarrowState::new();
-            transfer.apply_guard(&mut state, &guard, on_true);
-            if let Some(arms) = state.get(name) {
-                if !arms.is_empty() {
-                    refined = db.union(arms.to_vec());
-                }
-            }
+            refined = refine_type_by_guard(db, &guard, on_true, name, refined);
         }
         refined
     }
@@ -1441,7 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_recognize_negated_type_check() {
+    fn recognizes_negated_type_check_as_its_own_guard() {
         let mut b = ExprBuilder::new();
         let x = b.path("Х");
         let typznc_callee = b.path("ТипЗнч");
@@ -1451,7 +1699,12 @@ mod tests {
         let rhs = b.call(tip_callee, vec![s]);
         let guard = b.bin(lhs, rhs, BinaryOp::Neq);
 
-        assert_eq!(recognize_guard(guard, &b.body), None);
+        assert_eq!(
+            recognize_guard(guard, &b.body),
+            Some(Guard::NotTypeCheck {
+                var: Name::new("Х"), type_name: "Строка".to_string()
+            })
+        );
     }
 
     #[test]
@@ -1859,6 +2112,254 @@ mod tests {
             Some(db.string(None, false)),
             "imprecise refinement must leave prior narrowing intact"
         );
+    }
+
+    const UNRESOLVABLE: &str = "НесуществующийТипДляПроверки";
+
+    #[test]
+    fn checked_type_by_name_separates_types_from_gaps() {
+        let db = kdb();
+        assert_eq!(checked_type_by_name(&db, "Число"), Some(db.number(None, None)));
+        assert_eq!(checked_type_by_name(&db, " Строка "), Some(db.string(None, false)));
+        assert_eq!(checked_type_by_name(&db, UNRESOLVABLE), None);
+        assert_eq!(checked_type_by_name(&db, ""), None);
+        // A bare metadata-kind spelling names "any value of this kind", not one type.
+        assert_eq!(checked_type_by_name(&db, "СправочникСсылка"), None);
+        let object = checked_type_by_name(&db, "СправочникОбъект.Справочник1");
+        assert!(object.is_some_and(|id| id != db.unknown()), "a qualified name resolves");
+    }
+
+    #[test]
+    fn apply_guard_type_check_true_on_unresolvable_name_drops_the_prior_type() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = state_with(&db, &[("Х", db.string(None, false))]);
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: UNRESOLVABLE.to_string() },
+            true,
+        );
+        assert_eq!(s.get(&Name::new("Х")), Some(&[][..]), "tracked, with no known type");
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.unknown()));
+    }
+
+    #[test]
+    fn apply_guard_type_check_false_on_unresolvable_name_keeps_the_prior_type() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = state_with(&db, &[("Х", db.string(None, false))]);
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: UNRESOLVABLE.to_string() },
+            false,
+        );
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+    }
+
+    #[test]
+    fn apply_guard_type_check_false_after_unknown_stays_unknown() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = NarrowState::new();
+        s.narrowed.insert(fold_name(&Name::new("Х")), unknown_arms());
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: "Строка".to_string() },
+            false,
+        );
+        assert_eq!(s.get(&Name::new("Х")), Some(&[][..]));
+    }
+
+    #[test]
+    fn lattice_join_with_an_unknown_path_is_unknown() {
+        let db = kdb();
+        let known = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut unknown = NarrowState::new();
+        unknown.narrowed.insert(fold_name(&Name::new("Х")), unknown_arms());
+        assert_eq!(known.join(&unknown).get(&Name::new("Х")), Some(&[][..]));
+        assert_eq!(unknown.join(&known).get(&Name::new("Х")), Some(&[][..]));
+    }
+
+    #[test]
+    fn apply_guard_not_type_check_is_the_type_check_with_the_branches_swapped() {
+        let db = kdb();
+        let base = db.union(vec![db.number(None, None), db.string(None, false)]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let guard =
+            Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Число".to_string() };
+
+        let mut when_false = NarrowState::new();
+        tr.apply_guard(&mut when_false, &guard, false);
+        assert_eq!(overlay_type_id(&db, &when_false, "Х"), Some(db.number(None, None)));
+
+        let mut when_true = NarrowState::new();
+        tr.apply_guard(&mut when_true, &guard, true);
+        assert_eq!(overlay_type_id(&db, &when_true, "Х"), Some(db.string(None, false)));
+    }
+
+    /// `ТипЗнч(Х) = Тип("Т")` / `<>` over the variable `Х`.
+    fn type_check(b: &mut ExprBuilder, var: &str, type_name: &str, op: BinaryOp) -> ExprIdx {
+        let x = b.path(var);
+        let type_of = b.path("ТипЗнч");
+        let lhs = b.call(type_of, vec![x]);
+        let ctor = b.path("Тип");
+        let literal = b.string_lit(type_name);
+        let rhs = b.call(ctor, vec![literal]);
+        b.bin(lhs, rhs, op)
+    }
+
+    /// `Ф(Х)`: the use the lazy operators are asked about.
+    fn use_of(b: &mut ExprBuilder, var: &str) -> (ExprIdx, ExprIdx) {
+        let x = b.path(var);
+        let callee = b.path("Ф");
+        (b.call(callee, vec![x]), x)
+    }
+
+    fn number_or_undefined(db: &dyn TypeKernelDb) -> TypeId {
+        db.union(vec![db.number(None, None), db.undefined()])
+    }
+
+    fn refined_use(db: &dyn TypeKernelDb, b: &ExprBuilder, x: ExprIdx, base: TypeId) -> TypeId {
+        refine_by_short_circuit_guard(db, &b.body, x, &Name::new("Х"), base)
+    }
+
+    #[test]
+    fn or_right_operand_sees_the_left_operand_false() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn and_right_operand_sees_the_left_operand_true() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn a_chain_composes_every_operand_to_the_left() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Х = Неопределено ИЛИ ТипЗнч(Х) <> Тип("Строка") ИЛИ Ф(Х): the third operand is reached
+        // only when both operands failed, so the value is not undefined and IS a string.
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let not_string = type_check(&mut b, "Х", "Строка", BinaryOp::Neq);
+        let head = b.bin(is_undefined, not_string, BinaryOp::Or);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(head, call, BinaryOp::Or);
+        let base = db.union(vec![db.number(None, None), db.string(None, false), db.undefined()]);
+        assert_eq!(refined_use(&db, &b, x, base), db.string(None, false));
+    }
+
+    #[test]
+    fn a_guard_in_a_nested_group_reaches_through_both_operators() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Х = Неопределено ИЛИ ТипЗнч(Х) = Тип("Число") И Ф(Х): `И` binds tighter.
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        let and = b.bin(check, call, BinaryOp::And);
+        b.bin(is_undefined, and, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn a_positive_check_joined_by_or_proves_nothing_for_the_right_operand() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(
+            refined_use(&db, &b, x, base),
+            db.undefined(),
+            "reached only when the value is NOT a number"
+        );
+    }
+
+    #[test]
+    fn a_negated_check_joined_by_and_proves_nothing_for_the_right_operand() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.undefined());
+    }
+
+    #[test]
+    fn the_left_operand_and_an_unrelated_variable_are_not_refined() {
+        let db = kdb();
+        let base = number_or_undefined(&db);
+
+        let mut b = ExprBuilder::new();
+        let (call, x) = use_of(&mut b, "Х");
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        b.bin(call, check, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, base), base, "the operand BEFORE the guard");
+
+        let mut b = ExprBuilder::new();
+        let other = type_check(&mut b, "У", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(other, call, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, base), base, "a guard on another variable");
+    }
+
+    #[test]
+    fn a_false_and_proves_nothing_about_its_parts() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Флаг И Х = Неопределено ИЛИ Ф(Х): the `ИЛИ` right operand is reached when the `И`
+        // is false, which says nothing about `Х`.
+        let flag = b.path("Флаг");
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let and = b.bin(flag, is_undefined, BinaryOp::And);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(and, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), base);
+    }
+
+    #[test]
+    fn a_check_on_an_unresolvable_name_leaves_the_right_operand_unknown() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", UNRESOLVABLE, BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        // Not a union: a type check still fixes the type of a value that carries one.
+        assert_eq!(refined_use(&db, &b, x, db.number(None, None)), db.unknown());
+    }
+
+    #[test]
+    fn a_non_union_is_left_alone_by_a_guard_that_cannot_change_it() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(is_undefined, call, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, db.number(None, None)), db.number(None, None));
     }
 
     #[test]

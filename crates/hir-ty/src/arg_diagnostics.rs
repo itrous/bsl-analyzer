@@ -24,7 +24,7 @@ use crate::call_resolution::{
 };
 use crate::db::HirDatabase;
 use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
-use crate::narrow::{refine_by_ternary_guard, NarrowState};
+use crate::narrow::{refine_by_short_circuit_guard, refine_by_ternary_guard, NarrowState};
 
 #[cfg(test)]
 mod tests;
@@ -208,9 +208,13 @@ fn narrow_arg(
         Some((result, index)) => {
             let flow =
                 index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
-            index.refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow)
+            let flow = index.refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow);
+            index.refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow)
         }
-        None => refine_by_ternary_guard(db, body, expr_id.to_idx(), name, base),
+        None => {
+            let flow = refine_by_ternary_guard(db, body, expr_id.to_idx(), name, base);
+            refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow)
+        }
     }
 }
 

@@ -1416,6 +1416,9 @@ pub struct InferenceContext<'db> {
     /// platform surface gives; what is barred is any later verdict that the call
     /// is unresolved, which would be filed against the calling file.
     calls_with_unread_target: rustc_hash::FxHashSet<ExprId>,
+    /// Method-call receivers whose type an enclosing `ТипЗнч(Х) = Тип("Т")` branch fixed,
+    /// with the type it fixed them to (unknown when `Т` names nothing resolvable).
+    checked_receivers: FxHashMap<ExprId, TypeId>,
 
     call_arg_bindings: Vec<CallArgBinding>,
 
@@ -2295,6 +2298,7 @@ impl<'db> InferenceContext<'db> {
             assignment_target_resolutions: FxHashMap::default(),
             local_reads: FxHashSet::default(),
             calls_with_unread_target: rustc_hash::FxHashSet::default(),
+            checked_receivers: FxHashMap::default(),
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
             body_env,
@@ -4560,6 +4564,38 @@ impl<'db> InferenceContext<'db> {
         every_path_unprovable && wildcard_reaches
     }
 
+    /// The type an enclosing `Если ТипЗнч(Х) = Тип("Т")` fixes for the receiver `Х` of a call
+    /// inside its branch (or `<>` in the `Иначе`): exactly `Т`, whatever the definitions
+    /// reaching the call say.
+    ///
+    /// Sequential inference types `Х` by its textually last assignment, which can be one the
+    /// check rules out (`Х = ЭтотОбъект` before `Если ТипЗнч(Х) = Тип("ДанныеФормыСтруктура")`),
+    /// and a method looked up on that stale type is reported missing. A `Т` nothing resolves
+    /// is a gap in resolution, so the receiver is of no known type there rather than of the
+    /// type from before the check.
+    ///
+    /// The fact is about the value that flowed into the `Если`: a definition made inside it, or
+    /// one a call may have written unseen, is another value and leaves the receiver as typed.
+    fn type_checked_receiver(&self, receiver_expr: ExprId) -> Option<TypeId> {
+        use crate::narrow::{checked_type_by_name, guard_var, name_may_change_within};
+
+        let Expr::Path(name) = self.body.expr(receiver_expr) else {
+            return None;
+        };
+        let use_stmt = self.enclosing_stmt_of(receiver_expr)?;
+        let branch = crate::narrow::branch_guards_for_stmt(&self.body, use_stmt).into_iter().find(
+            |branch| {
+                guard_var(&branch.guard).eq_ignore_case(name) && branch.exact_type_name().is_some()
+            },
+        )?;
+        let type_name = branch.exact_type_name()?;
+
+        if name_may_change_within(&self.body, branch.if_stmt, name) {
+            return None;
+        }
+        Some(checked_type_by_name(self.db, type_name).unwrap_or_else(|| self.db.unknown()))
+    }
+
     /// True when the `Если` branch holding this call rules out every definition
     /// that reaches it.
     ///
@@ -5018,6 +5054,10 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
+        // A branch that checked the type fixed it on every path reaching the use inside it.
+        if let Some(checked) = self.checked_receivers.get(&expr) {
+            return Some(vec![*checked]);
+        }
         let through_receiver = |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk| {
             let receiver = ExprId::from_idx(*receiver);
             let walked = self.expr_types.get(&receiver).copied()?;
@@ -7423,6 +7463,11 @@ impl<'db> InferenceContext<'db> {
             let method_name = field.clone();
 
             let mut receiver_ty = self.infer_expr(base_id);
+            if let Some(checked) = self.type_checked_receiver(base_id) {
+                receiver_ty = checked;
+                self.checked_receivers.insert(base_id, checked);
+                self.expr_types.insert(base_id, checked);
+            }
 
             if !self.is_unknown(receiver_ty) {
                 self.report_self_qualified_manager_diagnostic(callee, base_id, receiver_ty);
@@ -7687,11 +7732,13 @@ impl<'db> InferenceContext<'db> {
                         self.expr_types.insert(callee, self.db.unknown());
                         return result;
                     }
-                    if self.method_resolves_on_alternate_assignment(
-                        base_id,
-                        receiver_ty,
-                        &method_name,
-                    ) || self.branch_guard_rules_out_every_reaching_def(base_id)
+                    if (!self.checked_receivers.contains_key(&base_id)
+                        && self.method_resolves_on_alternate_assignment(
+                            base_id,
+                            receiver_ty,
+                            &method_name,
+                        ))
+                        || self.branch_guard_rules_out_every_reaching_def(base_id)
                     {
                         // Inference is sequential, so at this use the variable
                         // carries the type of its textually-last assignment even
