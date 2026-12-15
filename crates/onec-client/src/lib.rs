@@ -660,12 +660,98 @@ mod tests {
         assert_eq!(shared_or_build(&slot, || Err("must not rebuild")), Ok(7));
     }
 
+    /// Reads one HTTP request head plus its `Content-Length` body under a single deadline.
+    /// A single TCP read may return only a prefix of the request head, so the head end and body
+    /// are collected across reads without discarding bytes already buffered alongside the head.
+    fn read_http_request(
+        stream: &mut std::net::TcpStream,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        read_http_request_with(stream, timeout, |stream, remaining| {
+            stream.set_read_timeout(Some(remaining))
+        })
+    }
+
+    fn read_http_request_with<R: std::io::Read>(
+        stream: &mut R,
+        timeout: Duration,
+        mut set_timeout: impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut target = None;
+        loop {
+            if target.is_none() {
+                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header_end = index + 4;
+                    let header = String::from_utf8_lossy(&request[..header_end]);
+                    let mut content_length = 0usize;
+                    for line in header.lines() {
+                        let Some((name, value)) = line.split_once(':') else { continue };
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            let value = value.trim();
+                            content_length = value.parse::<usize>().map_err(|error| {
+                                format!("invalid Content-Length header {value:?}: {error}")
+                            })?;
+                        }
+                    }
+                    let request_end = header_end.checked_add(content_length).ok_or_else(|| {
+                        format!("Content-Length {content_length} overflows the request size")
+                    })?;
+                    target = Some(request_end);
+                }
+            }
+            if let Some(target) = target {
+                if request.len() >= target {
+                    return Ok(request);
+                }
+            }
+            let waiting_for = if target.is_some() { "request body" } else { "request headers" };
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    format!(
+                        "timed out after {timeout:?} reading HTTP {waiting_for} (received {} bytes)",
+                        request.len()
+                    )
+                })?;
+            set_timeout(stream, remaining)
+                .map_err(|error| format!("could not set test server read timeout: {error}"))?;
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(format!(
+                        "client closed the connection while sending HTTP {waiting_for} (received {} bytes)",
+                        request.len()
+                    ))
+                }
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(format!(
+                        "timed out after {timeout:?} reading HTTP {waiting_for} (received {} bytes)",
+                        request.len()
+                    ))
+                }
+                Err(error) => {
+                    return Err(format!("could not read HTTP {waiting_for}: {error}"))
+                }
+            }
+        }
+    }
+
     fn http_response(
         status: &str,
         body: &str,
         delay: Duration,
-    ) -> (String, std::thread::JoinHandle<usize>) {
-        use std::io::{Read, Write};
+    ) -> (String, std::thread::JoinHandle<Result<usize, String>>) {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let response = format!(
@@ -674,11 +760,20 @@ mod tests {
         );
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut request = [0; 4096];
-            let read = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..read]);
-            assert!(request.starts_with("POST /execute ") || request.starts_with("POST /query "));
+            let timeout = test_utils::wait::hang_guard(Duration::from_secs(2));
+            let request = match read_http_request(&mut stream, timeout) {
+                Ok(request) => request,
+                Err(error) => {
+                    return Err(format!("test server could not read the request: {error}"))
+                }
+            };
+            let request = String::from_utf8_lossy(&request);
+            let request_line = request.split("\r\n").next().unwrap_or_default();
+            assert!(
+                request_line.starts_with("POST /execute ")
+                    || request_line.starts_with("POST /query "),
+                "server read request line {request_line:?}"
+            );
             std::thread::sleep(delay);
             let _ = stream.write_all(response.as_bytes());
             listener.set_nonblocking(true).unwrap();
@@ -693,7 +788,7 @@ mod tests {
                     Err(error) => panic!("test server failed: {error}"),
                 }
             }
-            count
+            Ok(count)
         });
         (url, handle)
     }
@@ -703,27 +798,48 @@ mod tests {
     /// Returns the request and the listener: the caller checks "no retry" after the client
     /// has already finished, never inside a window.
     fn dropped_response() -> (String, std::thread::JoinHandle<(String, std::net::TcpListener)>) {
-        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(test_utils::wait::hang_guard(Duration::from_secs(30))))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => request.extend_from_slice(&chunk[..read]),
-                    Err(error) => panic!("test server could not read the request: {error}"),
-                }
-            }
+            let timeout = test_utils::wait::hang_guard(Duration::from_secs(30));
+            let request = match read_http_request(&mut stream, timeout) {
+                Ok(request) => String::from_utf8_lossy(&request).into_owned(),
+                Err(error) => format!("test server could not read the request: {error}"),
+            };
             drop(stream);
-            (String::from_utf8_lossy(&request).into_owned(), listener)
+            (request, listener)
         });
         (url, handle)
+    }
+
+    #[test]
+    fn read_http_request_collects_split_head_and_body_across_interruptions() {
+        struct ChunkedReader {
+            cursor: std::io::Cursor<Vec<u8>>,
+            max_chunk: usize,
+            interrupt_next: bool,
+        }
+        impl std::io::Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let limit = buf.len().min(self.max_chunk);
+                std::io::Read::read(&mut self.cursor, &mut buf[..limit])
+            }
+        }
+        let raw =
+            b"POST /execute HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n0123456789";
+        let mut reader = ChunkedReader {
+            cursor: std::io::Cursor::new(raw.to_vec()),
+            max_chunk: 4,
+            interrupt_next: true,
+        };
+        let timeout = test_utils::wait::hang_guard(Duration::from_secs(2));
+        let request = read_http_request_with(&mut reader, timeout, |_, _| Ok(())).unwrap();
+        assert_eq!(request, raw);
     }
 
     #[test]
@@ -760,7 +876,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.success);
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.join().unwrap().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -780,7 +896,11 @@ mod tests {
         assert!(matches!(error, Error::UnknownExecutionState(_)));
         assert!(error.to_string().contains("unknown_execution_state"));
         assert!(!error.to_string().contains(&url));
-        assert_eq!(server.join().unwrap(), 1, "the independent server marker completes once");
+        assert_eq!(
+            server.join().unwrap().unwrap(),
+            1,
+            "the independent server marker completes once"
+        );
     }
 
     #[tokio::test]
@@ -818,7 +938,7 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(Error::Status { status: 500, .. })));
             }
-            assert_eq!(server.join().unwrap(), 1);
+            assert_eq!(server.join().unwrap().unwrap(), 1);
         }
     }
 
@@ -833,7 +953,7 @@ mod tests {
         let result =
             Client::new(&url, "", "").execute_code(&ExecuteRequest { code: "x=1;".into() }).await;
         assert!(matches!(result, Err(Error::Status { status: 307, .. })));
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.join().unwrap().unwrap(), 1);
         target.set_nonblocking(true).unwrap();
         assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
@@ -856,8 +976,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.total, 0);
-        assert_eq!(redirect.join().unwrap(), 1);
-        assert_eq!(target.join().unwrap(), 1);
+        assert_eq!(redirect.join().unwrap().unwrap(), 1);
+        assert_eq!(target.join().unwrap().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -874,7 +994,7 @@ mod tests {
         for secret in [&url, "private-user", "private-password"] {
             assert!(!text.contains(secret));
         }
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.join().unwrap().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -889,7 +1009,7 @@ mod tests {
                 .execute_code(&ExecuteRequest { code: "x=1;".into() })
                 .await
                 .unwrap_err();
-            assert_eq!(server.join().unwrap(), 1);
+            assert_eq!(server.join().unwrap().unwrap(), 1);
             assert!(matches!(error, Error::EndpointUnavailable { .. }));
             let message = error.to_string();
             for secret in ["private-user", "private-password", "private.example", "token=value"] {
@@ -910,7 +1030,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.join().unwrap().unwrap(), 1);
         let Error::Status { status, body } = error else {
             panic!("a nonempty query error must preserve its HTTP status");
         };
@@ -931,7 +1051,7 @@ mod tests {
         };
         assert_eq!(status, 400);
         assert_eq!(body.len(), 4095, "the cap must not split a multibyte character");
-        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(server.join().unwrap().unwrap(), 1);
         let client = Client::new("https://internal.example/base", "user", "password-value");
         let redacted = client.redact_error_body("https://user:password-value@other.example/private?token=x password-value https://internal.example/base HTTP://upper.example/private HtTpS://mixed.example/private".into());
         for secret in [
