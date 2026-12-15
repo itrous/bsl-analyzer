@@ -83,6 +83,20 @@ pub fn extract_change_and_validate(method: &SyntaxNode) -> Option<ChangeControl>
     markers_balanced(&body).then_some(ChangeControl { target })
 }
 
+/// Body (`STMT_LIST`) ranges of every `&ИзменениеИКонтроль` method in an extension
+/// module, including methods nested under module-level preprocessor directives.
+/// Standalone diagnostics and registrations inside these bodies belong to the effective
+/// route, not to the extension's raw or weaving pass.
+pub fn cav_body_ranges(root: &SyntaxNode) -> Vec<TextRange> {
+    root.descendants()
+        .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+        .filter(|method| extract_change_and_validate(method).is_some())
+        .filter_map(|method| {
+            method.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| n.text_range())
+        })
+        .collect()
+}
+
 fn change_and_validate_target(method: &SyntaxNode) -> Option<String> {
     annotation_first_string_arg(method, SyntaxKind::ANN_CHANGE_AND_VALIDATE)
 }

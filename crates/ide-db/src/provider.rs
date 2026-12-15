@@ -385,6 +385,15 @@ pub trait AnalysisProvider {
         Arc::new(hir::ForeignHandlerBindings::default())
     }
 
+    /// Common-module methods whose signatures a proven foreign-module notification
+    /// registration fixes; empty for providers without a workspace.
+    fn notify_foreign_protected_methods(
+        &self,
+        _file_id: FileId,
+    ) -> Arc<crate::NotifyForeignProtectedMethods> {
+        Arc::new(crate::NotifyForeignProtectedMethods::default())
+    }
+
     fn module_index(&self, source_root_id: SourceRootId) -> Arc<ModuleIndex>;
 
     fn assignment_target_kind(&self, _file_id: FileId, _name: &str) -> AssignmentResolution {

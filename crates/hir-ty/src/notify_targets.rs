@@ -88,7 +88,48 @@ pub struct NotifyCandidate {
     pub registration: Option<NotifyReg>,
 }
 
+/// A notification registration whose callback receiver is a common module, as a fact
+/// about the registering file. The foreign module owner consumes this projection; it
+/// never alters [`NotifyCandidate::signature_protection`] for the registering file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyForeignModuleRegistration {
+    pub module_name: Name,
+    pub callback_name: Name,
+    pub possible_environments: hir_def::execution_env::EnvFlags,
+}
+
 impl NotifyCandidate {
+    /// The common-module target of this registration, when the candidate proves one
+    /// and the analysis for it is complete. `None` for local objects, uncertain or
+    /// uncompiled sites, anonymous markers and incomplete analyses.
+    pub fn foreign_module_registration(&self) -> Option<NotifyForeignModuleRegistration> {
+        if !self.site_reachable || self.analysis_incomplete {
+            return None;
+        }
+        if self.callback_name.as_str().is_empty() {
+            return None;
+        }
+        let registration = self.registration.as_ref()?;
+        if registration.callback_name.as_str().is_empty()
+            || registration.environments.possible.is_empty()
+        {
+            return None;
+        }
+        let NotifyTarget::Module(module_name) = &registration.target else {
+            return None;
+        };
+        match &self.receiver {
+            NotifyCandidateReceiver::ForeignModule(name) if name.eq_ignore_case(module_name) => {}
+            NotifyCandidateReceiver::ThisObject => {}
+            _ => return None,
+        }
+        Some(NotifyForeignModuleRegistration {
+            module_name: module_name.clone(),
+            callback_name: registration.callback_name.clone(),
+            possible_environments: registration.environments.possible,
+        })
+    }
+
     /// Ready-made signature-protection verdict for diagnostics; see
     /// [`NotifySignatureProtection`].
     pub fn signature_protection(&self) -> NotifySignatureProtection {
@@ -2248,17 +2289,37 @@ mod tests {
     }
 
     #[test]
-    fn signature_verdict_rejects_a_foreign_bare_receiver() {
-        assert_eq!(
-            candidate(
-                NotifyReceiverSyntax::BareName,
-                NotifyCandidateReceiver::ForeignModule(Name::new("Модуль")),
-                NotifyCandidateKind::Static,
-                false
-            )
-            .signature_protection(),
-            NotifySignatureProtection::NotProtected
+    fn foreign_registration_projects_outward_without_local_protection() {
+        let mut foreign = candidate(
+            NotifyReceiverSyntax::BareName,
+            NotifyCandidateReceiver::ForeignModule(Name::new("Модуль")),
+            NotifyCandidateKind::Static,
+            false,
         );
+        foreign.registration = Some(NotifyReg {
+            caller: CallerId::ModuleCode,
+            callback_expr: ExprId::from_raw(0.into()),
+            callback_name: Name::new("H"),
+            receiver_syntax: NotifyReceiverSyntax::BareName,
+            target: NotifyTarget::Module(Name::new("Модуль")),
+            environments: NotifyRegistrationEnvironments {
+                definite: EnvFlags::THIN_CLIENT,
+                possible: EnvFlags::THIN_CLIENT,
+            },
+            range: TextRange::empty(TextSize::new(0)),
+        });
+        assert_eq!(foreign.signature_protection(), NotifySignatureProtection::NotProtected);
+        let projected = foreign
+            .foreign_module_registration()
+            .expect("a proven foreign registration must project outward");
+        assert_eq!(projected.module_name.as_str(), "Модуль");
+        assert_eq!(projected.callback_name.as_str(), "H");
+        assert_eq!(projected.possible_environments, EnvFlags::THIN_CLIENT);
+
+        let mut unregistered = foreign.clone();
+        unregistered.registration = None;
+        assert_eq!(unregistered.signature_protection(), NotifySignatureProtection::NotProtected);
+        assert!(unregistered.foreign_module_registration().is_none());
     }
 
     #[test]

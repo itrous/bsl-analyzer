@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::utils::platform_event_handlers::{
@@ -185,10 +187,11 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         },
     };
 
+    let common_module = metadata.module_type == bsl_metadata::ModuleType::CommonModule;
+    let mut foreign_protected: Option<Arc<ide_db::NotifyForeignProtectedMethods>> = None;
     for (local_id, body) in module_bodies.iter_bodies() {
         let method_name = get_method_name(&item_tree, local_id);
-
-        diagnostics.extend(check_method(
+        let found = check_method(
             local_id,
             body,
             method_name.as_deref(),
@@ -196,7 +199,21 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
             &exemptions,
             code,
             ctx,
-        ));
+        );
+        if found.is_empty() {
+            continue;
+        }
+        let exported_procedure = item_tree
+            .method(local_id)
+            .is_some_and(|method| !method.is_function() && method.is_export());
+        if common_module && exported_procedure {
+            let protected =
+                foreign_protected.get_or_insert_with(|| ctx.notify_foreign_protected_methods());
+            if protected.contains(local_id) {
+                continue;
+            }
+        }
+        diagnostics.extend(found);
     }
 
     if ctx.config.quick_fixes {
@@ -1844,5 +1861,884 @@ EndProcedure
                 == hir::NotifySignatureProtection::Indeterminate),
             "a completed result must not report indeterminate signatures"
         );
+    }
+
+    #[test]
+    fn foreign_common_module_registration_protects_only_target_exported_procedure() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use hir::DefDatabase;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const CALLER_SOURCE: &str = r#"&НаКлиенте
+Процедура Зарегистрировать()
+    О = Новый ОписаниеОповещения("H", M);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура H(ПараметрA) Экспорт
+    Сообщить("local");
+КонецПроцедуры
+"#;
+        const M_SOURCE: &str = r#"&НаКлиенте
+Процедура H(Результат, КонтекстH) Экспорт
+    Сообщить(Результат);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура K(КонтекстK) Экспорт
+    Сообщить("other");
+КонецПроцедуры
+"#;
+        const N_SOURCE: &str = r#"&НаКлиенте
+Процедура H(Контекст) Экспорт
+    Сообщить("third");
+КонецПроцедуры
+"#;
+        let mut builder = CfeFixtureBuilder::new("");
+        builder.add_base_module("M", M_SOURCE);
+        builder.add_base_module("N", N_SOURCE);
+        let fixture = builder.build();
+        let diagnostics = check_cfe_at_with_db(
+            CALLER,
+            CALLER_SOURCE,
+            fixture,
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (_, root) in fixture.config_paths() {
+                    for (index, name) in ["A", "M", "N"].into_iter().enumerate() {
+                        let path = root.join(format!("CommonModules/{name}.xml"));
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(
+                            path,
+                            format!(
+                                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><CommonModule uuid="00000000-0000-0000-0000-00000000000{index}"><Properties><Name>{name}</Name><Global>false</Global><ClientManagedApplication>true</ClientManagedApplication><ClientOrdinaryApplication>false</ClientOrdinaryApplication><Server>true</Server><ExternalConnection>false</ExternalConnection><ServerCall>false</ServerCall><Privileged>false</Privileged><ReturnValuesReuse>DontUse</ReturnValuesReuse></Properties></CommonModule></MetaDataObject>"#,
+                                index = index + 1
+                            ),
+                        )
+                        .unwrap();
+                    }
+                }
+            },
+            |db, ctx| {
+                let summary = db.module_call_summary(hir::ModuleId::new(ctx.file_id));
+                assert!(
+                    summary.notify_regs.iter().any(|reg| matches!(
+                        &reg.target,
+                        hir::call_graph::NotifyTarget::Module(name) if name.as_str() == "M"
+                    )),
+                    "the registration must prove its common module target: {:#?}",
+                    summary.notify_regs
+                );
+                let unused = |file_id: FileId, config: &crate::DiagnosticsConfig| {
+                    crate::file_diagnostics(db, file_id, config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect::<Vec<_>>()
+                };
+                let mut no_fixes = ctx.config.clone();
+                no_fixes.quick_fixes = false;
+                for config in [ctx.config, &no_fixes] {
+                    let caller_unused = unused(FileId(0), config);
+                    assert!(
+                        caller_unused.iter().any(|m| m.contains("\"ПараметрA\"")),
+                        "the registering module's own namesake stays: {caller_unused:?}"
+                    );
+                    let target_unused = unused(FileId(1), config);
+                    assert!(
+                        !target_unused.iter().any(|m| m.contains("\"КонтекстH\"")),
+                        "the registered exported procedure is protected: {target_unused:?}"
+                    );
+                    assert!(
+                        target_unused.iter().any(|m| m.contains("\"КонтекстK\"")),
+                        "another procedure still reports: {target_unused:?}"
+                    );
+                    let third_unused = unused(FileId(2), config);
+                    assert_eq!(
+                        third_unused.len(),
+                        1,
+                        "third module stays reported: {third_unused:?}"
+                    );
+                }
+                Vec::new()
+            },
+        );
+        let _ = diagnostics;
+    }
+
+    fn enable_client_common_modules(fixture: &test_fixture::CfeFixture, names: &[&str]) {
+        for (_, root) in fixture.config_paths() {
+            for name in names {
+                let path = root.join(format!("CommonModules/{name}.xml"));
+                if !path.is_file() {
+                    continue;
+                }
+                let xml = std::fs::read_to_string(&path).unwrap();
+                let updated = xml.replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                );
+                if updated != xml {
+                    std::fs::write(path, updated).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_common_module_registration_supports_dynamic_and_error_slots() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const M_SOURCE: &str = r#"Процедура H(КонтекстH) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+
+Процедура K(КонтекстK) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        let cases: Vec<(&str, &str)> = vec![
+            (
+                "dynamic array in a method",
+                r#"&НаКлиенте
+Процедура Зарегистрировать()
+    Перем Параметры;
+    Параметры = Новый Массив;
+    Параметры.Добавить("H");
+    Параметры.Добавить(M);
+    Описание = Новый("CallbackDescription", Параметры);
+КонецПроцедуры
+"#,
+            ),
+            (
+                "registration in module code",
+                r#"Перем ОписаниеМодуля;
+ОписаниеМодуля = Новый ОписаниеОповещения("H", M);
+"#,
+            ),
+            (
+                "error handler slot only",
+                r#"&НаКлиенте
+Процедура Зарегистрировать()
+    О = Новый ОписаниеОповещения("Other", M, , "H", M);
+КонецПроцедуры
+"#,
+            ),
+            (
+                "english constructor spelling",
+                r#"&AtClient
+Procedure RegisterEnglish()
+    O = New NotifyDescription("H", M);
+EndProcedure
+"#,
+            ),
+            (
+                "repeated mixed-case registration",
+                r#"&НаКлиенте
+Процедура Зарегистрировать()
+    О1 = Новый ОписаниеОповещения("H", M);
+    О2 = Новый ОписаниеОповещения("h", m);
+КонецПроцедуры
+"#,
+            ),
+        ];
+        for (name, source) in cases {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder.add_base_module("A", "").add_base_module("M", M_SOURCE);
+            let fixture = builder.build();
+            check_cfe_at_with_db(
+                CALLER,
+                source,
+                fixture,
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| {
+                    enable_client_common_modules(fixture, &["A", "M"]);
+                    for (_, root) in fixture.config_paths() {
+                        for module in ["A", "M"] {
+                            let path = root.join(format!("CommonModules/{module}.xml"));
+                            if !path.is_file() {
+                                continue;
+                            }
+                            let xml = std::fs::read_to_string(&path)
+                                .unwrap()
+                                .replace("<Server>false</Server>", "<Server>true</Server>");
+                            std::fs::write(path, xml).unwrap();
+                        }
+                    }
+                },
+                |db, ctx| {
+                    let target_unused = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect::<Vec<_>>();
+                    assert!(
+                        !target_unused.iter().any(|m| m.contains("\"КонтекстH\"")),
+                        "{name}: registered procedure must be protected: {target_unused:?}"
+                    );
+                    assert!(
+                        target_unused.iter().any(|m| m.contains("\"КонтекстK\"")),
+                        "{name}: unregistered control procedure must still report: {target_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_common_module_registration_ignores_unproven_receivers_and_non_procedures() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const CALLER_SOURCE: &str = r#"Перем Глоб;
+
+&НаКлиенте
+Процедура Тест(M)
+    О = Новый ОписаниеОповещения("H", M);
+    О = Новый ОписаниеОповещения("H", "M");
+    О = Новый ОписаниеОповещения("H", ОбщийМодуль("M"));
+    Имя = "H";
+    О = Новый ОписаниеОповещения(Имя, M);
+    Глоб = M;
+    О = Новый ОписаниеОповещения("H", Глоб);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Другая()
+    M.H(1);
+    О = Новый ОписаниеОповещения("HF", M);
+    О = Новый ОписаниеОповещения("HN", M);
+КонецПроцедуры
+"#;
+        const M_SOURCE: &str = r#"Процедура H(Контекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+
+Функция HF(КонтекстF) Экспорт
+    Сообщить(1);
+КонецФункции
+
+Процедура HN(КонтекстN)
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        let mut builder = CfeFixtureBuilder::new("");
+        builder.add_base_module("M", M_SOURCE);
+        let fixture = builder.build();
+        check_cfe_at_with_db(
+            CALLER,
+            CALLER_SOURCE,
+            fixture,
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| enable_client_common_modules(fixture, &["A", "M"]),
+            |db, ctx| {
+                let target_unused = crate::file_diagnostics(db, FileId(1), ctx.config)
+                    .into_iter()
+                    .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>();
+                for name in ["Контекст", "КонтекстF", "КонтекстN"] {
+                    assert!(
+                        target_unused.iter().any(|m| m.contains(&format!("\"{name}\""))),
+                        "{name} must stay reported: {target_unused:?}"
+                    );
+                }
+                Vec::new()
+            },
+        );
+    }
+
+    #[test]
+    fn foreign_common_module_registration_respects_environment_and_declaration_branches() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const SOURCE_UNREACHABLE: &str = r#"&НаКлиенте
+Процедура Зарегистрировать()
+#Если Сервер И Не Сервер Тогда
+    О = Новый ОписаниеОповещения("H", M);
+#КонецЕсли
+КонецПроцедуры
+"#;
+        const SOURCE_REACHABLE: &str = r#"&НаКлиенте
+Процедура Зарегистрировать()
+    О = Новый ОписаниеОповещения("H", M);
+КонецПроцедуры
+"#;
+        const M_BRANCHES: &str = r#"#Если Клиент Тогда
+&НаКлиенте
+Процедура H(КлиентскийКонтекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+#Иначе
+&НаСервере
+Процедура H(СерверныйКонтекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+#КонецЕсли
+"#;
+        for (source, client_protected, server_reported) in
+            [(SOURCE_UNREACHABLE, false, true), (SOURCE_REACHABLE, true, true)]
+        {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder.add_base_module("M", M_BRANCHES);
+            let fixture = builder.build();
+            check_cfe_at_with_db(
+                CALLER,
+                source,
+                fixture,
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| enable_client_common_modules(fixture, &["A", "M"]),
+                |db, ctx| {
+                    let diagnostics = crate::file_diagnostics(db, FileId(1), ctx.config);
+                    let unused: Vec<_> = diagnostics
+                        .iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message.clone())
+                        .collect();
+                    assert_eq!(
+                        unused.iter().any(|m| m.contains("КлиентскийКонтекст")),
+                        !client_protected,
+                        "source={source}: {unused:?}"
+                    );
+                    assert_eq!(
+                        unused.iter().any(|m| m.contains("СерверныйКонтекст")),
+                        server_reported,
+                        "source={source}: {unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_common_module_registration_uses_effective_and_weaving_routes() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const M_SOURCE: &str = r#"Процедура H(Контекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        const BASE_A: &str = r#"&НаКлиенте
+Процедура Проверить()
+    Перем П;
+    П = Новый Массив;
+    О = Новый("CallbackDescription", П);
+КонецПроцедуры
+"#;
+        let copies = |insertion: bool| {
+            let insertion = if insertion {
+                "#Вставка\n    П.Добавить(\"H\");\n    П.Добавить(M);\n#КонецВставки\n"
+            } else {
+                ""
+            };
+            format!(
+                "&ИзменениеИКонтроль(\"Проверить\")\n&НаКлиенте\nПроцедура Расш1_Проверить()\n    Перем П;\n    П = Новый Массив;\n{insertion}    О = Новый(\"CallbackDescription\", П);\nКонецПроцедуры\n"
+            )
+        };
+        let cases = vec![
+            (
+                "inserted registration",
+                BASE_A.to_string(),
+                "&ИзменениеИКонтроль(\"Проверить\")\n&НаКлиенте\nПроцедура Расш1_Проверить()\n#Вставка\n    О = Новый ОписаниеОповещения(\"H\", M);\n#КонецВставки\nКонецПроцедуры\n".to_string(),
+                true,
+            ),
+            (
+                "deleted registration",
+                BASE_A.to_string(),
+                "&ИзменениеИКонтроль(\"Проверить\")\n&НаКлиенте\nПроцедура Расш1_Проверить()\n#Удаление\n    О = Новый ОписаниеОповещения(\"H\", M);\n#КонецУдаления\n    Значение = 1;\nКонецПроцедуры\n".to_string(),
+                false,
+            ),
+            ("weaving registration", BASE_A.to_string(), "&Вместо(\"Проверить\")\n&НаКлиенте\nПроцедура Расш_Проверить()\n    О = Новый ОписаниеОповещения(\"H\", M);\nКонецПроцедуры\n".to_string(), true),
+            ("copied constructor without insertion", BASE_A.to_string(), copies(false), false),
+            ("copied constructor with inserted array", BASE_A.to_string(), copies(true), true),
+        ];
+        for (name, base_a, source, protected) in cases {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("A", &base_a)
+                .add_base_module("M", M_SOURCE)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "A", &source);
+            let fixture = builder.build();
+            check_cfe_at_with_db(
+                CALLER,
+                &source,
+                fixture,
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| enable_client_common_modules(fixture, &["A", "M"]),
+                |db, ctx| {
+                    let target_unused = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        !target_unused.iter().any(|m| m.contains("\"Контекст\"")),
+                        protected,
+                        "{name}: {target_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_registration_projection_is_empty_without_proof_and_keeps_proven_prefix() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use ide_db::base_db::FileIdInput;
+        use test_fixture::CfeFixtureBuilder;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        let caller_source = {
+            let mut source = String::new();
+            for index in 0..8 {
+                source.push_str(&format!(
+                    "&НаКлиенте\nПроцедура Зарегистрировать{index}()\n    О{index} = Новый ОписаниеОповещения(\"H{index}\", M);\nКонецПроцедуры\n\n"
+                ));
+            }
+            source
+        };
+        let m_source = (0..8)
+            .map(|index| {
+                format!("Процедура H{index}(Контекст) Экспорт\n    Сообщить(1);\nКонецПроцедуры\n")
+            })
+            .collect::<String>();
+        let mut builder = CfeFixtureBuilder::new("");
+        builder.add_base_module("M", &m_source);
+        let fixture = builder.build();
+        check_cfe_at_with_db(
+            CALLER,
+            &caller_source,
+            fixture,
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| enable_client_common_modules(fixture, &["A", "M"]),
+            |db, ctx| {
+                let input = FileIdInput::new(db, ctx.file_id);
+                let mut saw_marker_only = false;
+                let mut saw_proven_prefix = false;
+                let mut complete_names = Vec::new();
+                for work_limit in 0..4_000 {
+                    let facts = hir::semantic_notify_facts_with_work_limit(db, input, work_limit);
+                    let incomplete = facts.notify_candidates.iter().any(|candidate| {
+                        candidate.signature_protection()
+                            == hir::NotifySignatureProtection::Indeterminate
+                    });
+                    let projected: Vec<String> = facts
+                        .notify_candidates
+                        .iter()
+                        .filter(|candidate| !candidate.analysis_incomplete)
+                        .filter_map(|candidate| candidate.foreign_module_registration())
+                        .map(|registration| registration.callback_name.as_str().to_string())
+                        .collect();
+                    assert!(
+                        facts
+                            .notify_candidates
+                            .iter()
+                            .filter(|candidate| candidate.analysis_incomplete)
+                            .all(|candidate| candidate.foreign_module_registration().is_none()),
+                        "a budget marker never projects"
+                    );
+                    if incomplete {
+                        if projected.is_empty() {
+                            saw_marker_only = true;
+                        } else {
+                            assert!(projected.len() <= 8);
+                            for (index, name) in projected.iter().enumerate() {
+                                assert_eq!(
+                                    name,
+                                    &format!("H{index}"),
+                                    "projected facts are a prefix"
+                                );
+                            }
+                            saw_proven_prefix = true;
+                        }
+                    } else {
+                        complete_names = projected;
+                        break;
+                    }
+                }
+                assert!(saw_marker_only, "a stop before classification projects nothing");
+                assert!(saw_proven_prefix, "a later stop keeps only already proven registrations");
+                for index in 0..8 {
+                    assert!(
+                        complete_names.contains(&format!("H{index}")),
+                        "complete projection lost H{index}: {complete_names:?}"
+                    );
+                }
+                Vec::new()
+            },
+        );
+    }
+
+    #[test]
+    fn foreign_common_module_registration_excludes_mobile_not_compiled_and_after_return() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use hir::call_graph::{
+            CallerId, NotifyReceiverSyntax, NotifyReg, NotifyRegistrationEnvironments, NotifyTarget,
+        };
+        use hir::execution_env::EnvFlags;
+        use hir::{
+            Name, NotifyCallbackSlot, NotifyCandidate, NotifyCandidateKind, NotifyCandidateReceiver,
+        };
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonModules/A/Ext/Module.bsl";
+        const M_SOURCE: &str = r#"&НаКлиенте
+Процедура H(Контекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        let mobile_only = r#"&НаКлиенте
+Процедура Зарегистрировать()
+#Если МобильныйКлиент Тогда
+    О = Новый ОписаниеОповещения("H", M);
+#КонецЕсли
+КонецПроцедуры
+"#;
+        let after_return = r#"&НаКлиенте
+Процедура Зарегистрировать()
+    Возврат;
+    О = Новый ОписаниеОповещения("H", M);
+КонецПроцедуры
+"#;
+        let mobile_plus_live = r#"&НаКлиенте
+Процедура Зарегистрировать()
+#Если МобильныйКлиент Тогда
+    О = Новый ОписаниеОповещения("H", M);
+#КонецЕсли
+    О2 = Новый ОписаниеОповещения("H", M);
+КонецПроцедуры
+"#;
+
+        for (label, source, expect_protected) in [
+            ("mobile-only NotCompiled", mobile_only, false),
+            ("unreachable after Return", after_return, false),
+            ("mobile plus live client site", mobile_plus_live, true),
+        ] {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder.add_base_module("A", "").add_base_module("M", M_SOURCE);
+            let fixture = builder.build();
+            check_cfe_at_with_db(
+                CALLER,
+                source,
+                fixture,
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| enable_client_common_modules(fixture, &["A", "M"]),
+                |db, ctx| {
+                    let target_fid = FileId(2);
+                    let protected = ide_db::notify_foreign_protected_methods_query(
+                        db,
+                        ide_db::base_db::FileIdInput::new(db, target_fid),
+                    );
+                    let candidates = hir::semantic_notify_candidates_query(
+                        db,
+                        ide_db::base_db::FileIdInput::new(db, ctx.file_id),
+                    );
+                    let unused: Vec<_> = crate::file_diagnostics(db, target_fid, ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert_eq!(
+                        !unused.iter().any(|m| m.contains("\"Контекст\"")),
+                        expect_protected,
+                        "{label}: unused={unused:?}, protected={protected:?}, candidates={candidates:?}"
+                    );
+                    if label == "mobile-only NotCompiled" {
+                        // Also verify possible-only mask (definite = EMPTY, possible != EMPTY)
+                        // vs empty intersection against client-only M.H.
+                        let make_candidate = |possible: EnvFlags| NotifyCandidate {
+                            caller: CallerId::ModuleCode,
+                            constructor: hir::ExprId::from_raw(0.into()),
+                            expression: hir::ExprId::from_raw(0.into()),
+                            slot: NotifyCallbackSlot::Handler,
+                            callback_name: Name::new("H"),
+                            receiver_syntax: NotifyReceiverSyntax::BareName,
+                            receiver: NotifyCandidateReceiver::ForeignModule(Name::new("M")),
+                            kind: NotifyCandidateKind::Static,
+                            analysis_incomplete: false,
+                            protects_local_method: false,
+                            site_reachable: true,
+                            registration: Some(NotifyReg {
+                                caller: CallerId::ModuleCode,
+                                callback_expr: hir::ExprId::from_raw(0.into()),
+                                callback_name: Name::new("H"),
+                                receiver_syntax: NotifyReceiverSyntax::BareName,
+                                target: NotifyTarget::Module(Name::new("M")),
+                                environments: NotifyRegistrationEnvironments {
+                                    definite: EnvFlags::EMPTY,
+                                    possible,
+                                },
+                                range: syntax::TextRange::empty(syntax::TextSize::new(0)),
+                            }),
+                        };
+                        let matching = make_candidate(EnvFlags::THIN_CLIENT);
+                        let matched =
+                            hir::notify_foreign_module_methods(db, ctx.file_id, [&matching]);
+                        assert_eq!(
+                            matched.len(),
+                            1,
+                            "possible-only client mask must protect client M.H: {matched:?}"
+                        );
+                        assert_eq!(matched[0].module.file_id, target_fid);
+
+                        let disjoint = make_candidate(EnvFlags::SERVER);
+                        let empty =
+                            hir::notify_foreign_module_methods(db, ctx.file_id, [&disjoint]);
+                        assert!(
+                            empty.is_empty(),
+                            "disjoint server possible mask must not protect client M.H: {empty:?}"
+                        );
+                    }
+                    Vec::new()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_common_module_registration_respects_extension_priority_and_unreadable_body() {
+        use crate::test_utils::check_cfe_at_with_db;
+        use test_fixture::CfeFixtureBuilder;
+        use vfs::FileId;
+
+        const CALLER: &str = "CommonForms/Форма1/Ext/Form/Module.bsl";
+        const CALLER_SOURCE: &str = r#"&НаКлиенте
+Процедура Зарегистрировать()
+    О = Новый ОписаниеОповещения("H", M);
+КонецПроцедуры
+"#;
+        const HIGHER_EXPORT: &str = r#"&НаКлиенте
+Процедура H(ВерхнийКонтекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        const LOWER_EXPORT: &str = r#"&НаКлиенте
+Процедура H(НижнийКонтекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        const HIGHER_NON_EXPORT: &str = r#"&НаКлиенте
+Процедура H(ВерхнийНеЭкспорт)
+    Сообщить(1);
+КонецПроцедуры
+"#;
+        const HIGHER_SERVER_ONLY: &str = r#"#Если Сервер Тогда
+&НаСервере
+Процедура H(СерверныйКонтекст)
+    Сообщить(1);
+КонецПроцедуры
+#КонецЕсли
+"#;
+
+        let setup_form_and_modules = |fixture: &test_fixture::CfeFixture| {
+            for (_, root) in fixture.config_paths() {
+                let form = root.join("CommonForms/Форма1/Ext/Form.xml");
+                std::fs::create_dir_all(form.parent().unwrap()).unwrap();
+                std::fs::write(
+                    form,
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events/></Form>"#,
+                )
+                .unwrap();
+            }
+            enable_client_common_modules(fixture, &["M"]);
+        };
+
+        // In CFE resolution for an adopted common module M, the base body (FileId(1)) has
+        // higher priority than the extension body (FileId(2)).
+        // 1. Higher-priority exported procedure is protected; shadowed lower export stays reported.
+        {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("M", HIGHER_EXPORT)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "M", LOWER_EXPORT);
+            check_cfe_at_with_db(
+                CALLER,
+                CALLER_SOURCE,
+                builder.build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                setup_form_and_modules,
+                |db, ctx| {
+                    let higher_unused: Vec<_> = crate::file_diagnostics(db, FileId(1), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    let lower_unused: Vec<_> = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert!(
+                        !higher_unused.iter().any(|m| m.contains("ВерхнийКонтекст")),
+                        "visible higher-priority export must be protected: {higher_unused:?}"
+                    );
+                    assert!(
+                        lower_unused.iter().any(|m| m.contains("НижнийКонтекст")),
+                        "shadowed lower-priority export must stay reported: {lower_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+
+        // 2. Higher-priority non-export in the same environment blocks the lower-priority export.
+        {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("M", HIGHER_NON_EXPORT)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "M", LOWER_EXPORT);
+            check_cfe_at_with_db(
+                CALLER,
+                CALLER_SOURCE,
+                builder.build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                setup_form_and_modules,
+                |db, ctx| {
+                    let lower_unused: Vec<_> = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert!(
+                        lower_unused.iter().any(|m| m.contains("НижнийКонтекст")),
+                        "higher non-export in same env must block lower export: {lower_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+
+        // 3. Higher declaration absent from the client environment passes through to the lower export.
+        {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("M", HIGHER_SERVER_ONLY)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "M", LOWER_EXPORT);
+            check_cfe_at_with_db(
+                CALLER,
+                CALLER_SOURCE,
+                builder.build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                setup_form_and_modules,
+                |db, ctx| {
+                    let lower_unused: Vec<_> = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert!(
+                        !lower_unused.iter().any(|m| m.contains("НижнийКонтекст")),
+                        "higher server-only body must pass through to lower client export: {lower_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+
+        // 4. Unreadable higher-priority body prevents falling through to the lower export.
+        {
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("M", HIGHER_EXPORT)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "M", LOWER_EXPORT);
+            check_cfe_at_with_db(
+                CALLER,
+                CALLER_SOURCE,
+                builder.build(),
+                &["CommonModules/M/Ext/Module.bsl"],
+                crate::DiagnosticsConfig::all_enabled(),
+                setup_form_and_modules,
+                |db, ctx| {
+                    let lower_unused: Vec<_> = crate::file_diagnostics(db, FileId(2), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert!(
+                        lower_unused.iter().any(|m| m.contains("НижнийКонтекст")),
+                        "unreadable higher-priority body must not fall through: {lower_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
+
+        // 5. Adopted module CAV insertion registering by its own module name protects the base file.
+        {
+            const BASE_ADOPTED: &str = r#"&НаКлиенте
+Процедура Запустить()
+КонецПроцедуры
+
+&НаКлиенте
+Процедура H(БазовыйКонтекст) Экспорт
+    Сообщить(1);
+КонецПроцедуры
+"#;
+            const EXT_CAV: &str = r#"&ИзменениеИКонтроль("Запустить")
+&НаКлиенте
+Процедура Расш_Запустить()
+#Вставка
+    О = Новый ОписаниеОповещения("H", M);
+#КонецВставки
+КонецПроцедуры
+"#;
+            let mut builder = CfeFixtureBuilder::new("");
+            builder
+                .add_base_module("M", BASE_ADOPTED)
+                .add_extension("Расш", "")
+                .add_extension_module("Расш", "M", EXT_CAV);
+            check_cfe_at_with_db(
+                "CommonModules/M/Ext/Module.bsl",
+                EXT_CAV,
+                builder.build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| enable_client_common_modules(fixture, &["M"]),
+                |db, ctx| {
+                    let base_unused: Vec<_> = crate::file_diagnostics(db, FileId(1), ctx.config)
+                        .into_iter()
+                        .filter(|d| d.code == DiagnosticCode::UnusedParameters)
+                        .map(|d| d.message)
+                        .collect();
+                    assert!(
+                        !base_unused.iter().any(|m| m.contains("БазовыйКонтекст")),
+                        "adopted module CAV insertion by own name must protect base export: {base_unused:?}"
+                    );
+                    Vec::new()
+                },
+            );
+        }
     }
 }

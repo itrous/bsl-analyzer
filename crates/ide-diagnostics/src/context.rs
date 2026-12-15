@@ -495,6 +495,12 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.workspace_foreign_handler_bindings(source_root_id))
     }
 
+    /// Methods of this common-module file whose signatures a proven registration from
+    /// another module fixes.
+    pub fn notify_foreign_protected_methods(&self) -> Arc<ide_db::NotifyForeignProtectedMethods> {
+        self.query(|p| p.notify_foreign_protected_methods(self.file_id))
+    }
+
     pub fn method_cfg(&self, method_id: hir::MethodId) -> Arc<hir::cfg::ControlFlowGraph> {
         self.query(|p| p.method_cfg(method_id))
     }

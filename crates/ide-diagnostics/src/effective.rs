@@ -4,24 +4,9 @@
 //! db-free so it can be unit-tested in isolation.
 
 use hir::{Origin, Segment};
-use syntax::{SyntaxKind, SyntaxNode, TextRange, TextSize};
+use syntax::{TextRange, TextSize};
 
 use crate::Diagnostic;
-
-/// Body (`STMT_LIST`) ranges of every `&ИзменениеИКонтроль` method in an extension
-/// module. Standalone diagnostics of the inference class that fall inside one of these
-/// are copied-base false positives (the verbatim base statements reference base-module
-/// siblings absent from the standalone ext file) — the orchestrator suppresses them and
-/// republishes the merged-module result instead.
-pub(crate) fn cav_body_ranges(root: &SyntaxNode) -> Vec<TextRange> {
-    root.children()
-        .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
-        .filter(|method| hir::extract_change_and_validate(method).is_some())
-        .filter_map(|method| {
-            method.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| n.text_range())
-        })
-        .collect()
-}
 
 /// `true` when `range` is fully contained in any of `ranges`.
 pub(crate) fn range_inside_any(range: TextRange, ranges: &[TextRange]) -> bool {
@@ -59,6 +44,7 @@ pub(crate) fn remap_inserted(diags: Vec<Diagnostic>, segments: &[Segment]) -> Ve
 mod tests {
     use super::*;
     use crate::{DiagnosticCode, Severity};
+    use syntax::SyntaxNode;
 
     fn parse_root(code: &str) -> SyntaxNode {
         parser::parse(code).syntax_node()
@@ -91,7 +77,7 @@ mod tests {
 Процедура Обычная()\n\
 \tБ = 2;\n\
 КонецПроцедуры";
-        let ranges = cav_body_ranges(&parse_root(code));
+        let ranges = hir::cav_body_ranges(&parse_root(code));
         assert_eq!(ranges.len(), 1, "exactly one change-and-validate body");
         // The collected range covers the CAV body and excludes the ordinary method.
         let slice = &code[usize::from(ranges[0].start())..usize::from(ranges[0].end())];

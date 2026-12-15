@@ -336,6 +336,13 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.workspace_foreign_handler_bindings(source_root_id)
     }
 
+    fn notify_foreign_protected_methods(
+        &self,
+        file_id: FileId,
+    ) -> Arc<crate::NotifyForeignProtectedMethods> {
+        crate::notify_foreign_protected_methods_query(self.db, FileIdInput::new(self.db, file_id))
+    }
+
     fn module_index(&self, source_root_id: SourceRootId) -> Arc<ModuleIndex> {
         self.db.module_index(source_root_id)
     }

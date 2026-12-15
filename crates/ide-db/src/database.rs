@@ -755,6 +755,35 @@ impl RootDatabaseImpl {
         }
     }
 
+    /// Warm the lexical reverse index behind `UnusedParameters`' foreign common-module
+    /// callbacks: only the per-file shares and their fold, never semantic inference.
+    pub fn prime_notify_module_names(&self, source_root_id: base_db::SourceRootId) {
+        self.prime_notify_module_names_while(source_root_id, || true);
+    }
+
+    /// [`Self::prime_notify_module_names`] for a caller that may be told to stop; the
+    /// remaining shares stay to whoever asks for the fold next.
+    pub fn prime_notify_module_names_while(
+        &self,
+        source_root_id: base_db::SourceRootId,
+        keep_going: impl Fn() -> bool + Sync,
+    ) {
+        use rayon::prelude::*;
+
+        let source_root_input = self.source_root_input(source_root_id);
+        hir::foreign_handler_binding_scan_files(self, source_root_input).par_iter().for_each_with(
+            self.clone(),
+            |db, &file_id| {
+                if keep_going() && !db.file_is_unread(file_id) {
+                    hir::prime_file_notify_module_names(&*db, file_id);
+                }
+            },
+        );
+        if keep_going() {
+            let _ = hir::notify_module_name_index_query(self, source_root_input);
+        }
+    }
+
     fn workspace_configs(&self) -> metadata::WorkspaceConfigsInput {
         metadata::WorkspaceConfigsInput::try_get(self)
             .expect("WorkspaceConfigsInput is created in RootDatabaseImpl::new")
