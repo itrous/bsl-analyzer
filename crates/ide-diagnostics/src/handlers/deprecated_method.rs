@@ -1,6 +1,6 @@
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode};
-use bsl_platform::deprecation::DeprecationEntry;
+use hir::platform_facts::DeprecationEntry;
 use hir::LocalRange;
 use stdx::case::CaseExt;
 

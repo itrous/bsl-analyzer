@@ -2,6 +2,7 @@ pub mod bare_root;
 mod definition;
 pub mod metadata_symbol;
 pub mod name_classify;
+pub mod platform_facts;
 mod semantic_symbol;
 pub mod type_facade;
 
@@ -39,6 +40,7 @@ pub use hir_ty::{
 };
 pub use hir_ty::{PlatformMethodHandle, PlatformMethodOrigin};
 pub use name_classify::{classify_token, NameClass};
+pub use platform_facts::{PlatformVersion, SecurityCategory};
 pub use semantic_symbol::{
     FileSymbolCtx, MemberReceiver, SemanticSymbol, SemanticSymbolKey, SemanticSymbolKind,
     SymbolDeclaration,

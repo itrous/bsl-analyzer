@@ -1,6 +1,6 @@
 use crate::{AnalysisContext, BodyContext};
-use bsl_platform::deprecation::{
-    self, CompatibilityBucket, DeprecationEntry, DisplayKind, ElementKind, LifecycleGroup, Lookup,
+use hir::platform_facts::{
+    CompatibilityBucket, DeprecationEntry, DisplayKind, ElementKind, LifecycleGroup, Lookup,
 };
 use hir::DeprecatedKind8312;
 use stdx::case::CaseExt;
@@ -9,7 +9,7 @@ pub(crate) fn global_function_fact(
     name: &str,
     group: LifecycleGroup,
 ) -> Option<&'static DeprecationEntry> {
-    let entry = deprecation::registry().lookup(Lookup::global_method(name))?;
+    let entry = hir::platform_facts::deprecated_entry(Lookup::global_method(name))?;
     if entry.element_kind == ElementKind::GlobalMethod
         && entry.display == DisplayKind::Function
         && entry.group == group
@@ -21,7 +21,7 @@ pub(crate) fn global_function_fact(
 }
 
 pub(crate) fn managed_form_type_fact(name: &str) -> Option<&'static DeprecationEntry> {
-    let entry = deprecation::registry().lookup(Lookup::type_(name))?;
+    let entry = hir::platform_facts::deprecated_entry(Lookup::type_(name))?;
     if entry.element_kind == ElementKind::Type
         && entry.display == DisplayKind::Type
         && entry.group == LifecycleGroup::ManagedForm
@@ -34,7 +34,7 @@ pub(crate) fn managed_form_type_fact(name: &str) -> Option<&'static DeprecationE
 }
 
 pub(crate) fn deprecated_method_fact(name: &str) -> Option<&'static DeprecationEntry> {
-    let entry = deprecation::registry().lookup(Lookup::global_method(name))?;
+    let entry = hir::platform_facts::deprecated_entry(Lookup::global_method(name))?;
     if entry.element_kind != ElementKind::GlobalMethod || entry.display != DisplayKind::Method {
         return None;
     }
@@ -155,8 +155,7 @@ pub(crate) fn module_owns_bare_call(name: &str, ctx: &BodyContext) -> bool {
 
 pub(crate) fn deprecated_8312_replacement(name: &str, kind: DeprecatedKind8312) -> &'static str {
     let lower = name.fold_lower();
-    deprecation::registry()
-        .entries()
+    hir::platform_facts::deprecated_entries()
         .iter()
         .find(|entry| is_8312_kind(entry, kind) && matches_entry_name(entry, &lower))
         .and_then(|entry| replacement_for_name(entry, name))

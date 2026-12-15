@@ -258,14 +258,14 @@ impl<'a> AnalysisContext<'a> {
 
     /// The project's minimum platform release, parsed; `None` when unset or not a
     /// version.
-    pub fn min_platform_version(&self) -> Option<bsl_platform::PlatformVersion> {
+    pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {
         let value = self.provider.min_platform_version()?;
-        bsl_platform::PlatformVersion::parse_release(&value)
+        hir::PlatformVersion::parse_release(&value)
     }
 
     /// The compatibility mode the code compiles under; `None` when it hides
     /// nothing (unknown, `DontUse`, or not a mode).
-    pub fn compatibility_mode(&self) -> Option<bsl_platform::PlatformVersion> {
+    pub fn compatibility_mode(&self) -> Option<hir::PlatformVersion> {
         let raw = self.file_compilation_context().map_or_else(
             || self.provider.compatibility_mode(),
             |context| context.compatibility_mode.clone(),
@@ -604,15 +604,6 @@ impl<'a> AnalysisContext<'a> {
             module_name.clone(),
             method_name.clone(),
         ]))
-    }
-
-    pub fn resolve_platform_global_member(
-        &self,
-        module_name: &hir::Name,
-        method_name: &hir::Name,
-    ) -> Option<bsl_platform::PlatformMethod> {
-        let data = bsl_platform::PlatformDataInner::instance();
-        data.resolve_global_member(module_name.as_str(), method_name.as_str()).cloned()
     }
 
     pub fn find_common_module_file(
