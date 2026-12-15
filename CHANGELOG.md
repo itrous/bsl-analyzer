@@ -245,7 +245,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   разрешаются, поэтому ложные `UnknownFieldInQuery` и `DuplicateAliasInQuery` больше не выдаются.
   Два объявленных псевдонима и две неалиасованные таблицы с одним коротким именем по-прежнему
   отмечаются как повтор.
-- lsp: ответ `initialize` несёт в `serverInfo` идентичность сборки — `commit` и время сборки (`committed`)
+- lsp: ответ `initialize` несёт в `serverInfo` идентичность сборки — `commit` и дату коммита (`committed`)
   одной полной непустой парой: клиент, который датирует наблюдения по ней, не падает обратно на `version`,
   одинаковую весь день. `lsp_types::ServerInfo` такого поля не имеет, поэтому ключи вливаются в
   сериализованное значение.
@@ -266,7 +266,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   централизованного baseline (`backend`, `postgres`, `embedding`) вместо серверных адресов в каждом
   репозитории; конфиг применяется и к search baseline, и к PostgreSQL Graph Baseline. Размер пула
   соединений задаёт отдельная переменная `BSL_SEARCH_PG_POOL_MAX` (`1..=16`), а не ключ TOML.
-- mcp, cli: `graph-baseline` публикует и выбирает снапшот графа в PostgreSQL: схема `graph_snapshots`,
+- mcp, cli: `bsl-analyzer graph baseline` публикует и выбирает снапшот графа в PostgreSQL: схема `graph_snapshots`,
   `graph_nodes`, `graph_edges`, `graph_in_degree`, `graph_files`, `graph_unresolved_calls`, миграции через
   роль `migrator`, публикация через `writer`, чтение — резолв снапшота плюс локальный оверлей.
 
