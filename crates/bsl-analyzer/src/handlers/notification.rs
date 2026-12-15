@@ -1317,7 +1317,7 @@ mod tests {
     #[test]
     fn workspace_disk_background_deferred_close_replays_disk_without_ghost_overlay() {
         use base_db::SourceDatabase as _;
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let path = root.path().join("Closed.bsl");
         let text = "Procedure Saved() EndProcedure";
         std::fs::write(&path, text).unwrap();
@@ -1382,7 +1382,7 @@ mod tests {
 
     #[test]
     fn g1_watched_file_notifications_invalidate_only_local_project_inputs() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
         let invalidated = Arc::new(Mutex::new(Vec::new()));
         let (sender, _receiver) = unbounded();
@@ -1503,7 +1503,7 @@ mod tests {
     /// A standalone state whose exclusions cover `.tmp/Hidden.bsl`, with that file on disk.
     fn excluded_fixture() -> (GlobalState, impl Sized, tempfile::TempDir, std::path::PathBuf, Url) {
         let (mut state, receiver) = create_test_state();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join(".tmp");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let hidden = hidden_dir.join("Hidden.bsl");
@@ -1623,7 +1623,7 @@ mod tests {
     #[test]
     fn did_open_admits_an_excluded_buffer_only_while_the_client_holds_it() {
         let (mut state, _receiver) = create_test_state();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join(".tmp");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let hidden = hidden_dir.join("Hidden.bsl");
@@ -1691,7 +1691,7 @@ mod tests {
     #[test]
     fn the_exclusion_filter_keeps_only_what_may_be_warmed() {
         let (mut state, _receiver) = create_test_state();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join(".tmp");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let excluded = hidden_dir.join("Hidden.bsl");
@@ -1720,7 +1720,7 @@ mod tests {
     #[test]
     fn preload_queues_discovery_as_a_cancellable_job() {
         let (mut state, _receiver) = create_test_state();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("Ordinary.bsl");
         std::fs::write(&path, "Процедура Обычная() КонецПроцедуры").unwrap();
         let file_id = state.vfs.write().alloc_file_id(vfs::VfsPath::new(path));
@@ -1738,7 +1738,7 @@ mod tests {
     #[test]
     fn did_open_through_an_excluded_symlink_alias_is_recognised_as_excluded() {
         let (mut state, _receiver) = create_test_state();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         let hidden_dir = real.join(".tmp");
         std::fs::create_dir_all(&hidden_dir).unwrap();
@@ -1911,7 +1911,7 @@ mod tests {
     fn did_close_drops_overlay_and_re_keys_open_file_to_disk() {
         use base_db::SourceDatabase;
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, "Процедура НаДиске() КонецПроцедуры").expect("write");
 
@@ -1973,7 +1973,7 @@ mod tests {
         let editor_text = "Процедура Тест() КонецПроцедуры";
         let disk_text = format!("\u{FEFF}{editor_text}");
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, &disk_text).expect("write");
 
@@ -2036,7 +2036,7 @@ mod tests {
         let editor_text = "Процедура Тест() КонецПроцедуры";
         let disk_text = format!("\u{FEFF}{editor_text}");
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, &disk_text).expect("write");
 

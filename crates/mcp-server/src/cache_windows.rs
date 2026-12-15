@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_private_dacl_and_unprivileged_junction_rejection() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let target = temp.path().join("target");
         private_directory(&target).unwrap();
         verify_private(&target).unwrap();

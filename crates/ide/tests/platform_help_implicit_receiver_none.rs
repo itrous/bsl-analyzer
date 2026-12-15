@@ -47,7 +47,7 @@ fn write(path: PathBuf, content: &str) {
 }
 
 fn configuration() -> TempDir {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let ns = "http://v8.1c.ru/8.3/MDClasses";
     write(
         root.path().join("Configuration.xml"),

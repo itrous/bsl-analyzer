@@ -1475,8 +1475,8 @@ mod tests {
         }
 
         fn with_root(root: &str) -> Self {
-            let source = tempfile::tempdir().unwrap();
-            let cache = tempfile::tempdir().unwrap();
+            let source = stdx::test_temp::tempdir().unwrap();
+            let cache = stdx::test_temp::tempdir().unwrap();
             let configuration_root = source.path().join(root);
             let catalog = configuration_root.join("Catalogs/Partners");
             std::fs::create_dir_all(catalog.join("Ext")).unwrap();
@@ -2052,7 +2052,7 @@ mod tests {
 
     #[test]
     fn delayed_watcher_payload_is_reread_after_terminal_state() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Module.bsl");
         std::fs::write(&path, "final").unwrap();
         let path = paths::AbsPathBuf::try_from(path.to_str().unwrap()).unwrap();
@@ -2916,7 +2916,7 @@ mod tests {
 
     #[test]
     fn live_context_recheck_refuses_changed_environment_outside_source_roots() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let source = temporary.path().join("cf");
         std::fs::create_dir(&source).unwrap();
         let configuration = source.join("Configuration.xml");
@@ -2944,7 +2944,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn extension_host_checkpoint_waits_for_the_directory_and_sibling_xml() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let source = temp.path().join("Old");
         let destination = temp.path().join("New");
         std::fs::create_dir(&source).unwrap();

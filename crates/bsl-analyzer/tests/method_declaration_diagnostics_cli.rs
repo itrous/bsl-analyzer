@@ -13,7 +13,7 @@ fn write(root: &Path, relative: &str, text: &str) {
 
 #[test]
 fn full_epf_and_erf_source_analysis_contains_separate_blockers_without_parse_errors() {
-    let project = tempfile::tempdir().unwrap();
+    let project = stdx::test_temp::tempdir().unwrap();
     let root = project.path();
     write(
         root,

@@ -1477,7 +1477,7 @@ mod hbk_corpus_tests {
 
     #[test]
     fn archive_pair_yields_the_corpus_of_its_pages() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let platform = dir.path().join("8.3.27.9");
         fixture_hbk::write_pair(&platform, &fixture_hbk::shcntx_pages(), 97);
         let work = dir.path().join("work");
@@ -1539,7 +1539,7 @@ mod hbk_corpus_tests {
 
     #[test]
     fn changed_page_changes_the_corpus_and_broken_archive_yields_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut pages = fixture_hbk::shcntx_pages();
         pages[1].1 = pages[1].1.replace("appends one element", "puts a value last");
         let platform = dir.path().join("p");

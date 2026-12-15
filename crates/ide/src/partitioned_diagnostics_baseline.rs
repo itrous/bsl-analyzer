@@ -1454,7 +1454,6 @@ mod tests {
         DiagnosticsBaselineRootOwner, DiagnosticsBaselineSelection,
     };
     use std::io::Write;
-    use tempfile::tempdir;
 
     fn entry(path: &str, code: &str) -> DiagnosticsBaselineEntry {
         let snippet = "Message(1);".to_owned();
@@ -1638,7 +1637,7 @@ mod tests {
         };
         let full = || vec![finding(1, "a"), finding(2, "b"), finding(3, "c")];
 
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         let mut files = Vec::new();
@@ -1823,7 +1822,7 @@ mod tests {
     fn fresh_legacy_root_and_dependency_baselines_load_but_old_or_contradictory_markers_fail_read_only(
     ) {
         for legacy_dependency in [false, true] {
-            let root = tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
             let mut plan = plan();
             let extension =
@@ -1979,7 +1978,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_set_loader_streams_and_validates_all_partitions() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         let manifest = write_set(&directory, &plan);
@@ -1997,7 +1996,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_reports_topology_before_identity_and_scope() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         let mut manifest = write_set(&directory, &plan);
@@ -2032,7 +2031,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_set_loader_reuses_unchanged_objects() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         let first_manifest = write_set(&directory, &plan);
@@ -2074,7 +2073,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_set_loader_fails_closed_on_corruption() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         let manifest = write_set(&directory, &plan);
@@ -2090,7 +2089,7 @@ mod tests {
 
     #[test]
     fn selective_manifest_keeps_existing_schemas_and_deterministic_effective_epoch() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main"]);
         let mut manifest = write_set(&directory, &plan);
@@ -2124,7 +2123,7 @@ mod tests {
 
     #[test]
     fn selective_loader_fails_closed_for_every_enabled_object_error() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main"]);
         let manifest = write_set(&directory, &plan);
@@ -2135,7 +2134,7 @@ mod tests {
             Err(PartitionedDiagnosticsBaselineError::MissingPartitions { ids, .. }) if ids == ["main"]
         ));
 
-        let corrupt_root = tempdir().unwrap();
+        let corrupt_root = stdx::test_temp::tempdir().unwrap();
         let corrupt_directory =
             ManagedBaselineDirectory::open(corrupt_root.path(), "baselines", true).unwrap();
         let corrupt_manifest = write_set(&corrupt_directory, &plan);
@@ -2147,7 +2146,7 @@ mod tests {
 
     #[test]
     fn selective_loader_rejects_unsafe_enabled_paths_and_links() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main"]);
         let mut manifest = write_set(&directory, &plan);
@@ -2170,7 +2169,7 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let enabled_root = tempdir().unwrap();
+            let enabled_root = stdx::test_temp::tempdir().unwrap();
             let enabled_directory =
                 ManagedBaselineDirectory::open(enabled_root.path(), "baselines", true).unwrap();
             let manifest = write_set(&enabled_directory, &plan);
@@ -2181,7 +2180,7 @@ mod tests {
             symlink(enabled_root.path().join("outside.json"), &main_path).unwrap();
             assert!(load_diagnostics_baseline_set(&enabled_directory, &plan).is_err());
 
-            let dormant_root = tempdir().unwrap();
+            let dormant_root = stdx::test_temp::tempdir().unwrap();
             let dormant_directory =
                 ManagedBaselineDirectory::open(dormant_root.path(), "baselines", true).unwrap();
             let manifest = write_set(&dormant_directory, &plan);
@@ -2199,7 +2198,7 @@ mod tests {
 
     #[test]
     fn selective_loader_validates_enabled_identity_instead_of_global_scope() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let original = plan();
         write_set(&directory, &original);
@@ -2225,7 +2224,7 @@ mod tests {
 
     #[test]
     fn selective_classifier_rejects_incompatible_snapshot_and_plan_without_panic() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let full = plan();
         write_set(&directory, &full);
@@ -2253,7 +2252,7 @@ mod tests {
 
     #[test]
     fn selective_loader_defers_dormant_content_validation_until_reenable() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let full = plan();
         let mut manifest = write_set(&directory, &full);
@@ -2380,7 +2379,7 @@ mod tests {
     /// loader could not possibly pass it.
     #[test]
     fn partition_objects_are_read_through_a_buffer() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main", "extension:Ext"]);
         write_set(&directory, &plan);
@@ -2411,7 +2410,7 @@ mod tests {
     /// silent behaviour change would show up as a differing active set here.
     #[test]
     fn skipping_resolved_keeps_the_active_classification_intact() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main"]);
         write_set(&directory, &plan);
@@ -2478,7 +2477,7 @@ mod tests {
         current: Vec<PartitionedBaselineDiagnosticCandidate<()>>,
         extension_coverage: DiagnosticsBaselineCoverage,
     ) -> ClassifiedPartitionedDiagnostics<()> {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = selective_plan(&["main"]);
         write_set(&directory, &plan);
@@ -2612,7 +2611,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_classification_and_summary_routes_once() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let plan = plan();
         write_set(&directory, &plan);

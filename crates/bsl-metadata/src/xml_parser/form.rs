@@ -1054,7 +1054,7 @@ mod tests {
 
     #[test]
     fn a_form_without_form_xml_needs_an_ordinary_descriptor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let forms = dir.path().join("Catalogs/Справочник/Forms");
         let module = forms.join("Ф/Ext/Form/Module.bsl");
         std::fs::create_dir_all(module.parent().unwrap()).unwrap();
@@ -1141,7 +1141,7 @@ mod tests {
 
     #[test]
     fn ordinary_descriptor_ignores_a_managed_form_xml() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let ext = module.parent().unwrap().parent().unwrap();
         std::fs::write(ext.join("Form.xml"), r#"<Form><Attributes><Attribute name="ManagedOnly" id="1"><Type/></Attribute></Attributes></Form>"#).unwrap();
@@ -1155,7 +1155,7 @@ mod tests {
 
     #[test]
     fn ordinary_form_sidecar_supplies_the_dialog() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         std::fs::write(module.with_file_name("Form.json"), sidecar_json(2)).unwrap();
 
@@ -1171,7 +1171,7 @@ mod tests {
 
     #[test]
     fn ordinary_form_without_sidecar_keeps_the_descriptor_only_form() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let form = parse_form_from_bsl_path(&module).unwrap();
         assert!(is_descriptor_only(&form), "{form:?}");
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn a_sidecar_does_not_mask_an_invalid_descriptor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let descriptor = dir.path().join("Catalogs/Справочник/Forms/Ф.xml");
         std::fs::write(&descriptor, "<broken").unwrap();
@@ -1195,7 +1195,7 @@ mod tests {
 
     #[test]
     fn a_sidecar_older_than_form_bin_is_ignored() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let sidecar = module.with_file_name("Form.json");
         let form_bin = module.parent().unwrap().parent().unwrap().join("Form.bin");
@@ -1219,7 +1219,7 @@ mod tests {
     fn ordinary_form_fallback_carries_the_rejection_reason() {
         use crate::form::OrdinaryDialogRejection as Reason;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let sidecar = module.with_file_name("Form.json");
         let form_bin = module.parent().unwrap().parent().unwrap().join("Form.bin");
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn a_sidecar_of_an_invalid_version_or_shape_is_ignored() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         let sidecar = module.with_file_name("Form.json");
 
@@ -1275,7 +1275,7 @@ mod tests {
     /// meaning of the fields it reads.
     #[test]
     fn a_sidecar_of_a_future_version_is_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let module = ordinary_form_on_disk(dir.path());
         std::fs::write(module.with_file_name("Form.json"), sidecar_json(99)).unwrap();
         let form = parse_form_from_bsl_path(&module).unwrap();

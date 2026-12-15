@@ -123,7 +123,7 @@ fn actions() -> Vec<(&'static str, SearchCall)> {
 fn a_search_waiting_for_the_engine_lock_returns_at_its_cancellation() {
     const HOLD: Duration = Duration::from_millis(1500);
     for (name, call) in actions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = fts_engine(&dir);
         let call = Arc::new(call);
 
@@ -184,7 +184,7 @@ fn a_search_waiting_for_the_engine_lock_returns_at_its_cancellation() {
 /// at its cancellation: the next search takes the lock while the actor is still latched.
 #[test]
 fn a_cancelled_search_waiting_on_the_actor_releases_the_engine_lock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let engine = fts_engine(&dir);
     let (service, latch) = latched_service(&["resolve_snapshot"]);
 
@@ -239,7 +239,7 @@ fn a_cancelled_search_waiting_on_the_actor_releases_the_engine_lock() {
 /// failures otherwise fall through and continue; a withdrawn wait there releases the engine.
 #[test]
 fn a_cancelled_identity_gate_releases_the_engine_lock() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let engine = semantic_engine(&dir, "http://127.0.0.1:1".to_owned());
     let (service, latch) = latched_service(&["embedding_identity"]);
 
@@ -294,7 +294,7 @@ fn a_cancelled_identity_gate_releases_the_engine_lock() {
 /// failure must not follow a cancellation.
 #[test]
 fn a_cancelled_docs_search_does_not_fall_back_to_the_corpus_view() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let engine = fts_engine(&dir);
     let (service, latch) = latched_service(&["lexical"]);
 
@@ -371,7 +371,7 @@ fn a_search_inside_the_query_embed_holds_no_lock_and_returns_at_its_cancellation
     let rows: Vec<(&str, bool)> =
         vec![("search_code", false), ("search_docs/external", true), ("search_docs/local", false)];
     for (name, external) in rows {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let embedder = SilentEmbedder::start();
         let engine = semantic_engine(&dir, embedder.base_url.clone());
         let service = external.then(|| latched_service(&[]));
@@ -436,7 +436,7 @@ fn a_search_inside_the_query_embed_holds_no_lock_and_returns_at_its_cancellation
 /// variant, so a cancellation cannot be rendered as a body from here.)
 #[test]
 fn a_cancelled_lexical_modality_is_a_failure_not_a_pending_body() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let engine = fts_engine(&dir);
     let cancel = CancellationToken::new();
     cancel.cancel();

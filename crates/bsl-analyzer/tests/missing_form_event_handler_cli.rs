@@ -102,7 +102,7 @@ fn missing_handlers(root: &Path) -> Vec<String> {
 
 #[test]
 fn handlers_bound_in_the_form_but_absent_from_the_module_are_reported() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(
         dir.path(),
         "&НаСервере\nПроцедура приСозданииНаСервере(Отказ, СтандартнаяОбработка)\nКонецПроцедуры\n",
@@ -115,7 +115,7 @@ fn handlers_bound_in_the_form_but_absent_from_the_module_are_reported() {
 
 #[test]
 fn a_module_declaring_every_bound_handler_is_silent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(
         dir.path(),
         "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры\n\n\

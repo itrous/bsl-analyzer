@@ -453,6 +453,7 @@ name = "bsl-conventions"
 version = "0.4.8"
 dependencies = [
  "expect-test",
+ "stdx",
  "tempfile",
  "walkdir",
 ]
@@ -467,6 +468,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "stdx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -3886,6 +3888,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "stdx",
  "tempfile",
  "tracing",
  "ureq",
@@ -4402,6 +4405,7 @@ dependencies = [
 name = "retired-material-gate"
 version = "0.4.8"
 dependencies = [
+ "stdx",
  "tempfile",
 ]
 
@@ -5115,6 +5119,7 @@ dependencies = [
  "itertools 0.12.1",
  "jod-thread",
  "libc",
+ "tempfile",
 ]
 
 [[package]]

@@ -119,7 +119,7 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn external_baseline_compatibility() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(dir.path());
 
@@ -161,7 +161,7 @@ fn external_baseline_compatibility() {
 
 #[test]
 fn external_baseline_path_precedence() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
     let a = external(dir.path(), "a", "");
@@ -210,7 +210,7 @@ fn external_baseline_path_precedence() {
 
 #[test]
 fn external_baseline_file_errors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
 
@@ -252,7 +252,7 @@ fn external_baseline_file_errors() {
 
 #[test]
 fn external_baseline_complete_target() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
 
@@ -311,7 +311,7 @@ fn external_baseline_complete_target() {
 
 #[test]
 fn external_baseline_cli_routes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
     let external = external(dir.path(), "routes", "");
@@ -360,7 +360,7 @@ fn external_baseline_cli_routes() {
 
 #[test]
 fn admin_migrate_rejects_an_unknown_semantic_hnsw_value() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
     let external = external(dir.path(), "hnswbad", "");
@@ -391,7 +391,7 @@ fn admin_migrate_rejects_an_unknown_semantic_hnsw_value() {
 
 #[test]
 fn external_baseline_mcp_serve_wiring() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     let missing = dir.path().join("missing.toml");
     let valid = external(dir.path(), "mcp", "");
@@ -450,7 +450,7 @@ fn external_baseline_mcp_serve_wiring() {
 
 #[test]
 fn postgres_pool_max_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
     let external = external(dir.path(), "pool", "");
@@ -505,7 +505,7 @@ fn postgres_pool_max_config() {
 fn external_baseline_schema_precedence() {
     let url = std::env::var("BSL_TEST_PG_URL")
         .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     repo_config(&project);
     write(
@@ -657,7 +657,7 @@ fn marked_blocks(document: &str) -> Vec<(String, String)> {
 fn external_baseline_live_documented_examples() {
     let url = std::env::var("BSL_TEST_PG_URL")
         .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = project(dir.path());
     write(
         &project.join("CommonModules/Проба/Ext/Module.bsl"),

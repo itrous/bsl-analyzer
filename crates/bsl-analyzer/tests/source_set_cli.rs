@@ -34,10 +34,10 @@ mod diagnostic_rules;
 fn diagnostics_rules_stdio_reuses_config_until_real_reload_and_preserves_ranges() {
     use diagnostic_rules::{Finding, PULLS_PER_LOAD_BOUND};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     // Outside the project root, which the server watches: a log inside it would turn every
     // log line into a file change.
-    let logs = tempfile::tempdir().unwrap();
+    let logs = stdx::test_temp::tempdir().unwrap();
     let source = diagnostic_rules::project(dir.path());
     let mut session =
         McpSession::start_with_log(dir.path(), &[], &diagnostic_rules::log_template(logs.path()));
@@ -389,8 +389,8 @@ fn every_unreadable_module_is_counted_and_warned() {
 #[test]
 fn non_jsonl_reporters_record_unreadable_files_without_counting_them_as_analyzed() {
     let dir = workspace();
-    let output_dir = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    let output_dir = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     write_common_modules(
         dir.path(),
         &[("ЧитаемыйМодуль", &[]), ("НечитаемыйМодуль", UNREADABLE_MODULE_BYTES)],
@@ -552,7 +552,7 @@ impl Run {
 
 fn analyze(source_dir: &Path, flags: &[&str]) -> Run {
     let app = common::qualified_app();
-    let cache = tempfile::tempdir().expect("disposable CLI cache outside source root");
+    let cache = stdx::test_temp::tempdir().expect("disposable CLI cache outside source root");
     let mut command = Command::new(app);
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
@@ -611,7 +611,7 @@ fn analyze(source_dir: &Path, flags: &[&str]) -> Run {
 }
 
 fn workspace() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    stdx::test_temp::tempdir().unwrap()
 }
 
 /// A fixture workspace outside the OS temp dir. A workspace under the temp dir is throwaway and
@@ -648,7 +648,7 @@ fn scoped_fixture_config(
     source_root: &str,
     extensions: &[(&str, &str, &[&str])],
 ) -> tempfile::TempDir {
-    let config_dir = tempfile::tempdir().unwrap();
+    let config_dir = stdx::test_temp::tempdir().unwrap();
     let entries = extensions
         .iter()
         .map(|(name, path, dependencies)| {
@@ -779,7 +779,7 @@ fn tree_snapshot_with_before_stat(root: &Path, before_stat: &mut dyn FnMut(&Path
 
 #[test]
 fn snapshot_skips_an_entry_removed_between_listing_and_stat() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let transient = root.path().join("writer.tmp");
     std::fs::write(&transient, "lease").unwrap();
     std::fs::write(root.path().join("Module.bsl"), "source").unwrap();
@@ -802,7 +802,7 @@ fn snapshot_skips_an_entry_removed_between_listing_and_stat() {
 
 #[test]
 fn snapshot_rejects_a_missing_root() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let missing = root.path().join("missing");
     let result = std::panic::catch_unwind(|| tree_snapshot(&missing));
     assert!(result.is_err(), "a missing root must not become an empty snapshot");
@@ -812,7 +812,7 @@ fn snapshot_rejects_a_missing_root() {
 #[test]
 #[should_panic(expected = "source path disappeared after removal")]
 fn a_tracked_source_removed_after_it_was_recorded_is_reported() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     // The legacy namespace permits directory-size changes, but its flat canaries stay tracked.
     let canary = root.path().join(".build").join("canary.bsl");
     std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
@@ -831,7 +831,7 @@ fn a_tracked_source_removed_after_it_was_recorded_is_reported() {
 #[test]
 #[should_panic(expected = "source path disappeared after module removal")]
 fn a_tracked_module_removed_after_snapshot_is_reported_as_disappeared() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let module = root.path().join("Module.bsl");
     std::fs::write(&module, "source").unwrap();
     let before = tree_snapshot(root.path());
@@ -1849,12 +1849,12 @@ fn workspace_cache_scope_two_compositions_isolate_native_stores_and_warm_restart
     let initial_b = tree_snapshot(root_b.path());
     let legacy = tree_snapshot(&root.path().join(".build"));
     let legacy_b = tree_snapshot(&root_b.path().join(".build"));
-    let cache = tempfile::tempdir().unwrap();
-    let state_a = tempfile::tempdir().unwrap();
-    let state_b = tempfile::tempdir().unwrap();
-    let state_a_restart = tempfile::tempdir().unwrap();
-    let state_b_restart = tempfile::tempdir().unwrap();
-    let state_a_final = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
+    let state_a = stdx::test_temp::tempdir().unwrap();
+    let state_b = stdx::test_temp::tempdir().unwrap();
+    let state_a_restart = stdx::test_temp::tempdir().unwrap();
+    let state_b_restart = stdx::test_temp::tempdir().unwrap();
+    let state_a_final = stdx::test_temp::tempdir().unwrap();
     let embedder = EmbeddingStub::start();
     let layout_a = cache_layout(root.path(), "EXT_A", Some(cache.path()));
     let layout_b = cache_layout(root_b.path(), "EXT_B", Some(cache.path()));
@@ -2147,7 +2147,7 @@ fn workspace_cache_scope_linux_default_stdio_and_read_only_cli_stay_outside_sour
     source_composition(root.path());
     let before = tree_snapshot(root.path());
     let legacy = tree_snapshot(&root.path().join(".build"));
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::tempdir().unwrap();
     let cache_home = paths.path().join("xdg-cache");
     let state = paths.path().join("xdg-state");
     let restart_state = paths.path().join("restart-state");
@@ -2337,7 +2337,7 @@ fn workspace_cache_scope_explicit_workspace_build_namespace_preserves_flat_canar
     source_composition(root.path());
     let before = tree_snapshot(root.path());
     let legacy = tree_snapshot(&root.path().join(".build"));
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::tempdir().unwrap();
     let state = paths.path().join("state");
     assert_private_test_dir(&state);
     let cache_base = root.path().join(".build");
@@ -2623,7 +2623,7 @@ fn workspace_cache_scope_http_cold_and_warm_runs_keep_sources_clean() {
     source_composition(root.path());
     let before = tree_snapshot(root.path());
     let legacy = tree_snapshot(&root.path().join(".build"));
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::tempdir().unwrap();
     let cache_home = paths.path().join("xdg-cache");
     let state_cold = paths.path().join("state-cold");
     let state_warm = paths.path().join("state-warm");
@@ -2683,7 +2683,7 @@ fn workspace_cache_scope_optional_journal_overlap_keeps_source_clean() {
 
     let root = workspace();
     source_composition(root.path());
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::tempdir().unwrap();
     let state = paths.path().join("state");
     let runtime = paths.path().join("runtime");
     assert_private_test_dir(&state);
@@ -2708,7 +2708,7 @@ fn workspace_cache_scope_optional_journal_overlap_keeps_source_clean() {
         ),
         true,
     );
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     assert_private_test_dir(cache.path());
     write_scoped_extensions(root.path(), &[("EXT_A", journal_root.to_str().unwrap(), &[])]);
     let before = tree_snapshot(root.path());
@@ -2840,7 +2840,7 @@ fn workspace_cache_scope_live_topology_drift_stops_stdio_and_http() {
         let original_config = std::fs::read(&config_path).unwrap();
         let changed_config = String::from_utf8_lossy(&original_config)
             .replace("[source]\n", "[source]\nexclude = [\"a/b/ext-a\"]\n");
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::tempdir().unwrap();
         let cache = paths.path().join("cache");
         let old_state = paths.path().join("old-state");
         let restart_state = paths.path().join("restart-state");
@@ -3099,7 +3099,7 @@ fn workspace_cache_scope_daemon_broker_and_broker_required_share_only_the_leaf()
     source_composition(root.path());
     let before = tree_snapshot(root.path());
     let legacy = tree_snapshot(&root.path().join(".build"));
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::socket_tempdir().unwrap();
     let cache_home = paths.path().join("xdg-cache");
     let cache_base = cache_home.join("bsl-analyzer");
     let state = paths.path().join("state");
@@ -3439,7 +3439,7 @@ fn a_signalled_stdio_server_hands_the_workspace_lease_back() {
     let flags_owned = composition_flags(root.path(), "EXT_A");
     let flags: Vec<_> = flags_owned.iter().map(String::as_str).collect();
     for (name, signal) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::tempdir().unwrap();
         let (mut session, layout) =
             stdio_server_holding_its_lease(root.path(), &flags, paths.path());
         let pid = session.pid();
@@ -3469,7 +3469,7 @@ fn a_stdio_server_signalled_as_it_claims_its_lease_hands_it_back() {
     let flags_owned = composition_flags(root.path(), "EXT_A");
     let flags: Vec<_> = flags_owned.iter().map(String::as_str).collect();
     for (name, signal) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::tempdir().unwrap();
         let cache_base = paths.path().join("cache");
         let state = paths.path().join("state");
         let runtime = state.join("runtime");
@@ -3527,7 +3527,7 @@ fn a_killed_stdio_server_leaves_its_lease_record() {
     source_composition(root.path());
     let flags_owned = composition_flags(root.path(), "EXT_A");
     let flags: Vec<_> = flags_owned.iter().map(String::as_str).collect();
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::tempdir().unwrap();
     let (mut session, layout) = stdio_server_holding_its_lease(root.path(), &flags, paths.path());
     let pid = session.pid();
     session.child.kill().unwrap();
@@ -3633,7 +3633,7 @@ fn a_signalled_daemon_hands_the_workspace_lease_back() {
     let flags_owned = composition_flags(root.path(), "EXT_A");
     let flags: Vec<_> = flags_owned.iter().map(String::as_str).collect();
     for (name, signal) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::socket_tempdir().unwrap();
         let mut owned = daemon_holding_its_lease(root.path(), &flags, paths.path());
         let pid = owned.pid;
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0, "{name} reaches {pid}");
@@ -3661,7 +3661,7 @@ fn a_server_started_after_a_signalled_daemon_gets_the_graph() {
     source_composition(root.path());
     let flags_owned = composition_flags(root.path(), "EXT_A");
     let flags: Vec<_> = flags_owned.iter().map(String::as_str).collect();
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::socket_tempdir().unwrap();
     let mut owned = daemon_holding_its_lease(root.path(), &flags, paths.path());
     assert_eq!(unsafe { libc::kill(owned.pid as libc::pid_t, libc::SIGTERM) }, 0);
     wait_for_exit(&mut owned.daemon);
@@ -3693,7 +3693,7 @@ fn a_server_started_after_a_signalled_daemon_gets_the_graph() {
 #[test]
 fn workspace_cache_scope_s12_proxy_parent_child_composition_mismatch() {
     let embedder = EmbeddingStub::start();
-    let paths = tempfile::tempdir().unwrap();
+    let paths = stdx::test_temp::socket_tempdir().unwrap();
     let runtime = paths.path().join("runtime");
     let state = paths.path().join("state");
     let cache = paths.path().join("cache");
@@ -3942,7 +3942,7 @@ fn workspace_cache_scope_windows_source_delete_default_and_explicit() {
         let before = tree_snapshot(root.path());
         let legacy = tree_snapshot(&root.path().join(".build"));
         let embedder = EmbeddingStub::start();
-        let child_cwd = tempfile::tempdir().expect("disposable child working directory");
+        let child_cwd = stdx::test_temp::tempdir().expect("disposable child working directory");
         assert!(root.path().is_absolute(), "native source directory is absolute");
         assert!(
             !child_cwd.path().starts_with(root.path()),
@@ -4036,7 +4036,7 @@ fn workspace_cache_scope_windows_source_delete_default_and_explicit() {
 
     let default_base =
         dirs::cache_dir().expect("native Windows cache known folder").join("bsl-analyzer");
-    let explicit_base = tempfile::tempdir().expect("disposable NTFS external cache");
+    let explicit_base = stdx::test_temp::tempdir().expect("disposable NTFS external cache");
     run_case(None, &default_base);
     assert!(default_base.exists(), "default native known-folder cache base was created");
     run_case(Some(explicit_base.path()), &default_base);
@@ -4630,7 +4630,7 @@ struct McpSession {
 
 impl McpSession {
     fn start(workspace: &Path, flags: &[&str]) -> Self {
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::tempdir().unwrap();
         let cache = paths.path().join("cache");
         let state = paths.path().join("state");
         let mut session =
@@ -4642,7 +4642,7 @@ impl McpSession {
     /// [`Self::start`] with the server's log in `log_file` (a `BSL_LOG_FILE` value, which may
     /// name `{pid}`) instead of stderr, whose captured tail drops what it has already shown.
     fn start_with_log(workspace: &Path, flags: &[&str], log_file: &Path) -> Self {
-        let paths = tempfile::tempdir().unwrap();
+        let paths = stdx::test_temp::tempdir().unwrap();
         let cache = paths.path().join("cache");
         let state = paths.path().join("state");
         let mut session = Self::start_transport_with_cwd_and_log(

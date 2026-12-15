@@ -349,7 +349,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = project_at(dir.path());
         std::env::set_var("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         std::env::set_var("EMBEDDING_MODEL", "test-model");
@@ -479,7 +479,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_place_the_walk_could_not_read_inside_an_extension_is_not_published_either() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let Some(root) = tree_with_a_closed_subtree_in_an_extension(dir.path()) else { return };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
@@ -494,7 +494,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tree_that_could_not_be_read_whole_is_not_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
@@ -510,7 +510,7 @@ mod tests {
     /// everything would look just as correct.
     #[test]
     fn a_tree_read_whole_is_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("configuration");
         write(&root.join("CommonModules/Видимый/Ext/Module.bsl"), &module("Видимый"));
 
@@ -529,7 +529,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_incomplete_walk_is_refused_while_its_corpus_is_not_empty() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
 
         let corpus = documents::build_workspace_code(&project_at(&root)).unwrap();
@@ -554,7 +554,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_publisher_refuses_before_it_reaches_the_database() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let Some(root) = tree_with_a_closed_subtree(dir.path()) else { return };
         std::fs::write(
             root.join("bsl-analyzer.toml"),
@@ -605,7 +605,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rooted_corpus_failing_for_another_reason_is_not_told_to_drop_its_extensions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         for owner in ["src/cf", "src/cfe/Расширение"] {
             let owner_root = root.join(owner);
@@ -750,7 +750,7 @@ mod tests {
     fn a_rooted_corpus_publishes_semantics_that_tell_its_roots_apart() {
         let url = std::env::var("BSL_TEST_PG_URL")
             .expect("BSL_TEST_PG_URL must point to a live Postgres to run this test");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         for owner in ["src/cf", "src/cfe/Расш"] {
             let owner_root = root.join(owner);
@@ -862,7 +862,7 @@ mod tests {
     fn a_file_the_walk_found_but_could_not_read_stops_the_publish() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("configuration");
         write(&root.join("CommonModules/Читаемый/Ext/Module.bsl"), &module("Читаемый"));
         let closed = root.join("CommonModules/Закрытый/Ext/Module.bsl");

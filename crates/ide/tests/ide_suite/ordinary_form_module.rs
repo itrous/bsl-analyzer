@@ -190,7 +190,7 @@ fn execute_in_a_managed_form_module_is_still_reported() {
 #[test]
 fn ordinary_form_attributes_keep_application_value_types() {
     use hir::{Builders, HirDatabase, MetadataKind, TypeKernelDb, TypeKind};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let form_dir = dir.path().join("Catalogs/Справочник1/Forms/ФормаОбычная/Ext/Form");
     std::fs::create_dir_all(&form_dir).unwrap();
     let descriptor = designer_fixture_path().join("Catalogs/Справочник1/Forms/ФормаОбычная.xml");

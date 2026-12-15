@@ -150,7 +150,7 @@ fn setup(code: &str, config: &Path) -> (RootDatabaseImpl, FileId) {
 }
 
 fn unresolved_fields(code: &str) -> Vec<String> {
-    let config = tempfile::tempdir().expect("tempdir");
+    let config = stdx::test_temp::tempdir().expect("tempdir");
     write_configuration(config.path());
     let (db, file_id) = setup(code, config.path());
     db.infer(file_id)
@@ -223,7 +223,7 @@ fn manager_methods_index_and_unread_predefined_data_stay_silent() {
 
 #[test]
 fn the_rendered_diagnostic_names_the_manager() {
-    let config = tempfile::tempdir().expect("tempdir");
+    let config = stdx::test_temp::tempdir().expect("tempdir");
     write_configuration(config.path());
     let (db, file_id) = setup(
         "Процедура Тест()\n    А = Перечисления.Состояния.Активна;\nКонецПроцедуры\n",

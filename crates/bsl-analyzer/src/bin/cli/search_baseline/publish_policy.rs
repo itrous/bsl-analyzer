@@ -76,8 +76,6 @@ pub(super) fn validate_workspace_publish_policy(
 mod tests {
     use std::{env, fs};
 
-    use tempfile::tempdir;
-
     use super::{
         pick_first_non_empty, resolve_publish_branch, resolve_publish_commit,
         validate_workspace_publish_policy,
@@ -97,7 +95,7 @@ mod tests {
         env::remove_var("CI_COMMIT_BRANCH");
         env::remove_var("CI_COMMIT_REF_NAME");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/demo\n").unwrap();
@@ -121,7 +119,7 @@ mod tests {
         env::remove_var("CI_COMMIT_SHA");
         env::remove_var("GITHUB_SHA");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         let ref_file = git_dir.join("refs/heads/feature/demo");
         fs::create_dir_all(ref_file.parent().unwrap()).unwrap();

@@ -20,7 +20,7 @@ struct Fixture {
 }
 
 fn fixture(text: &str) -> Fixture {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = stdx::test_temp::tempdir().expect("temporary directory");
     let path = directory.path().join("Module.bsl");
     std::fs::write(&path, text).expect("disk module");
     let source_root = SourceRootId(0);

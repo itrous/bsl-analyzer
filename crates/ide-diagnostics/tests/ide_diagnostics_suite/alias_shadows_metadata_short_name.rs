@@ -87,7 +87,7 @@ fn query(alias: &str) -> String {
 }
 
 fn all_findings(text: &str) -> Vec<(String, String)> {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = stdx::test_temp::tempdir().expect("temp dir");
     stage(dir.path());
     let configuration = bsl_metadata::load_from_directory(dir.path()).expect("the fixture loads");
     ide_diagnostics::validate_query_text(
@@ -101,7 +101,7 @@ fn all_findings(text: &str) -> Vec<(String, String)> {
 }
 
 fn unknown_fields(text: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = stdx::test_temp::tempdir().expect("temp dir");
     stage(dir.path());
     let configuration = bsl_metadata::load_from_directory(dir.path()).expect("the fixture loads");
     ide_diagnostics::validate_query_text(

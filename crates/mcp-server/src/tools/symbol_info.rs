@@ -1560,7 +1560,7 @@ mod tests {
         // A real workspace behind a real database: the dictionary runs its module and
         // metadata sources over it, so the platform's answer below is one it had to compete
         // for rather than the only one on offer.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         let project = crate::graph::ProjectSnapshot::load(dir.path());
         let files = crate::graph::input::enumerate_bsl_files(&project);

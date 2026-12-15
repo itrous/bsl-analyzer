@@ -889,7 +889,7 @@ mod tests {
     fn disk_backend() -> (tempfile::TempDir, WorkspaceBackend, PathBuf) {
         use std::io::Write;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("a.bsl");
         std::fs::File::create(&path).unwrap().write_all(b"disk").unwrap();
         let mut db = RootDatabaseImpl::new();
@@ -1160,7 +1160,7 @@ mod tests {
     fn catch_up_before_close_restores_latest_disk_revision_and_keeps_other_overlay() {
         use std::io::Write;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("module.bsl");
         std::fs::File::create(&path).unwrap().write_all(b"Number").unwrap();
         let mut db = RootDatabaseImpl::new();
@@ -1213,7 +1213,7 @@ mod tests {
 
     #[test]
     fn metadata_delta_updates_revision_and_deleted_membership_without_touching_open_source() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let source_path = dir.path().join("module.bsl");
         let metadata_path = dir.path().join("Catalog.xml");
         std::fs::write(&source_path, "disk source").unwrap();
@@ -1349,7 +1349,7 @@ mod tests {
     /// An owner over a catalog form whose module assigns a name that is unresolved
     /// until the form's dialog metadata supplies its attribute surface.
     fn form_stand() -> FormStand {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("workspace");
         let form_dir = root.join("Catalogs/Товары/Forms/Форма/Ext");
         std::fs::create_dir_all(form_dir.join("Form")).unwrap();

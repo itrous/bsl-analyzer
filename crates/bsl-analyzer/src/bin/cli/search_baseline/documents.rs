@@ -87,6 +87,10 @@ fn walked_file_key(
 /// The root table is built by the SAME call the daemon reading these rows makes, off the
 /// same project model — parity of keys has to follow from one construction, not from two
 /// implementations that happen to agree today.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the FTS database of a baseline sync is production scratch, not test scratch: it lives for the duration of one publish and is never inside the test run root"
+)]
 pub(super) fn build_workspace_code(
     project: &project_model::Project,
 ) -> Result<WorkspaceCorpus, Box<dyn Error + Send + Sync>> {
@@ -167,6 +171,10 @@ pub(super) fn build_workspace_code(
     })
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the FTS database of a baseline sync is production scratch, not test scratch: it lives for the duration of one publish and is never inside the test run root"
+)]
 pub(super) fn build_reference(
 ) -> Result<(usize, Vec<bsl_search::IndexedDocument>), Box<dyn Error + Send + Sync>> {
     use bsl_search::SearchEngine;
@@ -349,7 +357,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_behind_a_directory_link_is_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("configuration");
         write(&root.join("CommonModules/Прямой/Ext/Module.bsl"), &module("Прямой"));
         let outside = dir.path().join("outside");
@@ -368,7 +376,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_bsl_named_link_to_a_foreign_target_is_not_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("configuration");
         write(&root.join("CommonModules/Прямой/Ext/Module.bsl"), &module("Прямой"));
         write(&root.join("Заметки.txt"), &module("НеИсходник"));
@@ -401,7 +409,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_bsl_link_to_a_non_source_target_keeps_the_walked_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = workspace_with_two_extensions(dir.path());
         let notes = root.join("src/cfe/Первое/Заметки.txt");
         write(&notes, "не исходник");
@@ -442,7 +450,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_non_source_target_under_a_linked_root_keeps_the_declared_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         write(&root.join("src/cf/Configuration.xml"), "<MetaDataObject/>");
         write(&root.join("src/cf/Заметки.txt"), "не исходник");
@@ -493,7 +501,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_published_keys_match_the_consumer_on_a_tree_with_a_linked_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         let configuration = root.join("src/cf");
         write(&configuration.join("Configuration.xml"), "<MetaDataObject/>");
@@ -540,7 +548,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_published_keys_are_the_keys_the_consumer_derives() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("configuration");
         write(&root.join("Настоящий/Module.bsl"), &module("Настоящий"));
         // An alias INSIDE the root: both spellings canonicalise under it, so the consumer
@@ -570,7 +578,7 @@ mod tests {
     /// downstream as an edit of the configuration's.
     #[test]
     fn the_published_keys_match_the_consumer_on_a_tree_with_extensions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = workspace_with_two_extensions(dir.path());
 
         let published = published_keys(&root);
@@ -593,7 +601,7 @@ mod tests {
 
     #[test]
     fn workspace_code_baseline_uses_the_projects_source_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         write(&root.join("Configuration.xml"), "<MetaDataObject/>");
         write(&root.join("Allowed.bsl"), &module("Разрешенная"));
@@ -627,7 +635,7 @@ mod tests {
     fn one_unreadable_place_under_overlapping_roots_is_counted_once() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         write(&root.join("src/cf/Configuration.xml"), "<MetaDataObject/>");
         write(&root.join("src/cf/CommonModules/Общий/Ext/Module.bsl"), &module("Общий"));
@@ -659,7 +667,7 @@ mod tests {
     /// entered once — by the configuration that contains it.
     #[test]
     fn an_extension_inside_the_configuration_is_published_under_the_configuration_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         write(&root.join("src/cf/Configuration.xml"), "<MetaDataObject/>");
         write(&root.join("src/cf/CommonModules/Общий/Ext/Module.bsl"), &module("Общий"));
@@ -695,7 +703,7 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         write(&root.join("src/cf/Configuration.xml"), "<MetaDataObject/>");
         write(&root.join("src/cf/CommonModules/Общий/Ext/Module.bsl"), &module("Общий"));
@@ -741,7 +749,7 @@ mod tests {
     /// on a single-root tree one walk per root and one walk in total are the same number.
     #[test]
     fn building_the_corpus_walks_the_tree_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = workspace_with_two_extensions(dir.path());
 
         let before = project_model::source_set::scans_performed_on_thread();
@@ -795,7 +803,7 @@ mod tests {
 
     #[test]
     fn a_root_that_is_itself_a_file_publishes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let standalone = dir.path().join("Одиночный.bsl");
         write(&standalone, &module("Одиночный"));
 

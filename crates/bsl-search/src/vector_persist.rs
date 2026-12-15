@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn prepared_bundle_waits_for_install_and_drop_cleans_temps() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 2);
         let (generation, data) = store.load_all_embeddings_with_generation(DIM).unwrap();
         let index = VectorIndex::build(DIM, &data).unwrap();
@@ -434,7 +434,7 @@ mod tests {
     /// the bytes the sidecar digest was taken from.
     #[test]
     fn lifecycle_artifact_index_temp_fsync_keeps_saved_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("index.tmp");
         fs::write(&path, b"saved index bytes").unwrap();
         fsync_file(&path).unwrap();
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn persist_then_load_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 5);
         build_and_persist(&store);
 
@@ -468,14 +468,14 @@ mod tests {
 
     #[test]
     fn missing_sidecar_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 3);
         assert!(try_load(&store, &key(&store)).is_none());
     }
 
     #[test]
     fn model_mismatch_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 3);
         build_and_persist(&store);
 
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn changed_embedding_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 3);
         build_and_persist(&store);
         assert!(try_load(&store, &key(&store)).is_some());
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn inserted_chunk_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let mut store = seeded_store(dir.path(), 3);
         build_and_persist(&store);
         assert!(try_load(&store, &key(&store)).is_some());
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn removed_file_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 3);
         build_and_persist(&store);
         assert!(try_load(&store, &key(&store)).is_some());
@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn corrupt_index_file_means_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 3);
         build_and_persist(&store);
 
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn lifecycle_artifact_rejection_reasons_and_warm_load() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 2);
         let records = capture(|| {
             assert!(try_load(&store, &key(&store)).is_none());
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn lifecycle_artifact_removal_reports_partial_results_without_sql_loss() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 2);
         build_and_persist(&store);
         fs::remove_file(index_path(store.db_path())).unwrap();
@@ -648,7 +648,7 @@ mod tests {
     #[test]
     fn lifecycle_artifact_install_preserves_partial_rename_outcomes() {
         for fail_index in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let store = seeded_store(dir.path(), 2);
             let (generation, data) = store.load_all_embeddings_with_generation(DIM).unwrap();
             let index = VectorIndex::build(DIM, &data).unwrap();
@@ -679,7 +679,7 @@ mod tests {
             assert_eq!(store.load_all_embeddings(DIM).unwrap(), data);
             fs::remove_dir(blocked).unwrap();
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 2);
         let records = capture(|| build_and_persist(&store));
         assert_eq!(records.iter().filter(|r| r["outcome"] == "committed").count(), 2);
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn lifecycle_artifact_removal_survives_sql_rollback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = seeded_store(dir.path(), 2);
         build_and_persist(&store);
         let mut connection = rusqlite::Connection::open(store.db_path()).unwrap();

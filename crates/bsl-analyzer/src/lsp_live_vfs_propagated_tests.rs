@@ -128,7 +128,7 @@ fn live_definition_fixture() -> (
     lsp_types::Url,
     serde_json::Value,
 ) {
-    let dir = tempfile::tempdir().expect("create live VFS test workspace");
+    let dir = stdx::test_temp::tempdir().expect("create live VFS test workspace");
     let (sender, client_receiver) = crossbeam_channel::unbounded();
     let mut state = crate::global_state::GlobalState::new(sender);
     *state.analysis_host.raw_database_mut() = ide_db::RootDatabaseImpl::new_with_salsa_events();
@@ -225,7 +225,7 @@ fn controller_fixture() -> (
     Receiver<Message>,
     lsp_types::Url,
 ) {
-    let dir = tempfile::tempdir().expect("create controller test workspace");
+    let dir = stdx::test_temp::tempdir().expect("create controller test workspace");
     let (sender, client_receiver) = crossbeam_channel::unbounded();
     let mut state = crate::global_state::GlobalState::new(sender);
     *state.analysis_host.raw_database_mut() = ide_db::RootDatabaseImpl::new_with_salsa_events();

@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn staging_neither_recreates_a_removed_parent_nor_overwrites_an_existing_file() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open_project_root(temporary.path()).unwrap();
         std::fs::write(temporary.path().join("existing.tmp"), "foreign").unwrap();
 
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn staged_replacement_does_not_recreate_a_removed_target_directory() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open_project_root(temporary.path()).unwrap();
         std::fs::write(temporary.path().join("stage.tmp"), "after").unwrap();
 
@@ -204,7 +204,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_resource_move_never_replaces_a_foreign_file_or_directory() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         std::fs::write(temporary.path().join("Old.xml"), "source").unwrap();
         std::fs::write(temporary.path().join("New.xml"), "foreign").unwrap();
         std::fs::create_dir(temporary.path().join("Old")).unwrap();
@@ -236,7 +236,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     fn assert_owned_descriptor_and_container_moves(parent: &str) {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let source = temporary.path().join(parent);
         std::fs::create_dir_all(&source).unwrap();
         let original = b"\xef\xbb\xbf<Metadata uuid=\"unchanged\"/>\r\n";
@@ -268,8 +268,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn directory_listing_refuses_a_linked_parent_and_resource_move_refuses_a_link() {
-        let temporary = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::write(outside.path().join("Foreign.xml"), "foreign").unwrap();
         std::os::unix::fs::symlink(outside.path(), temporary.path().join("Linked")).unwrap();
         let directory = ManagedBaselineDirectory::open_project_root(temporary.path()).unwrap();

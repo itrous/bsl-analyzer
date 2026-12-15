@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use tempfile::TempDir;
 
 const ISSUE_SOURCE: &str = include_str!("../../parser/tests/fixtures/issue150_ext_directives.bsl");
 
@@ -59,7 +58,7 @@ fn canonical_issue_source() -> String {
 }
 
 fn run(source: &str) -> Vec<(String, String)> {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let project = temp.path();
     let cf = project.join("cf");
     let cfe = project.join("cfe/Repro");

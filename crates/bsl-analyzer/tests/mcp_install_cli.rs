@@ -28,7 +28,7 @@ struct TestHarness {
 
 impl TestHarness {
     fn new() -> Self {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let root = temp.path();
         let bin_dir = root.join("bin");
         let home_dir = root.join("home");

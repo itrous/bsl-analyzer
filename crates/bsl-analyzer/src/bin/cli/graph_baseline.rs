@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn graph_baseline_applies_external_override_over_project_toml() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"

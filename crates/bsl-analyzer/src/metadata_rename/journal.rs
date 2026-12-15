@@ -1725,8 +1725,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let source = tempfile::tempdir().unwrap();
-            let cache = tempfile::tempdir().unwrap();
+            let source = stdx::test_temp::tempdir().unwrap();
+            let cache = stdx::test_temp::tempdir().unwrap();
             std::fs::create_dir(source.path().join("Partners")).unwrap();
             std::fs::write(source.path().join("Partners.xml"), b"\xef\xbb\xbf<Catalog uuid=\"00000000-0000-0000-0000-000000000001\"><Name>Partners</Name></Catalog>\r\n").unwrap();
             std::fs::write(
@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn partial_root_lock_failure_releases_every_lock_already_acquired() {
         let f = Fixture::new();
-        let other = tempfile::tempdir().unwrap();
+        let other = stdx::test_temp::tempdir().unwrap();
         let canonical = std::fs::canonicalize(other.path()).unwrap();
         let mut other_root = f.plan.roots[0].clone();
         other_root.id = "second".into();

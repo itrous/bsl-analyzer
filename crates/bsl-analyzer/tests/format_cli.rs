@@ -14,7 +14,7 @@ fn write_fixture(dir: &TempDir, name: &str, contents: &str) -> std::path::PathBu
 
 #[test]
 fn format_prints_to_stdout_by_default() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = write_fixture(&temp, "Module.bsl", "Процедура Т()\nА=1;\nКонецПроцедуры");
 
     let output = bsl_analyzer().arg("format").arg(&file).output().expect("run");
@@ -27,7 +27,7 @@ fn format_prints_to_stdout_by_default() {
 
 #[test]
 fn format_write_updates_file_in_place() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = write_fixture(&temp, "Module.bsl", "Процедура Т()\nА=1;\nКонецПроцедуры");
 
     let output = bsl_analyzer().arg("format").arg("-w").arg(&file).output().expect("run");
@@ -39,7 +39,7 @@ fn format_write_updates_file_in_place() {
 
 #[test]
 fn format_check_exits_zero_on_already_formatted() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = write_fixture(&temp, "Module.bsl", "Процедура Т()\n\tА = 1;\nКонецПроцедуры\n");
 
     let output = bsl_analyzer().arg("format").arg("--check").arg(&file).output().expect("run");
@@ -58,7 +58,7 @@ fn format_check_exits_zero_on_already_formatted() {
 
 #[test]
 fn format_check_exits_nonzero_on_unformatted() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = write_fixture(&temp, "Module.bsl", "Процедура Т()\nА=1;\nКонецПроцедуры");
 
     let output = bsl_analyzer().arg("format").arg("--check").arg(&file).output().expect("run");
@@ -70,7 +70,7 @@ fn format_check_exits_nonzero_on_unformatted() {
 
 #[test]
 fn format_is_idempotent() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = write_fixture(
         &temp,
         "Module.bsl",
@@ -93,7 +93,7 @@ fn format_is_idempotent() {
 
 #[test]
 fn format_preserves_parse_errors_invariant() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let src = "Процедура Т(\nА=1;\nКонецПроцедуры";
     let file = write_fixture(&temp, "Module.bsl", src);
 
@@ -117,7 +117,7 @@ const BOM_ONLY: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 #[test]
 fn format_leaves_bom_only_module_byte_for_byte() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = temp.path().join("Empty.bsl");
     fs::write(&file, BOM_ONLY).expect("write fixture");
 
@@ -129,7 +129,7 @@ fn format_leaves_bom_only_module_byte_for_byte() {
 
 #[test]
 fn format_check_passes_on_bom_only_module() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let file = temp.path().join("Empty.bsl");
     fs::write(&file, BOM_ONLY).expect("write fixture");
 

@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn graph_data_requests_are_pool_only_under_held_lease() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn an_unconsulted_source_is_named_not_merely_missing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         let analysis = dictionary_db(dir.path());
         let source = crate::graph_query::GraphNameSource::absent(ide::ProviderState::NotReady);
@@ -715,7 +715,7 @@ mod tests {
     /// handler makes.
     #[test]
     fn an_empty_list_while_a_source_is_unconsulted_is_not_a_proven_zero() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         let analysis = dictionary_db(dir.path());
         let source = crate::graph_query::GraphNameSource::absent(ide::ProviderState::NotReady);

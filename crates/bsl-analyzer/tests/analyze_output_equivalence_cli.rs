@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use tempfile::TempDir;
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/foreign_handler_bindings")
@@ -104,7 +103,7 @@ fn jsonl_output_matches_the_recorded_report() {
 
 #[test]
 fn sarif_output_matches_the_recorded_report() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let output_dir = temp.path().join("reports");
     std::fs::create_dir_all(&output_dir).expect("output dir");
     analyze(&["-r", "sarif", "-o", output_dir.to_str().expect("utf-8 path")]);

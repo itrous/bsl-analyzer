@@ -238,7 +238,7 @@ fn seed_ready_search(cache: &WorkspaceCacheLayout, workspace_root: &Path, vector
 /// readers did: on Windows, where SQLite shares no delete access, that handle blocks the rename.
 #[test]
 fn replacing_graph_db_needs_every_handle_closed_first() {
-    let dir = tempfile::tempdir().expect("graph replacement probe tempdir");
+    let dir = stdx::test_temp::tempdir().expect("graph replacement probe tempdir");
     let root = dir.path();
     sample_workspace(root);
     super::test_support::write(root, "Configuration.xml", "<Configuration/>");
@@ -361,7 +361,7 @@ fn moved_cached_graph_reuses_revision_reads_new_sources_and_preserves_search_vec
         return;
     }
     let _env_lock = crate::state::test_support::env_lock();
-    let old_dir = tempfile::tempdir().expect("old workspace tempdir");
+    let old_dir = stdx::test_temp::tempdir().expect("old workspace tempdir");
     let old_root = old_dir.path().join("old-workspace");
     sample_workspace(&old_root);
     super::test_support::write(&old_root, "Configuration.xml", "<Configuration/>");
@@ -377,7 +377,7 @@ fn moved_cached_graph_reuses_revision_reads_new_sources_and_preserves_search_vec
     seed_cache(&old_root, fingerprint);
     seed_ready_search(&old_cache, &old_root, &vector);
 
-    let new_dir = tempfile::tempdir().expect("new workspace tempdir");
+    let new_dir = stdx::test_temp::tempdir().expect("new workspace tempdir");
     let new_root = new_dir.path().join("new-workspace");
     copy_tree(&old_root, &new_root);
     super::test_support::write(
@@ -537,7 +537,7 @@ fn moved_cached_graph_reuses_revision_reads_new_sources_and_preserves_search_vec
 #[test]
 fn moved_external_cache_reuses_graph_without_a_full_build() {
     let _env_lock = crate::state::test_support::env_lock();
-    let old_dir = tempfile::tempdir().expect("old workspace tempdir");
+    let old_dir = stdx::test_temp::tempdir().expect("old workspace tempdir");
     let old_root = old_dir.path().join("old-workspace");
     sample_workspace(&old_root);
     super::test_support::write(&old_root, "Configuration.xml", "<Configuration/>");
@@ -558,7 +558,7 @@ fn moved_external_cache_reuses_graph_without_a_full_build() {
         .expect("external-cache project has a portable fingerprint");
     seed_cache_with_layout(&old_root, &old_cache, fingerprint);
 
-    let new_dir = tempfile::tempdir().expect("new workspace tempdir");
+    let new_dir = stdx::test_temp::tempdir().expect("new workspace tempdir");
     let new_root = new_dir.path().join("new-workspace");
     let new_cache = WorkspaceCacheLayout::from_root(new_dir.path().join("new-external-cache"));
     new_cache.ensure().expect("prepare new external cache");
@@ -599,7 +599,7 @@ fn moved_external_cache_reuses_graph_without_a_full_build() {
 
 #[test]
 fn cached_graph_reuses_when_source_mtime_changes_but_bytes_do_not() {
-    let dir = tempfile::tempdir().expect("workspace tempdir");
+    let dir = stdx::test_temp::tempdir().expect("workspace tempdir");
     let root = dir.path();
     sample_workspace(root);
     super::test_support::write(root, "Configuration.xml", "<Configuration/>");
@@ -653,7 +653,7 @@ fn cached_graph_reuses_when_source_mtime_changes_but_bytes_do_not() {
 
 #[test]
 fn moved_graph_keeps_nested_roots_for_same_relative_paths() {
-    let old_dir = tempfile::tempdir().expect("old workspace tempdir");
+    let old_dir = stdx::test_temp::tempdir().expect("old workspace tempdir");
     let old_root = old_dir.path().join("workspace");
     let configuration = old_root.join("src/cf");
     let extension = old_root.join("src/cfe/Расш");
@@ -682,7 +682,7 @@ fn moved_graph_keeps_nested_roots_for_same_relative_paths() {
     let fingerprint = super::scan::workspace_fingerprint(&old_root);
     seed_cache(&old_root, fingerprint);
 
-    let new_dir = tempfile::tempdir().expect("new workspace tempdir");
+    let new_dir = stdx::test_temp::tempdir().expect("new workspace tempdir");
     let new_root = new_dir.path().join("workspace");
     copy_tree(&old_root, &new_root);
     super::test_support::write(
@@ -775,7 +775,7 @@ fn moved_graph_keeps_nested_roots_for_same_relative_paths() {
 
 #[test]
 fn content_change_with_same_size_and_mtime_invalidates_cached_graph() {
-    let dir = tempfile::tempdir().expect("workspace tempdir");
+    let dir = stdx::test_temp::tempdir().expect("workspace tempdir");
     let root = dir.path();
     sample_workspace(root);
     super::test_support::write(root, "Configuration.xml", "<Configuration/>");
@@ -845,7 +845,7 @@ fn content_change_with_same_size_and_mtime_invalidates_cached_graph() {
 #[test]
 fn incompatible_graph_format_builds_once_without_reembedding_ready_search_index() {
     let _env_lock = crate::state::test_support::env_lock();
-    let dir = tempfile::tempdir().expect("workspace tempdir");
+    let dir = stdx::test_temp::tempdir().expect("workspace tempdir");
     let root = dir.path();
     sample_workspace(root);
     super::test_support::write(root, "Configuration.xml", "<Configuration/>");
@@ -929,7 +929,7 @@ fn age_tree(root: &Path) {
 #[test]
 fn schema_27_graph_rebuilds_instead_of_serving_speculative_notify_edges() {
     let _env_lock = crate::state::test_support::env_lock();
-    let dir = tempfile::tempdir().expect("workspace tempdir");
+    let dir = stdx::test_temp::tempdir().expect("workspace tempdir");
     let root = dir.path();
     sample_workspace(root);
     super::test_support::write(root, "Configuration.xml", "<Configuration/>");
@@ -1000,7 +1000,7 @@ fn scan_project(root: &Path) -> (super::input::ProjectSnapshot, bsl_search::Work
 /// copied tree — other inodes, other change times — is read in full.
 #[test]
 fn a_restarted_process_reuses_the_hashes_its_graph_recorded() {
-    let dir = tempfile::tempdir().expect("workspace tempdir");
+    let dir = stdx::test_temp::tempdir().expect("workspace tempdir");
     let root = dir.path().join("ws");
     sample_workspace(&root);
     super::test_support::write(&root, "Configuration.xml", "<Configuration/>");

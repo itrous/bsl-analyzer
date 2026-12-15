@@ -209,7 +209,6 @@ mod tests {
     use std::path::PathBuf;
 
     use ide::DiagnosticOutput;
-    use tempfile::TempDir;
 
     use super::*;
     use crate::reporters::{AnalysisResults, FileAnalysis, Reporter};
@@ -229,7 +228,7 @@ mod tests {
     }
 
     fn render(results: &AnalysisResults) -> String {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         JunitReporter.report(results, temp.path()).unwrap();
         std::fs::read_to_string(temp.path().join("bsl-analyzer.junit.xml")).unwrap()
     }

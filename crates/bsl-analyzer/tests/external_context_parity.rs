@@ -211,7 +211,7 @@ fn explicit_legacy_default_and_unknown_external_owners_have_cli_lsp_mcp_parity()
         assert!(metadata.is_file() && metadata.len() > 0, "the corpus must be a nonempty file");
     }
     common::qualified_app();
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     let _environment = IsolatedEnvironment::new(cache.path());
     // Reverse drop order also stops runtime workers before restoring the environment on panic.
     let runtime =
@@ -221,7 +221,7 @@ fn explicit_legacy_default_and_unknown_external_owners_have_cli_lsp_mcp_parity()
 }
 
 async fn external_context_parity() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "OrdinaryApplication", "Version8_2_16");
@@ -237,7 +237,7 @@ async fn external_context_parity() {
     assert_eq!(count(old, ENVIRONMENT), 0);
     assert!(count(new, ENVIRONMENT) > 0);
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("main"), "OrdinaryApplication", "Version8_2_16");
     let legacy_default = external(root, "external", CODE);
@@ -251,7 +251,7 @@ async fn external_context_parity() {
     assert_eq!(count(result, COMPATIBILITY), 1, "old configurations retain their default");
     assert_eq!(count(result, ENVIRONMENT), 0);
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     let unknown = external(root, "external", &format!("{CODE}Процедура Ошибка(\n"));
     write(root, "bsl-analyzer.toml", "[source]\nexternals=[{name='Unknown',path='external'}]\n");

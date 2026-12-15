@@ -36,7 +36,7 @@ fn with_code<'a>(published: &'a Value, code: &str) -> Vec<&'a Value> {
 
 #[test]
 fn the_declared_name_is_published_as_an_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src/Main.bsl"), SOURCE).unwrap();
     // The configuration of the issue: the target platform and a source root.

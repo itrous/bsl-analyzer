@@ -76,7 +76,7 @@ fn library_default_is_fixed_on_first_access_and_never_discovers_an_installation(
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let installation = dir.path().join("8.3.27.1");
     html_parser::fixture_hbk::write_pair(
         &installation,

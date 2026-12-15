@@ -49,7 +49,7 @@ mod tests {
     /// resets.
     #[test]
     fn re_applying_an_unchanged_project_keeps_the_database_revision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("src").join("cf");
         std::fs::create_dir_all(&cf).unwrap();
         std::fs::write(

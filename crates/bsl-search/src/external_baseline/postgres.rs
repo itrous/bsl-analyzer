@@ -6362,8 +6362,8 @@ mod tests {
     /// checkout reports every one of its files as a local change.
     #[test]
     fn a_working_tree_equal_to_the_snapshot_has_no_overlay() {
-        let workspace_dir = tempfile::tempdir().unwrap();
-        let publisher_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = stdx::test_temp::tempdir().unwrap();
+        let publisher_dir = stdx::test_temp::tempdir().unwrap();
         let workspace = workspace_dir.path();
         let file = workspace.join("CommonModule.bsl");
         std::fs::write(&file, "Процедура Базовая() Экспорт\nКонецПроцедуры\n").unwrap();
@@ -7338,7 +7338,7 @@ mod tests {
         seed_two_rooted_files(&adapter, &schema);
 
         let manifest = adapter.load_baseline_manifest("parent").unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = crate::store::Store::open(&dir.path().join("bsl-search.db")).unwrap();
         store.save_baseline_manifest(&manifest).unwrap();
 

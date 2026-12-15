@@ -1064,7 +1064,7 @@ mod tests {
             )
         }
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path().join("cf");
         let parent_path = root.join("Subsystems/Родитель.xml");
         let child_path = root.join("Subsystems/Родитель/Subsystems/Дочерняя.xml");

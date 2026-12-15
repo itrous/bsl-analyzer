@@ -1691,7 +1691,7 @@ mod tests {
         use crate::diagnostics_state::{DiagnosticsState, ResidentOutcome};
         use std::panic::AssertUnwindSafe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         crate::diagnostics_state::test_support::write_common_module(
             dir.path(),
             "Модуль",
@@ -1742,7 +1742,7 @@ mod tests {
     fn a_retargeted_root_id_is_refused_by_the_selection() {
         use crate::diagnostics_state::{test_support, DiagnosticsState, ResidentOutcome};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let targets = dir.path().join("targets");
         for (target, symbol) in [("one", "ПерваяЦель"), ("two", "ВтораяЦель")] {

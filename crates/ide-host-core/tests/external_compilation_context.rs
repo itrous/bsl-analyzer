@@ -101,7 +101,7 @@ fn host(project: &Project, files: &[(PathBuf, &str)]) -> (AnalysisHost, TestVfs,
 
 #[test]
 fn explicit_external_owners_resolve_their_own_metadata_only() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -140,7 +140,7 @@ fn explicit_external_owners_resolve_their_own_metadata_only() {
 
 #[test]
 fn same_named_external_objects_are_distinct_in_proven_different_owners() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -152,7 +152,7 @@ fn same_named_external_objects_are_distinct_in_proven_different_owners() {
 
 #[test]
 fn ordinary_external_object_does_not_gain_an_unconditional_server_environment() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -193,7 +193,7 @@ fn managed_form(root: &Path, object: &str, code: &str) -> PathBuf {
 
 #[test]
 fn converted_external_form_object_keeps_own_export_and_guard_scope() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "ManagedApplication", "Version8_2_16");
@@ -237,7 +237,7 @@ fn selected_owner_context_follows_prepared_headers_in_independent_views() {
     use hir::CompilationContextOrigin;
     use ide_host_core::{EditorView, WorkspaceSnapshot};
     use std::sync::Arc;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -310,7 +310,7 @@ fn selected_owner_context_follows_prepared_headers_in_independent_views() {
 #[test]
 fn legacy_default_and_unknown_owner_keep_distinct_provenance() {
     for has_main in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         if has_main {
             configuration(
@@ -389,7 +389,7 @@ fn common_module(root: &Path, export: &str) -> PathBuf {
 
 #[test]
 fn selected_owner_bodies_are_prepared_without_becoming_diagnostic_targets() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "ManagedApplication", "Version8_2_16");
@@ -431,7 +431,7 @@ fn selected_owner_bodies_are_prepared_without_becoming_diagnostic_targets() {
 
 #[test]
 fn same_owner_namesakes_and_foreign_extension_dependencies_are_rejected() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "ManagedApplication", "Version8_2_16");
@@ -452,7 +452,7 @@ fn same_owner_namesakes_and_foreign_extension_dependencies_are_rejected() {
 
 #[test]
 fn external_report_main_attribute_reaches_the_report_object_export() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     write(
@@ -503,7 +503,7 @@ fn external_report_main_attribute_reaches_the_report_object_export() {
 
 #[test]
 fn main_project_overrides_do_not_become_facts_of_a_different_owner() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "ManagedApplication", "Version8_2_16");
@@ -533,7 +533,7 @@ fn main_project_overrides_do_not_become_facts_of_a_different_owner() {
 #[test]
 fn dependency_body_and_header_changes_reach_existing_and_reopened_views_without_a_loop() {
     use ide_host_core::{EditorView, SourceBatchChange, WorkspaceBackend};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "ManagedApplication", "Version8_2_16");
@@ -602,7 +602,7 @@ fn dependency_body_and_header_changes_reach_existing_and_reopened_views_without_
 #[test]
 fn ordinary_external_form_checks_own_object_method_guards() {
     use hir::execution_env::EnvFlags;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("base"), "Base", "OrdinaryApplication", "Version8_2_16");
     let object_code = "#Если Сервер Или ТолстыйКлиентОбычноеПриложение Тогда\nПроцедура PublicMethod() Экспорт\nКонецПроцедуры\nПроцедура PrivateMethod()\nКонецПроцедуры\n#КонецЕсли\n#Если Сервер Тогда\nПроцедура ServerOnly() Экспорт\nКонецПроцедуры\n#КонецЕсли\n#Если Не ТолстыйКлиентОбычноеПриложение Тогда\nПроцедура NotOrdinary() Экспорт\nКонецПроцедуры\n#КонецЕсли";

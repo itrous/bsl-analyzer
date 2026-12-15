@@ -350,7 +350,7 @@ fn diagnostics_in(
     source: &str,
     config: &DiagnosticsConfig,
 ) -> Vec<Diagnostic> {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let root = dir.path();
     let relative = match context {
         Context::PlainFile => None,

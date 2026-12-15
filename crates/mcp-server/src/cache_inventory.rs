@@ -553,7 +553,7 @@ mod tests {
 
     impl Family {
         fn new() -> Self {
-            Self { dir: tempfile::tempdir().unwrap() }
+            Self { dir: stdx::test_temp::tempdir().unwrap() }
         }
 
         fn path(&self) -> &Path {
@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn a_marker_whose_tree_still_exists_is_refused() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let dir = family.entry("a");
         std::fs::write(dir.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
             .unwrap();
@@ -682,7 +682,7 @@ mod tests {
     #[test]
     fn a_marker_whose_tree_still_exists_is_removable_when_named() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let dir = family.entry("a");
         std::fs::write(dir.join("workspace.path"), tree.path().to_string_lossy().as_bytes())
             .unwrap();
@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn reading_the_family_changes_nothing() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         family.entry("gone-marker");
         family.entry("unidentified");
         let live = family.entry("live");
@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn a_missing_family_names_itself_in_the_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let missing = dir.path().join("workspaces/v1");
         let error = read_family(&missing, &[], SystemTime::now()).unwrap_err();
         assert!(error.to_string().contains("workspace cache family"), "{error}");

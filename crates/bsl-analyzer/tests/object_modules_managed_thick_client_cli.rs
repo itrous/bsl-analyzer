@@ -153,7 +153,7 @@ fn module_accessibility(root: &Path) -> Vec<(u64, String)> {
 #[test]
 fn object_module_is_judged_in_the_managed_thick_client_of_a_managed_configuration() {
     for run_mode in ["ManagedApplication", "Auto"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         project(dir.path(), run_mode);
         let found = module_accessibility(dir.path());
         let messages: Vec<&str> = found.iter().map(|(_, message)| message.as_str()).collect();
@@ -171,7 +171,7 @@ fn object_module_is_judged_in_the_managed_thick_client_of_a_managed_configuratio
 
 #[test]
 fn object_module_of_an_ordinary_configuration_is_not_judged_in_the_managed_thick_client() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "OrdinaryApplication");
     let found = module_accessibility(dir.path());
     assert!(found.is_empty(), "{found:?}");
@@ -182,7 +182,7 @@ fn object_module_of_an_ordinary_configuration_is_not_judged_in_the_managed_thick
 /// does not see.
 #[test]
 fn object_module_of_an_ordinary_configuration_is_judged_in_a_checked_ordinary_thick_client() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "OrdinaryApplication");
     write(
         &dir.path().join("bsl-analyzer.toml"),

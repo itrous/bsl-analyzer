@@ -60,7 +60,7 @@ fn cr_crlf_above_a_finding_lowers_its_platform_line() {
     // LSP lines (0-based): 0 `Функция`, 1 `А = 1;`, 2 the empty line between the `\r` and the
     // `\r\n`, 3 `Б = 2;`, 4 the query. The platform reads `\r\r\n` as one break, so the query
     // is its line 3.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path(), &module("\r\r\n\tБ = 2;\r\n"));
     let events = analyze(dir.path());
     let finding = finding(&events);
@@ -72,7 +72,7 @@ fn cr_crlf_above_a_finding_lowers_its_platform_line() {
 fn lone_crs_above_a_finding_keep_its_platform_line() {
     // The same shape with lone `\r` instead of `\r\r\n`: both counts see three breaks above
     // the query, so the field is absent.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path(), &module("\r\tБ = 2;\r"));
     let events = analyze(dir.path());
     let finding = finding(&events);
@@ -82,7 +82,7 @@ fn lone_crs_above_a_finding_keep_its_platform_line() {
 
 #[test]
 fn crlf_only_file_carries_no_platform_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path(), &module("\r\n"));
     let events = analyze(dir.path());
     let finding = finding(&events);

@@ -9,7 +9,7 @@ fn run(root: &Path, args: &[&str]) -> std::process::Output {
 }
 
 fn setup() -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("src/cf")).unwrap();
     fs::create_dir_all(temp.path().join("src/cfe/Ext")).unwrap();
     for root in ["src/cf", "src/cfe/Ext"] {

@@ -204,7 +204,7 @@ fn setup_form(body: &str) -> (TempDir, RootDatabaseImpl, FileId) {
 }
 
 fn setup_form_module(text: &str) -> (TempDir, RootDatabaseImpl, FileId) {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let module = form_config(temp.path());
     std::fs::write(&module, text).expect("write module");
     let mut db = RootDatabaseImpl::new();

@@ -125,25 +125,25 @@ fn ordinary_findings() -> Vec<(String, String)> {
 /// properties - with no `[diagnostics]` or `[features]` setting at all.
 #[test]
 fn ordinary_run_mode_turns_ordinary_app_support_on() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "OrdinaryApplication", "");
     assert_eq!(findings(dir.path()), ordinary_findings());
 }
 
 #[test]
 fn managed_run_mode_leaves_ordinary_app_support_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "ManagedApplication", "");
     assert_eq!(findings(dir.path()), managed_findings());
 }
 
 #[test]
 fn an_explicit_setting_overrides_the_run_mode() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "OrdinaryApplication", "[diagnostics]\nordinaryAppSupport = false\n");
     assert_eq!(findings(dir.path()), managed_findings());
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "ManagedApplication", "[diagnostics]\nordinaryAppSupport = true\n");
     assert_eq!(findings(dir.path()), ordinary_findings());
 }

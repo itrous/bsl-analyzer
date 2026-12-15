@@ -54,7 +54,7 @@ fn candidate(path: &str) -> PartitionedBaselineDiagnosticCandidate<()> {
 #[test]
 #[ignore = "release-only 1.6M-entry memory gate"]
 fn loads_and_classifies_1_6m_entries_with_bounded_rss() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let baseline_root = temp.path().join("baselines");
     let object_dir = baseline_root.join("objects/main");
     std::fs::create_dir_all(&object_dir).unwrap();

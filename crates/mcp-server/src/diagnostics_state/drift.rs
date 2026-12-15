@@ -1933,7 +1933,7 @@ mod tests {
         use crate::workspace_handle::WorkspaceRead;
         use ide_host_core::DiskFileState;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         fs::write(root.join("bsl-analyzer.toml"), "[source]\nexclude = [\"Excluded\"]\n").unwrap();
@@ -2017,7 +2017,7 @@ mod tests {
     /// The analyzer's own config file is the control on each.
     #[test]
     fn drift_treats_the_env_file_as_a_project_input() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let env_path = root.join(project_model::PROJECT_ENV_FILE_NAME);
@@ -2053,7 +2053,7 @@ mod tests {
     /// changes the effective config: both channels must see it.
     #[test]
     fn an_extends_parent_edit_is_config_drift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         let shared = dir.path().join("shared");
         fs::create_dir_all(&root).unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
 
     #[test]
     fn config_identity_tracks_a_depends_on_only_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         fs::create_dir_all(root.join("ext/a")).unwrap();
@@ -2108,7 +2108,7 @@ mod tests {
     /// to the project snapshot must still change identity through topology.
     #[test]
     fn config_identity_sees_a_scoped_extension_without_a_config_file_stat() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let project_configs = |include_extension: bool| {
@@ -2153,7 +2153,7 @@ mod tests {
     fn config_edit_triggers_reload_with_new_config() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "bsl-analyzer.toml", "[diagnostics.parameters]\nTypo = false\n");
@@ -2223,7 +2223,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_module_leaves_service_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2307,7 +2307,7 @@ mod tests {
     /// otherwise pay that read on every request and block every other reader while it ran.
     #[test]
     fn a_named_hole_retry_is_paced_like_the_sweep() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2361,7 +2361,7 @@ mod tests {
     /// recorded revision then describes bytes no longer on disk, for good.
     #[test]
     fn a_body_that_returns_to_its_scanned_bytes_after_the_apply_read_others_is_reapplied() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = module_path(root, "Сервер");
@@ -2411,7 +2411,7 @@ mod tests {
     /// about the window that follows it.
     #[test]
     fn only_the_call_that_walked_hands_the_drift_to_the_stream() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2452,7 +2452,7 @@ mod tests {
     /// asked for is re-read for that request, and nothing else is.
     #[test]
     fn a_request_for_a_repaired_file_does_not_wait_out_the_sweep_window() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2502,7 +2502,7 @@ mod tests {
     /// request pays for and does not get is the re-read it asked for.
     #[test]
     fn a_rooted_request_heals_the_hole_it_names() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let cf = root.join("src/cf");
         fs::create_dir_all(&cf).unwrap();
@@ -2572,7 +2572,7 @@ mod tests {
     /// files, where an empty back-link makes them return silently.
     #[test]
     fn a_body_that_becomes_unreadable_loses_its_back_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -2616,7 +2616,7 @@ mod tests {
     /// would have no file-set entry, and the first query through it panics.
     #[test]
     fn a_file_born_unreadable_is_never_interned() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2651,7 +2651,7 @@ mod tests {
     /// and a file that came back readable under the same stat is no drift at all.
     #[test]
     fn the_background_reconciler_notices_a_healed_hole() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = module_path(root, "Сервер");
@@ -2690,7 +2690,7 @@ mod tests {
     /// workspace file".
     #[test]
     fn retiring_a_hole_that_never_served_still_moves_the_resident() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2727,7 +2727,7 @@ mod tests {
     /// map a hole left when it stopped serving.
     #[test]
     fn a_hole_the_classifier_removes_is_removed_completely() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -2774,7 +2774,7 @@ mod tests {
     /// list otherwise, and the back-link then points at a tombstoned FileId.
     #[test]
     fn a_vanished_hole_is_removed_completely() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -2832,7 +2832,7 @@ mod tests {
     /// both is invisible to BOTH classifiers. Nothing but the hole list can notice it.
     #[test]
     fn a_hole_heals_under_an_unchanged_fingerprint() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = module_path(root, "Сервер");
@@ -2875,7 +2875,7 @@ mod tests {
     /// exists to prevent, and neither `served` nor the hole count shows it.
     #[test]
     fn a_healed_body_becomes_readable_again_in_the_substrate() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let body = "&НаСервере\nПроцедура П() Экспорт КонецПроцедуры";
         write_common_module(root, "Сервер", true, body);
@@ -2916,7 +2916,7 @@ mod tests {
     /// incremental `set_file_text` and bumps the generation, with no full rebuild.
     #[test]
     fn incremental_reload_on_body_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -2968,7 +2968,7 @@ mod tests {
     /// diagnostic fires, which requires the `module_file` back-link).
     #[test]
     fn incremental_add_of_new_common_module() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3019,7 +3019,7 @@ mod tests {
     /// it just carries no substrate listing until its `.xml` lands.
     #[test]
     fn incremental_add_of_bare_body_without_descriptor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3046,7 +3046,7 @@ mod tests {
     /// its FileId, and the state stays Ready without a rebuild.
     #[test]
     fn incremental_remove_of_module_body() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write_common_module(root, "Удаляемый", true, "Процедура У()\nКонецПроцедуры");
@@ -3090,7 +3090,7 @@ mod tests {
     /// `Idle` is not a state the wait can end on.
     #[test]
     fn idle_eviction_drops_and_rebuilds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3118,7 +3118,7 @@ mod tests {
     /// count and a bumped generation after, and `reload = none` when not reloading.
     #[test]
     fn status_report_tracks_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3187,7 +3187,7 @@ mod tests {
     /// resolves without a full db rebuild (no reload kicked), and the generation bumps.
     #[test]
     fn xml_add_point_refreshes_substrate_without_full_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3244,7 +3244,7 @@ mod tests {
             )
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write_catalog(root, "Товары", 9);
@@ -3290,7 +3290,7 @@ mod tests {
     /// longer resolves — with no full rebuild.
     #[test]
     fn xml_remove_point_refreshes_substrate_without_full_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write_catalog(root, "Товары", 9);
@@ -3323,7 +3323,7 @@ mod tests {
     /// (no full rebuild) and its diagnostics equal a cold build over the mutated tree.
     #[test]
     fn xml_edit_point_refreshes_and_matches_fresh_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write_catalog(root, "Товары", 9);
@@ -3365,7 +3365,7 @@ mod tests {
     fn analyzer_config_edit_still_full_rebuilds() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "bsl-analyzer.toml", "[diagnostics.parameters]\nTypo = false\n");
@@ -3399,7 +3399,7 @@ mod tests {
     /// through the config-root revision the `load_configuration` query keys on.
     #[test]
     fn non_enrolled_xml_edit_bumps_channel2_without_full_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Config roots are registered under their resolved spelling, and the revision is
         // asked for by the root a path falls under: through a symlinked component the
         // question would land on no root at all and be answered by the global fallback,
@@ -3440,7 +3440,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_subtree_outside_root_xml_edit_is_not_lost() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path();
         let root = base.join("ws");
         std::fs::create_dir_all(&root).unwrap();
@@ -3482,7 +3482,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_subtree_inside_root_xml_edit_point_refreshes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         // Real modules live under `root/RealCM`; `root/CommonModules` is a symlink to it —
         // both inside the root, so canonical paths stay under the root.
@@ -3527,7 +3527,7 @@ mod tests {
     /// bumped — and never loads the whole configuration (the resolver is substrate-only).
     #[test]
     fn metadata_object_finds_added_catalog_without_full_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3562,7 +3562,7 @@ mod tests {
     /// NEVER a hard `Disabled`/`Failed` error. The tool maps `Loading` to a retry envelope.
     #[test]
     fn metadata_read_after_eviction_is_loading_not_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3658,7 +3658,7 @@ mod tests {
     /// path performs NO workspace scan — the whole point of the event-driven path.
     #[test]
     fn event_driven_body_edit_lands_via_drain_without_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3694,7 +3694,7 @@ mod tests {
     /// substrate in place (no full rebuild), again with no scan on the hot path.
     #[test]
     fn event_driven_xml_edit_lands_via_drain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3720,7 +3720,7 @@ mod tests {
     /// applied, but through a scan (parity with the pre-hub behaviour).
     #[test]
     fn degraded_hub_reconciles_via_scan_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3753,7 +3753,7 @@ mod tests {
     /// implementation that moved only one of them off the shared verdict fails here.
     #[test]
     fn a_foreign_cursors_debt_does_not_cost_diagnostics_a_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3785,7 +3785,7 @@ mod tests {
     /// serving whatever the event stream never delivered.
     #[test]
     fn a_hub_that_cannot_deliver_still_sends_diagnostics_to_a_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3810,7 +3810,7 @@ mod tests {
     /// the drift AND degrades the hub so reads revert to scanning until it recovers.
     #[test]
     fn reconciler_catches_undelivered_drift_and_degrades() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3857,7 +3857,7 @@ mod tests {
     fn event_driven_config_edit_full_rebuilds() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "bsl-analyzer.toml", "[diagnostics.parameters]\nTypo = false\n");
@@ -3886,7 +3886,7 @@ mod tests {
     fn events_after_rebuild_apply_to_the_new_resident() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Resolved, because the wait below asks the drift baseline about this file and the
         // baseline is keyed the way the scan spells its paths — resolved. An unresolved
         // link component in a temporary directory would make the question address nothing.
@@ -3946,7 +3946,7 @@ mod tests {
     /// resident looking healthy, with the events it missed already reclaimed.
     #[test]
     fn a_rebuild_that_takes_a_fresh_cursor_keeps_the_reconcile_it_owed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -3971,7 +3971,7 @@ mod tests {
     /// the watchdog tick a minute and a half later.
     #[test]
     fn a_successful_rebuild_settles_the_debt_it_carried() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4029,7 +4029,7 @@ mod tests {
     /// cursor's position away with the debt and dropped that edit.
     #[test]
     fn an_edit_from_the_rebuild_window_survives_the_settling_of_its_debt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4096,7 +4096,7 @@ mod tests {
     /// and the cut would vanish with the resident reading as fresh.
     #[test]
     fn an_overflow_during_the_rebuild_window_is_not_settled_by_the_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4142,7 +4142,7 @@ mod tests {
     /// of it.
     #[test]
     fn eviction_releases_hub_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4171,7 +4171,7 @@ mod tests {
     /// no cursor to hold. What is under test is the write-back, not the sweeper's clock.
     #[test]
     fn a_drain_in_flight_never_resurrects_the_evicted_cursor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4225,7 +4225,7 @@ mod tests {
     /// from a scan fallback.
     #[test]
     fn status_report_exposes_watch_mode() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4248,7 +4248,7 @@ mod tests {
     /// With the old drain-before-reload-check order this test fails (the edit is lost).
     #[test]
     fn edit_during_rebuild_applies_after_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4294,7 +4294,7 @@ mod tests {
     /// fails (the scan sees drift and degrades).
     #[test]
     fn reconciler_does_not_degrade_a_late_delivered_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4439,7 +4439,7 @@ mod tests {
     /// reconcile with another one — charged to every consumer of the hub, not just this one.
     #[test]
     fn a_path_delivered_alongside_a_rescan_is_not_a_miss() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4490,7 +4490,7 @@ mod tests {
     /// was taken is absent from it, so it reads as a deletion and is applied as one.
     #[test]
     fn a_scan_taken_before_the_baseline_moved_is_not_applied() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Resolved once, because the entry below stands for one the hub would deliver and
         // the hub spells its canonical key canonically. A temporary directory can be
         // reached through a symlinked component, and an entry keyed by the unresolved
@@ -4548,7 +4548,7 @@ mod tests {
     /// unapplied, and unreported, until the watchdog tick.
     #[test]
     fn a_refused_scan_re_arms_the_obligation_to_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4592,7 +4592,7 @@ mod tests {
     /// applicable: the refusal has to drop it.
     #[test]
     fn a_refused_snapshot_does_not_stay_in_the_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4639,7 +4639,7 @@ mod tests {
     /// from before it would rebase the freshly built baseline back onto its own older view.
     #[test]
     fn a_scan_taken_before_a_rebuild_is_not_applied_to_the_new_resident() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4693,7 +4693,7 @@ mod tests {
     fn a_stale_config_snapshot_does_not_rebuild_but_re_arms_the_scan() {
         use ide::DiagnosticCode;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4793,7 +4793,7 @@ mod tests {
     /// drift interval is served a snapshot the baseline has already outrun.
     #[test]
     fn applying_entries_drops_the_scan_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4826,7 +4826,7 @@ mod tests {
     /// the cache to cool.
     #[test]
     fn a_read_applies_the_entries_delivered_with_a_rescan_demand() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4883,7 +4883,7 @@ mod tests {
     /// batch also carried entries. An empty batch is the case where nothing else would.
     #[test]
     fn a_read_still_scans_when_the_rescan_demand_carries_no_entries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4909,7 +4909,7 @@ mod tests {
     /// applying the batch's own entries it waits for the cache to cool.
     #[test]
     fn an_event_delivered_after_the_scan_is_applied_in_the_same_tick() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -4972,7 +4972,7 @@ mod tests {
     /// Matching delivered paths by equality alone therefore calls every descendant a miss.
     #[test]
     fn the_descendants_of_a_delivered_vanished_directory_are_not_missed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Resolved, because the drain entry this stand looks for carries the resolved
         // spelling — that is the key the hub guarantees against the scan universe — and a
         // temporary directory can be reached through a link component.
@@ -5026,7 +5026,7 @@ mod tests {
     /// which only fingerprints `root.join(name)`. A subtree toml edit is not a rebuild trigger.
     #[test]
     fn subdir_config_file_is_not_config_drift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // A toml deep in the tree, NOT the root analyzer config.
@@ -5061,7 +5061,7 @@ mod tests {
     /// Without extension coverage this drift would be invisible until the 90s reconciler.
     #[test]
     fn extension_root_edit_lands_via_drain() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         // Nested layout: config source under `src/cf`, with an explicitly-scoped extension
@@ -5137,7 +5137,7 @@ mod tests {
     /// hot path. `apply_drained_entries` already ignores non-`.bsl`/`.xml`/config paths.
     #[test]
     fn non_scan_file_delivery_is_a_noop() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5338,7 +5338,7 @@ mod tests {
         /// the directory readable again, a REAL removal does unregister it.
         #[test]
         fn an_unreadable_directory_does_not_unregister_a_live_module() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5378,7 +5378,7 @@ mod tests {
         /// point-refresh, not the `.bsl` removal bucket).
         #[test]
         fn an_unreadable_directory_does_not_undiscover_a_metadata_object() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_catalog(root, "Товары", 9);
@@ -5418,7 +5418,7 @@ mod tests {
         /// the real removal below has nothing to be compared against.
         #[test]
         fn an_edit_beside_a_hidden_subtree_keeps_its_keys() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5466,7 +5466,7 @@ mod tests {
         fn a_config_edit_does_not_rebuild_over_a_tree_it_cannot_read() {
             use ide::DiagnosticCode;
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5529,7 +5529,7 @@ mod tests {
         /// applier instead of the diff.
         #[test]
         fn a_visible_xml_edit_does_not_restate_a_root_through_a_closed_door() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_catalog(root, "Товары", 9);
@@ -5577,7 +5577,7 @@ mod tests {
         fn a_delivered_config_edit_does_not_rebuild_over_a_tree_it_cannot_read() {
             use ide::DiagnosticCode;
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5648,7 +5648,7 @@ mod tests {
         /// find it again, and the refusal is what has to ask for one.
         #[test]
         fn a_declined_rebuild_does_not_swallow_the_events_it_consumed() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5709,7 +5709,7 @@ mod tests {
         /// walks.
         #[test]
         fn a_postponed_config_edit_does_not_cost_a_walk_per_read() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5747,7 +5747,7 @@ mod tests {
         /// keeps working.
         #[test]
         fn a_pending_config_edit_admits_no_new_files() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5798,7 +5798,7 @@ mod tests {
         /// healthy-hub path admitting files the scan path had just refused.
         #[test]
         fn a_pending_config_edit_admits_no_new_files_through_the_drain() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5870,7 +5870,7 @@ mod tests {
         /// a key it never held is an admission, a key it holds is an edit or a removal.
         #[test]
         fn a_pending_config_edit_admits_no_new_descriptors_through_the_drain() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -5939,7 +5939,7 @@ mod tests {
         /// owed no event, because nothing changed.
         #[test]
         fn an_unproven_removal_does_not_degrade_the_hub() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Скрытый", true, "Процедура С()\nКонецПроцедуры");
@@ -6003,7 +6003,7 @@ mod tests {
     /// watched configuration root still arrive through the event path.
     #[test]
     fn a_forced_rescan_finds_files_in_a_scoped_root_the_hub_does_not_watch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         // The main scan root is a grandchild; the scoped extension is intentionally left
@@ -6132,7 +6132,7 @@ mod tests {
     /// above cannot exercise, because a healthy hub never fills the cache at all.
     #[test]
     fn a_forced_rescan_finds_a_module_written_inside_the_drift_window() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 

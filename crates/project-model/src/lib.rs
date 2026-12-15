@@ -4681,7 +4681,7 @@ mod root_probe_case_tests {
 
     #[test]
     fn a_case_variant_configuration_xml_names_the_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("cf");
         std::fs::create_dir_all(&cf).unwrap();
         std::fs::write(
@@ -4732,7 +4732,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
-    use tempfile::tempdir;
 
     /// Bound of a wait for an event that a regression would never deliver: 60 s under
     /// `timing_contract`, and ten minutes otherwise.
@@ -4859,7 +4858,7 @@ mod tests {
 
     #[test]
     fn project_config_reads_target_platform_version_toml() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-analyzer.toml");
         fs::write(&path, "target_platform_version = \"8.3.27.1644\"\n").unwrap();
         let config = ProjectConfig::load_from_file(&path).unwrap();
@@ -4874,7 +4873,7 @@ mod tests {
 
     #[test]
     fn platform_help_reads_toml_and_resolves_paths_from_config_dir() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config =
             load_toml(dir.path(), "[platform_help]\nsource = \"installed\"\npath = \"hbk\"\n")
                 .unwrap();
@@ -4908,7 +4907,7 @@ mod tests {
 
     #[test]
     fn platform_help_and_compatibility_settings_coexist() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let toml = load_toml(
             dir.path(),
             "target_platform_version = \"8.3.27\"\nmin_platform_version = \"8.3.17\"\ncompatibility_mode = \"8.3.15\"\n[platform_help]\nsource = \"auto\"\n",
@@ -4961,7 +4960,7 @@ mod tests {
 
     #[test]
     fn platform_help_rejects_malformed_values_as_config_errors() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for body in [
             "[platform_help]\nsource = \"process\"\n",
             "[platform_help]\nsource = \"Installed\"\n",
@@ -4990,7 +4989,7 @@ mod tests {
 
     #[test]
     fn project_config_reads_min_platform_version_toml() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-analyzer.toml");
         fs::write(&path, "min_platform_version = \"8.3.17\"\n").unwrap();
         let config = ProjectConfig::load_from_file(&path).unwrap();
@@ -5007,7 +5006,7 @@ mod tests {
             serde_json::from_str(r#"{"compatibility_mode":"Version8_3_17"}"#).unwrap();
         assert_eq!(snake.compatibility_mode.as_deref(), Some("Version8_3_17"));
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-analyzer.toml");
         fs::write(&path, "compatibility_mode = \"8.3.15\"\n").unwrap();
         let config = ProjectConfig::load_from_file(&path).unwrap();
@@ -5062,7 +5061,7 @@ mod tests {
 
     #[test]
     fn project_ordinary_forms_in_managed_app_comes_from_the_main_configuration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = Project::with_config(dir.path(), ProjectConfig::default()).unwrap();
         assert_eq!(project.ordinary_forms_in_managed_app(), None, "no configuration");
 
@@ -5096,7 +5095,7 @@ mod tests {
 
     #[test]
     fn ordinary_app_support_is_derived_from_default_run_mode_when_absent() {
-        let ordinary = tempdir().unwrap();
+        let ordinary = stdx::test_temp::tempdir().unwrap();
         let project = run_mode_project(ordinary.path(), "OrdinaryApplication", "");
         assert_eq!(
             project.ordinary_app_support(),
@@ -5104,7 +5103,7 @@ mod tests {
         );
         assert_eq!(project.diagnostics_rules_json()["ordinaryAppSupport"], true);
 
-        let managed = tempdir().unwrap();
+        let managed = stdx::test_temp::tempdir().unwrap();
         let project = run_mode_project(managed.path(), "ManagedApplication", "");
         assert_eq!(
             project.ordinary_app_support(),
@@ -5112,7 +5111,7 @@ mod tests {
         );
         assert_eq!(project.diagnostics_rules_json()["ordinaryAppSupport"], false);
 
-        let auto = tempdir().unwrap();
+        let auto = stdx::test_temp::tempdir().unwrap();
         let project = run_mode_project(auto.path(), "Auto", "");
         assert_eq!(
             project.ordinary_app_support(),
@@ -5122,7 +5121,7 @@ mod tests {
 
     #[test]
     fn explicit_ordinary_app_support_wins_over_default_run_mode() {
-        let ordinary = tempdir().unwrap();
+        let ordinary = stdx::test_temp::tempdir().unwrap();
         let project = run_mode_project(
             ordinary.path(),
             "OrdinaryApplication",
@@ -5134,14 +5133,14 @@ mod tests {
         );
         assert_eq!(project.diagnostics_rules_json()["ordinaryAppSupport"], false);
 
-        let managed = tempdir().unwrap();
+        let managed = stdx::test_temp::tempdir().unwrap();
         let project =
             run_mode_project(managed.path(), "ManagedApplication", "ordinaryAppSupport = true\n");
         assert_eq!(project.ordinary_app_support(), Some((true, OrdinaryAppSupportSource::Setting)));
         assert_eq!(project.diagnostics_rules_json()["ordinaryAppSupport"], true);
 
         // A non-boolean setting is the loader's error to report, not a cue to derive.
-        let invalid = tempdir().unwrap();
+        let invalid = stdx::test_temp::tempdir().unwrap();
         let project = run_mode_project(
             invalid.path(),
             "OrdinaryApplication",
@@ -5153,7 +5152,7 @@ mod tests {
 
     #[test]
     fn ordinary_app_support_without_a_configuration_stays_unset() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "[diagnostics]\n").unwrap();
         let project = Project::new(dir.path()).unwrap();
         assert_eq!(project.ordinary_app_support(), None);
@@ -5172,7 +5171,7 @@ mod tests {
 
     #[test]
     fn project_compatibility_mode_prefers_the_setting() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("src").join("cf");
         fs::create_dir_all(&cf).unwrap();
         fs::write(
@@ -5197,7 +5196,7 @@ mod tests {
 
     #[test]
     fn extends_merges_nested_tables_and_replaces_scalars_and_arrays() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path().join("shared").join("base.toml");
         fs::create_dir_all(base.parent().unwrap()).unwrap();
         fs::write(
@@ -5237,7 +5236,7 @@ mod tests {
 
     #[test]
     fn extends_reads_relative_paths_of_the_parent_against_the_child() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = dir.path().join("shared");
         fs::create_dir_all(&shared).unwrap();
         fs::write(
@@ -5274,7 +5273,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn extends_climbs_out_of_a_symlinked_project_directory_like_the_kernel() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         fs::create_dir_all(real.join("proj")).unwrap();
         fs::create_dir_all(real.join("shared")).unwrap();
@@ -5294,7 +5293,7 @@ mod tests {
 
     #[test]
     fn extends_follows_a_chain_relative_to_each_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let top = dir.path().join("top");
         let mid = dir.path().join("mid");
         let project = dir.path().join("project");
@@ -5323,7 +5322,7 @@ mod tests {
 
     #[test]
     fn extends_cycle_is_an_error_naming_the_files() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let a = dir.path().join("a.toml");
         let b = dir.path().join("b.toml");
         fs::write(&a, "extends = \"b.toml\"\n").unwrap();
@@ -5340,7 +5339,7 @@ mod tests {
 
     #[test]
     fn extends_parent_missing_or_broken_is_an_error_naming_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let child = dir.path().join("bsl-analyzer.toml");
         fs::write(&child, "extends = \"missing.toml\"\n").unwrap();
         let error = ProjectConfig::load_from_file(&child).unwrap_err();
@@ -5377,7 +5376,7 @@ mod tests {
 
     #[test]
     fn extends_in_a_json_config_is_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let json = dir.path().join(".bsl-analyzer.json");
         fs::write(&json, r#"{"extends": "base.toml"}"#).unwrap();
         let error = ProjectConfig::load_from_file(&json).unwrap_err();
@@ -5453,7 +5452,7 @@ mod tests {
 
     #[test]
     fn token_profile_fields_deserialize_and_project_tokenizer_paths_use_config_origin() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config_dir = dir.path().join("config");
         fs::create_dir_all(&config_dir).unwrap();
         let config_path = config_dir.join("bsl-analyzer.toml");
@@ -5645,7 +5644,7 @@ mod tests {
 
     #[test]
     fn current_git_branch_reads_direct_git_dir() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/test\n").unwrap();
@@ -5655,7 +5654,7 @@ mod tests {
 
     #[test]
     fn current_git_branch_reads_gitdir_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let actual_git_dir = dir.path().join(".git-data");
         fs::create_dir_all(&actual_git_dir).unwrap();
         fs::write(actual_git_dir.join("HEAD"), "ref: refs/heads/develop\n").unwrap();
@@ -5666,7 +5665,7 @@ mod tests {
 
     #[test]
     fn current_git_branch_returns_none_for_detached_head() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         fs::write(git_dir.join("HEAD"), "0123456789abcdef\n").unwrap();
@@ -5676,7 +5675,7 @@ mod tests {
 
     #[test]
     fn current_git_commit_reads_direct_git_dir_ref() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         let ref_file = git_dir.join("refs/heads/feature/test");
         fs::create_dir_all(ref_file.parent().unwrap()).unwrap();
@@ -5688,7 +5687,7 @@ mod tests {
 
     #[test]
     fn current_git_commit_reads_detached_head() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         fs::write(git_dir.join("HEAD"), "0123456789abcdef\n").unwrap();
@@ -5877,7 +5876,7 @@ extensions = [{ name = "T", path = "src/cfe/T", depends_on = ["Y"], scope = "Inf
 
     #[test]
     fn included_legacy_extension_loads_and_excluded_legacy_is_silent() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/Legacy");
 
         let config =
@@ -5955,7 +5954,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn structured_entry_with_glob_path_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = ProjectConfig {
             extensions: Some(vec![structured("T", "src/cfe/*", &[])]),
             ..Default::default()
@@ -5969,7 +5968,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn structured_entry_with_missing_path_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = ProjectConfig {
             extensions: Some(vec![structured("T", "src/cfe/T", &[])]),
             ..Default::default()
@@ -5983,7 +5982,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn structured_entry_without_configuration_xml_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/cfe/T")).unwrap();
         let config = ProjectConfig {
             extensions: Some(vec![structured("T", "src/cfe/T", &[])]),
@@ -5998,7 +5997,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn structured_entry_duplicating_a_path_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/Ext");
         let config = ProjectConfig {
             extensions: Some(vec!["src/cfe/Ext".into(), structured("Named", "./src/cfe/Ext", &[])]),
@@ -6013,7 +6012,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn depends_on_builds_a_project_with_the_declared_closure() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "vendor/yaxunit");
         touch_extension(dir.path(), "src/cfe/TESTS");
         let config = ProjectConfig {
@@ -6039,7 +6038,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn depends_on_unknown_name_reports_the_specific_error() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/TESTS");
         // The dependency target exists on disk but is skipped (no
         // Configuration.xml), so the edge must dangle into a hard error.
@@ -6060,7 +6059,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn included_legacy_entries_keep_structured_and_path_scopes() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "vendor/yaxunit");
         touch_extension(dir.path(), "src/cfe/TESTS");
         let config = ProjectConfig {
@@ -6079,7 +6078,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn topology_fingerprint_changes_when_an_extension_is_added() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/A");
         touch_extension(dir.path(), "src/cfe/B");
         let fingerprint = |exts: &[&str]| {
@@ -6120,7 +6119,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_glob_expands_to_all_subdirs_with_configuration_xml() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
         touch_extension(root, "src/cfe/YAxUnit");
@@ -6137,7 +6136,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_glob_honours_prefix_wildcard() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/БУС_ОбменДанными");
         touch_extension(root, "src/cfe/YAxUnit");
@@ -6154,7 +6153,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_glob_and_explicit_paths_dedup() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
 
@@ -6168,7 +6167,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extensions_auto_discovered_from_src_cfe_when_unset() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
         touch_extension(root, "src/cfe/YAxUnit");
@@ -6201,7 +6200,7 @@ extensions = [{ name = "T" }]
             "this test measures the .env path; the process environment wins over it, \
              so {SHARED_CONFIGURATIONS_ROOT_ENV} must be unset to run it"
         );
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_configuration(root, "configurations/UT11/1.0.0");
         let project_root = root.join("project");
@@ -6258,7 +6257,7 @@ extensions = [{ name = "T" }]
     /// variable that is plainly there in the file.
     #[test]
     fn a_dotenv_file_is_read_through_a_leading_bom() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join(PROJECT_ENV_FILE_NAME);
         let line = format!("{SHARED_CONFIGURATIONS_ROOT_ENV}=/opt/configurations\n");
 
@@ -6292,7 +6291,7 @@ extensions = [{ name = "T" }]
             .unwrap();
         }
         let notice_for = |build: &dyn Fn(&std::path::Path)| -> Option<String> {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             build(dir.path());
             Project::new(dir.path()).unwrap().standalone_extension_notice()
         };
@@ -6353,7 +6352,7 @@ extensions = [{ name = "T" }]
     /// diagnostics.
     #[test]
     fn a_plain_directory_of_sources_keeps_its_anonymous_base_partition() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let config = ProjectConfig {
             diagnostics: partitioned_config("baselines", vec![]),
@@ -6396,7 +6395,7 @@ extensions = [{ name = "T" }]
             .unwrap();
         }
         let plan_for = |with_base: bool| {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             extension_at(root, "Расширения/A");
             extension_at(root, "Расширения/B");
@@ -6504,7 +6503,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extensions_auto_discovery_supports_russian_container() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "Расширения/FeatureA");
         touch_extension(root, "Расширения/FeatureB");
@@ -6516,7 +6515,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_only_russian_layout_is_not_misidentified_as_base_configuration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let extension = root.join("Расширения/Feature");
         std::fs::create_dir_all(&extension).unwrap();
@@ -6537,7 +6536,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extensions_auto_discovery_falls_back_to_bare_cfe() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "cfe/SomeExt");
 
@@ -6548,7 +6547,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn explicit_extensions_disable_auto_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
         touch_extension(root, "src/cfe/YAxUnit");
@@ -6565,7 +6564,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn explicit_empty_extensions_opt_out_of_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
 
@@ -6582,7 +6581,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn an_extension_root_is_told_apart_from_a_main_configuration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         // A main configuration carries ConfigurationExtensionCompatibilityMode
         // too, so that element cannot be the marker.
@@ -6607,7 +6606,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn the_marker_is_found_past_a_realistic_amount_of_preamble() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Real dumps put the marker about 3 KB in; pad well beyond that to show
         // the probe window is not the binding constraint.
         let padding = " ".repeat(64 * 1024);
@@ -6625,7 +6624,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn the_marker_is_found_far_past_any_fixed_probe_window() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Padding well past any fixed prefix bound: the scan is ended by
         // `</Properties>`, not by a byte count.
         let padding = "x".repeat(512 * 1024);
@@ -6643,7 +6642,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn a_marker_inside_a_comment_declares_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(
             &dir.path().join("cf"),
             "<MetaDataObject><Configuration><Properties>\
@@ -6659,7 +6658,7 @@ extensions = [{ name = "T" }]
     fn a_fifo_named_configuration_xml_does_not_block_the_scan() {
         use std::sync::mpsc;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("weird");
         std::fs::create_dir_all(&root).unwrap();
         let fifo = root.join("Configuration.xml");
@@ -6739,7 +6738,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn override_empty_list_opts_out_of_a_configured_list() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/FromConfig");
 
@@ -6755,7 +6754,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn override_empty_list_opts_out_of_auto_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/Discovered");
 
@@ -6770,7 +6769,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn override_list_beats_a_configured_opt_out() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "vendor/flag");
 
@@ -6788,7 +6787,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn same_source_set_from_config_and_from_override_share_a_fingerprint() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cf");
         touch_extension(root, "ext");
@@ -6821,7 +6820,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn override_root_reaches_configuration_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         // Negative control: without the override the config declares no root.
@@ -6851,7 +6850,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_is_resolved_from_the_config_directory_not_the_source_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project_root = dir.path().join("project");
         let config_dir = project_root.join("ci");
         fs::create_dir_all(&config_dir).unwrap();
@@ -6877,8 +6876,8 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_is_resolved_from_an_external_config_directory() {
-        let project = tempdir().unwrap();
-        let config = tempdir().unwrap();
+        let project = stdx::test_temp::tempdir().unwrap();
+        let config = stdx::test_temp::tempdir().unwrap();
         let path = config.path().join("bsl-analyzer.toml");
         fs::write(&path, "[source]\nroot = \".\"\nexclude = [\".\"]\n").unwrap();
 
@@ -6896,7 +6895,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn an_explicit_empty_source_exclude_is_the_same_as_an_absent_one() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/Allowed.bsl"), "").unwrap();
@@ -6933,7 +6932,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_globs_take_matching_files_out_of_the_scan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for relative in [
             "Allowed.bsl",
@@ -6984,7 +6983,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_globs_are_relative_to_the_config_directory() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project_root = dir.path().join("project");
         let config_dir = project_root.join("ci");
         fs::create_dir_all(&config_dir).unwrap();
@@ -7000,7 +6999,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn an_absent_or_empty_exclude_globs_changes_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("bsl-analyzer.toml");
         let load = |body: &str| {
@@ -7017,7 +7016,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_globs_reject_unusable_patterns() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-analyzer.toml");
 
         fs::write(&path, "[source]\nexclude_globs = \"temp\"\n").unwrap();
@@ -7034,7 +7033,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclude_rejects_non_lists_absolute_paths_and_empty_entries() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-analyzer.toml");
 
         fs::write(&path, "[source]\nexclude = \".tmp\"\n").unwrap();
@@ -7051,7 +7050,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn excluding_every_declared_source_yields_an_intentionally_empty_project() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_configuration_xml(&root.join("src/cf"), "<Configuration/>");
         touch_extension(root, "src/cfe/VisibleWithoutExclude");
@@ -7091,7 +7090,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn exclusions_apply_to_the_descriptorless_fallback_and_to_a_discovered_configuration() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("src/.tmp")).unwrap();
         fs::write(root.join("src/Allowed.bsl"), "").unwrap();
@@ -7123,7 +7122,7 @@ extensions = [{ name = "T" }]
         assert!(discovered_scan.files.iter().any(|file| file.walked.ends_with("Allowed.bsl")));
         assert!(discovered_scan.files.iter().all(|file| !file.walked.ends_with("Hidden.bsl")));
 
-        let root_mode_dir = tempdir().unwrap();
+        let root_mode_dir = stdx::test_temp::tempdir().unwrap();
         let project_root = root_mode_dir.path();
         fs::create_dir_all(project_root.join(".tmp")).unwrap();
         fs::write(project_root.join("Allowed.bsl"), "").unwrap();
@@ -7157,7 +7156,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclusions_prune_recursive_configuration_and_extension_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_configuration_xml(&root.join("a-hidden"), "<Configuration/>");
         write_configuration_xml(&root.join("z-allowed"), "<Configuration/>");
@@ -7192,7 +7191,7 @@ extensions = [{ name = "T" }]
             .iter()
             .all(|path| !path.starts_with(root.join("src/cfe/Hidden"))));
 
-        let nested_dir = tempdir().unwrap();
+        let nested_dir = stdx::test_temp::tempdir().unwrap();
         let nested_root = nested_dir.path();
         write_configuration_xml(&nested_root.join("excluded/deep"), "<Configuration/>");
         std::fs::write(nested_root.join("Allowed.bsl"), "").unwrap();
@@ -7213,7 +7212,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn source_exclusions_follow_validation_and_rebuild_survivor_closures() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("base"), "<Configuration/>");
         touch_extension(dir.path(), "ext/a");
         touch_extension(dir.path(), "ext/b");
@@ -7256,7 +7255,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn no_extensions_when_no_cfe_dir() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cf"); // main config only, no extensions dir
 
@@ -7266,7 +7265,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_glob_rejects_wildcard_outside_final_segment() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
 
@@ -7281,7 +7280,7 @@ extensions = [{ name = "T" }]
 
     #[test]
     fn extension_glob_dedups_dot_slash_against_glob() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         touch_extension(root, "src/cfe/BMS_RU_UT");
 
@@ -7379,7 +7378,7 @@ LineLength = { maxLineLength = 120 }
 
     #[test]
     fn diagnostics_baseline_path_uses_toml_origin_and_stays_out_of_rules() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config_dir = dir.path().join("config");
         fs::create_dir(&config_dir).unwrap();
         let path = config_dir.join("project.toml");
@@ -7408,7 +7407,7 @@ LineLength = { maxLineLength = 120 }
 
     #[test]
     fn diagnostics_baseline_path_uses_json_origin_and_stays_out_of_rules() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("custom.json");
         fs::write(
             &path,
@@ -7429,7 +7428,7 @@ LineLength = { maxLineLength = 120 }
 
     #[test]
     fn partitioned_baseline_config_contract() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config_dir = dir.path().join("config");
         fs::create_dir(&config_dir).unwrap();
         let path = config_dir.join("project.toml");
@@ -7500,7 +7499,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn selective_baseline_rejects_empty_duplicate_unknown_and_legacy_include() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/Sales");
         touch_extension(dir.path(), "src/cfe/Vendor");
@@ -7579,7 +7578,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn partitioned_baseline_config_contract_rejects_conflicting_modes() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for baseline in [
             DiagnosticsBaselineConfig {
                 path: Some("baseline.json".to_owned()),
@@ -7616,7 +7615,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn partitioned_baseline_config_contract_rejects_absolute_and_parent_paths() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for directory in ["../baselines", "/tmp/baselines"] {
             let config = ProjectConfig {
                 diagnostics: ProjectDiagnosticsConfig {
@@ -7653,7 +7652,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_partition_identity_and_ownership() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         for name in ["A", "B", "C"] {
             touch_extension(dir.path(), &format!("src/cfe/{name}"));
@@ -7715,7 +7714,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn selective_baseline_policy_plan() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         for name in ["A", "B", "C"] {
             touch_extension(dir.path(), &format!("src/cfe/{name}"));
@@ -7791,7 +7790,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn selective_baseline_selection_fingerprint() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
 
@@ -7845,7 +7844,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_partition_identity_and_ownership_rejects_bad_groups() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
         let extensions = Some(vec![structured("A", "src/cfe/A", &[])]);
@@ -7897,7 +7896,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_partition_identity_bounds_machine_ids() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
         let config = ProjectConfig {
@@ -7924,7 +7923,7 @@ include = ["main", "extension:Sales"]
     /// published set.
     #[test]
     fn diagnostics_partition_scope_fingerprint_ignores_declaration_order() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
         touch_extension(dir.path(), "src/cfe/C");
@@ -7958,7 +7957,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn dependency_scopes_are_part_of_extension_and_group_baseline_identity() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
         touch_extension(dir.path(), "src/cfe/B");
@@ -8068,7 +8067,7 @@ include = ["main", "extension:Sales"]
     /// would reject an ordinary one at half the length it allows in Latin.
     #[test]
     fn diagnostics_partition_id_accepts_a_russian_extension_name() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         // Long enough that the id exceeds the limit when counted in BYTES but not in
         // characters: an input on which byte counting and character counting differ.
@@ -8092,7 +8091,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_partition_identity_and_ownership_rejects_legacy_and_nested_roots() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/A");
         let legacy = ProjectConfig {
@@ -8107,7 +8106,7 @@ include = ["main", "extension:Sales"]
             .unwrap_err();
         assert!(matches!(error, DiagnosticsBaselineProjectError::LegacyExtension(_)));
 
-        let nested_dir = tempdir().unwrap();
+        let nested_dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&nested_dir.path().join("src"), "<xml/>");
         touch_extension(nested_dir.path(), "src/cfe/A");
         let nested = ProjectConfig {
@@ -8125,7 +8124,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_baseline_scope_preserves_topology_and_normalized_paths() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         touch_extension(dir.path(), "src/cfe/vendor");
         touch_extension(dir.path(), "src/cfe/tests");
@@ -8176,7 +8175,7 @@ include = ["main", "extension:Sales"]
             return;
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("project");
         let other = dir.path().join("other");
         write_configuration_xml(&root.join("src/cf"), "<xml/>");
@@ -8201,7 +8200,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_baseline_scope_rejects_external_roots_and_target() {
-        let parent = tempdir().unwrap();
+        let parent = stdx::test_temp::tempdir().unwrap();
         let root = parent.path().join("project");
         let outside = parent.path().join("outside");
         fs::create_dir(&root).unwrap();
@@ -8235,7 +8234,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn diagnostics_baseline_scope_rejects_root_collision() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         let config = ProjectConfig {
             diagnostics: baseline_config("baseline.json"),
@@ -8253,7 +8252,7 @@ include = ["main", "extension:Sales"]
     fn diagnostics_baseline_scope_rejects_symlink_target() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_configuration_xml(&dir.path().join("src/cf"), "<xml/>");
         fs::write(dir.path().join("real.json"), "{}").unwrap();
         symlink("real.json", dir.path().join("baseline.json")).unwrap();
@@ -8280,7 +8279,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn load_prefers_toml_over_json() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nroot = \"from-toml\"\n")
             .unwrap();
         fs::write(dir.path().join(".bsl-analyzer.json"), r#"{"configurationRoot": "from-json"}"#)
@@ -8291,7 +8290,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn load_falls_back_to_json_when_no_toml() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join(".bsl-analyzer.json"), r#"{"configurationRoot": "from-json"}"#)
             .unwrap();
         let config = ProjectConfig::load(dir.path()).unwrap().unwrap();
@@ -8300,7 +8299,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn toml_present_but_invalid_blocks_json_fallback() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "invalid {{{{ toml").unwrap();
         fs::write(dir.path().join(".bsl-analyzer.json"), r#"{"configurationRoot": "from-json"}"#)
             .unwrap();
@@ -8378,7 +8377,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_invalid_helper_response_is_protocol_error() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             dbname: Some("testdb".to_owned()),
@@ -8393,7 +8392,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_helper_returns_wrong_protocol() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             dbname: Some("testdb".to_owned()),
@@ -8412,7 +8411,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_helper_returns_unsupported_scheme() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             dbname: Some("testdb".to_owned()),
@@ -8431,7 +8430,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_target_mismatch_host() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("expected-host".to_owned()),
             dbname: Some("testdb".to_owned()),
@@ -8450,7 +8449,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_target_mismatch_dbname() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             port: Some(5433),
@@ -8469,7 +8468,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_resolves_via_tiny_helper_program() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             port: Some(5433),
@@ -8490,7 +8489,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn resolve_postgres_url_rejected_by_helper_is_terminal() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = SearchPostgresConfig {
             host: Some("localhost".to_owned()),
             dbname: Some("testdb".to_owned()),
@@ -8566,7 +8565,7 @@ include = ["main", "extension:Sales"]
             let config: ProjectConfig =
                 serde_json::from_str(&format!(r#"{{"features":{{"{key}":7}}}}"#)).unwrap();
             assert_eq!(config.features.metadata_references_max_files.get(), 7);
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             fs::write(dir.path().join("bsl-analyzer.toml"), format!("[features]\n{key} = 7\n"))
                 .unwrap();
             assert_eq!(
@@ -8618,7 +8617,7 @@ include = ["main", "extension:Sales"]
 
     #[test]
     fn project_config_load_from_toml_disables_narrowing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let toml_path = dir.path().join("bsl-analyzer.toml");
         fs::write(
             &toml_path,
@@ -8646,7 +8645,7 @@ type_narrowing = false
         let empty: ProjectConfig = serde_json::from_str(r#"{"features": {}}"#).unwrap();
         assert!(empty.features.map_key_types, "a `features` section without the key");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "[features]\n").unwrap();
         let config = ProjectConfig::load(dir.path()).unwrap().unwrap();
         assert!(config.features.map_key_types, "an empty `[features]` table");
@@ -8655,7 +8654,7 @@ type_narrowing = false
     #[test]
     fn map_key_types_reads_the_camel_and_the_snake_spellings_in_toml() {
         for key in ["mapKeyTypes", "map_key_types"] {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             fs::write(dir.path().join("bsl-analyzer.toml"), format!("[features]\n{key} = false\n"))
                 .unwrap();
             let config = ProjectConfig::load(dir.path()).unwrap().unwrap();
@@ -8738,7 +8737,7 @@ type_narrowing = false
 
     #[test]
     fn discover_finds_the_config_in_an_ancestor_and_reports_its_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_config(dir.path(), "bsl-analyzer.toml", "");
         let start = dir.path().join("src/cf");
         fs::create_dir_all(&start).unwrap();
@@ -8750,7 +8749,7 @@ type_narrowing = false
 
     #[test]
     fn discover_returns_none_when_no_directory_up_the_tree_has_a_config() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let start = dir.path().join("a/b");
         fs::create_dir_all(&start).unwrap();
         // The temp root may itself sit under a directory with a config; only
@@ -8762,7 +8761,7 @@ type_narrowing = false
 
     #[test]
     fn discover_prefers_the_nearest_directory() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_config(dir.path(), "bsl-analyzer.toml", "");
         let start = dir.path().join("src/cf");
         write_config(&start, ".bsl-analyzer.json", "{}");
@@ -8773,7 +8772,7 @@ type_narrowing = false
 
     #[test]
     fn discover_keeps_the_file_name_precedence_within_a_directory() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_config(dir.path(), "bsl-analyzer.toml", "");
         write_config(dir.path(), ".bsl-analyzer.json", "{}");
 
@@ -8783,7 +8782,7 @@ type_narrowing = false
 
     #[test]
     fn discover_returns_the_parse_error_of_a_broken_ancestor_config() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_config(dir.path(), "bsl-analyzer.toml", "=\n");
         let start = dir.path().join("src/cf");
         fs::create_dir_all(&start).unwrap();
@@ -8794,7 +8793,7 @@ type_narrowing = false
 
     #[test]
     fn discover_does_not_pass_over_a_nearer_config_path_it_cannot_read() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_config(dir.path(), "bsl-analyzer.toml", "");
         let nested = dir.path().join("nested");
         fs::create_dir_all(nested.join("bsl-analyzer.toml")).unwrap();
@@ -8807,7 +8806,7 @@ type_narrowing = false
 
     #[test]
     fn source_anchor_is_the_subject_even_when_a_configuration_sits_beside_it() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = dir.path().join("project");
         let cf = project.join("src/cf");
         fs::create_dir_all(&cf).unwrap();
@@ -8823,7 +8822,7 @@ type_narrowing = false
 
     #[test]
     fn main_configuration_from_finds_a_configuration_nested_under_the_start() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = dir.path().join("project");
         let cf = project.join("src/cf");
         fs::create_dir_all(&cf).unwrap();
@@ -8849,7 +8848,6 @@ mod external_root_tests {
         Project, ProjectConfig, ProjectError, StructuredExtensionDecl, TopologyError,
     };
     use std::path::{Path, PathBuf};
-    use tempfile::tempdir;
 
     fn structured(name: &str, path: &str, deps: &[&str]) -> ExtensionDecl {
         ExtensionDecl::Structured(StructuredExtensionDecl {
@@ -8935,7 +8933,7 @@ externals = [
 
     #[test]
     fn an_external_root_is_a_node_of_its_own_kind_and_a_source_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/cfe/Ext");
         touch_external(dir.path(), "src/epf/АРМ", "АРМПроизводство", "ExternalDataProcessor");
@@ -8961,7 +8959,7 @@ externals = [
 
     #[test]
     fn source_exclusions_dominate_base_extension_and_external_roots_independently() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "base");
         touch_extension(dir.path(), "extensions/hidden");
         touch_extension(dir.path(), "extensions/allowed");
@@ -8998,7 +8996,7 @@ externals = [
 
     #[test]
     fn source_exclusions_prune_automatic_external_discovery() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_external(dir.path(), "src/epf/Hidden", "HiddenProcessor", "ExternalDataProcessor");
         touch_external(dir.path(), "src/epf/Allowed", "AllowedProcessor", "ExternalDataProcessor");
@@ -9022,7 +9020,7 @@ externals = [
 
     #[test]
     fn an_external_report_is_told_apart_from_a_processor() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "src/erf/Отчет", "Отчет", "ExternalReport");
         let config = ProjectConfig {
             externals: Some(vec![external("Отчет", "src/erf/Отчет")]),
@@ -9035,7 +9033,7 @@ externals = [
 
     #[test]
     fn an_external_root_carrying_configuration_xml_is_a_cfe_declared_under_the_wrong_key() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/epf/X");
         let config = ProjectConfig {
             externals: Some(vec![external("X", "src/epf/X")]),
@@ -9050,7 +9048,7 @@ externals = [
 
     #[test]
     fn an_external_root_with_an_internal_object_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "src/epf/X", "X", "DataProcessor");
         let config = ProjectConfig {
             externals: Some(vec![external("X", "src/epf/X")]),
@@ -9069,7 +9067,7 @@ externals = [
 
     #[test]
     fn an_external_root_without_exactly_one_object_xml_is_rejected() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/epf/Empty")).unwrap();
         let config = ProjectConfig {
             externals: Some(vec![external("E", "src/epf/Empty")]),
@@ -9124,7 +9122,7 @@ externals = [
 
     #[test]
     fn an_external_is_never_a_depends_on_target() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/X");
         touch_external(dir.path(), "src/epf/АРМ", "АРМ", "ExternalDataProcessor");
         let config = ProjectConfig {
@@ -9145,7 +9143,7 @@ externals = [
 
     #[test]
     fn an_external_sharing_an_extension_name_is_a_duplicate() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/Same");
         touch_external(dir.path(), "src/epf/Same", "Same", "ExternalDataProcessor");
         let config = ProjectConfig {
@@ -9162,7 +9160,7 @@ externals = [
 
     #[test]
     fn externals_come_after_every_extension_in_topological_order() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/A");
         touch_extension(dir.path(), "src/cfe/B");
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
@@ -9191,7 +9189,7 @@ externals = [
 
     #[test]
     fn topology_fingerprint_changes_when_an_external_is_added() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/A");
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
         let fingerprint = |externals: Vec<ExternalDecl>| {
@@ -9211,7 +9209,7 @@ externals = [
     /// own every file, the external's own partition included.
     #[test]
     fn an_external_only_project_has_no_anonymous_base() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
         let config = ProjectConfig {
             externals: Some(vec![external("E", "src/epf/E")]),
@@ -9238,7 +9236,7 @@ externals = [
 
     #[test]
     fn an_external_without_a_base_is_announced_and_with_one_is_not() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
         let config = ProjectConfig {
             externals: Some(vec![external("E", "src/epf/E")]),
@@ -9275,7 +9273,7 @@ externals = [
     /// another.
     #[test]
     fn an_external_nested_in_the_base_is_a_path_collision() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_external(dir.path(), "src/cf/epf", "X", "ExternalDataProcessor");
         let config = ProjectConfig {
@@ -9293,7 +9291,7 @@ externals = [
     /// the extensions found under it are not nested in a base.
     #[test]
     fn an_extension_under_an_anchor_without_a_configuration_is_no_path_collision() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/E");
         let config = ProjectConfig {
             source_anchor: Some(dir.path().join("src")),
@@ -9309,7 +9307,7 @@ externals = [
     /// is still refused.
     #[test]
     fn an_extension_under_an_anchored_configuration_is_a_path_collision() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/cf/cfe/E");
         let config = ProjectConfig {
@@ -9330,7 +9328,7 @@ externals = [
     /// export, not a missing one: the refusal must say the file was found.
     #[test]
     fn an_object_xml_without_an_element_is_refused_as_such() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let epf = dir.path().join("src/epf/E");
         std::fs::create_dir_all(epf.join("E")).unwrap();
         std::fs::write(
@@ -9359,7 +9357,7 @@ externals = [
     /// only the first. The project refuses the pair by name instead.
     #[test]
     fn two_externals_sharing_an_object_name_are_refused() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "src/epf/A", "Foo", "ExternalDataProcessor");
         touch_external(dir.path(), "src/epf/B", "Foo", "ExternalDataProcessor");
         let config = ProjectConfig {
@@ -9409,7 +9407,7 @@ externals = [
 
     #[test]
     fn an_external_lands_in_the_baseline_externals_not_in_extensions() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/cfe/A");
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
@@ -9465,7 +9463,7 @@ externals = [
     /// container (its kind must come from its XML, not from where it lies) and a
     /// directory that is no export at all.
     fn discovery_workspace() -> tempfile::TempDir {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_external(dir.path(), "src/epf/А", "А", "ExternalDataProcessor");
         touch_external(dir.path(), "src/epf/ОтчетПодEpf", "ОтчетПодEpf", "ExternalReport");
@@ -9526,7 +9524,7 @@ externals = [
 
     #[test]
     fn discovery_falls_back_to_bare_containers_per_family() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_external(dir.path(), "epf/П", "П", "ExternalDataProcessor");
         touch_external(dir.path(), "src/erf/О", "О", "ExternalReport");
         let project = Project::with_config(dir.path(), ProjectConfig::default()).unwrap();
@@ -9539,7 +9537,7 @@ externals = [
     /// which sorts before `src/epf/`.
     #[test]
     fn a_cross_family_collision_keeps_the_first_by_path() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_external(dir.path(), "src/epf/X", "X", "ExternalDataProcessor");
         touch_external(dir.path(), "erf/X", "X", "ExternalReport");
@@ -9552,7 +9550,7 @@ externals = [
 
     #[test]
     fn a_project_without_containers_discovers_nothing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         let project = Project::with_config(dir.path(), ProjectConfig::default()).unwrap();
         assert!(project.external_paths().is_empty());
@@ -9564,7 +9562,7 @@ externals = [
     /// is an error for a declared one and a recorded rejection for a discovered one.
     #[test]
     fn discovery_skips_what_a_declaration_would_refuse() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/epf/Расш");
         let broken = dir.path().join("src/epf/Битый");
@@ -9606,7 +9604,7 @@ externals = [
 
     #[test]
     fn external_discovery_summary_is_relative_deterministic_and_bounded() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for index in 0..11 {
             std::fs::create_dir_all(dir.path().join(format!("src/epf/invalid-{index:02}")))
                 .unwrap();
@@ -9628,7 +9626,7 @@ externals = [
 
     #[test]
     fn discovery_skips_name_and_object_collisions_instead_of_failing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/cfe/АРМ");
         touch_external(dir.path(), "src/epf/арм", "АРМПроизводство", "ExternalDataProcessor");
@@ -9722,7 +9720,7 @@ externals = [
 
     #[test]
     fn an_external_depends_on_narrows_its_view_and_reaches_the_baseline() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_base(dir.path(), "src/cf");
         touch_extension(dir.path(), "src/cfe/A");
         touch_extension(dir.path(), "src/cfe/B");
@@ -9771,7 +9769,7 @@ externals = [
 
     #[test]
     fn an_external_depends_on_is_refused_like_an_extensions_when_wrong() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch_extension(dir.path(), "src/cfe/A");
         touch_external(dir.path(), "src/epf/E", "E", "ExternalDataProcessor");
         touch_external(dir.path(), "src/epf/F", "F", "ExternalDataProcessor");

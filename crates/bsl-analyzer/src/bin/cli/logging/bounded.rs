@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn public_writer_preserves_append_and_explicit_truncate_at_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.log");
         std::fs::write(&path, "previous\n").unwrap();
         BoundedLog::open(&path, true).unwrap().write_all(b"next\n").unwrap();
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_live_writer_retains_only_two_segments_and_keeps_new_messages() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.custom.log");
         let mut writer = BoundedLog::with_limit(&path, true, 64).unwrap();
         for index in 0..30 {
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn an_oversized_initial_file_and_single_write_are_bounded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.log");
         std::fs::write(&path, [b'a'; 256]).unwrap();
         let mut writer = BoundedLog::with_limit(&path, true, 64).unwrap();
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn two_already_open_writers_follow_the_same_live_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.log");
         let mut first = BoundedLog::with_limit(&path, true, 32).unwrap();
         let mut second = BoundedLog::with_limit(&path, true, 32).unwrap();
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_busy_other_writer_drops_without_queueing_or_truncating() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.log");
         let mut writer = BoundedLog::with_limit(&path, true, 64).unwrap();
         writer.write_all(b"before\n").unwrap();
@@ -179,7 +179,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rotation_does_not_follow_a_previous_segment_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("daemon.log");
         let unrelated = dir.path().join("source.bsl");
         std::fs::write(&unrelated, "untouched").unwrap();

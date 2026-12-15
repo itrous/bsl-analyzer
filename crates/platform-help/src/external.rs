@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn snapshot_fingerprint_is_manifest_only_and_changes_on_same_path_publication() {
-        let cache = tempfile::tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         let context = LoadContext {
             cache_dir: cache.path().to_path_buf(),
             discovery_roots: Vec::new(),

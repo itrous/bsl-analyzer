@@ -1018,7 +1018,7 @@ mod tests {
             settled_rx.await.expect("the task reports what it settled with")
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n").unwrap();
         write_common_module(
             dir.path(),

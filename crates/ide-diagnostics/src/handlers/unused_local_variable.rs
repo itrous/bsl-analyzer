@@ -612,7 +612,7 @@ mod tests {
         use ide_db::RootDatabaseImpl;
         use vfs::{FileId, FileSet, VfsPath};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let main_root = temp.path().join("src/cf");
         let ext_root = temp.path().join("src/cfe/X");
         std::fs::create_dir_all(&main_root).unwrap();

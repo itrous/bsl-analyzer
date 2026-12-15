@@ -369,7 +369,7 @@ mod tests {
         };
         use std::io::Write;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         for source in ["src/cf", "src/cfe/Ext"] {
             std::fs::create_dir_all(root.join(source)).unwrap();

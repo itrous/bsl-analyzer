@@ -92,7 +92,7 @@ fn configuration(root: &Path) {
 
 /// Every diagnostic message of `code` placed at `rel` (a path under the configuration root).
 fn messages(rel: &str, code: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     configuration(root);
     write(root, rel, code);

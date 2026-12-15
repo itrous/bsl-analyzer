@@ -1,10 +1,8 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
-use tempfile::TempDir;
-
 #[test]
 fn analyze_writes_sarif_report() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir = temp.path().join("src");
     let output_dir = temp.path().join("reports");
     fs::create_dir_all(&source_dir).expect("source dir");
@@ -43,7 +41,7 @@ fn analyze_writes_sarif_report() {
 /// not reported.
 #[test]
 fn analyze_sarif_reports_the_calculation_register_recorder_rule_as_a_warning() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir = temp.path().join("src");
     let output_dir = temp.path().join("reports");
     fs::create_dir_all(&source_dir).expect("source dir");
@@ -122,7 +120,7 @@ fn analyze_sarif_reports_the_calculation_register_recorder_rule_as_a_warning() {
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn issue80_dom_sarif_accepts_valid_and_rejects_invalid_controls() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/issue80/dom-cli");
     let output_dir = temp.path().join("reports");
@@ -179,7 +177,7 @@ fn issue80_dom_sarif_accepts_valid_and_rejects_invalid_controls() {
 /// processes.
 #[test]
 fn analyze_sarif_is_byte_identical_across_runs() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir = temp.path().join("src");
     fs::create_dir_all(&source_dir).expect("source dir");
 
@@ -232,7 +230,7 @@ fn analyze_sarif_honours_in_code_suppression() {
         |directive: &str| format!("Процедура Тест()\n{directive}    А = А;\nКонецПроцедуры\n");
 
     let self_assign_count = |source: &str| -> usize {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let source_dir = temp.path().join("src");
         let output_dir = temp.path().join("reports");
         fs::create_dir_all(&source_dir).expect("source dir");
@@ -274,7 +272,7 @@ fn analyze_sarif_honours_in_code_suppression() {
 
 #[test]
 fn analyze_writes_codequality_report() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir = temp.path().join("src");
     let output_dir = temp.path().join("reports");
     fs::create_dir_all(&source_dir).expect("source dir");
@@ -314,7 +312,7 @@ fn analyze_writes_codequality_report() {
 
 #[test]
 fn analyze_writes_junit_report() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let source_dir = temp.path().join("src");
     let output_dir = temp.path().join("reports");
     fs::create_dir_all(&source_dir).expect("source dir");

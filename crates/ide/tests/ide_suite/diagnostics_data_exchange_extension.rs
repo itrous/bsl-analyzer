@@ -21,7 +21,7 @@ struct Fixture {
 /// The base and the extension module at `rel`; without `base` the extension's base file
 /// does not exist, so the pair does not resolve.
 fn setup(rel: &str, base: Option<&str>, ext: &str) -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();

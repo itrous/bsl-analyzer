@@ -635,7 +635,7 @@ fn every_file(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 fn synthetic_repository() -> tempfile::TempDir {
-    let repo = tempfile::tempdir().expect("create synthetic repository");
+    let repo = stdx::test_temp::tempdir().expect("create synthetic repository");
     std::fs::create_dir_all(repo.path().join("crates/diagnostics/nested")).unwrap();
     for (name, text) in [
         (".gitignore", "ignored.xml\nuntracked.json\n"),
@@ -720,7 +720,7 @@ fn a_file_that_is_not_utf8_is_still_scanned() {
     let fingerprint = material
         .iter()
         .fold(0u64, |hash, byte| hash.wrapping_mul(BASE).wrapping_add(u64::from(*byte)));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("mixed.md");
     std::fs::write(&path, [b"\xff\n".as_slice(), material].concat()).unwrap();
 

@@ -33,7 +33,7 @@ fn url_request(url: String) -> PlatformHelpRequest {
 #[test]
 fn published_package_loads_then_survives_outages_and_bad_updates() {
     let server = Server::start();
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     server.publish("a", "Package A text.");
     let request = url_request(server.url("/a/manifest.json"));
 
@@ -90,7 +90,7 @@ fn published_package_loads_then_survives_outages_and_bad_updates() {
     server.put("/a/platform_data.json", malformed);
     let invalid = load_with(&request, &context(cache.path()));
     assert_eq!(add_text(invalid).as_deref(), Some("Package A text."));
-    let empty_cache = tempfile::tempdir().unwrap();
+    let empty_cache = stdx::test_temp::tempdir().unwrap();
     let invalid = load_with(&request, &context(empty_cache.path()));
     assert!(invalid.snapshot.is_empty() && invalid.origin.is_none());
     assert!(invalid.missing_reason.unwrap().contains("invalid help corpus"));
@@ -108,7 +108,7 @@ fn published_package_loads_then_survives_outages_and_bad_updates() {
 
 #[test]
 fn a_slow_download_does_not_roll_back_a_newer_publication() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let slot = package::Slot::new(dir.path().join("slot"));
     // The slow fetch observed the slot before the newer release was published;
     // timestamps play no part, so equal or skewed clocks change nothing.
@@ -128,7 +128,7 @@ fn a_slow_download_does_not_roll_back_a_newer_publication() {
 #[test]
 fn a_failing_url_never_serves_another_urls_package() {
     let server = Server::start();
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     server.publish("a", "Package A text.");
     server.publish("b", "Package B text.");
     let a = url_request(server.url("/a/manifest.json"));
@@ -149,7 +149,7 @@ fn a_failing_url_never_serves_another_urls_package() {
 #[test]
 fn offline_sources_never_reach_the_server() {
     let server = Server::start();
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     server.publish("a", "Package A text.");
     for request in [
         PlatformHelpRequest::None,
@@ -165,7 +165,7 @@ fn offline_sources_never_reach_the_server() {
 #[test]
 fn concurrent_first_downloads_publish_one_valid_package() {
     let server = Server::start();
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     server.publish("a", "Package A text.");
     let url = server.url("/a/manifest.json");
     let cache_dir: PathBuf = cache.path().to_path_buf();

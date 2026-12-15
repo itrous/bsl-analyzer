@@ -8,7 +8,7 @@ fn replacement_proof_distinguishes_present_absent_and_undecided_export_guards() 
         ("Клиент", hir::ReplacementApplicability::Unavailable),
         ("НеизвестныйСимвол", hir::ReplacementApplicability::Unknown),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");

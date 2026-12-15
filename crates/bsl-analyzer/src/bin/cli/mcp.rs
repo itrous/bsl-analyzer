@@ -2067,7 +2067,7 @@ mod tests {
 
     #[test]
     fn backend_key_follows_the_configured_platform_help_source() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config =
             |body: &str| std::fs::write(dir.path().join("bsl-analyzer.toml"), body).unwrap();
 
@@ -2130,7 +2130,7 @@ mod tests {
     fn token_profile_resolution_honors_origins_and_rejects_partial_or_zero_profiles() {
         use std::ffi::OsString;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let artifact = dir.path().join("tokenizer.json");
         std::fs::write(
             &artifact,
@@ -2234,7 +2234,7 @@ mod tests {
     /// would bind under another key and serve with another token policy.
     #[test]
     fn daemon_rebuilds_the_broker_token_profile_from_its_frozen_environment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("tokenizer.json"),
             r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2,"extra":3,"hello":4},"unk_token":"[UNK]"}}"#,
@@ -2563,7 +2563,7 @@ mod tests {
     }
 
     fn http_options_from_toml(contents: &str) -> (tempfile::TempDir, McpServeArgs) {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = stdx::test_temp::tempdir().expect("temp dir");
         let path = dir.path().join("mcp-http.toml");
         std::fs::write(&path, contents).expect("write config");
         let mut args = serve_args(McpServeMode::Http, None);
@@ -2649,7 +2649,7 @@ mod tests {
 
     #[test]
     fn http_config_names_the_path_it_could_not_read() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = stdx::test_temp::tempdir().expect("temp dir");
         let missing = dir.path().join("absent.toml");
         let mut args = serve_args(McpServeMode::Http, None);
         args.config = Some(missing.clone());
@@ -3051,7 +3051,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_explicit_default_base_keeps_leaf_but_stamps_origin() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = stdx::test_temp::tempdir().unwrap();
         let source = parent.path().join("исходники");
         std::fs::create_dir(&source).unwrap();
         let canonical_source = source.canonicalize().unwrap();
@@ -3064,8 +3064,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_broker_child_receives_absolute_base_and_stamp() {
-        let source = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache_base = cache_parent.path().join("кеш с пробелом");
         let cache = test_cache_layout(source.path(), Some(&cache_base));
         let mut args = serve_args(McpServeMode::Broker, None);
@@ -3126,7 +3126,7 @@ mod tests {
     /// preserving the lazy creation policy.
     #[test]
     fn workspace_cache_scope_broker_child_receives_default_base_and_stamp() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let canonical_source = source.path().canonicalize().unwrap();
         let cache = test_cache_layout(&canonical_source, None);
         let args = serve_args(McpServeMode::Broker, None);
@@ -3155,7 +3155,7 @@ mod tests {
     /// Tool gates and native credentials attach to sessions rather than the detached owner.
     #[test]
     fn broker_child_does_not_inherit_session_tools_or_native_credentials() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let canonical_source = source.path().canonicalize().unwrap();
         let cache = test_cache_layout(&canonical_source, None);
         let mut args = serve_args(McpServeMode::Broker, None);
@@ -3706,7 +3706,7 @@ mod tests {
 
     #[test]
     fn daemon_log_requires_explicit_opt_in() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cmd = serve_command(McpServeMode::Daemon, dir.path());
         for off in [None, Some(""), Some("0"), Some("false"), Some("off")] {
             assert!(cmd.daemon_log_file_for(off).is_none(), "{off:?} must keep stderr");
@@ -3715,7 +3715,7 @@ mod tests {
 
     #[test]
     fn daemon_log_path_selection_never_rotates_an_already_open_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
 
         let path = serve_command(McpServeMode::Daemon, dir.path())
             .daemon_log_file_for(Some("1"))
@@ -3751,8 +3751,8 @@ mod tests {
 
     #[test]
     fn daemon_log_opt_in_uses_external_cache_without_touching_source() {
-        let source = tempfile::tempdir().unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache = cache_parent.path().join("кеш с пробелом");
         let mut command = serve_command(McpServeMode::Daemon, source.path());
         let McpCommand::Serve(args) = &mut command else { unreachable!() };
@@ -3778,7 +3778,7 @@ mod tests {
     /// that validation is about to reject must not create the directory on its way out.
     #[test]
     fn daemon_log_setup_creates_no_cache_for_a_command_validation_will_reject() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = stdx::test_temp::tempdir().unwrap();
         let cache = parent.path().join("должен-остаться-несозданным");
         let mut command = serve_command(McpServeMode::Daemon, parent.path());
         {
@@ -3798,8 +3798,8 @@ mod tests {
     /// the cache: the guard must ask the validator, not restate the rules it happens to know.
     #[test]
     fn daemon_log_setup_creates_no_cache_when_an_unrelated_flag_is_rejected() {
-        let source = tempfile::tempdir().unwrap();
-        let parent = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let parent = stdx::test_temp::tempdir().unwrap();
         let cache = parent.path().join("несозданный-кеш");
         let mut command = serve_command(McpServeMode::Daemon, source.path());
         {
@@ -3816,7 +3816,7 @@ mod tests {
 
     #[test]
     fn daemon_log_opt_in_accepts_an_explicit_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let custom = dir.path().join("custom.log");
         let path = serve_command(McpServeMode::Daemon, dir.path())
             .daemon_log_file_for(Some(custom.to_str().unwrap()))
@@ -3826,7 +3826,7 @@ mod tests {
 
     #[test]
     fn daemon_log_explicit_path_prepares_missing_parent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let custom = dir.path().join("nested/dirs/daemon.log");
         let path = serve_command(McpServeMode::Daemon, dir.path())
             .daemon_log_file_for(Some(custom.to_str().unwrap()))
@@ -3837,7 +3837,7 @@ mod tests {
 
     #[test]
     fn daemon_log_scope_failure_does_not_create_or_rotate_custom_log() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         std::fs::write(source.path().join("bsl-analyzer.toml"), "[source\n").unwrap();
         let log_parent = source.path().join("must-not-exist");
         let custom = log_parent.join("daemon.log");
@@ -3851,8 +3851,8 @@ mod tests {
 
     #[test]
     fn daemon_log_scope_stamp_failure_does_not_rotate_existing_custom_log() {
-        let source = tempfile::tempdir().unwrap();
-        let logs = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let logs = stdx::test_temp::tempdir().unwrap();
         let custom = logs.path().join("daemon.log");
         std::fs::File::create(&custom).unwrap().set_len(51 * 1024 * 1024).unwrap();
         let wrong_scope = format!("explicit:{}", "a".repeat(64));
@@ -3873,7 +3873,7 @@ mod tests {
 
     #[test]
     fn stale_prev_log_old_is_removed_and_recent_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("daemon.log");
         let prev = dir.path().join("daemon.log.prev");
         std::fs::write(&prev, "old trail").unwrap();
@@ -3891,7 +3891,7 @@ mod tests {
 
     #[test]
     fn stale_prev_log_missing_is_noop_and_leaves_the_log_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("daemon.log");
         std::fs::write(&log, "live").unwrap();
         age_file(&log, 48 * HOUR);
@@ -3905,7 +3905,7 @@ mod tests {
         // fails in each case and nothing may panic or be created.
         remove_stale_prev_log(Path::new("no-such-dir/daemon.log"), std::time::SystemTime::now());
         remove_stale_prev_log(Path::new(""), std::time::SystemTime::now());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         remove_stale_prev_log(&dir.path().join("da\0emon.log"), std::time::SystemTime::now());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
@@ -3913,7 +3913,7 @@ mod tests {
     #[test]
     fn stale_prev_log_of_a_path_without_a_file_name_touches_nothing() {
         // `<dir>/sub/..` names no file; appending `.prev` to it would name `<dir>/.prev`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let stray = dir.path().join(".prev");
         std::fs::write(&stray, "not ours").unwrap();
@@ -3924,7 +3924,7 @@ mod tests {
 
     #[test]
     fn stale_prev_log_with_unknowable_age_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("daemon.log");
         let prev = dir.path().join("daemon.log.prev");
         std::fs::write(&prev, "x").unwrap();
@@ -3936,7 +3936,7 @@ mod tests {
 
     #[test]
     fn daemon_log_startup_sweeps_old_cache_prev_but_not_a_selected_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path =
             serve_command(McpServeMode::Daemon, dir.path()).daemon_log_file_for(Some("1")).unwrap();
         let prev = path.with_file_name("bsl-analyzer-daemon.log.prev");
@@ -3945,7 +3945,7 @@ mod tests {
         serve_command(McpServeMode::Daemon, dir.path()).daemon_log_file_for(Some("1")).unwrap();
         assert!(!prev.exists(), "cache log: a stale `.prev` is swept at startup");
 
-        let logs = tempfile::tempdir().unwrap();
+        let logs = stdx::test_temp::tempdir().unwrap();
         let custom = logs.path().join("daemon.custom.log");
         let custom_prev = logs.path().join("daemon.custom.log.prev");
         std::fs::write(&custom_prev, "theirs").unwrap();
@@ -3958,7 +3958,7 @@ mod tests {
 
     #[test]
     fn daemon_log_path_selection_preserves_dotted_names_and_existing_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let custom = dir.path().join("daemon.custom.log");
         std::fs::File::create(&custom).unwrap().set_len(51 * 1024 * 1024).unwrap();
         serve_command(McpServeMode::Daemon, dir.path())
@@ -3970,7 +3970,7 @@ mod tests {
 
     #[test]
     fn stdio_and_broker_modes_keep_stderr_logging() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         for mode in [McpServeMode::Stdio, McpServeMode::Broker] {
             let command = serve_command(mode, dir.path());
             assert!(!command.is_daemon());
@@ -3981,7 +3981,7 @@ mod tests {
 
     #[test]
     fn daemon_command_forwards_the_external_baseline_and_clears_its_env() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let canonical_source = source.path().canonicalize().unwrap();
         let cache = test_cache_layout(&canonical_source, None);
         let external = std::path::PathBuf::from("/etc/bsl-analyzer/baseline.toml");

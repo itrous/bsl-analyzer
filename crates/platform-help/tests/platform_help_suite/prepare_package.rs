@@ -10,7 +10,7 @@ const FIXTURE: &[u8] = include_bytes!("../../../bsl-platform/tests/fixtures/help
 
 #[test]
 fn imported_corpus_stays_unmodified_and_carries_its_content_notice() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let corpus = dir.path().join("input.json");
     fs::write(&corpus, FIXTURE).unwrap();
     let output = dir.path().join("package");
@@ -46,7 +46,7 @@ fn imported_corpus_stays_unmodified_and_carries_its_content_notice() {
 
 #[test]
 fn archive_input_uses_the_native_reader_and_produces_served_method_docs() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let installation = dir.path().join("8.3.27.1");
     html_parser::fixture_hbk::write_pair(
         &installation,

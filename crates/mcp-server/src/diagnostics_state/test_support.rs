@@ -11,7 +11,7 @@ use super::types::{DiagnosticsStatus, ResidentOutcome};
 /// repo tree and each stand starts cold.
 pub(crate) fn staged_designer_fixture() -> tempfile::TempDir {
     let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));
-    let dst = tempfile::TempDir::new().expect("scratch workspace");
+    let dst = stdx::test_temp::tempdir().expect("scratch workspace");
     for entry in walkdir::WalkDir::new(src) {
         let entry = entry.expect("walk fixture");
         let rel = entry.path().strip_prefix(src).expect("path under fixture root");
@@ -98,7 +98,7 @@ pub(crate) const EXTENSION_SYMBOL: &str = "ФункцияРасширения";
 /// Returns the temporary directory (kept alive by the caller), the workspace and the
 /// extension root.
 pub(crate) fn workspace_with_an_outside_extension() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let workspace = dir.path().join("ws");
     let extension = dir.path().join("outside-ext");
     for (root, name) in [(&workspace, "Конфа"), (&extension, "Расш")] {
@@ -148,7 +148,7 @@ pub(crate) fn extension_root_id(workspace: &Path, extension: &Path) -> String {
 /// paths are spelled against the configuration root while the resident reads a bare relative
 /// path against the project root, and the two differ only when the configuration is nested.
 pub(crate) fn workspace_with_a_nested_configuration() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let workspace = dir.path().to_path_buf();
     let configuration = workspace.join("src").join("cf");
     fs::create_dir_all(&configuration).unwrap();
@@ -441,7 +441,7 @@ fn finality_git(dir: &Path, args: &[&str]) {
 pub(crate) fn finality_workspace(form: FinalityForm, recorded: u32) -> tempfile::TempDir {
     use std::io::Write as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     write(root, "src/cf/Configuration.xml", "<Configuration/>");
     write(root, "src/cfe/Ext/Configuration.xml", "<Configuration/>");
@@ -629,7 +629,7 @@ pub(crate) fn notify_exhaustion_module_text() -> String {
 pub(crate) fn notify_exhaustion_workspace(
     baseline: Option<ide::diagnostics_baseline::DiagnosticsBaseline>,
 ) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     write_common_module(root, "Клиент", false, &notify_exhaustion_module_text());
     write_common_module(root, "Сервер", true, "Процедура Считать() Экспорт\nКонецПроцедуры\n");

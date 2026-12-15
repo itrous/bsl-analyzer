@@ -521,7 +521,7 @@ mod tests {
         }
     }
     fn private_temp() -> TestDirectory {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let path = temp.path().join("private");
         private_directory(&path).unwrap();
         TestDirectory { _temp: temp, path }
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_journal_gate_checks_the_created_leaf_before_mkdir() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let project = mcp_server::project::at(workspace.path()).unwrap();
         let state = workspace.path().join("state");
         let target = journal_target(&state, "scope-key");
@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn safe_existing_application_directory_keeps_its_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let application = root.path().join("bsl-analyzer");
         fs::create_dir(&application).unwrap();
         fs::set_permissions(&application, fs::Permissions::from_mode(0o755)).unwrap();
@@ -777,7 +777,7 @@ mod tests {
     fn failed_or_full_sink_preserves_real_store_and_private_payloads() {
         const CANARY: &str = "source-token-https://private.invalid/raw-error-canary";
         fn exercise() -> String {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = stdx::test_temp::tempdir().unwrap();
             let mut store = bsl_search::Store::open(&directory.path().join("search.db")).unwrap();
             let documents = [bsl_search::Document {
                 title: "fixture".into(),

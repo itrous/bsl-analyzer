@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn capture_keeps_raw_bytes_and_the_dirty_document_version_separate() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Module.bsl");
         let before = "\u{feff}Процедура Тест()\r\nКонецПроцедуры\r\n";
         std::fs::write(&path, before).unwrap();
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn unindexed_and_unsupported_sources_are_kept_in_the_namespace() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(temporary.path().join("Nested")).unwrap();
         std::fs::write(temporary.path().join("Nested/Form.xml"), "<Form/>").unwrap();
         std::fs::write(
@@ -326,8 +326,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_is_listed_without_reading_its_target() {
-        let temporary = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::write(outside.path().join("Outside.bsl"), "unowned source").unwrap();
         std::os::unix::fs::symlink(outside.path(), temporary.path().join("Linked")).unwrap();
 
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn cancellation_preempts_opening_a_source_root() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let selected = root(temporary.path());
         let error = capture_metadata_snapshot(
             &RootDatabaseImpl::new(),
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_canonical_resident_is_found_after_a_declared_path_miss() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(temporary.path().join("Nested")).unwrap();
         let path = temporary.path().join("Module.bsl");
         std::fs::write(&path, "source").unwrap();
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn canonical_fallback_does_not_choose_between_ambiguous_resident_identities() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(temporary.path().join("Nested")).unwrap();
         let path = temporary.path().join("Module.bsl");
         std::fs::write(&path, "source").unwrap();
@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn xml_editor_versions_are_bound_by_path_even_without_a_resident_file_id() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Form.xml");
         std::fs::write(&path, "<Form/>").unwrap();
         let state = MetadataOpenDocument {
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn clean_claim_with_different_xml_text_is_dirty_and_missing_editor_source_is_incomplete() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Form.xml");
         std::fs::write(&path, "<Form/>").unwrap();
         let documents = BTreeMap::from([

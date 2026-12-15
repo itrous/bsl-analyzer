@@ -7,7 +7,7 @@ fn forward_slashes(jsonl: String) -> String {
 
 #[test]
 fn analyze_command_excludes_hidden_sources_but_keeps_component_prefix_siblings() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     for relative in ["Allowed.bsl", ".tmp/Hidden.bsl", ".tmp2/Visible.bsl"] {
         let path = root.join(relative);
@@ -48,7 +48,7 @@ fn analyze_command_excludes_hidden_sources_but_keeps_component_prefix_siblings()
 
 #[test]
 fn analyze_jsonl_start_event_names_the_zero_based_coordinates() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("Module.bsl"), "").unwrap();
 
@@ -76,7 +76,7 @@ fn analyze_jsonl_start_event_names_the_zero_based_coordinates() {
 
 #[test]
 fn analyze_command_keeps_an_external_config_as_the_exclusion_base() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let project = dir.path().join("project");
     let config_dir = project.join("ci");
     let source = project.join("src/cf");
@@ -121,7 +121,7 @@ fn analyze_command_keeps_an_external_config_as_the_exclusion_base() {
 
 #[test]
 fn analyze_command_does_not_restore_a_fallback_when_the_source_root_is_excluded() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
     std::fs::write(root.join("Hidden.bsl"), "Процедура Скрытая()\nКонецПроцедуры").unwrap();

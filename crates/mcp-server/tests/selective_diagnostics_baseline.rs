@@ -41,7 +41,7 @@ include = [{include}]
 }
 
 fn setup() -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     for source in ["src/cf", "src/cfe/Ext"] {
         write(temp.path(), &format!("{source}/Configuration.xml"), "<Configuration/>");
     }

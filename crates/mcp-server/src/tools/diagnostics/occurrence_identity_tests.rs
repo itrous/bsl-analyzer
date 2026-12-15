@@ -31,8 +31,8 @@ async fn sdk_diagnostics_preserves_occurrence_identity_and_consumer_collisions()
         .collect::<Vec<_>>();
     assert_eq!(in_calls, [true, false, true, false]);
 
-    let directory = tempfile::tempdir().unwrap();
-    let cache_directory = tempfile::tempdir().unwrap();
+    let directory = stdx::test_temp::tempdir().unwrap();
+    let cache_directory = stdx::test_temp::tempdir().unwrap();
     let root = directory.path();
     let relative = "cf/CommonModules/Occurrence/Ext/Module.bsl";
     let file = root.join(relative);

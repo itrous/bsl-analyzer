@@ -63,7 +63,7 @@ fn set_isolated_env(command: &mut Command, cache: &Path, runtime: &Path) {
 }
 
 fn copy_fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("disposable source workspace");
+    let root = stdx::test_temp::tempdir().expect("disposable source workspace");
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis");
     for entry in walkdir::WalkDir::new(&source) {
@@ -171,8 +171,9 @@ struct OwnedDaemonCleanup {
 impl OwnedDaemonCleanup {
     fn new(root: tempfile::TempDir) -> Self {
         let app = common::qualified_app();
-        let runtime = tempfile::tempdir().expect("disposable runtime outside source root");
-        let cache = tempfile::tempdir().expect("disposable cache outside source root");
+        let runtime =
+            stdx::test_temp::socket_tempdir().expect("disposable runtime outside source root");
+        let cache = stdx::test_temp::tempdir().expect("disposable cache outside source root");
         let executable = tempfile::Builder::new()
             .prefix("bp-")
             .rand_bytes(6)
@@ -394,7 +395,7 @@ fn private_process_image_matches(
 
 #[test]
 fn private_image_observation_matches_only_the_own_image_and_tolerates_a_withheld_one() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let image = root.path().join("bp-private");
     std::fs::write(&image, "private executable identity").unwrap();
     let image = resolve(&image).unwrap();
@@ -780,7 +781,7 @@ fn held_metadata_bootstrap_keeps_cold_lsp_live_and_rejected_project_bounded() {
     lsp.shutdown();
     drop(lsp);
 
-    let rejected = tempfile::tempdir().expect("rejected project fixture");
+    let rejected = stdx::test_temp::tempdir().expect("rejected project fixture");
     std::fs::write(rejected.path().join("bsl-analyzer.toml"), "[source\n").unwrap();
     let rejected_source = rejected.path().join("src/Rejected.bsl");
     std::fs::create_dir_all(rejected_source.parent().unwrap()).unwrap();

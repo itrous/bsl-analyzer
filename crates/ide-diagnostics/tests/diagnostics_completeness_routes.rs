@@ -17,7 +17,7 @@ const STOPPING_BODY: &str = r#"
 "#;
 
 fn extension_database(extension: &str) -> (tempfile::TempDir, RootDatabaseImpl, FileId, FileId) {
-    let temp = tempfile::tempdir().expect("temporary project root");
+    let temp = stdx::test_temp::tempdir().expect("temporary project root");
     let base_root = temp.path().join("src/cf");
     let extension_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&base_root).expect("base root");

@@ -31,7 +31,7 @@ extensions = [
 "#;
 
 fn fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("fixture workspace");
+    let root = stdx::test_temp::tempdir().expect("fixture workspace");
     let fixture_root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis_s6");
     for entry in walkdir::WalkDir::new(&fixture_root) {
@@ -278,7 +278,7 @@ async fn source_set_change_retires_mcp_scope_and_reconnects_to_new_semantics() {
     )
     .expect("provider B URI");
 
-    let cache_parent = tempfile::tempdir().expect("owned MCP cache parent");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned MCP cache parent");
     let old_project = mcp_server::project::at(root.path()).expect("initial source-set project");
     let old_cache = WorkspaceCacheLayout::for_project(
         &old_project,

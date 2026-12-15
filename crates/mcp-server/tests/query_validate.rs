@@ -116,7 +116,7 @@ async fn validate_until_semantic(client: &Client, query: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ready_workspace_answers_with_metadata_semantics() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     let client = client(dir.path()).await;
 
@@ -139,7 +139,7 @@ async fn a_ready_workspace_answers_with_metadata_semantics() {
 /// asserting only "no UnknownFieldInQuery" would pass on a tool that returned nothing at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_call_degrades_without_claiming_completeness() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     let client = client(dir.path()).await;
 
@@ -179,7 +179,7 @@ async fn the_first_call_degrades_without_claiming_completeness() {
 /// without metadata, and the assertion runs on the very first (cold) call as well as after.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_disabled_in_the_project_stays_disabled_in_both_states() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     write(dir.path(), "bsl-analyzer.toml", "[diagnostics.parameters]\nJoinWithSubQuery = false\n");
     let client = client(dir.path()).await;
@@ -202,7 +202,7 @@ async fn a_rule_disabled_in_the_project_stays_disabled_in_both_states() {
 /// like a tool that honours the configuration.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_rule_fires_when_the_project_leaves_it_on() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     let client = client(dir.path()).await;
 
@@ -215,7 +215,7 @@ async fn the_same_rule_fires_when_the_project_leaves_it_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unregistered_root_id_fails_the_call_instead_of_degrading() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     let client = client(dir.path()).await;
 
@@ -260,7 +260,7 @@ fn position_of(text: &str, needle: &str) -> (usize, usize) {
 /// queries without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_derived_table_naming_an_outer_alias_is_reported_and_a_correlated_subquery_is_not() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     let client = client(dir.path()).await;
 
@@ -303,7 +303,7 @@ async fn a_derived_table_naming_an_outer_alias_is_reported_and_a_correlated_subq
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_unavailable_alias_follows_the_projects_configuration() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     stage(dir.path());
     write(
         dir.path(),

@@ -1935,7 +1935,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn a_finding_is_bridged_against_the_root_its_resident_was_built_over() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let served = dir.path().join("served");
             let elsewhere = dir.path().join("elsewhere");
             fs::create_dir_all(&elsewhere).unwrap();
@@ -2004,7 +2004,7 @@ mod tests {
                 assert!(encoded.contains(&format!("\"{required}\"")), "missing {required}");
             }
 
-            let disabled_dir = tempfile::tempdir().unwrap();
+            let disabled_dir = stdx::test_temp::tempdir().unwrap();
             sample_workspace(disabled_dir.path());
             let disabled_state = ready_state(disabled_dir.path());
             let mut filters = default_filters();
@@ -2026,7 +2026,7 @@ mod tests {
             assert_structured_mirrors_text(&response);
             assert!(body_of(&response)["result"]["baseline"].is_object());
 
-            let error_dir = tempfile::tempdir().unwrap();
+            let error_dir = stdx::test_temp::tempdir().unwrap();
             sample_workspace(error_dir.path());
             write(
                 error_dir.path(),
@@ -2147,7 +2147,7 @@ mod tests {
 
         #[test]
         fn file_findings_shapes_the_result() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let state = ready_state(root);
@@ -2171,7 +2171,7 @@ mod tests {
 
         #[test]
         fn unknown_path_is_an_in_band_error() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let state = ready_state(root);
@@ -2326,7 +2326,7 @@ mod tests {
         /// here — which is the whole reason this step exists.
         #[test]
         fn a_location_range_counts_utf16_where_the_legacy_range_counts_code_points() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Проба", MIXED_MODULE);
@@ -2426,7 +2426,7 @@ mod tests {
         fn an_unrelated_hole_does_not_make_a_clean_file_partial() {
             use std::io::Write;
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Проба", MIXED_MODULE);
@@ -2474,7 +2474,7 @@ mod tests {
         /// it was not: a pair of calls, one budget each.
         #[test]
         fn completeness_reports_a_budget_cut_and_only_then() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write_common_module(root, "Проба", MIXED_MODULE);
@@ -2514,7 +2514,7 @@ mod tests {
 
         #[test]
         fn codes_filter_narrows_findings() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let state = ready_state(root);
@@ -2531,7 +2531,7 @@ mod tests {
         fn findings_carry_standards_only_when_a_standard_backs_the_rule() {
             use std::str::FromStr;
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             // Модуль стенда даёт только диагностики со стандартом, поэтому
@@ -2608,7 +2608,7 @@ mod tests {
 
         #[test]
         fn author_filter_suppresses_vendor_findings_in_file_and_sweep() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             // An unclosed procedure reliably yields findings on the vendor lines.
             write_common_module(root, "Сервер", "Процедура Тест(\n");
@@ -2663,7 +2663,7 @@ mod tests {
         /// blame line higher than its LSP line, and the vendor's line sits right under it.
         #[test]
         fn author_filter_maps_lines_below_a_lone_cr_to_blame_lines() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             let vendor = "Процедура Тест()\r\r\n    А = 1;\r\n    Б = 2;\r\n    В = В;\r\nКонецПроцедуры\r\n";
             write_common_module(root, "Сервер", vendor);
@@ -2710,7 +2710,7 @@ mod tests {
             };
 
             // A tiny maxLineLength fires LineLength on ordinary lines.
-            let tight = tempfile::tempdir().unwrap();
+            let tight = stdx::test_temp::tempdir().unwrap();
             write_common_module(tight.path(), "Модуль", body);
             write(
                 tight.path(),
@@ -2726,7 +2726,7 @@ mod tests {
             assert!(has_line_length(&tight_body), "tiny threshold fires LineLength");
 
             // A huge maxLineLength suppresses it for the same module.
-            let loose = tempfile::tempdir().unwrap();
+            let loose = stdx::test_temp::tempdir().unwrap();
             write_common_module(loose.path(), "Модуль", body);
             write(
                 loose.path(),
@@ -2872,7 +2872,7 @@ mod tests {
                 DIAGNOSTICS_BASELINE_SCHEMA_VERSION,
             };
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write(root, "bsl-analyzer.toml", "[diagnostics.baseline]\npath = \"baseline.json\"\n");
@@ -2948,7 +2948,7 @@ mod tests {
                 DiagnosticsBaselineScope, DIAGNOSTICS_BASELINE_SCHEMA_VERSION,
             };
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             write(root, "src/cf/Configuration.xml", "<Configuration/>");
             write(
@@ -3007,7 +3007,7 @@ mod tests {
                 DIAGNOSTICS_BASELINE_SCHEMA_VERSION,
             };
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write(
@@ -3058,7 +3058,7 @@ mod tests {
             };
             use std::io::Write;
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             write(root, "bsl-analyzer.toml", "[diagnostics.baseline]\npath = \"baseline.json\"\n");
@@ -3159,7 +3159,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn baseline_project_path_ignores_request_spelling() {
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let nested = root.path().join("CommonModules/Сервер/Ext");
             std::fs::create_dir_all(&nested).unwrap();
             let module = nested.join("Module.bsl");
@@ -3456,7 +3456,7 @@ mod tests {
 
         #[test]
         fn workspace_sweep_shapes_the_result() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let state = ready_state(root);
@@ -3471,7 +3471,7 @@ mod tests {
 
         #[test]
         fn workspace_sweep_honors_the_file_cap() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             write_common_module(root, "Сервер", "Функция Ф() Экспорт Возврат 1; КонецФункции\n");
             write_common_module(root, "Клиент", "Процедура П() Экспорт КонецПроцедуры\n");

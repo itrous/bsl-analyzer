@@ -20,7 +20,7 @@ const PAST_LAST_LINE: Position = Position { line: 999, character: 0 };
 fn opened_state() -> (GlobalState, lsp_types::Url, tempfile::TempDir) {
     let mut state = create_test_state();
     state.init_empty_source_root();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let uri = lsp_types::Url::from_file_path(dir.path().join("PositionRace.bsl")).unwrap();
     open_source(&mut state, &uri, SOURCE);
     (state, uri, dir)

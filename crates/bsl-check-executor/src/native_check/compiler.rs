@@ -1305,7 +1305,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_output_is_drained_but_kept_within_the_limit() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         // stderr stays within its half of the limit: overflowing it first would stop the child
         // before stdout is written, and how much of stdout made it out would depend on timing.
         let executable = script(directory.path(), "printf err >&2; printf 1234567890");
@@ -1331,7 +1331,7 @@ mod tests {
 
     #[tokio::test]
     async fn chatty_child_is_stopped_when_bounded_output_overflows() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let executable =
             script(directory.path(), "trap '' TERM; while :; do printf 1234567890; done");
         let output = super::super::tests::guard_future(
@@ -1354,7 +1354,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_log_growth_over_the_limit_stops_the_owned_process() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         // Written once and left alone: `>` empties the file before it writes, so a script that
         // kept rewriting the log could be stopped in between and leave nothing to read back.
         let executable =
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_kills_the_owned_process_group() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let ready = directory.path().join("process-ready");
         let executable =
             script(directory.path(), "printf ready > process-ready\nwhile :; do sleep 1; done");
@@ -1707,7 +1707,7 @@ mod tests {
             }
         }
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let group_file = directory.path().join("group");
         let executable = script(
             directory.path(),
@@ -1770,7 +1770,7 @@ mod tests {
     /// follows TERM without waiting for the group always lands inside the cleanup.
     #[tokio::test]
     async fn term_cooperative_child_finishes_its_cleanup_before_the_hard_stop() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let ready = directory.path().join("trap-installed");
         let term_received = directory.path().join("term-received");
         let release = directory.path().join("release");
@@ -1826,7 +1826,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn active_manifest_write_failure_kills_spawned_process_group() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let sentinel = directory.path().join("descendant-survived");
         let ready = directory.path().join("descendant-ready");
         // A shell blocks TERM while it forks, so the descendant may miss the group TERM and live
@@ -1864,7 +1864,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_process_supervision_future_allows_term_cleanup_before_hard_stop() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let sentinel = directory.path().join("term-cleanup-ran");
         let ready = directory.path().join("descendant-ready");
         let executable = script(

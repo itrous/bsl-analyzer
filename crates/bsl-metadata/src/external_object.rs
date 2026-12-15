@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_whole_config_load_of_an_export_root_holds_exactly_the_object() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_export(dir.path(), "АРМПроизводство", ARM_XML);
 
         let object = load_external_object(dir.path()).expect("the export loads");

@@ -3384,7 +3384,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_graph_prepare_rejects_a_drifted_project_before_opening_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let project = crate::project::at(root).expect("initial project parses");
@@ -3413,7 +3413,7 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_graph_validation_without_transport_token_still_stops_owners() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let project = crate::project::at(root).expect("initial project parses");
@@ -3435,7 +3435,7 @@ mod tests {
     /// stay fresh until a graph is installed and then rebuilt.
     #[test]
     fn only_a_published_graph_reports_a_reload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cold = GraphState::for_workspace(root.to_path_buf());
@@ -3463,7 +3463,7 @@ mod tests {
         ignore = "необязательный тест: отсутствие публикации проверяется временным окном; запуск: RUSTFLAGS='--cfg timing_contract' cargo test -p mcp-server --lib graph::state::tests::a_quiet_delivery_is_listed_only_once_the_ledger_has_it -- --exact"
     )]
     fn a_quiet_delivery_is_listed_only_once_the_ledger_has_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         let ledger = lock_recover(&graph.debt);
 
@@ -3542,7 +3542,7 @@ mod tests {
     /// answers as if nothing were owed.
     #[test]
     fn a_change_that_arrives_while_the_retry_is_throttled_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         let now = Instant::now();
         {
@@ -3652,7 +3652,7 @@ mod tests {
     /// schedule rather than the status.
     #[test]
     fn a_request_runs_a_retry_that_is_due_and_none_that_is_not() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         let now = Instant::now();
 
@@ -3746,7 +3746,7 @@ mod tests {
         for (lane, late) in
             [("change", "change"), ("forced", "forced"), ("forced", "marks"), ("change", "forced")]
         {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             // The late write lands in this directory. Created only by that write, it would be a
@@ -3962,7 +3962,7 @@ mod tests {
     /// handler a second time for a revision it had already taken.
     #[test]
     fn one_comparison_turn_flushes_each_hook_revision_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let refreshes = Arc::new(AtomicUsize::new(0));
@@ -4008,7 +4008,7 @@ mod tests {
     /// reported bits the first had already taken.
     #[test]
     fn two_executor_turns_offer_one_hook_revision_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -4075,7 +4075,7 @@ mod tests {
     /// when the refresh it names has already run.
     #[test]
     fn an_offer_nobody_owes_is_not_made() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -4121,7 +4121,7 @@ mod tests {
     /// ever raise it again.
     #[test]
     fn a_revision_raised_during_an_offer_survives_that_offers_reply() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -4190,7 +4190,7 @@ mod tests {
     /// duplicate fire.
     #[test]
     fn a_hook_that_drives_the_graph_back_is_not_offered_the_same_revision_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -4245,7 +4245,7 @@ mod tests {
     /// just said no is asked again in the same breath.
     #[test]
     fn a_publication_whose_hook_refuses_paces_the_next_offer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -4299,7 +4299,7 @@ mod tests {
     /// real write, a real hub and the watcher's own drain, and neither stands in for the other.
     #[test]
     fn a_new_fact_during_comparison_runs_before_idle_wait() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -4342,7 +4342,7 @@ mod tests {
     /// watcher's drain uses, all inside that window.
     #[test]
     fn a_real_fact_delivered_inside_a_comparison_runs_before_any_idle_wait() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -4447,7 +4447,7 @@ mod tests {
     /// any business answering it.
     #[test]
     fn a_change_delivered_during_the_walk_outlives_that_comparison() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -4563,7 +4563,7 @@ mod tests {
     /// deadline around the integration run that first exposed it.
     #[test]
     fn the_graphs_own_owners_all_finish_within_a_watchdog() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         // Ready, because the claim is the other half of the pair: it holds the lifecycle lock
@@ -4894,7 +4894,7 @@ mod tests {
     /// exist to prevent.
     #[test]
     fn an_initial_claim_keeps_the_marks_sponsored_mode() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // The ticket is read on the builder's own thread, before it takes it: a refused spawn
@@ -4947,7 +4947,7 @@ mod tests {
     /// hands the owner a zero-length wait and comes straight back.
     #[test]
     fn a_refusing_hook_is_paced_and_does_not_spin_the_executor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let offers = Arc::new(AtomicUsize::new(0));
@@ -4992,7 +4992,7 @@ mod tests {
     /// does not wait for its first observation.
     #[test]
     fn an_observed_level_is_not_authority_for_a_later_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         let now = Instant::now();
 
@@ -5020,7 +5020,7 @@ mod tests {
     /// the budget would hand a workspace that cannot build a new epoch per call.
     #[test]
     fn a_request_spends_neither_the_budget_nor_a_debt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         let now = Instant::now();
         lock_recover(&graph.debt).record_failure(
@@ -5092,7 +5092,7 @@ mod tests {
         }
         let (report, target) = graph.status_report_with_indexing();
         assert_eq!(target.state, State::Ready);
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         graph.workspace_root = Some(workspace.path().to_path_buf());
         assert_eq!(
             graph.indexing_snapshot().state,
@@ -5123,7 +5123,7 @@ mod tests {
 
     #[test]
     fn publish_hook_fires_after_a_build_publishes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5150,7 +5150,7 @@ mod tests {
     /// Remove the ownership gate in `run_load` and the superseded daemon rebuilds happily.
     #[test]
     fn a_superseded_daemon_builds_no_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5186,7 +5186,7 @@ mod tests {
     /// it is carrying is current: the revision it names is gone.
     #[test]
     fn a_snapshot_from_a_replaced_revision_is_never_fresh() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, _hub, _stop) = super::super::test_support::watched_graph(root);
@@ -5210,7 +5210,7 @@ mod tests {
     /// is wrong — and it is exactly what a request-path check used to prevent.
     #[test]
     fn a_pending_rebuild_is_not_reported_as_fresh() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, _hub, _stop) = super::super::test_support::watched_graph(root);
@@ -5232,7 +5232,7 @@ mod tests {
     /// says since when, and loads once the file is let go.
     #[test]
     fn a_new_owner_waits_for_the_graph_file_before_opening_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5262,7 +5262,7 @@ mod tests {
     /// owner is confirmed again, the same handles serve.
     #[test]
     fn an_unanswered_ownership_check_pauses_reads_without_retiring_the_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5293,7 +5293,7 @@ mod tests {
     /// lets the file go, and only then does its successor open it.
     #[test]
     fn a_superseded_owner_lets_the_file_go_once_its_reads_finish() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5327,7 +5327,7 @@ mod tests {
     /// the workspace is lost.
     #[test]
     fn a_retiring_graph_waits_for_uses_of_its_file_outside_the_pool() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5354,7 +5354,7 @@ mod tests {
     /// keeps only its own graph waiting, and the other five load.
     #[test]
     fn independent_cache_directories_do_not_wait_for_each_other() {
-        let dirs: Vec<_> = (0..6).map(|_| tempfile::tempdir().unwrap()).collect();
+        let dirs: Vec<_> = (0..6).map(|_| stdx::test_temp::tempdir().unwrap()).collect();
         let caches: Vec<_> = dirs
             .iter()
             .map(|dir| {
@@ -5391,7 +5391,7 @@ mod tests {
     /// it, and says why.
     #[test]
     fn an_uncoordinated_graph_is_not_opened() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("ws");
         sample_workspace(&root);
         let blocker = dir.path().join("not-a-directory");
@@ -5411,7 +5411,7 @@ mod tests {
 
     #[test]
     fn superseded_status_truth_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5471,7 +5471,7 @@ mod tests {
             Some(ReloadState::Idle)
         ));
 
-        let transient_dir = tempfile::tempdir().unwrap();
+        let transient_dir = stdx::test_temp::tempdir().unwrap();
         let transient_root = transient_dir.path();
         sample_workspace(transient_root);
         let transient_cache = crate::cache::WorkspaceCacheLayout::for_workspace(transient_root);
@@ -5503,7 +5503,7 @@ mod tests {
     /// receives `topology_changed`.
     #[test]
     fn a_topology_refresh_requested_before_the_engine_existed_is_flushed_afterwards() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5534,7 +5534,7 @@ mod tests {
     /// shared path again, even after that owner exits.
     #[test]
     fn superseded_graph_never_adopts_or_reloads() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5574,7 +5574,7 @@ mod tests {
 
     #[test]
     fn superseded_late_publish_is_fenced() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let fired = Arc::new(AtomicUsize::new(0));
         let hook = {
@@ -5618,7 +5618,7 @@ mod tests {
         assert!(graph.hook_debt().roots);
         assert!(graph.marks_pending(), "a superseded graph consumes nothing");
 
-        let refusal_dir = tempfile::tempdir().unwrap();
+        let refusal_dir = stdx::test_temp::tempdir().unwrap();
         let refusal_root = refusal_dir.path().to_path_buf();
         let refusal_lease = crate::workspace_lease::WorkspaceLease::claim(&refusal_root);
         let refusal_lease_in_hook = refusal_lease.clone();
@@ -5664,7 +5664,7 @@ mod tests {
     /// Dropping the `topology &&` guard makes the refusal below arm it.
     #[test]
     fn a_refusal_cannot_arm_a_topology_refresh_nobody_requested() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let lease = crate::workspace_lease::WorkspaceLease::claim(&root);
         let hook = Arc::new(|_signal: GraphPublishSignal| GraphPublishOutcome {
@@ -5710,7 +5710,7 @@ mod tests {
     /// boot's eager start is mode-gated and otherwise runs only after the claim.
     #[test]
     fn an_already_started_graph_refuses_the_fused_build_claim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5732,7 +5732,7 @@ mod tests {
     /// not, since a second loader leaves it `Loading` too until it publishes.
     #[test]
     fn starting_a_claimed_graph_spawns_no_second_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5807,7 +5807,7 @@ mod tests {
     /// hook firing only once and this fails.
     #[test]
     fn a_nudge_recorded_during_a_build_reloads_on_publish() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5854,7 +5854,7 @@ mod tests {
     /// a running reload. A clean published graph reports none.
     #[test]
     fn drift_pending_reflects_recorded_nudge_and_running_reload() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("A.bsl"), "Процедура П() КонецПроцедуры").unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         {
@@ -5886,7 +5886,7 @@ mod tests {
     /// good.
     #[test]
     fn leftover_consume_stays_armed_while_published_snapshot_is_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5926,7 +5926,7 @@ mod tests {
     /// accounts nobody had charged and answer work this build was never admitted for.
     #[test]
     fn a_handover_carries_the_ticket_the_claim_paid_for() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -5976,7 +5976,7 @@ mod tests {
     /// refusal, not how the deadline came to pass.
     #[test]
     fn a_claim_refused_for_want_of_a_sponsor_answers_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("A.bsl"), "Процедура П() КонецПроцедуры").unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         {
@@ -6034,7 +6034,7 @@ mod tests {
     /// build thread is spawned, only the claim discipline is exercised.
     #[test]
     fn claim_reload_slot_is_single_flight() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("A.bsl"), "Процедура П() КонецПроцедуры").unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         {
@@ -6066,7 +6066,7 @@ mod tests {
     /// left `Idle` (a load never returns to `Idle`; it goes `Loading → Ready`/`Failed`).
     #[test]
     fn nudge_rebuild_from_idle_starts_the_initial_load() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         assert_eq!(graph.status(), GraphStatus::Idle);
@@ -6079,7 +6079,7 @@ mod tests {
     /// so a storm of xml drift during a build cannot pile up rebuilds. No thread is spawned.
     #[test]
     fn nudge_rebuild_absorbs_a_storm_while_a_reload_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("A.bsl"), "Процедура П() КонецПроцедуры").unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         {
@@ -6101,7 +6101,7 @@ mod tests {
 
     #[test]
     fn a_force_request_arriving_during_a_build_survives_the_older_publication() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         {
             let mut inner = lock_recover(&graph.inner);
@@ -6156,7 +6156,7 @@ mod tests {
 
     #[test]
     fn project_config_detection_is_exactly_workspace_root_level() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         for name in project_model::PROJECT_INPUT_FILE_NAMES {
             assert!(graph.is_workspace_config_path(&dir.path().join(name)));
@@ -6274,7 +6274,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_an_installed_publication_discharges_the_force_obligation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         forced_reload_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -6464,7 +6464,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_publication_and_its_force_obligation_are_one_state_to_an_outside_observer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let window = PublishWindow::new();
         let (graph, generation) = park_a_forced_reload(root, &window);
@@ -6494,7 +6494,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_successful_forced_reload_does_not_claim_a_second_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let window = PublishWindow::new();
         let (graph, generation) = park_a_forced_reload(root, &window);
@@ -6557,7 +6557,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forced_project_reload_bypasses_an_equal_graph_fingerprint() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         forced_reload_workspace(root);
 
@@ -6610,7 +6610,7 @@ mod tests {
     /// `publish_hook_fires_after_a_build_publishes` used to have — reads zero every time.
     #[test]
     fn ready_is_observable_before_the_publish_hook_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -6645,7 +6645,7 @@ mod tests {
     fn unhandled_marks_read_pending_inside_and_after_the_pass() {
         const LEFTOVER_BOUND: i64 = 41;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -6705,7 +6705,7 @@ mod tests {
     fn a_publication_cannot_be_installed_while_marks_are_being_consumed() {
         const BOUND: i64 = 41;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -6806,7 +6806,7 @@ mod tests {
     fn a_healed_subtree_is_found_by_the_probe_and_rebuilt() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Скрытый");
@@ -6858,7 +6858,7 @@ mod tests {
     fn a_module_that_becomes_readable_again_is_rebuilt() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -6981,7 +6981,7 @@ mod tests {
     fn each_unread_path_heals_on_its_own_account() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let first = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7045,7 +7045,7 @@ mod tests {
     fn a_removed_unread_path_is_measured_as_absent() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7101,7 +7101,7 @@ mod tests {
     fn the_walks_capability_is_named_by_the_scope_it_walked() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Скрытый");
@@ -7166,7 +7166,7 @@ mod tests {
     fn concurrent_probe_callers_share_one_reservation() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7244,7 +7244,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: the first build's publish pass can still be consuming marks or driving when the test acts; запуск: cargo test -p mcp-server --lib graph::state::tests::a_failed_build_closes_the_account_that_paid_for_it -- --exact --ignored"]
     fn a_failed_build_closes_the_account_that_paid_for_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -7300,7 +7300,7 @@ mod tests {
     fn a_walk_is_not_reserved_beside_an_admitted_build() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7344,7 +7344,7 @@ mod tests {
     fn a_stop_during_the_walk_refuses_what_it_measured() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7398,7 +7398,7 @@ mod tests {
     fn a_walk_that_outlived_its_episode_is_still_the_only_walk() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7464,7 +7464,7 @@ mod tests {
     fn a_publication_during_a_walk_rejects_the_receipt_it_outran() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7526,7 +7526,7 @@ mod tests {
     fn same_observation_new_healing_drives_without_hub() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7593,7 +7593,7 @@ mod tests {
     fn every_admission_carries_the_healings_measured_before_it() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let first = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7719,7 +7719,7 @@ mod tests {
     fn a_second_healing_drives_its_own_build_without_any_event() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let first = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -7798,7 +7798,7 @@ mod tests {
     fn scan_verdict_and_scope_are_one_receipt() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for part in ["src", "ext/a", "ext/b"] {
             fs::create_dir_all(root.join(part)).unwrap();
@@ -7883,7 +7883,7 @@ mod tests {
     fn strict_metadata_failures_never_become_an_empty_answer() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Скрытый").join("Ext");
@@ -7999,7 +7999,7 @@ mod tests {
     fn a_refused_install_retires_nothing() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Скрытый").join("Ext");
@@ -8119,7 +8119,7 @@ mod tests {
     fn actual_roots_churn_installs_each_declaration_and_answers_only_what_it_served() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for part in ["src", "ext/a", "ext/b"] {
             fs::create_dir_all(root.join(part)).unwrap();
@@ -8293,7 +8293,7 @@ mod tests {
     fn a_module_reached_through_a_symlink_is_not_a_root_that_went_away() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("ws");
         let elsewhere = dir.path().join("вне");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -8383,7 +8383,7 @@ mod tests {
     #[test]
     fn the_boot_and_the_external_claim_carry_the_healings_measured_before_them() {
         for entry in ["ensure_loading_claimed", "try_begin_external_build"] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             sample_workspace(root);
             let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -8522,7 +8522,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: the first build's publish pass can still be consuming marks or driving when the test acts; запуск: cargo test -p mcp-server --lib graph::state::tests::a_real_builders_failure_closes_the_account_that_paid_for_it -- --exact --ignored"]
     fn a_real_builders_failure_closes_the_account_that_paid_for_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -8600,7 +8600,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: the first build's publish pass can still be consuming marks or driving when the test acts; запуск: cargo test -p mcp-server --lib graph::state::tests::a_real_builders_refused_install_answers_for_the_account_that_paid_for_it -- --exact --ignored"]
     fn a_real_builders_refused_install_answers_for_the_account_that_paid_for_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -8659,7 +8659,7 @@ mod tests {
     fn a_walk_refuses_a_snapshot_of_another_publication() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // A subtree that cannot be walked: the publication owes a walk, so a pass has one to
@@ -8716,7 +8716,7 @@ mod tests {
     fn a_complete_build_answers_an_address_that_is_gone() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let module = root.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
@@ -8783,7 +8783,7 @@ mod tests {
     /// spent.
     #[test]
     fn a_build_that_never_started_spends_no_healing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -8888,7 +8888,7 @@ mod tests {
     fn a_point_patch_answers_what_it_rewrote_and_nothing_else() {
         use super::super::test_support::{wait_publish_pass_within, WAIT_CEILING};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // Enough modules that a caller-delta fan-out is not "most of the config".
@@ -9012,7 +9012,7 @@ mod tests {
     /// remembers.
     #[test]
     fn a_saturated_mark_ledger_and_a_retiring_recovery_set_bound_each_other_not_at_all() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // A real hub, so the facts the marks are placed for are real positions rather than
@@ -9133,7 +9133,7 @@ mod tests {
     /// asks for is answered only when the declaration was actually read.
     #[test]
     fn actual_roots_a_b_a_retire_only_answered_scope() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         // Extensions BESIDE the configuration root, so dropping one from the declaration
         // really drops a root instead of leaving it covered by the workspace root.
@@ -9227,7 +9227,7 @@ mod tests {
     /// observation — which is found again, without any event, once the declaration reads.
     #[test]
     fn invalid_project_fallback_is_not_root_retirement() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         super::super::test_support::write_extension_workspace(root, false);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -9294,7 +9294,7 @@ mod tests {
     fn a_real_publication_frees_what_it_retired_after_its_locks() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // Enough unread addresses for the retirement to be worth measuring, all real.
@@ -9426,7 +9426,7 @@ mod tests {
     /// anything.
     #[test]
     fn native_memory_and_probe_costs_are_proportional_to_the_outstanding_set() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         // Real addresses, so the pass below really opens them. Half of them exist and half do
         // not: both answers come from the filesystem, and both cost an open.
@@ -9579,7 +9579,7 @@ mod tests {
     /// leave it, and the bits raised meanwhile must survive to be offered afterwards.
     #[test]
     fn an_executor_turn_during_a_publish_pass_offers_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fires = Arc::new(AtomicUsize::new(0));
@@ -9672,7 +9672,7 @@ mod tests {
     /// unsound generations go by.
     #[test]
     fn only_an_actual_open_failure_is_a_negative() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // Valid UTF-16 to a text editor, invalid UTF-8 to a reader: the build cannot decode
@@ -9748,7 +9748,7 @@ mod tests {
     fn a_chronically_unreadable_subtree_is_probed_but_never_rebuilt() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Скрытый");
@@ -9797,7 +9797,7 @@ mod tests {
     /// owed exactly like a build that started and failed, and the retry brings the graph up.
     #[test]
     fn a_loader_that_cannot_start_is_owed_a_retry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -9827,7 +9827,7 @@ mod tests {
     fn a_publication_that_could_not_read_everything_consumes_no_marks() {
         const BOUND: i64 = 41;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let hook = Arc::new(|_: GraphPublishSignal| GraphPublishOutcome::HANDLED)
             as Arc<dyn Fn(GraphPublishSignal) -> GraphPublishOutcome + Send + Sync>;
@@ -9877,7 +9877,7 @@ mod tests {
     /// comparison answers.
     #[test]
     fn a_knowingly_stale_publication_owes_no_probe() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -9940,7 +9940,7 @@ mod tests {
     /// snapshot nothing will ever replace.
     #[test]
     fn a_claimed_slot_is_never_abandoned() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let stop = crate::state::OwnerStop::default();
@@ -9978,7 +9978,7 @@ mod tests {
     /// lease is released only after that asking, so ownership still reads true.
     #[test]
     fn a_stopped_graph_admits_no_fused_cold_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let stop = crate::state::OwnerStop::default();
@@ -10006,7 +10006,7 @@ mod tests {
     /// being rebuilt from boot for ever.
     #[test]
     fn the_boots_own_call_respects_a_spent_retry_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -10043,7 +10043,7 @@ mod tests {
     /// `drive`, so a stop checked around the drain is a stop half the window never sees.
     #[test]
     fn a_stopped_graph_starts_nothing_however_it_is_driven() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let stop = crate::state::OwnerStop::default();
@@ -10074,7 +10074,7 @@ mod tests {
     /// read under the very lock that grants the slot — and not the decision that led to it.
     #[test]
     fn a_stop_during_the_claims_own_walk_is_refused_at_the_claim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let stop = crate::state::OwnerStop::default();
@@ -10107,7 +10107,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: the first build's publish pass can still be consuming marks or driving when the test acts; запуск: cargo test -p mcp-server --lib graph::state::tests::a_decision_that_claims_no_build_spends_no_mark_attempt -- --exact --ignored"]
     fn a_decision_that_claims_no_build_spends_no_mark_attempt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let lease = crate::workspace_lease::WorkspaceLease::claim(root);
@@ -10142,7 +10142,7 @@ mod tests {
     /// one unconfirmed check would cost a core for the life of the daemon.
     #[test]
     fn a_hold_that_has_passed_is_not_a_wake_up() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -10168,7 +10168,7 @@ mod tests {
     /// nothing, and the graph reads stale for ever while being perfectly current.
     #[test]
     fn a_failure_whose_retry_finds_nothing_to_build_is_answered() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -10206,7 +10206,7 @@ mod tests {
     /// a re-render nobody would ever ask for again.
     #[test]
     fn marks_survive_a_lease_that_cannot_be_confirmed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let lease = crate::workspace_lease::WorkspaceLease::claim(root);
         let graph = GraphState::for_workspace(root.to_path_buf()).with_lease(lease.clone());
@@ -10228,7 +10228,7 @@ mod tests {
     #[test]
     fn freshness_rests_on_the_drift_watch() {
         use crate::tools::location::DriftWatch;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -10262,7 +10262,7 @@ mod tests {
     /// Marks owed a build make the graph behind by construction, even with nothing else amiss.
     #[test]
     fn owed_marks_make_the_graph_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop) = super::super::test_support::watched_graph(root);
@@ -10282,7 +10282,7 @@ mod tests {
     /// stop once the budget is spent, and only fresh marks start them again.
     #[test]
     fn owed_marks_stop_rebuilding_when_their_budget_is_spent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, _bounds) = recording_graph(dir.path(), |_| false);
         let graph = graph.with_lease(crate::workspace_lease::WorkspaceLease::claim(dir.path()));
         publish(&graph, Some(0), false, false);
@@ -10317,7 +10317,7 @@ mod tests {
     /// owed is due within its grace, not after the watcher's current sleep.
     #[test]
     fn marks_that_revive_a_spent_obligation_wake_the_watcher() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, _bounds) = recording_graph(dir.path(), |_| false);
         publish(&graph, Some(0), false, false);
         graph.marks_placed(5, 8);
@@ -10380,7 +10380,7 @@ mod tests {
     /// them hanging, since they were stamped after it.
     #[test]
     fn marks_placed_during_a_build_are_consumed_by_its_publication() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, bounds) = recording_graph(dir.path(), |_| true);
         lock_recover(&graph.inner).status = GraphStatus::Loading;
 
@@ -10398,7 +10398,7 @@ mod tests {
     /// they are consumed against it at once, with no later build needed.
     #[test]
     fn marks_placed_after_an_observing_publication_are_consumed_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, bounds) = recording_graph(dir.path(), |_| true);
         publish(&graph, Some(10), false, false);
 
@@ -10413,7 +10413,7 @@ mod tests {
     /// marks and discharges it.
     #[test]
     fn marks_no_publication_observed_are_owed_a_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, bounds) = recording_graph(dir.path(), |_| true);
         publish(&graph, Some(3), false, false);
 
@@ -10432,7 +10432,7 @@ mod tests {
     /// nothing, whatever they observed.
     #[test]
     fn straddled_and_stale_publications_consume_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, bounds) = recording_graph(dir.path(), |_| true);
         publish(&graph, Some(10), false, true);
         graph.marks_placed(5, 8);
@@ -10489,7 +10489,7 @@ mod tests {
         assert_eq!(all.len(), 60);
 
         for order in all {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let current = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let offers = Arc::new(Mutex::new(Vec::<(i64, u64)>::new()));
             let hook = {
@@ -10550,7 +10550,7 @@ mod tests {
     /// publication offers them again.
     #[test]
     fn a_refused_consume_keeps_the_marks_for_the_next_publication() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (graph, bounds) = recording_graph(dir.path(), |call| call > 2);
         publish(&graph, Some(10), false, false);
         graph.marks_placed(5, 8);
@@ -10566,7 +10566,7 @@ mod tests {
     fn an_unchanged_disk_comparison_consumes_marks_without_republishing() {
         use super::super::test_support::{wait_publish_pass_within, WAIT_CEILING};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -10653,7 +10653,7 @@ mod tests {
 
     #[test]
     fn deferred_context_mark_keeps_its_reported_fact() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -10744,7 +10744,7 @@ mod tests {
 
     #[test]
     fn refused_covered_mark_refresh_retries_without_a_graph_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook = {
             let attempts = Arc::clone(&attempts);
@@ -10777,7 +10777,7 @@ mod tests {
 
     #[test]
     fn a_later_covered_mark_success_clears_prior_hook_debt_without_an_extra_offer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
         let hook = {
             let attempts = Arc::clone(&attempts);
@@ -10815,7 +10815,7 @@ mod tests {
 
     #[test]
     fn a_covered_mark_retry_does_not_hide_a_new_unobserved_mark() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf()).with_publish_hook(
             Arc::new(|signal: GraphPublishSignal| GraphPublishOutcome {
                 topology_handled: signal.mark_bound == 0,
@@ -10851,7 +10851,7 @@ mod tests {
     /// was admitted, which that catch-up then answered for free.
     #[test]
     fn a_lazy_catch_up_carries_the_ticket_its_admission_paid_for() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let mut stale = super::super::scan::workspace_fingerprint(root);
@@ -10920,7 +10920,7 @@ mod tests {
     /// way that no longer reads as one, whose outcome would find nothing to report against.
     #[test]
     fn a_handover_does_not_end_the_mandate_its_successor_carries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         super::super::test_support::seed_cache(
@@ -11011,7 +11011,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: the first build's publish pass can still be consuming marks or driving when the test acts; запуск: cargo test -p mcp-server --lib graph::state::tests::a_failed_builds_outcome_answers_for_its_own_ticket_not_the_claim_after_it -- --exact --ignored"]
     fn a_failed_builds_outcome_answers_for_its_own_ticket_not_the_claim_after_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let later: Arc<Mutex<Option<super::super::debt::BuildTicket>>> = Arc::new(Mutex::new(None));
@@ -11069,7 +11069,7 @@ mod tests {
     /// failure scheduled is owed to a graph nobody will ever build again.
     #[test]
     fn a_refused_spawn_gives_its_claim_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -11096,7 +11096,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "no accepted build is queued")]
     fn running_a_build_nobody_accepted_fails_the_stand_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let graph = GraphState::for_workspace(dir.path().to_path_buf()).with_manual_builds();
         graph.run_next_build();
@@ -11107,7 +11107,7 @@ mod tests {
     /// step runs exactly that build to its end.
     #[test]
     fn an_accepted_build_waits_for_its_step_and_one_step_runs_exactly_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let graph = GraphState::for_workspace(dir.path().to_path_buf()).with_manual_builds();
 
@@ -11129,7 +11129,7 @@ mod tests {
     /// Without a stand's seams a graph keeps the system clock and spawns its own builders.
     #[test]
     fn a_graph_without_a_stands_seams_keeps_the_system_clock_and_its_own_builders() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::for_workspace(dir.path().to_path_buf());
         assert!(graph.manual_builds.is_none() && graph.clock.is_none());
 
@@ -11144,7 +11144,7 @@ mod tests {
     /// by exactly that much.
     #[test]
     fn a_held_clock_decides_the_graphs_time_and_reading_it_moves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let clock = Arc::new(crate::test_clock::TestClock::default());
         let graph = GraphState::for_workspace(dir.path().to_path_buf()).with_clock(clock.clone());
 
@@ -11160,7 +11160,7 @@ mod tests {
     /// [`a_refused_spawn_gives_its_claim_back`] for a reload.
     #[test]
     fn a_refused_reload_spawn_gives_its_claim_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf()).with_manual_builds();
@@ -11210,7 +11210,7 @@ mod tests {
 
     #[test]
     fn a_first_build_is_not_admitted_while_ownership_is_unconfirmed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -11251,7 +11251,7 @@ mod tests {
     /// Countercontrol: a lease that owns the workspace answers the ask with exactly one build.
     #[test]
     fn a_first_build_under_an_owned_lease_is_admitted_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -11270,7 +11270,7 @@ mod tests {
     /// builds nothing and waits for nothing.
     #[test]
     fn a_first_build_under_a_superseded_lease_is_not_admitted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -11294,7 +11294,7 @@ mod tests {
     /// be confirmed either.
     #[test]
     fn a_due_retry_is_not_admitted_while_ownership_is_unconfirmed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -11338,7 +11338,7 @@ mod tests {
     /// already read the ask it came for and would not look again.
     #[test]
     fn an_ask_made_while_a_kick_lets_go_is_answered() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let parked = Arc::new(AtomicBool::new(false));
@@ -11396,7 +11396,7 @@ mod tests {
     /// Ready, and another claim is legal. Clearing the slot outright deleted that claim.
     #[test]
     fn a_warm_cache_publication_leaves_a_claim_that_landed_after_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         super::super::test_support::seed_cache(

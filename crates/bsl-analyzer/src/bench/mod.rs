@@ -45,7 +45,7 @@ mod tests {
     }
 
     fn write_fixture() -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         std::fs::write(tmp.path().join("Module.bsl"), FIXTURE).expect("write fixture");
         tmp
     }

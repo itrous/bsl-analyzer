@@ -825,7 +825,7 @@ mod tests {
 
     #[test]
     fn native_paths_mint_slash_separated_file_and_root_keys() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let configuration = temporary.path().join("cf");
         let extension = temporary.path().join("cfe").join("one");
         std::fs::create_dir_all(&configuration).unwrap();
@@ -886,7 +886,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_workspace_that_resolves_elsewhere_is_another_registration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = canonical_root(&dir);
         let configuration = dirs(&root, &["a/sub/cf"]).remove(0);
         let workspace = root.join("workspace");
@@ -940,7 +940,7 @@ mod tests {
     /// other — from the same unrelated difference.
     #[test]
     fn where_the_cache_lives_is_not_part_of_root_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cfe/one"]);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone()]);
 
@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn user_exclusions_change_identity_and_reject_addressed_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf"]);
         let hidden = made[0].join("Generated");
         let visible = made[0].join("Generated2");
@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn optional_roots_do_not_invent_a_configuration_for_extension_only_projects() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["Расширения/FeatureA", "Расширения/FeatureB"]);
         let (roots, rejected) =
             WorkspaceRoots::build_optional(dir.path(), None, &[made[0].clone(), made[1].clone()]);
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn each_root_keeps_its_own_copy_of_the_same_relative_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cfe/one", "cfe/two"]);
         let (roots, rejected) =
             WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone(), made[2].clone()]);
@@ -1023,7 +1023,7 @@ mod tests {
     /// Windows accepts a forward slash in input and the key would come out right by luck.
     #[test]
     fn a_key_is_spelled_with_slashes_whatever_the_host_separator() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let one = Path::new("cfe").join("one");
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn the_innermost_root_owns_the_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cfe/outer", "cfe/outer/inner"]);
         let (roots, _) =
             WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone(), made[2].clone()]);
@@ -1096,7 +1096,7 @@ mod tests {
     /// of `cf_ext` to `cf`, keyed by a path starting with `_ext/`.
     #[test]
     fn a_root_never_swallows_a_sibling_whose_name_starts_the_same() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cf_ext"]);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone()]);
 
@@ -1111,7 +1111,7 @@ mod tests {
     /// reach, exactly as the semantics rank them.
     #[test]
     fn attribution_does_not_depend_on_declaration_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cfe/outer", "cfe/outer/inner"]);
         let file = made[2].join(MODULE);
 
@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn an_extension_inside_the_configuration_is_reported_and_left_to_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cf/nested"]);
         let (roots, rejected) = WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone()]);
 
@@ -1151,7 +1151,7 @@ mod tests {
     /// configuration entirely — its walk never reaches them.
     #[test]
     fn an_extension_around_the_configuration_keeps_what_lies_outside_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["src/cf", "src/own"]);
         let workspace = dir.path().to_path_buf();
         let (roots, rejected) =
@@ -1175,7 +1175,7 @@ mod tests {
     /// overwrite the first.
     #[test]
     fn a_root_spanning_the_workspace_gets_a_non_empty_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["src/cf"]);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[dir.path().to_path_buf()]);
 
@@ -1185,7 +1185,7 @@ mod tests {
 
     #[test]
     fn a_root_equal_to_the_configuration_stays_the_configuration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf"]);
         let (roots, rejected) = WorkspaceRoots::build(dir.path(), &made[0], &[made[0].clone()]);
 
@@ -1207,7 +1207,7 @@ mod tests {
     fn a_root_whose_identifier_is_already_taken_is_rejected() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = canonical_root(&dir);
         let made = dirs(&workspace, &["cf"]);
         let first = unrepresentable_dir(workspace.join(OsString::from_vec(vec![b'a', 0x80])));
@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn a_key_resolves_back_to_the_file_it_came_from() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let made = dirs(dir.path(), &["cf", "cfe/one"]);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone()]);
 
@@ -1259,7 +1259,7 @@ mod tests {
         /// as the semantics', and the same in both declaration orders.
         #[test]
         fn an_alias_does_not_move_a_file_to_the_root_it_was_reached_through() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf", "cfe/one", "cfe/two"]);
             link(&made[2], &made[1].join("Linked"));
 
@@ -1284,8 +1284,8 @@ mod tests {
         /// the root whose walk arrived there, keyed by the walked spelling.
         #[test]
         fn a_file_outside_every_root_is_kept_by_the_root_that_walked_to_it() {
-            let dir = tempfile::tempdir().unwrap();
-            let outside = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf"]);
             std::fs::create_dir_all(outside.path().join("tree")).unwrap();
             link(&outside.path().join("tree"), &made[0].join("Linked"));
@@ -1306,8 +1306,8 @@ mod tests {
         /// on the declared spelling would reject the root and lose its files.
         #[test]
         fn an_extension_declared_through_an_alias_inside_the_configuration_is_registered() {
-            let dir = tempfile::tempdir().unwrap();
-            let outside = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf"]);
             let real = outside.path().join("ext");
             std::fs::create_dir_all(&real).unwrap();
@@ -1336,7 +1336,7 @@ mod tests {
 
         #[test]
         fn a_descriptor_belongs_to_the_root_it_lies_in() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf", "cfe/one"]);
             let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[made[1].clone()]);
 
@@ -1354,7 +1354,7 @@ mod tests {
         /// root, which is where every stored path with the reserved id is spelled from.
         #[test]
         fn a_relative_path_is_read_against_the_configuration_root() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["src/cf"]);
             let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[]);
 
@@ -1366,8 +1366,8 @@ mod tests {
 
         #[test]
         fn a_path_outside_every_root_has_no_key() {
-            let dir = tempfile::tempdir().unwrap();
-            let outside = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf"]);
             let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[]);
 
@@ -1403,7 +1403,7 @@ mod tests {
         /// spelling reaches it.
         #[test]
         fn a_rendering_below_the_root_names_the_key_the_row_lives_under() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let made = dirs(dir.path(), &["cf"]);
             let (roots, _) = WorkspaceRoots::build(dir.path(), &made[0], &[]);
 
@@ -1425,7 +1425,7 @@ mod tests {
         /// would promise and the code does not deliver.
         #[test]
         fn a_rendering_inside_a_nested_roots_name_lands_on_the_ancestor() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = canonical_root(&dir);
             let made = dirs(&workspace, &["cf", "ext"]);
             let inner =
@@ -1456,7 +1456,7 @@ mod tests {
         /// the real bytes and are untouched by this.
         #[test]
         fn a_path_that_arrives_rendered_belongs_to_no_root() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let (workspace, made) = workspace_named_by_bytes(&dir);
             let (roots, _) = WorkspaceRoots::build(&workspace, &made[0], &[made[1].clone()]);
 
@@ -1475,7 +1475,7 @@ mod tests {
         /// it names a key space, it is never resolved back to bytes.
         #[test]
         fn the_identifier_of_an_unrepresentable_root_is_still_usable() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let (workspace, made) = workspace_named_by_bytes(&dir);
             let (roots, _) = WorkspaceRoots::build(&workspace, &made[0], &[made[1].clone()]);
 
@@ -1486,7 +1486,7 @@ mod tests {
 
     #[test]
     fn rebound_ids_are_the_kept_ids_whose_directory_changed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let old_made = dirs(&workspace, &["old-cf", "ext/kept", "ext/removed"]);
         let new_made = dirs(&workspace, &["new-cf", "ext/kept", "ext/added"]);
@@ -1872,7 +1872,7 @@ mod tests {
     /// to nowhere — the fail-open half of the rule (M6/M9 of the audit round).
     #[test]
     fn a_registration_reads_stale_only_when_the_declared_root_leads_somewhere_else() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let made = dirs(&base, &["a", "b"]);
 
@@ -1922,7 +1922,7 @@ mod tests {
     /// for exactly as the generation that minted it answered for it.
     #[test]
     fn a_registration_minted_from_an_unresolvable_spelling_stays_current() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
 
         // (1) The destination did not exist when the table was built: the table stored the spelling
@@ -1965,7 +1965,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_id_minted_from_a_resolved_directory_is_stale_once_that_directory_is_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let made = dirs(&base, &["targets/one", "targets/two"]);
 
@@ -2029,7 +2029,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_live_retarget_is_restated_under_the_same_root_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = canonical_root(&dir);
         let made = dirs(&workspace, &["cf", "targets/one", "targets/two"]);
         let link = workspace.join("ext");
@@ -2105,7 +2105,7 @@ mod tests {
 
     #[test]
     fn resolve_rejects_native_and_foreign_absolute_or_parent_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let configuration = dirs(dir.path(), &["cf"]).remove(0);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &configuration, &[]);
 
@@ -2130,7 +2130,7 @@ mod tests {
 
     #[test]
     fn resolve_accepts_a_relative_path_in_either_persisted_separator_form() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let configuration = dirs(dir.path(), &["cf"]).remove(0);
         let (roots, _) = WorkspaceRoots::build(dir.path(), &configuration, &[]);
 

@@ -34,7 +34,7 @@ pub(super) fn library(root: &Path, name: &str, source: &str, flags: &str) -> Pat
 
 #[test]
 fn replacement_find_uses_the_selected_owner_for_message_and_fix() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -55,7 +55,7 @@ fn replacement_find_uses_the_selected_owner_for_message_and_fix() {
 
 #[test]
 fn replacement_unknown_owner_compatibility_is_not_a_dont_use_mode() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -89,7 +89,7 @@ fn replacement_unknown_owner_compatibility_is_not_a_dont_use_mode() {
 
 #[test]
 fn replacement_explicit_dont_use_mode_keeps_available_replacements() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "DontUse");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "НеИспользовать");
@@ -110,7 +110,7 @@ fn replacement_explicit_dont_use_mode_keeps_available_replacements() {
 
 #[test]
 fn replacement_session_date_uses_owner_runtime_and_method_directive() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -134,7 +134,7 @@ fn replacement_session_date_uses_owner_runtime_and_method_directive() {
 
 #[test]
 fn replacement_error_processing_is_not_hidden_by_an_unattested_compatibility_threshold() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -155,7 +155,7 @@ fn replacement_error_processing_is_not_hidden_by_an_unattested_compatibility_thr
 
 #[test]
 fn replacement_error_processing_respects_explicit_minimum_platform() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -189,7 +189,7 @@ fn replacement_bsp_requires_an_export_in_the_selected_owner() {
         ),
         ("CommonUse", "MessageToUser", "Message", "CommonUse.MessageToUser"),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -221,7 +221,7 @@ fn replacement_bsp_rejects_private_wrong_environment_guard_and_shadow() {
         ("#Если НеизвестныйСимвол Тогда\nПроцедура СообщитьПользователю(Текст) Экспорт\nКонецПроцедуры\n#КонецЕсли", "<Server>true</Server>", ""),
         ("Процедура СообщитьПользователю(Текст) Экспорт\nКонецПроцедуры", "<Server>true</Server>", "ОбщегоНазначения"),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -237,7 +237,7 @@ fn replacement_bsp_rejects_private_wrong_environment_guard_and_shadow() {
 
 #[test]
 fn replacement_unknown_owner_does_not_inherit_main_compatibility_or_environment() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -255,7 +255,7 @@ fn replacement_unknown_owner_does_not_inherit_main_compatibility_or_environment(
 
 #[test]
 fn replacement_same_module_callable_shadow_withholds_message_and_fix() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -271,7 +271,7 @@ fn replacement_same_module_callable_shadow_withholds_message_and_fix() {
 
 #[test]
 fn replacement_bare_calls_keep_the_separate_variable_namespace() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -288,7 +288,7 @@ fn replacement_bare_calls_keep_the_separate_variable_namespace() {
 #[test]
 fn replacement_bare_calls_require_a_complete_unshadowed_global_surface() {
     for unread in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -318,7 +318,7 @@ fn replacement_bare_calls_require_a_complete_unshadowed_global_surface() {
 #[test]
 fn replacement_platform_namespace_is_not_a_same_named_local_or_common_module() {
     for local in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -345,7 +345,7 @@ fn replacement_platform_namespace_is_not_a_same_named_local_or_common_module() {
 fn replacement_bsp_server_call_keeps_method_guard_requirement() {
     use hir::ConfigsDatabase;
     for (guard, applicable) in [("Сервер", true), ("Клиент", false)] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path();
         configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
         configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");

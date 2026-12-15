@@ -208,7 +208,7 @@ fn wait_for_process_exit(process: windows_sys::Win32::Foundation::HANDLE) -> u32
 
 #[tokio::test(start_paused = true)]
 async fn event_is_signaled_and_cooperative_child_finishes_within_grace() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let marker = temp.path().join("event.txt");
     let script = fake(&temp);
     let mut profile = profile(&script, "event-exit", &marker);
@@ -240,7 +240,7 @@ async fn event_is_signaled_and_cooperative_child_finishes_within_grace() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_hard_stops_job_and_reaps_its_descendant() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let marker = temp.path().join("processes.txt");
     let script = fake(&temp);
     let mut profile = profile(&script, "job-hang", &marker);
@@ -287,7 +287,7 @@ async fn timeout_hard_stops_job_and_reaps_its_descendant() {
 
 #[tokio::test]
 async fn cancellation_hard_stops_the_live_job_and_its_descendant() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let marker = temp.path().join("processes.txt");
     let script = fake(&temp);
     let profile = profile(&script, "job-hang", &marker);
@@ -318,7 +318,7 @@ async fn cancellation_hard_stops_the_live_job_and_its_descendant() {
 
 #[tokio::test]
 async fn queued_cancellation_does_not_spawn_the_executor() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let marker = temp.path().join("spawned");
     let script = fake(&temp);
     let mut profile = profile(&script, "no-spawn-marker", &marker);
@@ -338,7 +338,7 @@ async fn queued_cancellation_does_not_spawn_the_executor() {
 
 #[tokio::test]
 async fn valid_bad_wire_nonzero_exit_and_output_limit_keep_caller_priority() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let script = fake(&temp);
     let valid = check(
         &profile(&script, "valid", &temp.path().join("valid")),
@@ -509,7 +509,7 @@ async fn nested_ui_job_rejects_caller_job_admission_before_executor_resume() {
         unsafe { GetLastError() }
     );
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     let marker = root.join("fake-executor-started");
     let _ = fake(&temp);

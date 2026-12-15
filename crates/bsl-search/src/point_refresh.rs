@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn a_baseline_mode_change_discards_a_prepared_point_batch() {
         for (from, to) in [(true, false), (false, true)] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let files = [("Module.bsl", OLD)];
             let mut engine = if from {
                 manifest_engine(dir.path(), &files)
@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn a_point_refresh_settles_an_edit_in_both_baseline_modes() {
         for manifest in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let files = [("Module.bsl", OLD)];
             let engine = if manifest {
                 manifest_engine(dir.path(), &files)
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn phase_c_is_one_transaction_with_bounded_statements() {
         for (manifest, deletes) in [(false, 0), (true, 3)] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let files = [("A.bsl", OLD), ("B.bsl", OLD), ("C.bsl", OLD)];
             let engine = if manifest {
                 manifest_engine(dir.path(), &files)
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn a_bounded_publication_refuses_whole_baseline_loads_and_phase_c_needs_none() {
         for manifest in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let files = [("Module.bsl", OLD)];
             let engine = if manifest {
                 manifest_engine(dir.path(), &files)
@@ -471,7 +471,7 @@ mod tests {
     /// marks exactly as they were.
     #[test]
     fn a_store_fault_in_phase_c_rolls_back_and_keeps_the_marks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = manifest_engine(dir.path(), &[("Module.bsl", OLD)]);
         let key = crate::FileKey::configuration("Module.bsl");
         let mut rows = HashMap::new();
@@ -520,7 +520,7 @@ mod tests {
             ("wholesale", &|engine, _| engine.initialize_workspace_overlay_clean().unwrap()),
         ];
         for (label, shift) in moves {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let mut engine = raw_engine(dir.path(), &[("Module.bsl", OLD)]);
             edit_and_mark(
                 &engine,
@@ -547,7 +547,7 @@ mod tests {
     /// moves, the batch describes keys that may no longer exist as captured.
     #[test]
     fn a_batch_prepared_before_the_roots_moved_is_discarded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let (cf, ext) = (workspace.join("cf"), workspace.join("ext"));
         fs::create_dir_all(&cf).unwrap();
@@ -577,7 +577,7 @@ mod tests {
     /// budget, as it was: phase A took nothing, and nothing was settled.
     #[test]
     fn a_store_fault_in_phase_b_keeps_the_marks_and_their_budgets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = manifest_engine(dir.path(), &[("Module.bsl", OLD)]);
         edit_and_mark(&engine, dir.path(), "Module.bsl", "Процедура Б() Экспорт\nКонецПроцедуры\n");
         let capture = engine.capture_point_refresh(POINT_BATCH_KEYS).unwrap().unwrap();
@@ -599,7 +599,7 @@ mod tests {
     /// A key re-marked while its batch was prepared is not settled from the older read.
     #[test]
     fn a_key_re_marked_during_preparation_keeps_its_mark() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = raw_engine(dir.path(), &[("Module.bsl", OLD)]);
         edit_and_mark(
             &engine,
@@ -627,7 +627,7 @@ mod tests {
     /// file again.
     #[test]
     fn a_busy_store_gives_the_batch_back_and_the_retry_reads_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = raw_engine(dir.path(), &[("Module.bsl", OLD)]);
         edit_and_mark(
             &engine,
@@ -668,7 +668,7 @@ mod tests {
     /// in, and a key over the budget travels alone.
     #[test]
     fn a_batch_holds_the_budget_or_one_large_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let body = |size: usize, name: &str| {
             let mut text = format!("Процедура {name}()\n");
             text.push_str(&"// ".repeat(size / 3));
@@ -699,7 +699,7 @@ mod tests {
     /// once it is: the keys left out keep their marks for the next batch.
     #[test]
     fn a_cancelled_preparation_reads_no_further_key() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = raw_engine(dir.path(), &[("A.bsl", OLD), ("B.bsl", OLD), ("C.bsl", OLD)]);
         for name in ["A.bsl", "B.bsl", "C.bsl"] {
             edit_and_mark(&engine, dir.path(), name, "Процедура Новая() Экспорт\nКонецПроцедуры\n");

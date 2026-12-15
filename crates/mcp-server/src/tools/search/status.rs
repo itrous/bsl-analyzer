@@ -1072,12 +1072,11 @@ mod tests {
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use tempfile::tempdir;
 
     #[test]
     fn payload_mcp_contract_status_preserves_lexical_state_and_selects_the_current_owner() {
         use bsl_search::{EmbeddingFailure, EmbeddingFailureCode};
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let engine = crate::state::shared_engine(Some(
             SearchEngine::fts_only(&dir.path().join("search.db")).unwrap(),
         ));
@@ -1206,7 +1205,7 @@ mod tests {
 
     #[test]
     fn search_status_does_not_consume_overlay_dirty_state() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("Module.bsl");
         fs::write(&file, "Процедура П()\nКонецПроцедуры").unwrap();
         let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
@@ -1250,7 +1249,7 @@ mod tests {
     /// can see WHICH directory was registered under that name.
     #[test]
     fn status_names_every_registered_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = dir.path().join("outside-ext");
@@ -1518,7 +1517,7 @@ mod tests {
     /// read from there — and the status must not word a slot nothing will fill as a build.
     #[test]
     fn a_reference_initialization_refusal_is_terminal_in_the_status() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // A malformed project config is refused at construction, before any runtime status exists.
         fs::write(dir.path().join("bsl-analyzer.toml"), "this is not = toml [").unwrap();
         let state = crate::state::SharedState::reference(Some(dir.path().to_path_buf()));
@@ -1670,7 +1669,7 @@ mod tests {
 
     #[test]
     fn search_status_shows_workspace_overlay_section() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -1814,7 +1813,7 @@ mod tests {
 
     #[test]
     fn search_status_shows_reference_docs_source() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
         engine
@@ -1855,7 +1854,7 @@ mod tests {
 
     #[test]
     fn search_status_reports_overlay_sync_for_postgres_mode() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let file = workspace.join("CommonModule.bsl");
         fs::write(&file, "Процедура СтараяПроцедура()\nКонецПроцедуры").unwrap();
@@ -1992,7 +1991,7 @@ mod tests {
 
     #[test]
     fn search_status_returns_promptly_with_busy_note_when_engine_lock_is_held() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("bsl-search.db");
         let engine = crate::state::shared_engine(Some(SearchEngine::fts_only(&db_path).unwrap()));
         // The holder lets the lock go only after the status has answered, so a status that

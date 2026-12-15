@@ -230,7 +230,7 @@ async fn stream_shutdown_closes_transport_without_cancelling_sibling_sessions() 
 /// Session routers may share one backend while keeping launch tools and native clients local.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_backend_sessions_keep_tool_gates_and_native_dispatch_local() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = stdx::test_temp::tempdir().unwrap();
     std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
     let cache = crate::WorkspaceCacheLayout::from_root(workspace.path().join("cache"));
     let state = SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
@@ -433,7 +433,7 @@ async fn workspace_cache_scope_stops_all_session_transports() {
 /// that warning as protocol content or triggering per-request duplicates.
 #[tokio::test]
 async fn legacy_workspace_warning_stays_out_of_repeated_mcp_tool_responses() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = stdx::test_temp::tempdir().unwrap();
     let main = workspace.path().join("src/cf");
     let extension = workspace.path().join("ext");
     std::fs::create_dir_all(&main).unwrap();
@@ -486,8 +486,8 @@ async fn legacy_workspace_warning_stays_out_of_repeated_mcp_tool_responses() {
 /// reconnects against the newly resolved cache namespace and can issue a real tool call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_scope_change_retires_mcp_stream_and_reconnects_with_explicit_cache() {
-    let workspace = tempfile::tempdir().unwrap();
-    let cache_parent = tempfile::tempdir().unwrap();
+    let workspace = stdx::test_temp::tempdir().unwrap();
+    let cache_parent = stdx::test_temp::tempdir().unwrap();
     let root = workspace.path().to_path_buf();
     let main = root.join("src/cf");
     let extension = root.join("ext");
@@ -599,8 +599,8 @@ async fn legacy_scope_change_retires_mcp_stream_and_reconnects_with_explicit_cac
 /// run; this checks that these requests do not claim or publish the graph themselves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_catalog_schema_and_platform_calls_do_not_build_resident_or_graph() {
-    let workspace = tempfile::tempdir().expect("owned workspace");
-    let cache_parent = tempfile::tempdir().expect("owned cache parent");
+    let workspace = stdx::test_temp::tempdir().expect("owned workspace");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned cache parent");
     std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>")
         .expect("minimal project configuration");
 
@@ -737,8 +737,8 @@ async fn workspace_catalog_schema_and_platform_calls_do_not_build_resident_or_gr
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_references_cancel_unwinds_first_walk_span_before_a_writer() {
     let _walk_serial = crate::walk_probe::WALK_GATE.lock().await;
-    let workspace = tempfile::tempdir().expect("owned workspace");
-    let cache_parent = tempfile::tempdir().expect("owned cache parent");
+    let workspace = stdx::test_temp::tempdir().expect("owned workspace");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned cache parent");
     let root = workspace.path();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>")
         .expect("configuration fixture");

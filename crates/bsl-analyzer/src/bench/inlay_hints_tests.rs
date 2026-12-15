@@ -30,7 +30,7 @@ const REPEATED_RECEIVER_FIXTURE_HASH: &str =
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn inlay_hints_point_exercises_repeated_receiver_owner_lookup() {
-    let workspace = tempfile::tempdir().unwrap();
+    let workspace = stdx::test_temp::tempdir().unwrap();
     std::fs::write(workspace.path().join("Module.bsl"), REPEATED_RECEIVER_FIXTURE).unwrap();
     assert_eq!(hash_text(REPEATED_RECEIVER_FIXTURE), REPEATED_RECEIVER_FIXTURE_HASH);
 

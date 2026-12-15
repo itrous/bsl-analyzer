@@ -13,6 +13,7 @@ jod-thread.workspace = true
 libc.workspace = true
 ignore.workspace = true
 globset.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

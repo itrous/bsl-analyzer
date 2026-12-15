@@ -1037,7 +1037,7 @@ mod tests {
     #[test]
     fn configuration_header_uses_prepared_inputs_in_empty_roots_and_invalidates_per_root() {
         use crate::workspace::{EditorView, WorkspaceSnapshot};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("base");
         let other = dir.path().join("other");
         std::fs::create_dir_all(&root).unwrap();
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn prepared_exchange_content_refreshes_and_distinguishes_deleted_from_empty() {
         use bsl_metadata::MdoType;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let main = root.join("ExchangePlans/Sync.xml");
         let content = root.join("ExchangePlans/Sync/Ext/Content.xml");
@@ -1134,7 +1134,7 @@ mod tests {
     #[test]
     fn prepared_functional_options_keep_roots_separate_and_refresh_deletions() {
         use bsl_metadata::read_object::ReadObjectKind;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let base = dir.path().join("base");
         let other = dir.path().join("other");
         let xml = |location: &str| {
@@ -1190,7 +1190,7 @@ mod tests {
 
     #[test]
     fn prepared_nested_subsystems_keep_scope_and_adopted_overlay_origins() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let base = directory.path().join("base");
         let extension = directory.path().join("extension");
         let base_uuid = "00000000-0000-0000-0000-000000000001";
@@ -1251,7 +1251,7 @@ mod tests {
         use crate::workspace::{EditorView, WorkspaceSnapshot};
         use bsl_metadata::{AttributeType, MdoType};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("workspace");
         let catalog_path = root.join("Catalogs/Товары.xml");
         std::fs::create_dir_all(catalog_path.parent().unwrap()).unwrap();
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[test]
     fn bootstrap_and_refresh_never_register_metadata_inside_source_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let catalogs = root.join("Catalogs");
         let common = root.join("CommonModules/Hidden");

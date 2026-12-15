@@ -297,27 +297,27 @@ mod tests {
 
     #[test]
     fn discovery_prefers_the_highest_numeric_version_then_the_path() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         installation(root.path(), "8.3.9.100");
         let newest = installation(root.path(), "8.3.27.2214");
         installation(root.path(), "custom");
         fs::create_dir_all(root.path().join("8.3.30.1")).unwrap(); // no archives
         assert_eq!(discover(&[root.path().to_path_buf()]).unwrap().dir, newest);
 
-        let only_named = tempfile::tempdir().unwrap();
+        let only_named = stdx::test_temp::tempdir().unwrap();
         let alpha = installation(only_named.path(), "alpha");
         installation(only_named.path(), "beta");
         assert_eq!(discover(&[only_named.path().to_path_buf()]).unwrap().dir, alpha);
 
-        let empty = tempfile::tempdir().unwrap();
+        let empty = stdx::test_temp::tempdir().unwrap();
         assert!(discover(&[empty.path().to_path_buf()]).unwrap_err().contains("no installed"));
     }
 
     #[test]
     fn explicit_locations_are_never_replaced_by_discovery() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let discovered = installation(root.path(), "8.3.27.1");
-        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let roots = vec![root.path().to_path_buf()];
 
         let ctx = context(elsewhere.path(), roots.clone(), None);
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn archives_in_the_bin_subdirectory_belong_to_the_installation() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let install = root.path().join("8.3.27.1786");
         let bin = install.join(BIN_DIR);
         fs::create_dir_all(&bin).unwrap();
@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn archives_beside_the_version_directory_win_over_bin() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let install = installation(root.path(), "8.3.27.1786");
         let bin = install.join(BIN_DIR);
         fs::create_dir_all(&bin).unwrap();
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn version_comes_from_a_numeric_installation_directory() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let pair = HbkPair::in_dir(&installation(root.path(), "8.3.27.2214")).unwrap();
         assert_eq!(pair.platform_version().as_deref(), Some("8.3.27.2214"));
         let pair = HbkPair::in_dir(&installation(root.path(), "help")).unwrap();

@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_file_is_not_read_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let files = aged_tree(&root);
         let roots = vec![root.clone()];
@@ -349,7 +349,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_same_size_edit_with_a_restored_mtime_is_read_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let files = aged_tree(&root);
         let roots = vec![root.clone()];
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_deleted_file_is_forgotten() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let files = aged_tree(&root);
         let roots = vec![root.clone()];
@@ -441,7 +441,7 @@ mod tests {
     fn the_stats_scan_reports_the_walk_it_performed() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write(&root.join("CommonModules/M/Ext/Module.bsl"), "");
         write(&root.join("Configuration.xml"), "<x/>");
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn the_enumeration_projection_matches_an_independent_reference() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("CommonModules/M/Ext/Module.bsl"), "");
         write(&dir.path().join("Catalogs/C/Ext/ObjectModule.bsl"), "");
         write(&dir.path().join("Configuration.xml"), "<x/>");
@@ -510,7 +510,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_enumeration_projection_matches_the_reference_through_links() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let tree = dir.path().join("tree");
         write(&tree.join("M.bsl"), "");
         let root = dir.path().join("root");
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_case_variant_spelling_is_in_both_projections() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Lower.bsl"), "");
         write(&dir.path().join("Upper.BSL"), "");
         write(&dir.path().join("Meta.XML"), "<x/>");
@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn both_projections_come_from_the_one_scan_not_from_disk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(&dir.path().join("Kept.bsl"), "");
         write(&dir.path().join("Doomed.bsl"), "");
 
@@ -588,7 +588,7 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let short = dir.path().join("short.bsl");
         let long = dir.path().join("long.bsl");
         fs::write(&short, "x").unwrap();
@@ -626,7 +626,7 @@ mod tests {
     fn a_lossy_collision_survives_a_real_walk() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Two distinct byte names, one lossy spelling. Different lengths, so the
         // surviving stats row is distinguishable.
         let first = dir.path().join(OsStr::from_bytes(b"\x80.bsl"));
@@ -705,7 +705,7 @@ mod tests {
     fn the_parallel_content_pass_equals_the_sequential_one() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut files = Vec::new();
         for index in 0..46u32 {

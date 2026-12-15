@@ -152,7 +152,7 @@ fn messages(found: &[(u64, String)]) -> Vec<&str> {
 
 #[test]
 fn object_module_is_judged_in_the_client_server_external_connection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(
         dir.path(),
         "[source]\nroot = \"src/cf\"\n\n[features]\nchecked_environments = \
@@ -180,7 +180,7 @@ fn object_module_is_judged_in_the_client_server_external_connection() {
 
 #[test]
 fn external_connection_left_out_by_default_keeps_the_verdicts() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "[source]\nroot = \"src/cf\"\n");
     let found = module_accessibility(dir.path());
     assert_eq!(

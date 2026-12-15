@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn unchanged_context_is_stable_and_effective_settings_are_bound() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut project = project(temporary.path());
         let first = capture_project_context(&project).unwrap();
         assert_eq!(first.context_sha256, capture_project_context(&project).unwrap().context_sha256);
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn raw_config_extends_and_missing_input_presence_change_the_context() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut project = project(temporary.path());
         let config = temporary.path().join("bsl-analyzer.toml");
         let parent = temporary.path().join("shared.toml");
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn project_environment_bytes_are_hashed_without_retaining_their_contents() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let project = project(temporary.path());
         let path = temporary.path().join(project_model::PROJECT_ENV_FILE_NAME);
         std::fs::write(&path, "TEST_VALUE=first\n").unwrap();
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn explicit_external_owner_is_a_readonly_dependency_not_an_editable_subject() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         configuration(&temporary.path().join("cf"), "Main", false);
         configuration(&temporary.path().join("owner"), "Owner", false);
         configuration(&temporary.path().join("extension"), "Extension", true);
@@ -315,7 +315,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn changing_a_config_symlink_binding_is_stale_even_with_identical_bytes() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut project = project(temporary.path());
         let first = temporary.path().join("first.toml");
         let second = temporary.path().join("second.toml");
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_directory_at_a_config_input_is_an_error() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let project = project(temporary.path());
         std::fs::create_dir(temporary.path().join(".bsl-analyzer.json")).unwrap();
         assert!(capture_project_context(&project).is_err());
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_missing_previously_loaded_parent_config_is_refused() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut project = project(temporary.path());
         project.config.extends_chain.push(temporary.path().join("missing-parent.toml"));
         assert!(capture_project_context(&project).is_err());
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn non_unicode_config_input_is_refused_without_serialization_panic() {
         use std::os::unix::ffi::OsStringExt;
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut project = project(temporary.path());
         project
             .config

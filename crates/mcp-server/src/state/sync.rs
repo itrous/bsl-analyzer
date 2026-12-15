@@ -1463,7 +1463,6 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
-    use tempfile::tempdir;
 
     /// A stop is decided before anything is ordered. Every effect the sink performs after an
     /// apply reaches an owner that would then go and do the work — the graph starts a build,
@@ -1534,7 +1533,7 @@ mod tests {
     fn a_preparation_refused_by_a_stop_is_stopping_not_a_poisoned_lock() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let module = workspace.join("Module.bsl");
         fs::write(&module, "Процедура П() КонецПроцедуры\n").unwrap();
@@ -1608,7 +1607,7 @@ mod tests {
     /// meanwhile takes the lock at its first attempt.
     #[test]
     fn reading_every_stored_key_does_not_hold_the_engine_lock() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(workspace.join("Module.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let mut engine = SearchEngine::fts_only(&workspace.join("search.db")).unwrap();
@@ -1694,7 +1693,7 @@ mod tests {
     /// and an assertion on its contents would hold over a pass that did write.
     #[test]
     fn an_empty_drift_plan_never_takes_the_lease_fence() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared: super::super::SharedSearchEngine = crate::state::shared_engine(Some(
             SearchEngine::fts_only(&dir.path().join("search.db")).unwrap(),
         ));
@@ -1733,7 +1732,7 @@ mod tests {
 
     #[test]
     fn disk_transaction_reprepares_old_search_drift_before_publishing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared = crate::state::shared_engine(Some(
             SearchEngine::fts_only(&dir.path().join("search.db")).unwrap(),
         ));
@@ -1765,8 +1764,8 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_search_drift_refuses_prepared_batch_before_engine_or_lease() {
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         fs::write(workspace.path().join("Module.bsl"), "Процедура П() КонецПроцедуры").unwrap();
         let project = crate::project::at(workspace.path()).unwrap();
@@ -1856,7 +1855,7 @@ mod tests {
             Family::Provider,
             Family::ContextRefresh,
         ] {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let source = dir.path().join("Module.bsl");
             fs::write(&source, "Процедура П()\nКонецПроцедуры").unwrap();
             let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
@@ -1937,7 +1936,7 @@ mod tests {
             assert!(engine.context_dirty_paths("code").unwrap().is_empty());
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared: super::super::SharedSearchEngine = crate::state::shared_engine(Some(
             SearchEngine::fts_only(&dir.path().join("search.db")).unwrap(),
         ));
@@ -2012,7 +2011,7 @@ mod tests {
 
     #[test]
     fn drift_apply_keeps_its_cursor_on_refusal_and_advances_in_bounded_slices() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let shared: super::super::SharedSearchEngine = crate::state::shared_engine(Some(
             SearchEngine::fts_only(&dir.path().join("search.db")).unwrap(),
         ));
@@ -2085,7 +2084,7 @@ mod tests {
         use std::time::Duration;
         const STATE_BOUND: Duration = Duration::from_secs(60);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let hub = WorkspaceChangeHub::start(vec![workspace.clone()]);
         assert!(hub.wait_until_watching());
@@ -2166,7 +2165,7 @@ mod tests {
         use crate::change_hub::{test_support::eventually, WorkspaceChangeHub};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let module = workspace.join("Module.bsl");
         fs::write(&module, "Процедура Предыдущая() Экспорт КонецПроцедуры\n").unwrap();
@@ -2227,7 +2226,7 @@ mod tests {
         use std::time::Duration;
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let module = workspace.join("Module.bsl");
         fs::write(&module, "Процедура Предыдущая() Экспорт КонецПроцедуры\n").unwrap();
@@ -2299,7 +2298,7 @@ mod tests {
         use std::time::Duration;
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(workspace.join("Module.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
 
@@ -2338,7 +2337,7 @@ mod tests {
     fn a_consumer_blocked_on_its_first_fence_is_not_yet_watching() {
         use crate::change_hub::{test_support::eventually, WorkspaceChangeHub};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(workspace.join("Module.bsl"), "Процедура П() КонецПроцедуры\n").unwrap();
         let mut engine = SearchEngine::fts_only(&workspace.join("search.db")).unwrap();
@@ -2384,7 +2383,7 @@ mod tests {
     fn a_fresh_edit_revives_a_failed_embedding_driver() {
         use crate::change_hub::{test_support::eventually, WorkspaceChangeHub};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let module = workspace.join("Module.bsl");
         fs::write(&module, "Процедура Была() Экспорт КонецПроцедуры\n").unwrap();
@@ -2426,7 +2425,7 @@ mod tests {
     /// path stopped walking disk — nothing schedules a catch-up at all.
     #[test]
     fn a_bsl_only_drift_arms_the_graph_rebuild() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let configuration = dir.path().join("cf");
         fs::create_dir_all(&configuration).unwrap();
         let file = configuration.join("Module.bsl");
@@ -2463,7 +2462,7 @@ mod tests {
     /// `.bsl` arming whenever the xml half resolved to nothing.
     #[test]
     fn a_mixed_bsl_and_xml_drift_keeps_the_graph_rebuild_armed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let configuration = dir.path().join("cf");
         fs::create_dir_all(&configuration).unwrap();
         let module = configuration.join("Module.bsl");
@@ -2527,12 +2526,12 @@ mod tests {
         let _env_lock = env_lock();
         let _reset = ResetForcedError;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         crate::graph::test_support::sample_workspace(&workspace);
         // The index lives outside the watched tree: its own writes are changes like any other,
         // and a stand that waits for the workspace to go quiet would be waiting on itself.
-        let db = tempdir().unwrap();
+        let db = stdx::test_temp::tempdir().unwrap();
         let mut engine = SearchEngine::fts_only(&db.path().join("search.db")).unwrap();
         engine.set_workspace_root(workspace.clone());
         engine.index_directory_fts(&workspace).unwrap();
@@ -2542,7 +2541,7 @@ mod tests {
         assert!(hub.wait_until_watching());
         // The graph's derived database lives outside the watched tree too, for the same reason:
         // its writes are events, and a build answering them would keep making more.
-        let cache = tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         let graph = crate::graph::GraphState::for_workspace_with_cache(
             workspace.clone(),
             crate::cache::WorkspaceCacheLayout::from_root(cache.path().to_path_buf()),
@@ -2743,7 +2742,7 @@ mod tests {
 
         let _env_lock = env_lock();
         let _reset = ResetForcedError;
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let a = workspace.join("A.bsl");
         fs::write(&a, "Procedure Old()\nEndProcedure").unwrap();
@@ -2931,7 +2930,7 @@ mod tests {
 
     #[test]
     fn root_transition_epoch_ignores_unrelated_files_and_tracks_keyspace_drift() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let graph = crate::graph::GraphState::for_workspace(root.clone());
         let entry = |path: std::path::PathBuf, kind| crate::change_hub::ChangeEntry {
@@ -2980,7 +2979,7 @@ mod tests {
 
     #[test]
     fn drift_keys_are_replanned_after_workspace_roots_change() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let configuration = dir.path().join("cf");
         let extension = dir.path().join("ext");
         fs::create_dir_all(&configuration).unwrap();
@@ -3072,7 +3071,7 @@ mod tests {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         // Written BEFORE the watch arms, so no event ever reports it: whatever ends up in the
         // dirty set got there from a rescan and from nothing else.
@@ -3121,7 +3120,7 @@ mod tests {
         use crate::change_hub::WorkspaceChangeHub;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let hub = WorkspaceChangeHub::start(vec![workspace.clone()]);
         assert!(hub.wait_until_watching(), "the watch must arm");
@@ -3183,7 +3182,7 @@ mod tests {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
         use std::time::{Duration, Instant};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -3231,7 +3230,7 @@ mod tests {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
         use std::time::{Duration, Instant};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -3262,7 +3261,7 @@ mod tests {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
         use std::time::{Duration, Instant};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (hub, _hold) = WorkspaceChangeHub::start_targets_held(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -3299,7 +3298,7 @@ mod tests {
         use crate::change_hub::{WatchTarget, WorkspaceChangeHub};
         use std::time::{Duration, Instant};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start_with_unstartable_thread(vec![WatchTarget::recursive(
             dir.path().to_path_buf(),
         )]);
@@ -3333,7 +3332,7 @@ mod tests {
         use crate::change_hub::WorkspaceChangeHub;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -3424,7 +3423,7 @@ mod tests {
     /// old unbounded watcher's guarantee that no `.bsl` change is dropped.
     #[test]
     fn search_sink_rewalks_all_bsl_on_overflow() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -3462,7 +3461,7 @@ mod tests {
         // Reads the process-global `FORCE_REWALK_WALK_ERROR` seam; serialize against the
         // tests that toggle it.
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let hidden = configuration.join("generated");
@@ -3557,7 +3556,7 @@ mod tests {
     /// reached it) and its row survives (the reconcile did not disown it).
     #[test]
     fn an_overflow_rescan_covers_every_registered_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // The extension lives OUTSIDE the workspace directory: a walk that quietly used the
         // workspace instead of the root table would still cover an extension nested inside it,
         // and the check would pass while covering nothing it claims to.
@@ -3623,7 +3622,7 @@ mod tests {
     /// any root added to the table afterwards.
     #[test]
     fn the_rescan_walk_follows_the_table_rather_than_a_captured_root() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // The extension lives OUTSIDE the workspace directory: a walk that quietly used the
         // workspace instead of the root table would still cover an extension nested inside it,
         // and the check would pass while covering nothing it claims to.
@@ -3684,7 +3683,7 @@ mod tests {
     fn a_root_xml_of_a_nested_configuration_marks_the_whole_collection() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let configuration = workspace.join("src").join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -3729,7 +3728,7 @@ mod tests {
     fn search_sink_removes_deleted_bsl_from_results() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -3794,7 +3793,7 @@ mod tests {
     fn search_sink_xml_marks_only_owned_modules_context_dirty() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -3858,7 +3857,7 @@ mod tests {
     fn search_sink_config_edit_marks_whole_collection_context_dirty() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -3943,7 +3942,7 @@ mod tests {
     /// collection context-dirty, not only re-mark `.bsl` bodies.
     #[test]
     fn search_sink_rescan_marks_whole_collection_context_dirty() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -4006,7 +4005,7 @@ mod tests {
     fn search_sink_xml_marks_owned_and_referencing_modules_context_dirty() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -4104,7 +4103,7 @@ mod tests {
 
     #[test]
     fn background_snapshot_failures_require_rescan_instead_of_empty_xml_success() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(workspace.join("Configuration.xml"), "<Configuration/>").unwrap();
         let xml = workspace.join("Catalogs/Х.xml");
@@ -4257,7 +4256,7 @@ mod tests {
     fn search_sink_xml_referencing_degrades_without_published_graph() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -4318,7 +4317,7 @@ mod tests {
     fn search_sink_root_xml_marks_whole_collection_context_dirty() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -4455,7 +4454,7 @@ mod tests {
         /// configuration's root left this one marking nothing at all.
         #[test]
         fn a_root_descriptor_of_an_extension_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             // Outside the workspace on purpose: an extension inside it is covered by the
@@ -4481,7 +4480,7 @@ mod tests {
         /// could be "always true" and the tests above would still pass.
         #[test]
         fn a_descriptor_below_a_root_marks_nothing() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             let extension = dump_root(&dir.path().join("cfe"));
@@ -4510,7 +4509,7 @@ mod tests {
         /// directory — the class the cut names as part of the rule, not an exception.
         #[test]
         fn a_configuration_xml_of_a_rejected_extension_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             let nested = dump_root(&configuration.join("nested"));
@@ -4531,7 +4530,7 @@ mod tests {
         /// rest of it — `ConfigDumpInfo.xml`, a third-party dump's own descriptor — unmarked.
         #[test]
         fn a_root_descriptor_beside_a_configuration_xml_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             let nested = dump_root(&configuration.join("nested"));
@@ -4554,7 +4553,7 @@ mod tests {
         /// every context.
         #[test]
         fn a_removed_configuration_xml_of_a_rejected_extension_still_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             let nested = dump_root(&configuration.join("nested"));
@@ -4578,7 +4577,7 @@ mod tests {
         /// the rest of the tree stale.
         #[test]
         fn a_root_descriptor_with_a_namesake_subtree_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             let extension = dump_root(&dir.path().join("cfe"));
@@ -4611,7 +4610,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn a_root_descriptor_reached_through_an_alias_marks_the_whole_collection() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let configuration = dump_root(&workspace.join("cf"));
             // No `Configuration.xml` in the extension root: with a neighbour present the
@@ -4724,7 +4723,7 @@ mod tests {
         /// and the mark has to carry the extension's root, the one its row carries.
         #[test]
         fn a_referencing_module_of_an_extension_is_marked_under_its_own_root() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let marks = referencing_marks_in(dir.path(), &dir.path().join("ws"));
             let reader = FileKey::new("cfe", "CommonModules/Б/Ext/Module.bsl");
             assert!(
@@ -4764,7 +4763,7 @@ mod tests {
         #[test]
         fn a_referencing_module_under_an_unrepresentable_root_is_left_to_a_wider_mark() {
             use std::os::unix::ffi::OsStringExt;
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join(std::ffi::OsString::from_vec(b"ws\xff".to_vec()));
             let marks = referencing_marks_in(dir.path(), &workspace);
             assert!(
@@ -4851,7 +4850,7 @@ mod tests {
         /// graph is needed — but the key still has to be the extension's.
         #[test]
         fn an_owned_module_of_an_extension_is_marked_under_its_own_root() {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().join("ws");
             let (configuration, extension) = two_root_workspace(&workspace);
             let owned = extension.join("Catalogs/Т/Ext/ObjectModule.bsl");
@@ -4881,7 +4880,7 @@ mod tests {
     fn search_sink_xml_drift_nudges_graph_to_catch_up() {
         use crate::change_hub::{ChangeEntry, ChangeKind};
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
 
@@ -4933,7 +4932,7 @@ mod tests {
         // Toggles the process-global `FORCE_REWALK_WALK_ERROR` seam; serialize against the
         // other tests that read it.
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         {
@@ -5027,7 +5026,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         fs::create_dir_all(workspace.join("Restored")).unwrap();
@@ -5101,7 +5100,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         fs::write(workspace.join("Kept.bsl"), "Процедура Уцелевшая()\nКонецПроцедуры").unwrap();
@@ -5182,7 +5181,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         {
@@ -5252,7 +5251,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         {
@@ -5320,7 +5319,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         let restored = workspace.join("Restored");
@@ -5397,7 +5396,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         {
@@ -5468,9 +5467,9 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
-        let outside = tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let target = outside.path().join("real");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("A.bsl"), "Процедура Внешняя()\nКонецПроцедуры").unwrap();
@@ -5547,7 +5546,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         let blocked = workspace.join("Blocked");
@@ -5626,7 +5625,7 @@ mod tests {
         // This test toggles the process-global `FORCE_REWALK_WALK_ERROR` seam; serialize against the
         // boot-reconcile tests (which read it) so its forced error can't leak into their walk.
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let db_path = dir.path().join("search.db");
         {
@@ -5697,7 +5696,7 @@ mod tests {
         };
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let outer = dir.path().to_path_buf();
         let cf = outer.join("src").join("cf");
         fs::create_dir_all(&cf).unwrap();
@@ -5782,7 +5781,7 @@ mod tests {
         };
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         fs::write(
             root.join("Configuration.xml"),
@@ -5887,7 +5886,7 @@ mod tests {
             }
         }
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         let mut engine = SearchEngine::fts_only(&workspace.join("search.db")).unwrap();
         engine.set_workspace_root(workspace.clone());
@@ -5934,7 +5933,7 @@ mod tests {
         // The boot reconcile reads the process-global `FORCE_REWALK_WALK_ERROR` seam; serialize
         // against the walk-error tests that toggle it so a concurrent set can't force a false error.
         let _env_lock = env_lock();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module_tree(
             &workspace,
@@ -5991,7 +5990,7 @@ mod tests {
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         fs::write(
             workspace.join("Configuration.xml"),

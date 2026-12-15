@@ -8,7 +8,7 @@ use std::process::Command;
 use serde_json::Value;
 
 fn partitioned_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for source in ["src/cf", "src/cfe/A", "src/cfe/B"] {
         std::fs::create_dir_all(dir.path().join(source)).unwrap();
         std::fs::write(dir.path().join(source).join("Configuration.xml"), "<Configuration/>")

@@ -372,7 +372,7 @@ async fn budgeted_platform_list(server: McpServer) -> (Value, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 async fn shared_platform_listing_is_identical_in_workspace_and_reference_profiles() {
-    let ws = TempDir::new().unwrap();
+    let ws = stdx::test_temp::tempdir().unwrap();
     let workspace = budgeted_platform_list(workspace_server(&ws)).await;
     let reference = budgeted_platform_list(reference_server()).await;
 
@@ -481,13 +481,13 @@ async fn shared_platform_listing_is_identical_in_both_profiles_on_the_built_in_c
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_tools_enforce_their_declared_required_params() {
-    let ws = TempDir::new().unwrap();
+    let ws = stdx::test_temp::tempdir().unwrap();
     assert_required_params_are_enforced(workspace_server(&ws), "workspace").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_tools_need_nothing_the_contract_omits() {
-    let ws = TempDir::new().unwrap();
+    let ws = stdx::test_temp::tempdir().unwrap();
     assert_no_undeclared_requirements(workspace_server(&ws), "workspace").await;
 }
 

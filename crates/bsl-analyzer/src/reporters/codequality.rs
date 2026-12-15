@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn emits_codeclimate_entries_with_expected_shape() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let results = one_file(
             "CommonModules/Module/Ext/Module.bsl",
             vec![diag_at("LineLength", "Warning", 1)],
@@ -416,7 +416,7 @@ mod tests {
         // Same source line, different line number → same fingerprint: the line
         // number must not feed the hash.
         let render = |start_line: usize| {
-            let temp = TempDir::new().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             let results = one_file(
                 "a.bsl",
                 vec![diag_at("SomeRule", "Warning", start_line)],
@@ -441,15 +441,15 @@ mod tests {
         let line = "Значение = СтрНайти(Строка, Подстрока);";
 
         let supplied = {
-            let temp = TempDir::new().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             let results = one_file("a.bsl", vec![diag_at("Rule", "Warning", 2)], &[line]);
             CodeQualityReporter.report(&results, temp.path()).unwrap();
             read_report(&temp)[0]["fingerprint"].as_str().unwrap().to_string()
         };
 
         let from_file = {
-            let temp = TempDir::new().unwrap();
-            let src = TempDir::new().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
+            let src = stdx::test_temp::tempdir().unwrap();
             let file_path = src.path().join("Module.bsl");
             std::fs::write(&file_path, format!("\n\n{line}\n")).unwrap();
             let results = AnalysisResults {
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn identical_findings_get_distinct_fingerprints() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let results = one_file(
             "a.bsl",
             vec![diag_at("Rule", "Warning", 0), diag_at("Rule", "Warning", 1)],
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn orders_entries_canonically_regardless_of_input_order() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let results = AnalysisResults {
             files_analyzed: 2,
             files_with_issues: 2,
@@ -566,7 +566,7 @@ mod tests {
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let report_for = |results: &AnalysisResults| {
-            let temp = TempDir::new().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             CodeQualityReporter.report(results, temp.path()).unwrap();
             read_report(&temp)
         };
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn failed_file_entries_follow_the_canonical_path_order() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let results = AnalysisResults {
             files_analyzed: 1,
             files_with_issues: 1,

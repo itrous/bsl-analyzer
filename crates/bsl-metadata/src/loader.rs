@@ -2066,7 +2066,7 @@ mod tests {
     /// the check keeps its meaning as the fixture grows.
     #[test]
     fn source_nested_subsystem_address_retains_its_parent() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let children = directory.path().join("Subsystems/Operations/Subsystems");
         std::fs::create_dir_all(&children).unwrap();
         std::fs::write(directory.path().join("Subsystems/Operations.xml"),"<MetaDataObject><Subsystem><Properties><Name>Operations</Name><Content/></Properties></Subsystem></MetaDataObject>").unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
 
     #[test]
     fn command_interfaces_are_prepared_at_root_and_nested_subsystems() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let root = directory.path();
         let inputs = [
             "Ext/CommandInterface.xml",
@@ -2165,7 +2165,7 @@ mod tests {
 
     #[test]
     fn extension_metadata_loader_preserves_every_absent_boolean_property() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let module_dir = root.path().join("CommonModules/Сервер/Ext");
         std::fs::create_dir_all(&module_dir).unwrap();
         std::fs::write(module_dir.join("Module.bsl"), "").unwrap();
@@ -2209,7 +2209,7 @@ mod tests {
             "Privileged",
         ];
         for omitted in 0..tags.len() {
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let module_dir = root.path().join("CommonModules/Сервер/Ext");
             std::fs::create_dir_all(&module_dir).unwrap();
             std::fs::write(module_dir.join("Module.bsl"), "").unwrap();
@@ -2263,7 +2263,7 @@ mod tests {
 
     #[test]
     fn extension_metadata_loader_preserves_every_explicit_false_property() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let module_dir = root.path().join("CommonModules/Сервер/Ext");
         std::fs::create_dir_all(&module_dir).unwrap();
         std::fs::write(module_dir.join("Module.bsl"), "").unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
 
     #[test]
     fn extension_metadata_loader_preserves_explicit_unknown_return_values_reuse() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let module_dir = root.path().join("CommonModules/Сервер/Ext");
         std::fs::create_dir_all(&module_dir).unwrap();
         std::fs::write(module_dir.join("Module.bsl"), "").unwrap();

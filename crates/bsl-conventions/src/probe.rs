@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn a_missing_name_does_not_request_sibling_kinds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Other.xml"));
         fs::create_dir(dir.path().join("CommonModule")).unwrap();
         let tree = ObservedFs { typed_listings: Cell::new(0) };
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_missing_stem_does_not_request_sibling_kinds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Other.xml"));
         let tree = ObservedFs { typed_listings: Cell::new(0) };
 
@@ -375,7 +375,7 @@ mod tests {
         }
         assert_stored_probes_agree(&set, root);
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         if fs_keeps_case_distinct(dir.path()) {
             for file in BYTE_EXACT_LAYOUT {
                 touch(&dir.path().join(file));
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn a_stored_probe_keeps_the_callers_prefix_and_the_links_own_name() {
         use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("target");
         touch(&target.join("real.bsl"));
         fs::create_dir(target.join("Ext")).unwrap();
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn missing_directories_and_file_parents_have_no_children() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let file = dir.path().join("Other.xml");
         touch(&file);
         for parent in [dir.path().join("missing"), file] {
@@ -476,8 +476,8 @@ mod tests {
     #[test]
     fn name_only_listing_keeps_symlinks() {
         use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let target = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let target = stdx::test_temp::tempdir().unwrap();
         touch(&target.path().join("Module.bsl"));
         symlink(target.path(), dir.path().join("EXT")).unwrap();
         symlink(target.path().join("Module.bsl"), dir.path().join("MODULE.BSL")).unwrap();
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn an_exact_probe_hits_without_listing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Module.bsl"));
         let found = find_child_ci(dir.path(), "Module.bsl").unwrap();
         assert!(found.ends_with("Module.bsl"));
@@ -587,7 +587,7 @@ mod tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn a_case_variant_is_found_by_listing_and_keeps_its_real_spelling() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Module.BSL"));
         let found = find_child_ci(dir.path(), "Module.bsl").unwrap();
         assert_eq!(found.file_name().unwrap(), "Module.BSL", "real spelling, not the probe's");
@@ -595,14 +595,14 @@ mod tests {
 
     #[test]
     fn an_absent_child_is_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Other.bsl"));
         assert_eq!(find_child_ci(dir.path(), "Module.bsl"), None);
     }
 
     #[test]
     fn a_stem_probe_takes_a_case_variant_extension() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("Товар.XML"));
         let found = find_child_stem_exact(dir.path(), "Товар", "xml").unwrap();
         let expected =
@@ -613,7 +613,7 @@ mod tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn a_stem_probe_never_takes_a_case_variant_stem() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("alpha.xml"));
         assert_eq!(
             find_child_stem_exact(dir.path(), "Alpha", "xml"),
@@ -625,7 +625,7 @@ mod tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn a_chain_resolves_each_component_by_its_own_listing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         touch(&dir.path().join("EXT/MODULE.BSL"));
         let found = resolve_chain_ci(dir.path(), &["Ext", "Module.bsl"]).unwrap();
         assert!(found.ends_with("EXT/MODULE.BSL"), "{}", found.display());
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn a_chain_with_a_missing_link_is_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("EXT")).unwrap();
         assert_eq!(resolve_chain_ci(dir.path(), &["Ext", "Module.bsl"]), None);
     }

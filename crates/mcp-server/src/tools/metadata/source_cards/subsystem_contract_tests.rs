@@ -16,7 +16,7 @@ fn resident(
     matching_adoption: bool,
     include_extension: bool,
 ) -> (ide::RootDatabaseImpl, tempfile::TempDir) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = stdx::test_temp::tempdir().unwrap();
     let base = directory.path().join("base");
     let extension = directory.path().join("extension");
     let adopted = |id| {

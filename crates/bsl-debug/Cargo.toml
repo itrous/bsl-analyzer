@@ -23,6 +23,7 @@ thiserror.workspace = true
 dap = "0.4.1-alpha1"
 
 [dev-dependencies]
+stdx.workspace = true
 tempfile.workspace = true
 
 [lints]

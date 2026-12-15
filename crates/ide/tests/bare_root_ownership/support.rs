@@ -120,7 +120,7 @@ pub(super) fn scenario(owner: Owner, stmt: &str) -> Scenario {
             Scenario { _temp: None, analysis, file_id, source }
         }
         Owner::UnheldSynthetic | Owner::ObjectAttribute | Owner::FormAttribute => {
-            let temp = tempfile::tempdir().expect("create synthetic config tempdir");
+            let temp = stdx::test_temp::tempdir().expect("create synthetic config tempdir");
             write_member_collision_config(temp.path());
             let module_path = match owner {
                 Owner::ObjectAttribute => "Catalogs/Справочник1/Ext/ObjectModule.bsl",
@@ -138,7 +138,7 @@ pub(super) fn scenario(owner: Owner, stmt: &str) -> Scenario {
             Scenario { _temp: Some(temp), analysis, file_id, source }
         }
         Owner::CommonModule => {
-            let temp = tempfile::tempdir().expect("create synthetic config tempdir");
+            let temp = stdx::test_temp::tempdir().expect("create synthetic config tempdir");
             write_common_module_collision_config(temp.path());
             let holder = temp.path().join("CommonModules/Справочники/Ext/Module.bsl");
             let full = temp.path().join("CommonModules/Тестовый/Ext/Module.bsl");

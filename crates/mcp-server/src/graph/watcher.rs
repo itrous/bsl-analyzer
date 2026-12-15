@@ -550,7 +550,7 @@ mod tests {
     fn initial_observation_is_not_a_new_failure_credit() {
         use super::super::debt::FailureKind;
         use super::super::state::lock_recover;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         let graph = crate::graph::state::GraphState::for_workspace(root.to_path_buf());
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn advisory_refresh_before_scope_guard_preserves_the_boot_project_on_drift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for (name, purpose) in [
             ("cf", ""),
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn advisory_project_error_stops_owners_without_cache_layout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let graph = GraphState::disabled();
         assert!(graph.cache().is_none());
         let owners = OwnerStop::default();
@@ -711,7 +711,7 @@ mod tests {
     /// deciding, AND the alarm drives an executor that may not take that build.
     #[test]
     fn the_watcher_records_an_idle_graphs_debt_without_taking_its_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -779,7 +779,7 @@ mod tests {
     /// from the asking" would simply have stopped being true.
     #[test]
     fn the_watcher_answers_a_first_build_a_request_asked_for() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop) = watched_graph(root);
@@ -808,7 +808,7 @@ mod tests {
     /// single-flight, and the lifecycle it calls is the same one the boot calls.
     #[test]
     fn a_watcherless_graph_still_builds_from_the_asking() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -830,7 +830,7 @@ mod tests {
     /// consumer that has left, for as long as the hub lives.
     #[test]
     fn the_observation_takes_the_comparison_cursor_with_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop) = watched_graph(root);
@@ -864,7 +864,7 @@ mod tests {
     /// was delivered once. The watcher is the alarm, with no new event needed.
     #[test]
     fn a_failed_graph_is_retried_when_its_backoff_runs_out() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let (graph, hub, stop) = watched_graph(dir.path());
         // Already run out in an ordinary run, so the watcher alone must notice it; the timing
@@ -906,7 +906,7 @@ mod tests {
     /// happens once the hand-offs stop.
     #[test]
     fn a_latch_raised_inside_the_sampling_window_is_not_slept_through() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = super::super::test_support::workspace_hub(root);
@@ -970,7 +970,7 @@ mod tests {
     /// vouch that it is watching.
     #[test]
     fn a_quiet_start_completes_the_first_observation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let (graph, hub, stop) = watched_graph(dir.path());
         assert!(start(&graph, &hub, None, stop.clone()));
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn a_stalled_search_cursor_costs_the_hub_its_capacity_at_most_and_the_graph_nothing() {
         const CAP: usize = 8;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = WorkspaceChangeHub::start_with_capacity(
@@ -1035,7 +1035,7 @@ mod tests {
     /// included, whatever the graph is doing: the next build it gets is a project reload.
     #[test]
     fn a_reconcile_owes_a_project_reload_in_every_live_state() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         sample_workspace(dir.path());
         let (graph, hub, stop) = watched_graph(dir.path());
         for (iteration, status) in
@@ -1065,7 +1065,7 @@ mod tests {
     /// further event: nothing else calls back into a graph whose request path reads no disk.
     #[test]
     fn a_failed_reload_is_retried_without_another_event() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop) = super::super::test_support::watched_graph(root);
@@ -1093,7 +1093,7 @@ mod tests {
         ignore = "watch-events: depends on how file notifications are grouped, and Windows groups them differently"
     )]
     fn a_body_edit_reloads_the_graph_with_no_other_consumer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop) = watched_graph(root);
@@ -1161,7 +1161,7 @@ mod tests {
     /// observed the edit consumes them the moment they are placed; nobody waits for another.
     #[test]
     fn marks_placed_after_the_graph_caught_up_on_its_own_are_consumed_at_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop, bounds) = recording_watched_graph(root);
@@ -1197,7 +1197,7 @@ mod tests {
     /// forced reload, and its publication consumes the marks.
     #[test]
     fn owed_marks_force_a_rebuild_of_an_unchanged_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let (graph, hub, stop, bounds) = recording_watched_graph(root);
@@ -1277,7 +1277,7 @@ mod tests {
     fn only_a_descriptor_of_this_project_forces_a_reload() {
         use crate::graph::test_support::{sample_workspace, write, write_extension_workspace};
         // Declared extensions, and a dump nobody declared.
-        let declared = tempfile::tempdir().unwrap();
+        let declared = stdx::test_temp::tempdir().unwrap();
         let root = declared.path();
         write_extension_workspace(root, false);
         write(root, "dump/Configuration.xml", "<Configuration/>");
@@ -1295,7 +1295,7 @@ mod tests {
         );
 
         // A declared scoped extension's descriptor is part of this project's topology.
-        let scoped = tempfile::tempdir().unwrap();
+        let scoped = stdx::test_temp::tempdir().unwrap();
         let root = scoped.path();
         sample_workspace(root);
         write(root, "Configuration.xml", "<Configuration/>");
@@ -1312,7 +1312,7 @@ mod tests {
 
         // A new extension enters the project only when its valid scoped declaration is
         // written alongside its descriptor; the descriptor event observes the new roots.
-        let appearing = tempfile::tempdir().unwrap();
+        let appearing = stdx::test_temp::tempdir().unwrap();
         let root = appearing.path();
         sample_workspace(root);
         write(root, "Configuration.xml", "<Configuration/>");
@@ -1335,7 +1335,7 @@ mod tests {
     fn a_new_extension_descriptor_is_seeded_before_its_version_only_edit() {
         use crate::graph::test_support::{sample_workspace, write};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "Configuration.xml", "<Configuration/>");
@@ -1416,7 +1416,7 @@ mod tests {
 
     impl TwoConsumers {
         fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let hub = WorkspaceChangeHub::start_with_capacity(
                 vec![crate::change_hub::WatchTarget::recursive(root.clone())],

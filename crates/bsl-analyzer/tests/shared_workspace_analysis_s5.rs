@@ -18,7 +18,7 @@ const CONSUMER: &str = include_str!(
 );
 
 fn fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("fixture workspace");
+    let root = stdx::test_temp::tempdir().expect("fixture workspace");
     let fixture_root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis_s5");
     for entry in walkdir::WalkDir::new(&fixture_root) {
@@ -596,7 +596,7 @@ async fn effective_settings_compatibility_and_execution_context_match_live_adapt
     let initial_lsp = lsp.open(&consumer_path, &source);
     // Give MCP its own disposable cache so this acceptance scenario cannot observe or
     // modify the user's workspace cache.
-    let cache_parent = tempfile::tempdir().expect("owned MCP cache parent");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned MCP cache parent");
     let project = mcp_server::project::at(root.path()).expect("fixture project");
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_parent.path()), root.path(), None)

@@ -110,8 +110,8 @@ fn write_workspace(root: &std::path::Path, value: u32) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn superseded_daemon_lifecycle() {
-    let workspace = tempfile::tempdir().unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
+    let workspace = stdx::test_temp::tempdir().unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
     let root = workspace.path().to_path_buf();
     write_workspace(&root, 1);
     let project = mcp_server::project::at(&root).unwrap();

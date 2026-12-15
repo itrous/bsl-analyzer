@@ -42,7 +42,7 @@ const LONG_WORK_TTL_MS: u64 = 3_000;
 
 fn stage(modules: usize, bodies: usize) -> TempDir {
     let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));
-    let dst = TempDir::new().expect("scratch workspace");
+    let dst = stdx::test_temp::tempdir().expect("scratch workspace");
     for entry in walkdir::WalkDir::new(src) {
         let entry = entry.expect("walk fixture");
         let rel = entry.path().strip_prefix(src).expect("path under fixture root");
