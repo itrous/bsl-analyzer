@@ -65,13 +65,7 @@ pub(crate) fn is_substituted_template(
     literal_range: TextRange,
     table_name: &str,
 ) -> bool {
-    let Some(literal) = root
-        .covering_element(literal_range)
-        .ancestors()
-        .find(|node| node.kind() == SyntaxKind::LITERAL && node.text_range() == literal_range)
-    else {
-        return false;
-    };
+    let Some(literal) = literal_node(root, literal_range) else { return false };
     let text = enclosing_text(&literal);
     let Some(parent) = text.parent() else { return false };
     let calls: Vec<SyntaxNode> = match parent.kind() {
@@ -108,6 +102,71 @@ pub(crate) fn is_substituted_template(
             table_name.split('.').any(|segment| segment == search)
                 && argument(call, 2).and_then(|arg| string_literal(&arg)).as_ref() != Some(&search)
         })
+}
+
+fn literal_node(root: &SyntaxNode, literal_range: TextRange) -> Option<SyntaxNode> {
+    root.covering_element(literal_range)
+        .ancestors()
+        .find(|node| node.kind() == SyntaxKind::LITERAL && node.text_range() == literal_range)
+}
+
+/// Whether the query text written by the literal at `literal_range` is not the text that runs:
+/// the same method later assigns the same holder from an expression that reads the holder
+/// (`Запрос.Текст = СтрЗаменить(Запрос.Текст, ...)`, `Текст = Текст + ...`).
+///
+/// The shape decides, not the function: whatever `f` in `holder = f(... holder ...)` does, the
+/// names the literal spells are no longer the names the platform sees. An assignment of the
+/// holder from an expression that does not read it replaces the text outright; when such an
+/// assignment stands in the literal's own block of statements the literal is dead from there
+/// on, and a rewrite after it belongs to the new text. In a nested branch it may not run, so
+/// the search goes on.
+pub(crate) fn is_rewritten_from_itself(root: &SyntaxNode, literal_range: TextRange) -> bool {
+    let Some(literal) = literal_node(root, literal_range) else { return false };
+    let text = enclosing_text(&literal);
+    let Some(assignment) = text.parent().filter(|p| p.kind() == SyntaxKind::ASSIGN_STMT) else {
+        return false;
+    };
+    let mut sides = active_children(&assignment);
+    let (Some(target), Some(value)) = (sides.next(), sides.next()) else { return false };
+    if value != text {
+        return false;
+    }
+    let holder = folded(&target);
+    let owner = holder.split('.').next().unwrap_or(&holder).to_string();
+    let scope = assignment
+        .ancestors()
+        .find(|node| matches!(node.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+        .unwrap_or_else(|| root.clone());
+    let after = assignment.text_range().end();
+    for stmt in scope
+        .descendants()
+        .filter(|stmt| stmt.kind() == SyntaxKind::ASSIGN_STMT && stmt.text_range().start() >= after)
+    {
+        let mut sides = active_children(&stmt);
+        let (Some(written), Some(new_value)) = (sides.next(), sides.next()) else { continue };
+        let written = folded(&written);
+        let in_same_block = stmt.parent() == assignment.parent();
+        if written == owner && holder != owner {
+            if in_same_block {
+                return false;
+            }
+            continue;
+        }
+        if written != holder {
+            continue;
+        }
+        let reads_holder = new_value.descendants().any(|node| {
+            folded(&node) == holder
+                && node.first_token().is_none_or(|first| !is_member_name(&first))
+        });
+        if reads_holder {
+            return true;
+        }
+        if in_same_block {
+            return false;
+        }
+    }
+    false
 }
 
 fn string_literal(node: &SyntaxNode) -> Option<String> {

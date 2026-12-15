@@ -506,6 +506,11 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     continue;
                 }
             }
+            if crate::sdbl_utils::verdict_depends_on_names(hir_diag)
+                && crate::sdbl_utils::is_rewritten_text(ctx, query_info)
+            {
+                continue;
+            }
             if let sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { table_name, .. } = hir_diag {
                 if handlers::query_to_missing_metadata::is_substituted_template(
                     &ctx.parse().syntax_node(),
