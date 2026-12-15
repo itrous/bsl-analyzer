@@ -833,6 +833,47 @@ mod tests {
         }
     }
 
+    /// Some OpenAI-compatible model gateways reject any tool listing whose `inputSchema`
+    /// carries the `not` keyword, so no published input schema may use it at any depth.
+    #[test]
+    fn published_input_schemas_never_use_the_not_keyword() {
+        fn not_path(value: &Value, path: &str) -> Option<String> {
+            match value {
+                Value::Object(object) => {
+                    for (key, child) in object {
+                        let child_path = format!("{path}.{key}");
+                        if key == "not" {
+                            return Some(child_path);
+                        }
+                        if let Some(found) = not_path(child, &child_path) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                Value::Array(values) => values
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, child)| not_path(child, &format!("{path}[{index}]"))),
+                _ => None,
+            }
+        }
+
+        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+            let router = McpServer::profile_router(profile);
+            for tool in router.list_all() {
+                let schema = Value::Object(tool.input_schema.as_ref().clone());
+                if let Some(found) = not_path(&schema, "$") {
+                    panic!(
+                        "{}/{} inputSchema publishes forbidden `not` at {found}",
+                        profile.as_str(),
+                        tool.name
+                    );
+                }
+            }
+        }
+    }
+
     /// A published schema is what a machine consumer validates against, so a field the schema
     /// requires and the card omits is not an edge case: it fails every ordinary response of that
     /// shape. Each of the four card kinds is checked, root fields and the kind's own branch.
