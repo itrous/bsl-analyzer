@@ -269,7 +269,7 @@ pub fn apply_extension_merge<'db>(
     let root = db.parse(file_id).syntax_node();
     // `&ИзменениеИКонтроль` method bodies: copied-base statements reference base siblings;
     // owned by the effective pass (remapped to `#Вставка`), so excluded from the weaving pass.
-    let cav_bodies = effective::cav_body_ranges(&root);
+    let cav_bodies = hir::cav_body_ranges(&root);
 
     // Strip the standalone BASE-SENSITIVE diagnostics by IDENTITY, recomputed on the same
     // provider the caller used. Removing by identity — not by `DiagnosticCode` — is essential:

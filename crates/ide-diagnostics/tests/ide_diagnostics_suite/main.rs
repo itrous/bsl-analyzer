@@ -17,6 +17,7 @@ mod handlers_bound_from_another_module;
 mod inline_extension_directives;
 mod lone_cr_ends_comment;
 mod name_resolution_correctness;
+mod notify_foreign_protected_index;
 mod other_codes_on_bsl_fixtures;
 mod platform_fact_characterization;
 mod platform_membership_characterization;

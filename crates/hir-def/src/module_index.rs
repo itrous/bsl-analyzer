@@ -375,6 +375,13 @@ impl ModuleIndex {
         self.record_set_modules.len()
     }
 
+    /// The canonical spelling of the common module whose body is `file`, or `None` when
+    /// the path index does not place it in a common module.
+    pub fn common_module_display_name_for_file(&self, file: FileId) -> Option<&str> {
+        let BodyGroup::Common(lower) = self.group_of_file.get(&file)? else { return None };
+        Some(self.common_modules_display.get(lower).map(String::as_str).unwrap_or(lower))
+    }
+
     pub fn common_module_display_names(&self) -> impl Iterator<Item = &str> {
         self.common_modules.keys().map(|lower| {
             self.common_modules_display.get(lower).map(|s| s.as_str()).unwrap_or(lower)

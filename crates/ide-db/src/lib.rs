@@ -42,7 +42,9 @@ pub use hir::{all_sdbl_in_file_query, sdbl_hir_for_file_query};
 pub use queries::{
     configuration_path_for_file, effective_target, line_index_query, method_cfg_query,
     method_path_terminates_query, module_code_reaching_definitions_query, module_metadata_query,
-    reaching_definitions_query, weaving_target,
+    notify_foreign_methods_query, notify_foreign_protected_methods_query,
+    reaching_definitions_query, weaving_target, NotifyForeignMethods,
+    NotifyForeignProtectedMethods,
 };
 
 #[cfg(test)]

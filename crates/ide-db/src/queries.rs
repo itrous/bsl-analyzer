@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use base_db::FileIdInput;
 use bsl_metadata::traits::MdObject;
-use hir::ModuleId;
+use hir::{MethodKey, ModuleId, NotifyCandidate};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     metadata::{intern_configuration_path, ConfigurationPathInput},
@@ -100,6 +101,22 @@ pub(crate) mod heap_estimate {
 
     pub(super) fn module_metadata_heap(v: &Arc<hir::ModuleMetadata>) -> usize {
         std::mem::size_of::<hir::ModuleMetadata>() + v.estimated_heap_size()
+    }
+
+    pub(super) fn notify_foreign_methods_heap(v: &Arc<super::NotifyForeignMethods>) -> usize {
+        std::mem::size_of::<super::NotifyForeignMethods>()
+            + map_table_bytes::<vfs::FileId, Box<[hir::MethodKey]>>(v.by_target.len())
+            + v.by_target
+                .values()
+                .map(|keys| vec_bytes::<hir::MethodKey>(keys.len()))
+                .sum::<usize>()
+    }
+
+    pub(super) fn notify_foreign_protected_methods_heap(
+        v: &Arc<super::NotifyForeignProtectedMethods>,
+    ) -> usize {
+        std::mem::size_of::<super::NotifyForeignProtectedMethods>()
+            + vec_bytes::<hir::MethodKey>(v.keys.len())
     }
 }
 
@@ -745,6 +762,175 @@ pub fn set_dataflow_lru_sweep_mode(db: &mut dyn RootDatabase, sweep: bool) {
     );
     crate::effects::set_security_state_lru_capacity(db, cap, sweep);
     hir::set_arg_diagnostics_lru_capacity(db, cap);
+}
+
+/// Confirmed exported foreign-module callback targets of one registrator file, grouped
+/// by the physical target file as compact [`hir::MethodKey`] lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyForeignMethods {
+    by_target: FxHashMap<vfs::FileId, Box<[MethodKey]>>,
+}
+
+impl NotifyForeignMethods {
+    pub fn keys_for_target(&self, file_id: vfs::FileId) -> &[MethodKey] {
+        self.by_target.get(&file_id).map(Box::as_ref).unwrap_or(&[])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_target.is_empty()
+    }
+}
+
+/// The protected method keys of one common-module owner file, sorted for stable
+/// equality.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyForeignProtectedMethods {
+    keys: Box<[MethodKey]>,
+}
+
+impl NotifyForeignProtectedMethods {
+    pub fn contains(&self, key: MethodKey) -> bool {
+        self.keys
+            .binary_search_by(|left| {
+                (left.name.as_str(), left.ordinal).cmp(&(key.name.as_str(), key.ordinal))
+            })
+            .is_ok()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+fn range_start_inside(range: syntax::TextRange, container: syntax::TextRange) -> bool {
+    let start = range.start();
+    start >= container.start() && start < container.end()
+}
+
+fn range_start_inside_in(range: syntax::TextRange, containers: &[syntax::TextRange]) -> bool {
+    containers.iter().any(|container| range_start_inside(range, *container))
+}
+
+/// Confirmed common-module callback targets registered by `file_id`. The raw or weaving
+/// pass owns the extension's standalone registrations outside change-and-validate bodies;
+/// the effective pass additionally owns registrations inside replaced method bodies.
+#[salsa::tracked(
+    heap_size = heap_estimate::notify_foreign_methods_heap,
+    returns(clone)
+)]
+pub fn notify_foreign_methods_query<'db>(
+    db: &'db dyn RootDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> Arc<NotifyForeignMethods> {
+    let file_id = file_id_input.file_id(db);
+    let _span = tracing::info_span!("notify_foreign_methods", ?file_id_input).entered();
+    db.unwind_if_revision_cancelled();
+
+    let cav_ranges = hir::cav_body_ranges(&db.parse(file_id).syntax_node());
+    let weaving = weaving_target(db, file_id);
+    let effective = effective_target(db, file_id);
+
+    let mut methods: FxHashSet<hir::MethodId> = FxHashSet::default();
+
+    let raw_candidates = match weaving {
+        Some(wid) => hir::semantic_notify_candidates_weaving_query(db, wid),
+        None => hir::semantic_notify_candidates_query(db, FileIdInput::new(db, file_id)),
+    };
+    methods.extend(hir::notify_foreign_module_methods(
+        db,
+        file_id,
+        raw_candidates.iter().filter(|candidate: &&NotifyCandidate| {
+            candidate
+                .registration
+                .as_ref()
+                .is_none_or(|registration| !range_start_inside_in(registration.range, &cav_ranges))
+        }),
+    ));
+    db.unwind_if_revision_cancelled();
+
+    if let Some(eid) = effective {
+        if let Some(effective_module) = hir::effective_module_text(db, eid) {
+            let candidates = hir::semantic_notify_candidates_effective_query(db, eid);
+            methods.extend(hir::notify_foreign_module_methods(
+                db,
+                file_id,
+                candidates.iter().filter(|candidate: &&NotifyCandidate| {
+                    candidate.registration.as_ref().is_some_and(|registration| {
+                        effective_module.segments.iter().any(|segment| {
+                            range_start_inside(registration.range, segment.effective)
+                        })
+                    })
+                }),
+            ));
+        }
+    }
+
+    let mut by_target: FxHashMap<vfs::FileId, Vec<MethodKey>> = FxHashMap::default();
+    for method in methods {
+        if method.module.file_id == file_id {
+            continue;
+        }
+        by_target.entry(method.module.file_id).or_default().push(method.local_id);
+    }
+    let by_target = by_target
+        .into_iter()
+        .map(|(target, mut keys)| {
+            keys.sort_unstable_by(|left, right| {
+                (left.name.as_str(), left.ordinal).cmp(&(right.name.as_str(), right.ordinal))
+            });
+            keys.dedup();
+            (target, keys.into_boxed_slice())
+        })
+        .collect();
+    Arc::new(NotifyForeignMethods { by_target })
+}
+
+/// Methods of `file_id` whose signatures a proven foreign-module notification registration
+/// fixes. The query reads the registrator results even when the answer is empty, so an
+/// edit that changes a callback name invalidates the owner result too.
+#[salsa::tracked(
+    heap_size = heap_estimate::notify_foreign_protected_methods_heap,
+    returns(clone)
+)]
+pub fn notify_foreign_protected_methods_query<'db>(
+    db: &'db dyn RootDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> Arc<NotifyForeignProtectedMethods> {
+    let file_id = file_id_input.file_id(db);
+    let _span = tracing::info_span!("notify_foreign_protected_methods", ?file_id_input).entered();
+    db.unwind_if_revision_cancelled();
+
+    let metadata = module_metadata_query(db, file_id_input);
+    if metadata.module_type != bsl_metadata::ModuleType::CommonModule {
+        return Arc::new(NotifyForeignProtectedMethods::default());
+    }
+
+    let source_root_id = db.file_source_root_input(file_id).source_root_id(db);
+    let source_root_input = db.source_root_input(source_root_id);
+    let module_index = hir::module_index_query(db, source_root_input);
+    let owner_name = module_index.common_module_display_name_for_file(file_id).map(str::to_owned);
+    let index = hir::notify_module_name_index_query(db, source_root_input);
+    let registrators = match owner_name {
+        Some(name) => index.candidates_for_module(&name),
+        None => index.all_positive_candidates().to_vec(),
+    };
+
+    let mut keys: FxHashSet<MethodKey> = FxHashSet::default();
+    for registrator in registrators {
+        db.unwind_if_revision_cancelled();
+        let methods = notify_foreign_methods_query(db, FileIdInput::new(db, registrator));
+        keys.extend(methods.keys_for_target(file_id).iter().copied());
+    }
+    let mut keys: Vec<MethodKey> = keys.into_iter().collect();
+    keys.sort_unstable_by(|left, right| {
+        (left.name.as_str(), left.ordinal).cmp(&(right.name.as_str(), right.ordinal))
+    });
+    keys.dedup();
+    Arc::new(NotifyForeignProtectedMethods { keys: keys.into_boxed_slice() })
 }
 
 #[cfg(test)]
