@@ -207,6 +207,73 @@ Observed = Handlers;
 }
 
 #[test]
+fn loop_back_edge_reaches_the_registration_but_does_not_change_name_ownership() {
+    use hir::dataflow::reaching_defs::DefSite;
+
+    let reads = "Observed = Handlers;\nHandlers.MissingMethod();\nО = Новый ОписаниеОповещения(\"Имя\", Handlers);";
+    let write = "Handlers = Новый Структура;";
+    for (statements, reaches, is_module) in [
+        (format!("Для Каждого Элемент Из Список Цикл\n{reads}\n{write}\nКонецЦикла;"), true, false),
+        (format!("{reads}\n{write}"), false, false),
+        (reads.to_owned(), false, true),
+    ] {
+        let source = format!("&НаКлиенте\nПроцедура Test(Список)\n{statements}\nКонецПроцедуры\n");
+        let mut builder = CfeFixtureBuilder::new("");
+        builder.add_base_module("Handlers", "");
+        let diagnostics = crate::test_utils::check_cfe_at_with_db(
+            CALLER,
+            &source,
+            builder.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            configure_common_modules,
+            |db, ctx| {
+                let module = ModuleId::new(ctx.file_id);
+                let summary = db.module_call_summary(module);
+                let [reg] = summary.notify_regs.as_slice() else { panic!("{summary:#?}") };
+                let CallerId::Method(local_id) = reg.caller else { panic!("expected method") };
+                let body = db.module_bodies_ref(module).body(local_id).unwrap();
+                let [receiver] = notify_receivers(body)[..] else {
+                    panic!("expected one receiver")
+                };
+                let stmt = body.enclosing_stmt(receiver).unwrap();
+                let defs = ctx.reaching_definitions(hir::MethodId { module, local_id }).unwrap();
+                let incoming = defs.defs_for_var_at_stmt("Handlers", stmt).unwrap();
+                let assignment = body.stmts_iter().find_map(|(id, stmt)| match stmt {
+                    Stmt::Assign { target, .. } if matches!(body.expr_idx(*target), Expr::Path(name) if name.as_str() == "Handlers") => Some(id.into_raw()),
+                    _ => None,
+                });
+                assert_eq!(assignment.is_some(), !is_module);
+                assert_eq!(incoming.iter().any(|def| matches!(def.def_site, DefSite::Assignment(site) if Some(site) == assignment)), reaches, "{source}");
+
+                let inference = ctx.infer_owner(DefWithBodyId::Method(local_id));
+                for expr in [assigned_path_read(body, "Observed", "Handlers"), receiver] {
+                    let ty = inference.type_id_of_expr(expr).unwrap();
+                    assert_eq!(
+                        matches!(db.lookup_type(ty), TypeKind::CommonModule(_)),
+                        is_module,
+                        "{source}"
+                    );
+                }
+                assert_eq!(inference.diagnostics().iter().any(|d| matches!(d,
+                    hir::InferenceDiagnostic::MissedRequiredParameterCommonModule { module, callee, .. }
+                        if module.as_str() == "Handlers" && callee.as_str() == "MissingMethod"
+                )), is_module, "{source}");
+                assert_eq!(
+                    matches!(&reg.target, NotifyTarget::Module(name) if name.as_str() == "Handlers"),
+                    is_module
+                );
+                missing_notify_handler::check(ctx)
+            },
+        );
+        assert_eq!(diagnostics.len(), usize::from(is_module), "{source}: {diagnostics:#?}");
+        if is_module {
+            assert!(diagnostics[0].message.contains("Handlers.Имя"));
+        }
+    }
+}
+
+#[test]
 fn bare_read_and_method_call_share_ownership_before_a_disjoint_late_assignment() {
     let source = CALLBACKS.replace(
         "BODY",

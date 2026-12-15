@@ -835,11 +835,15 @@ EndProcedure"#,
         // platform accepts (`NotifyDescription`, `CallbackDescription`), so a missed spelling
         // shows as one finding against two. The handler name is the same Latin string on both
         // sides because the message quotes it.
-        r#"Процедура Тест()
+        r#"//- /CommonCommands/Notify/Ext/CommandModule.bsl
+&НаКлиенте
+Процедура Тест()
     Оповещение = Новый ОписаниеОповещения("Handler", ЭтотОбъект);
     Второе = Новый ОписаниеОповещения("Handler", ЭтотОбъект);
 КонецПроцедуры"#,
-        r#"Procedure Test()
+        r#"//- /CommonCommands/Notify/Ext/CommandModule.bsl
+&AtClient
+Procedure Test()
     Notification = New NotifyDescription("Handler", ThisObject);
     Second = New CallbackDescription("Handler", ThisObject);
 EndProcedure"#,
@@ -900,6 +904,9 @@ fn bilingual_identifier_fixtures_have_parity() {
 
         assert!(!ru.is_empty(), "{code:?} RU fixture did not emit the diagnostic");
         assert!(!en.is_empty(), "{code:?} EN fixture did not emit the diagnostic");
+        if *code == DiagnosticCode::MissingNotifyHandler {
+            assert_eq!((ru.len(), en.len()), (2, 2), "both callback spellings must be checked");
+        }
         assert_eq!(ru, en, "{code:?} RU/EN diagnostic parity mismatch");
     }
 }

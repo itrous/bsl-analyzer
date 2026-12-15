@@ -35,9 +35,9 @@ pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYP
 pub use hir_ty::{
     method_has_form_context, notify_foreign_module_methods,
     notify_handler_availability_for_method_bodies_in_registration,
-    notify_handler_availability_in_registration, notify_handler_methods,
+    notify_handler_availability_in_registration, notify_handler_methods, notify_handler_verdicts,
     notify_method_is_exported_in_registration, notify_methods_exported_in_registrations,
-    owner_has_form_context, NotifyHandlerAvailability,
+    owner_has_form_context, NotifyHandlerAvailability, NotifyHandlerVerdict,
 };
 pub use hir_ty::{PlatformMethodHandle, PlatformMethodOrigin};
 pub use name_classify::{classify_token, NameClass};
@@ -70,7 +70,7 @@ pub use hir_def::{
 pub use hir_def::{ExecutionContext, QualifiedName};
 pub use hir_def::{RedundantAccessKind, SdblExprId};
 
-pub use hir_def::body::events::BodyEvents;
+pub use hir_def::body::events::{hir_suppressed, BodyEvents};
 pub use hir_def::body::SourceMapAt;
 pub use hir_def::body::{
     DeprecatedKind8312, ExistingBindingKind, ExternalRef, MagicNumberContext, ManagerType,

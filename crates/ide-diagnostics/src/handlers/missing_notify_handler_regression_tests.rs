@@ -609,10 +609,12 @@ fn effective_cav_extension_this_object_callback_uses_base_handler() {
                     candidate.registration.as_ref().map(|registration| &registration.target),
                     Some(hir::call_graph::NotifyTarget::ThisObject)
                 ));
-                let methods = routed.notify_handler_methods(&hir::Name::new("Обработчик"));
                 let registration = candidate.registration.as_ref().unwrap();
-                let availability =
-                    routed.notify_handler_availability_in_registration(registration, &methods);
+                let verdict = routed
+                    .notify_handler_verdicts()
+                    .into_iter()
+                    .find(|v| v.range == registration.range)
+                    .unwrap();
                 let expected_availability = match expected_message {
                     None => hir::NotifyHandlerAvailability::Exported,
                     Some("Добавьте") => hir::NotifyHandlerAvailability::NotExported,
@@ -620,8 +622,8 @@ fn effective_cav_extension_this_object_callback_uses_base_handler() {
                     _ => unreachable!(),
                 };
                 assert_eq!(
-                    availability, expected_availability,
-                    "methods={methods:#?}; registration={registration:#?}"
+                    verdict.availability, expected_availability,
+                    "registration={registration:#?}"
                 );
                 crate::file_diagnostics(db, ctx.file_id, ctx.config)
             },
@@ -732,10 +734,13 @@ fn effective_cav_extension_this_object_callback_uses_extension_handler() {
             |db, ctx| {
                 let effective = ide_db::effective_target(db, ctx.file_id)
                     .expect("a change-and-validate extension must route through a splice");
-                let provider =
-                    ide_db::SalsaProvider::new(db, None).with_effective(effective, ctx.file_id);
-                let routed = crate::DiagnosticsContext::new(ctx.config, ctx.file_id, &provider);
-                let methods = routed.notify_handler_methods(&hir::Name::new("Обработчик"));
+                let methods = hir::notify_handler_methods(
+                    db,
+                    ctx.file_id,
+                    &hir::Name::new("Обработчик"),
+                    Some(effective),
+                    None,
+                );
                 let unique = methods.iter().copied().collect::<std::collections::HashSet<_>>();
                 assert_eq!(
                     unique.len(),
@@ -1245,6 +1250,206 @@ fn enable_client_common_module(fixture: &test_fixture::CfeFixture, name: &str) {
 }
 
 #[test]
+fn an_unresolved_jump_affects_only_its_own_module_registration() {
+    let complete = "&НаКлиенте\nПроцедура Целая()\nО = Новый ОписаниеОповещения(\"Имя\", Handlers);\nКонецПроцедуры\n";
+    let broken = complete
+        .replace("Целая", "Неполная")
+        .replace("КонецПроцедуры", "Перейти ~НетМетки;\nКонецПроцедуры");
+    for first_broken in [true, false] {
+        let source = if first_broken {
+            format!("{broken}{complete}")
+        } else {
+            format!("{complete}{broken}")
+        };
+        let mut builder = CfeFixtureBuilder::new("");
+        builder.add_base_module("Handlers", "");
+        let diagnostics = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            &source,
+            builder.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                enable_client_common_module(fixture, "Handlers");
+                write_client_common_module_metadata(fixture.root(), "Caller");
+            },
+            |_, ctx| {
+                let bodies = ctx.module_bodies();
+                let candidates = ctx.notify_candidates();
+                assert_eq!(candidates.len(), 2);
+                let verdicts = ctx.notify_handler_verdicts();
+                assert_eq!(verdicts.len(), 2);
+                let diagnostics = missing_notify_handler::check(ctx);
+                assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+                for (i, (candidate, verdict)) in candidates.iter().zip(verdicts).enumerate() {
+                    let reg = candidate.registration.as_ref().unwrap();
+                    assert!(
+                        matches!(&reg.target, NotifyTarget::Module(name) if name.as_str() == "Handlers")
+                    );
+                    let CallerId::Method(key) = reg.caller else { panic!("expected a method") };
+                    let suppressed = hir::hir_suppressed(bodies.body(key).unwrap());
+                    assert_eq!(suppressed, first_broken == (i == 0));
+                    assert_eq!(verdict.range, reg.range);
+                    if suppressed {
+                        assert_eq!(verdict.availability, hir::NotifyHandlerAvailability::Unknown);
+                    } else {
+                        assert_eq!(verdict.availability, hir::NotifyHandlerAvailability::NotFound);
+                        assert_eq!(diagnostics[0].range, reg.range);
+                    }
+                }
+                diagnostics
+            },
+        );
+        assert!(diagnostics[0].message.starts_with("Создайте"));
+    }
+}
+
+#[test]
+fn adopted_form_only_proves_exports_from_its_paired_base() {
+    use hir::NotifyHandlerAvailability::{Exported, NotExported, NotFound, Unknown};
+    const CALLER: &str = "Documents/Заказ/Forms/ФормаДокумента/Ext/Form/Module.bsl";
+    const SOURCE: &str = "&НаКлиенте\nПроцедура Проверить()\nО = Новый ОписаниеОповещения(\"Имя\", ЭтотОбъект);\nКонецПроцедуры\n";
+    const EXPORT: &str = "&НаКлиенте\nПроцедура Имя() Экспорт\nКонецПроцедуры\n";
+    const PRIVATE: &str = "&НаКлиенте\nПроцедура Имя()\nКонецПроцедуры\n";
+    let metadata = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../bsl-metadata/fixtures/extension_metadata");
+    for (has_base, handler, expected, message) in [
+        (true, EXPORT, Exported, None),
+        (true, PRIVATE, Unknown, None),
+        (true, "", Unknown, None),
+        (false, EXPORT, Exported, None),
+        (false, PRIVATE, NotExported, Some("Добавьте")),
+        (false, "", NotFound, Some("Создайте")),
+    ] {
+        let mut builder = CfeFixtureBuilder::new(include_str!(
+            "../../../bsl-metadata/fixtures/extension_metadata/base/Configuration.xml"
+        ));
+        builder.add_extension(
+            "Расш",
+            include_str!(
+                "../../../bsl-metadata/fixtures/extension_metadata/extension/Configuration.xml"
+            ),
+        );
+        let diagnostics = crate::test_utils::check_cfe_at_with_db(
+            CALLER,
+            SOURCE,
+            builder.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                for (kind, root) in
+                    [("base", fixture.root()), ("extension", fixture.extensions()[0].root())]
+                {
+                    std::fs::create_dir_all(root.join(CALLER).parent().unwrap()).unwrap();
+                    for path in [
+                        "Documents/Заказ.xml",
+                        "Documents/Заказ/Forms/ФормаДокумента.xml",
+                        "Documents/Заказ/Forms/ФормаДокумента/Ext/Form.xml",
+                    ] {
+                        let mut xml =
+                            std::fs::read_to_string(metadata.join(kind).join(path)).unwrap();
+                        if kind == "extension" && !has_base && path.ends_with("/Form.xml") {
+                            let start = xml.find("<BaseForm ").unwrap();
+                            let end = xml.find("</BaseForm>").unwrap() + "</BaseForm>".len();
+                            xml.replace_range(start..end, "");
+                        }
+                        std::fs::write(root.join(path), xml).unwrap();
+                    }
+                }
+                std::fs::write(fixture.root().join(CALLER), handler).unwrap();
+            },
+            |db, ctx| {
+                assert!(ide_db::effective_target(db, ctx.file_id).is_none());
+                let weaving = ide_db::weaving_target(db, ctx.file_id).unwrap();
+                let provider =
+                    ide_db::SalsaProvider::new(db, None).with_weaving(weaving, ctx.file_id);
+                let routed = DiagnosticsContext::new(ctx.config, ctx.file_id, &provider);
+                assert_eq!(
+                    routed.module_metadata().form.as_ref().unwrap().has_base_form(),
+                    has_base
+                );
+                let candidates = routed.notify_candidates();
+                assert_eq!(candidates.len(), 1);
+                let reg = candidates[0].registration.as_ref().unwrap();
+                assert_eq!(reg.target, NotifyTarget::ThisObject);
+                let methods = hir::notify_handler_methods(
+                    db,
+                    ctx.file_id,
+                    &reg.callback_name,
+                    None,
+                    Some(weaving),
+                );
+                assert_eq!(methods.len(), usize::from(!handler.is_empty()));
+                let verdicts = routed.notify_handler_verdicts();
+                assert_eq!(verdicts.len(), 1);
+                assert_eq!(
+                    verdicts[0].availability, expected,
+                    "has_base={has_base}, handler={handler}"
+                );
+                crate::file_diagnostics(db, ctx.file_id, ctx.config)
+            },
+        );
+        let missing: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == crate::DiagnosticCode::MissingNotifyHandler)
+            .collect();
+        assert_eq!(missing.len(), usize::from(message.is_some()), "{diagnostics:#?}");
+        if let Some(prefix) = message {
+            assert!(missing[0].message.starts_with(prefix));
+        }
+    }
+}
+
+#[test]
+fn callback_type_and_receiver_languages_are_independent() {
+    for (ty, receiver) in [
+        ("CallbackDescription", "ЭтотОбъект"),
+        ("CallbackDescription", "ThisObject"),
+        ("NotifyDescription", "ThisObject"),
+        ("ОписаниеОповещения", "ЭтотОбъект"),
+    ] {
+        for handler in ["", "&AtClient\nProcedure Имя() Export\nEndProcedure\n"] {
+            let source = format!("&AtClient\nProcedure Test()\nN = New {ty}(\"Имя\", {receiver});\nEndProcedure\n{handler}");
+            let diagnostics = crate::test_utils::check_cfe_at_with_db(
+                "CommonForms/Форма1/Ext/Form/Module.bsl",
+                &source,
+                CfeFixtureBuilder::new("").build(),
+                &[],
+                DiagnosticsConfig::all_enabled(),
+                |fixture| {
+                    let path = fixture.root().join("CommonForms/Форма1/Ext/Form.xml");
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, include_str!("../../../bsl-metadata/fixtures/extension_metadata/base/Documents/Заказ/Forms/ФормаДокумента/Ext/Form.xml")).unwrap();
+                },
+                |_, ctx| {
+                    let candidates = ctx.notify_candidates();
+                    assert_eq!(candidates.len(), 1, "{source}");
+                    let reg = candidates[0].registration.as_ref().unwrap();
+                    assert_eq!(reg.target, NotifyTarget::ThisObject);
+                    let verdicts = ctx.notify_handler_verdicts();
+                    assert_eq!(verdicts.len(), 1);
+                    let expected = if handler.is_empty() {
+                        hir::NotifyHandlerAvailability::NotFound
+                    } else {
+                        hir::NotifyHandlerAvailability::Exported
+                    };
+                    assert_eq!(verdicts[0].availability, expected, "{source}");
+                    missing_notify_handler::check(ctx)
+                },
+            );
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(handler.is_empty()),
+                "{source}: {diagnostics:#?}"
+            );
+            if handler.is_empty() {
+                assert!(diagnostics[0].message.starts_with("Создайте"));
+            }
+        }
+    }
+}
+
+#[test]
 fn this_form_receiver_can_resolve_to_a_client_common_module() {
     const CALLER: &str = "CommonModules/Caller/Ext/Module.bsl";
     const SOURCE: &str = "&НаКлиенте\nПроцедура Тест()\n    О = Новый ОписаниеОповещения(\"Готово\", ThisForm);\nКонецПроцедуры\n\nПроцедура Готово(НеИспользуется)\n    Сообщить(\"локальный метод\");\nКонецПроцедуры\n";
@@ -1613,20 +1818,17 @@ fn client_server_method_in_client_only_module_checks_notify_handler_in_client_en
                     .environments
                     .definite
                     .intersects(hir::execution_env::EnvFlags::SERVER));
-                let symbol_tree = ctx.symbol_tree();
-                let methods = symbol_tree.find_methods(&hir::Name::new("Готово"));
-                let availability = ctx.notify_handler_availability_in_registration(
-                    registration,
-                    &methods.iter().map(|method| method.id).collect::<Vec<_>>(),
-                );
+                let verdicts = ctx.notify_handler_verdicts();
+                assert_eq!(verdicts.len(), 1);
+                assert_eq!(verdicts[0].module.as_ref().unwrap().as_str(), "Caller");
                 assert_eq!(
-                    availability,
+                    verdicts[0].availability,
                     if expected == 0 {
                         hir::NotifyHandlerAvailability::Exported
                     } else {
                         hir::NotifyHandlerAvailability::NotExported
                     },
-                    "{case}: registration={registration:#?}, methods={methods:#?}"
+                    "{case}: registration={registration:#?}, verdicts={verdicts:#?}"
                 );
                 missing_notify_handler::check(ctx)
             },

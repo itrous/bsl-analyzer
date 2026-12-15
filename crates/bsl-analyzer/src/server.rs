@@ -3625,7 +3625,8 @@ mod tests {
         receiver: &crossbeam_channel::Receiver<Task>,
         mut check_task: impl FnMut(&Task),
     ) -> (usize, usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now()
+            + test_utils::wait::hang_guard(std::time::Duration::from_secs(10));
         let mut drained_tasks = 0;
         let mut completed_barriers = 0;
         loop {
