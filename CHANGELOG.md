@@ -373,6 +373,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/) in the `0
   прямая зависимость `ide-diagnostics` от `bsl-platform` убрана и закреплена тестом границы слоёв.
 - tests: флак `startup_cleanup_recovers_a_leaderless_group_owned_by_the_private_attempt` (`bsl-check-executor`)
   закрыт ожиданием состояния вместо одномоментной сверки reap; поведение проверки не меняется.
+- tests: `finite_http_budget_has_one_attempt` (`onec-client`) стабилизирован: дедлайн 70 ms больше не
+  может истечь до отправки HTTP-запроса под нагрузкой и дать `ModuleCheckBeforeRequest` вместо
+  `Request(is_timeout)`; проверяемое поведение не ослаблено.
 - тесты: паника чтения живого журнала называет путь и ошибку файла, а не общее сообщение о повторах.
 
 ## [0.4.8] - 2026-12-08
