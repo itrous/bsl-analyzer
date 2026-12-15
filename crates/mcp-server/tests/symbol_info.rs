@@ -14,7 +14,7 @@ use std::time::Duration;
 use mcp_server::{serve_stream, McpProfile, McpServer, SharedState};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::RunningService;
-use rmcp::{RoleClient, ServiceExt};
+use rmcp::{RoleClient, ServiceError, ServiceExt};
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 
@@ -84,6 +84,15 @@ async fn workspace_client(root: &Path) -> Client {
 
 fn args(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+}
+
+fn assert_invalid_params(result: Result<rmcp::model::CallToolResult, ServiceError>, label: &str) {
+    match result {
+        Err(ServiceError::McpError(error)) => {
+            assert_eq!(error.code.0, -32602, "{label}: {error}");
+        }
+        other => panic!("{label} must be refused with -32602, got {other:?}"),
+    }
 }
 
 /// Call `symbol_info` and return the parsed card, retrying past the "still loading"
@@ -239,7 +248,7 @@ async fn symbol_info_serves_semantic_cards_over_the_transport() {
                 .with_arguments(args(&[("symbol", Value::from("СправочникОбъект..Справочник1"))])),
         )
         .await;
-    assert!(malformed.is_err(), "malformed symbol must be invalid params: {malformed:?}");
+    assert_invalid_params(malformed, "malformed symbol");
 
     let path = "Catalogs/Справочник1/Ext/ObjectModule.bsl";
     for positional in [
@@ -250,7 +259,8 @@ async fn symbol_info_serves_semantic_cards_over_the_transport() {
             ("line", Value::from(0)),
         ]),
     ] {
-        let _ = poll_card(&client, positional).await;
+        let card = poll_card(&client, positional).await;
+        assert_eq!(card["schema_version"], "1");
     }
     let object_facet = poll_card(
         &client,
@@ -336,7 +346,7 @@ async fn symbol_info_serves_semantic_cards_over_the_transport() {
         let result = client
             .call_tool(CallToolRequestParams::new("symbol_info").with_arguments(incomplete))
             .await;
-        assert!(result.is_err(), "incomplete positional context must be rejected: {result:?}");
+        assert_invalid_params(result, "incomplete positional context");
     }
 
     // A call with neither `symbol` nor `path` is a parameter error, surfaced as a
@@ -344,7 +354,7 @@ async fn symbol_info_serves_semantic_cards_over_the_transport() {
     let bad = client
         .call_tool(CallToolRequestParams::new("symbol_info").with_arguments(Map::new()))
         .await;
-    assert!(bad.is_err(), "missing symbol/path must be a param error, got {bad:?}");
+    assert_invalid_params(bad, "missing symbol/path");
 
     client.cancel().await.ok();
 }

@@ -4,7 +4,7 @@
 
 use mcp_server::{contract, serve_stream, McpProfile, McpServer, SharedState};
 use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents};
-use rmcp::ServiceExt;
+use rmcp::{ServiceError, ServiceExt};
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
@@ -457,6 +457,38 @@ async fn syntax_help_answers_by_name_and_by_reference_id_over_a_session_on_the_b
     assert_eq!(body["schema_version"], "2");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
+
+    client.cancel().await.expect("session closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syntax_help_refuses_mixed_missing_and_closed_branch_arguments_with_invalid_params() {
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    tokio::spawn(serve_stream(catalog_server(McpProfile::Reference), server_io));
+    let client = ().serve(client_io).await.expect("session initialized");
+
+    for (label, arguments) in [
+        ("mixed selectors", json!({"name": "Массив", "reference_id": "type::x~digest"})),
+        ("no selector", json!({})),
+        ("type_name without name", json!({"type_name": "Массив"})),
+        (
+            "unknown key in reference branch",
+            json!({"reference_id": "type::x~digest", "future": true}),
+        ),
+    ] {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("syntax_help")
+                    .with_arguments(arguments.as_object().expect("args object").clone()),
+            )
+            .await;
+        match result {
+            Err(ServiceError::McpError(error)) => {
+                assert_eq!(error.code.0, -32602, "{label}: {error}");
+            }
+            other => panic!("{label} must be refused with -32602, got {other:?}"),
+        }
+    }
 
     client.cancel().await.expect("session closed");
 }

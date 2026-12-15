@@ -700,8 +700,13 @@ fn syntax_help_xor_schema(schema: &mut schemars::Schema) {
     else {
         return;
     };
-    if let Some(legacy_branch) = branches.first_mut().and_then(serde_json::Value::as_object_mut) {
-        legacy_branch.insert("not".to_owned(), serde_json::json!({"required": ["reference_id"]}));
+    if let Some(name_branch) = branches.first_mut().and_then(serde_json::Value::as_object_mut) {
+        let properties = name_branch
+            .entry("properties".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .expect("schemars emits branch properties as an object");
+        properties.insert("reference_id".to_owned(), serde_json::Value::Bool(false));
     }
     object.insert("oneOf".to_owned(), serde_json::Value::Array(branches));
     contract::ensure_object_root(object);
@@ -895,20 +900,22 @@ impl SymbolMemberKindFilter {
 }
 
 fn symbol_info_input_schema(schema: &mut schemars::Schema) {
-    schema.ensure_object().insert(
-        "oneOf".to_owned(),
+    let object = schema.ensure_object();
+    object.insert(
+        "anyOf".to_owned(),
         serde_json::json!([
-            {
-                "required": ["symbol"],
-                "not": {"anyOf": [
-                    {"required": ["root_id"]},
-                    {"required": ["path"]},
-                    {"required": ["line"]},
-                    {"required": ["column"]}
-                ]}
-            },
+            {"required": ["symbol"]},
             {"required": ["path", "line"]}
         ]),
+    );
+    object.insert(
+        "dependentRequired".to_owned(),
+        serde_json::json!({
+            "root_id": ["path", "line"],
+            "path": ["line"],
+            "line": ["path"],
+            "column": ["path", "line"]
+        }),
     );
 }
 
@@ -3484,14 +3491,18 @@ impl McpServer {
     /// `search(action="list_platform")` for an exact entity.
     #[tool(
         name = "syntax_help",
+        input_schema = rmcp::handler::server::common::schema_for_input::<SyntaxHelpParams>()
+            .unwrap_or_else(|e| panic!("Invalid input schema for `SyntaxHelpParams`: {e}")),
         output_schema = tools::platform::syntax_help_output_schema(),
         annotations(read_only_hint = true)
     )]
     async fn syntax_help(
         &self,
-        params: Parameters<SyntaxHelpParams>,
+        params: Parameters<serde_json::Value>,
     ) -> Result<CallToolResult, McpError> {
-        match params.0 {
+        let params: SyntaxHelpParams = serde_json::from_value(params.0)
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        match params {
             SyntaxHelpParams::ByName(p) => tools::platform::bsl_syntax_help(
                 &p.name,
                 p.type_name.as_deref(),
@@ -4030,6 +4041,15 @@ mod surface_guards {
             assert!(schema.to_string().contains("reference_id"));
             assert!(schema.to_string().contains("additionalProperties"));
             assert!(schema.to_string().contains("max_output_tokens"));
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            assert!(validator.is_valid(&serde_json::json!({"name": "Массив"})));
+            assert!(validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})));
+            assert!(validator.is_valid(&serde_json::json!({"reference_id": "type::x~digest"})));
+            assert!(!validator.is_valid(&serde_json::json!({
+                "name": "Массив", "reference_id": "type::x~digest"
+            })));
+            assert!(!validator.is_valid(&serde_json::json!({})));
+            assert!(!validator.is_valid(&serde_json::json!({"type_name": "Массив"})));
         }
 
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
@@ -4046,6 +4066,11 @@ mod surface_guards {
         .is_err());
         assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
             "name": "Массив", "reference_id": "type::x~digest"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({})).is_err());
+        assert!(serde_json::from_value::<SyntaxHelpParams>(serde_json::json!({
+            "type_name": "Массив"
         }))
         .is_err());
     }
@@ -4137,10 +4162,31 @@ mod surface_guards {
     #[test]
     fn symbol_info_input_schema_accepts_name_with_optional_complete_position() {
         let schema = tool_input_schema(McpProfile::Workspace, "symbol_info");
-        let branches = schema["oneOf"].as_array().expect("symbol_info oneOf");
+        let branches = schema["anyOf"].as_array().expect("symbol_info anyOf");
         assert_eq!(branches.len(), 2);
         assert_eq!(branches[0]["required"], serde_json::json!(["symbol"]));
         assert_eq!(branches[1]["required"], serde_json::json!(["path", "line"]));
+        assert!(branches.iter().all(|branch| branch.get("not").is_none()));
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for accepted in [
+            serde_json::json!({"symbol": "Справочник.Товары"}),
+            serde_json::json!({"path": "a.bsl", "line": 0}),
+            serde_json::json!({"symbol": "Справочник.Товары", "path": "a.bsl", "line": 0}),
+            serde_json::json!({"root_id": "", "path": "a.bsl", "line": 0, "column": 1}),
+        ] {
+            assert!(validator.is_valid(&accepted), "must accept {accepted}: {schema}");
+        }
+        for rejected in [
+            serde_json::json!({}),
+            serde_json::json!({"path": "a.bsl"}),
+            serde_json::json!({"line": 0}),
+            serde_json::json!({"symbol": "Справочник.Товары", "root_id": ""}),
+            serde_json::json!({"symbol": "Справочник.Товары", "path": "a.bsl"}),
+            serde_json::json!({"symbol": "Справочник.Товары", "line": 0}),
+            serde_json::json!({"symbol": "Справочник.Товары", "column": 1}),
+        ] {
+            assert!(!validator.is_valid(&rejected), "must reject {rejected}: {schema}");
+        }
         assert!(schema["properties"].get("root_id").is_some());
         assert!(schema["properties"].get("column").is_some());
         let encoded = schema.to_string();
@@ -7209,15 +7255,12 @@ mod platform_catalog_calls {
         )
     }
 
-    fn syntax_help_params(
-        reference_id: &str,
-        max_output_tokens: Option<usize>,
-    ) -> SyntaxHelpParams {
+    fn syntax_help_params(reference_id: &str, max_output_tokens: Option<usize>) -> Value {
         let mut arguments = json!({"reference_id": reference_id});
         if let Some(budget) = max_output_tokens {
             arguments["max_output_tokens"] = json!(budget);
         }
-        serde_json::from_value(arguments).unwrap()
+        arguments
     }
 
     fn reference_id_of_the_type_array() -> String {
