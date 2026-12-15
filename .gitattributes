@@ -36,3 +36,4 @@ crates/hir/tests/fixtures/cfg_contract/** -text
 crates/parser/tests/fixtures/** -text
 # Run by bash on every platform; a CRLF checkout would break it.
 scripts/clippy-windows.sh text eol=lf
+scripts/update-expect.sh text eol=lf
