@@ -111,13 +111,7 @@ fn a_missing_field_behind_a_reference_column_of_a_temporary_table_is_reported() 
 
 #[test]
 fn a_declared_field_behind_a_reference_column_of_a_temporary_table_is_silent() {
-    for field in ["Статус"] {
-        assert_eq!(
-            unknown_fields(&through_temp_table("Т.Проект", &format!("Б.Проект.{field}"))),
-            [],
-            "{field}"
-        );
-    }
+    assert_eq!(unknown_fields(&through_temp_table("Т.Проект", "Б.Проект.Статус")), []);
 }
 
 #[test]
