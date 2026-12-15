@@ -53,7 +53,7 @@ pub(crate) struct StoredNode {
 /// the header end `sig_end` (the closing `)` or export keyword). Internal runs of
 /// whitespace — including the newlines of a wrapped parameter list — are collapsed to
 /// single spaces so a multi-line declaration reads as one line.
-fn signature_in(text: &str, name_offset: u32, sig_end: u32) -> Option<String> {
+pub(crate) fn signature_in(text: &str, name_offset: u32, sig_end: u32) -> Option<String> {
     let name = (name_offset as usize).min(text.len());
     let end = (sig_end as usize).min(text.len());
     if name > end || !text.is_char_boundary(name) || !text.is_char_boundary(end) {
@@ -902,6 +902,55 @@ impl GraphDb {
         Ok(modules.len())
     }
 
+    /// Streams a declaration only alongside the hash of its file in the same graph publication.
+    pub(crate) fn visit_worktree_methods(
+        &self,
+        query: &str,
+        mut visit: impl FnMut(&str, FileKey, &[u8]),
+    ) -> anyhow::Result<()> {
+        let conn = match &self.backend {
+            GraphBackend::Sqlite(conn) => conn,
+            GraphBackend::PostgresOverlay(pg) => return pg.visit_worktree_methods(query, visit),
+        };
+        let mut statement = conn.prepare(
+            "SELECT n.id, f.root_id, f.path, f.content_hash FROM nodes n JOIN files f
+             ON n.file_root_id=f.root_id AND n.file_path=f.path WHERE n.kind='method' AND n.addressable=1"
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            visit(
+                row.get_ref(0)?.as_str()?,
+                FileKey::new(row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                row.get_ref(3)?.as_blob()?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns only code whose publication also supplies a fingerprint for its file.
+    pub(crate) fn worktree_method(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(StoredNode, Vec<u8>)>> {
+        let conn = match &self.backend {
+            GraphBackend::Sqlite(conn) => conn,
+            GraphBackend::PostgresOverlay(pg) => return pg.worktree_method(id),
+        };
+        let Some(node) = self.fetch_node(id)? else { return Ok(None) };
+        let Some(key) = &node.file else { return Ok(None) };
+        if !node.addressable || node.kind != "method" {
+            return Ok(None);
+        }
+        let hash: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT content_hash FROM files WHERE root_id=?1 AND path=?2",
+                params![key.root_id, key.path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hash.map(|hash| (node, hash)))
+    }
+
     /// Near-miss id lookup: rank every node's durable id against an imprecise `query`
     /// (wrong casing, bare method/object name, or partial id), capped at `limit`, through the
     /// shared [`ide::rank_resolve_candidates`] ranker.
@@ -1349,7 +1398,7 @@ impl GraphDb {
     }
 
     /// Wrap an open connection.
-    fn from_connection(conn: Connection) -> Self {
+    pub(crate) fn from_connection(conn: Connection) -> Self {
         Self { backend: GraphBackend::Sqlite(conn) }
     }
 

@@ -414,12 +414,26 @@ where
     items.into_iter().inspect(|_| salsa::Database::unwind_if_revision_cancelled(db))
 }
 
-pub fn get_metadata_tree(
+#[cfg(test)]
+fn get_metadata_tree(
     db: &ide::RootDatabaseImpl,
     config: &Configuration,
     extensions: &[(String, Configuration)],
     filter: Option<String>,
     max_output_tokens: usize,
+) -> Result<CallToolResult, McpError> {
+    tree_for_view(db, config, extensions, filter, max_output_tokens, false)
+}
+
+/// A filtered session listing must also enumerate the selected extension
+/// configurations. Otherwise only the base modules are visible in the tree.
+pub(crate) fn tree_for_view(
+    db: &ide::RootDatabaseImpl,
+    config: &Configuration,
+    extensions: &[(String, Configuration)],
+    filter: Option<String>,
+    max_output_tokens: usize,
+    worktree: bool,
 ) -> Result<CallToolResult, McpError> {
     if let Some(ref category) = filter {
         let normalized = normalize_filter_category(category);
@@ -433,7 +447,7 @@ pub fn get_metadata_tree(
                     | bsl_metadata::read_object::ReadObjectKind::CommonPicture
             )
         );
-        if scoped && !extensions.is_empty() {
+        if (scoped || worktree) && !extensions.is_empty() {
             let mut out = String::new();
             for (label, source) in std::iter::once((None, config))
                 .chain(extensions.iter().map(|(name, config)| (Some(name.as_str()), config)))

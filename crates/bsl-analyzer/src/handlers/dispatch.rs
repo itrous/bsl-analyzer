@@ -174,6 +174,15 @@ impl RequestDispatcher<'_> {
                 let read = snapshot.disk_read.clone();
                 let result = f(snapshot, params);
                 anyhow::ensure!(read.is_current(), "metadata workspace changed during request");
+                let host = &self.global_state.analysis_host;
+                if let Some(owner) = host.owner() {
+                    owner.validate_worktree_read().map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        host.view()
+                            .is_none_or(|v| host.accepts_worktree_generation(v.generation())),
+                        "saved worktree changed during request"
+                    );
+                }
                 result
             });
         let response = result_to_response::<R>(req.id, result);
@@ -291,7 +300,7 @@ impl RequestDispatcher<'_> {
             let host = &self.global_state.analysis_host;
             let store_lacks_file = host.is_shared()
                 && (host.view().is_none()
-                    || (!self.global_state.shared_view_seeded
+                    || ((!self.global_state.shared_view_seeded || host.is_worktree())
                         && !names_open_document(&req, self.global_state)));
             let while_loading =
                 if store_lacks_file { WhileLoading::Decline } else { while_loading };

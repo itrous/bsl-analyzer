@@ -54,6 +54,9 @@ impl DiagnosticsState {
     /// The event kind is re-derived by the hub from current disk state; callers cannot tell
     /// the owner that a path was deleted merely by naming a watched-file event type.
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
+        if let Some(view) = &self.worktree {
+            return view.notify(requested);
+        }
         let Ok(_disk_read) = self.disk_gate.try_read() else { return false };
         let frozen = self.freeze_if_invalid_or_frozen();
         self.mark_in_use();
@@ -114,6 +117,9 @@ impl DiagnosticsState {
         requested: &Path,
     ) -> crate::workspace_handle::WorkspaceRead<ide_host_core::WorkspaceSnapshot> {
         use crate::workspace_handle::WorkspaceRead;
+        if let Some(view) = &self.worktree {
+            return view.refresh(requested);
+        }
 
         let Ok(_disk_read) = self.disk_gate.try_read() else { return WorkspaceRead::Busy };
 
@@ -415,6 +421,10 @@ impl DiagnosticsState {
     }
 
     pub(super) fn poll_drift(&self) {
+        if self.worktree.is_some() {
+            // The session has one publisher for the owner journal and replacement events.
+            return;
+        }
         let Ok(_disk_read) = self.disk_gate.try_read() else { return };
         if self.freeze_if_invalid_or_frozen() {
             return;
@@ -478,6 +488,10 @@ impl DiagnosticsState {
     /// one file and asked for it by name pays for that file alone, and telling it for another
     /// window that the bytes cannot be read would answer about a state that has ended.
     pub(super) fn retry_hole_named(&self, key: &str) {
+        if let Some(view) = &self.worktree {
+            view.notify(Path::new(key));
+            return;
+        }
         {
             // Paced per file, for the reason the sweep is paced at all: a read is the WHOLE
             // file, taken under the resident's write lock, and a file that stays unreadable
@@ -1235,6 +1249,10 @@ impl DiagnosticsState {
     /// leaves the read exactly as blind as it was — see
     /// [`ResidentSession::read_retrying_a_stale_miss`](super::session::ResidentSession::read_retrying_a_stale_miss).
     pub(crate) fn force_rescan(&self) -> Option<Duration> {
+        if let Some(view) = &self.worktree {
+            view.rescan();
+            return None;
+        }
         #[cfg(test)]
         self.forced_rescans.fetch_add(1, Ordering::SeqCst);
         let mut cache = lock_recover(&self.scan);
@@ -1263,6 +1281,10 @@ impl DiagnosticsState {
     /// is gone. A declined force would leave the retry exactly as blind as the read it
     /// replaces. One flag, so simultaneous drifts merge into one walk per poll.
     pub(crate) fn force_rescan_after_drift(&self) {
+        if let Some(view) = &self.worktree {
+            view.rescan();
+            return;
+        }
         #[cfg(test)]
         self.forced_rescans.fetch_add(1, Ordering::SeqCst);
         *lock_recover(&self.scan) = None;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::broker::transport::{client_handshake, write_session_context};
+use crate::broker::transport::{client_handshake, exchange_session_context};
 use crate::broker::SharedBackendIdentity;
 use crate::graph::{GraphState, GraphStatus};
 use crate::{McpProfile, SharedState};
@@ -18,7 +18,7 @@ async fn attached(key: &SharedBackendKey) -> TokioStream {
     )
     .await
     .unwrap();
-    write_session_context(&mut stream, b"{}").await.unwrap();
+    exchange_session_context(&mut stream, b"{}").await.unwrap();
     stream
 }
 
@@ -40,6 +40,7 @@ async fn loading_and_failed_graph_do_not_block_parallel_broker_initialize_and_to
     let daemon = tokio::spawn(serve_shared(
         key.clone(),
         listener,
+        |_, context| std::future::ready(Ok(context)),
         Arc::new(move |_hello, context, session, shutdown, _retired| {
             let server = server.clone();
             async move {
@@ -139,6 +140,7 @@ async fn a_shared_session_ending_before_the_first_poll_gets_its_full_idle_ttl() 
     let daemon = tokio::spawn(serve_shared(
         key.clone(),
         listener,
+        |_, context| std::future::ready(Ok(context)),
         Arc::new(move |_hello, _context, session, _shutdown, _retired| {
             let entered = Arc::clone(&callback_entered);
             let finished = Arc::clone(&callback_finished);

@@ -9,11 +9,13 @@ pub const SHARED_CONFIGURATIONS_ROOT_ENV: &str = "ONEC_CONFIGURATIONS_ROOT";
 
 mod external_owner;
 mod search_baseline_config;
+mod worktree;
 pub use external_owner::{
     resolve_external_configuration_owner, ExternalConfigurationOwner, ExternalOwnerError,
     OwnerConfigurationRoot,
 };
 pub use search_baseline_config::ExternalSearchBaseline;
+pub use worktree::{WorktreeProject, WorktreeReplacement, WorktreeRootReader};
 
 mod diagnostics_baseline_fs;
 pub use diagnostics_baseline_fs::{

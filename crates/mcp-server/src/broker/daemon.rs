@@ -37,8 +37,8 @@ use crate::broker::name::{backend_name, shared_backend_name, BackendKey, SharedB
 #[cfg(windows)]
 use crate::broker::security::pipe_security_descriptor_for_current_user;
 use crate::broker::transport::{
-    connect_endpoint, read_session_context, server_handshake, AdapterKind, Handshake, LspChannel,
-    HANDSHAKE_TIMEOUT,
+    admit_context, connect_endpoint, read_session_context, server_handshake, AdapterKind,
+    AdmissionFailure, Handshake, LspChannel, HANDSHAKE_TIMEOUT,
 };
 use crate::{serve_stream_with_shutdown, McpServer};
 
@@ -138,8 +138,9 @@ pub enum SharedSession {
 /// Bind and serve adapter sessions as soon as the lightweight owner callback exists.
 /// `stop` ends serving the way idleness does, so the owner still shuts down.
 #[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
-pub async fn run_shared<F, Fut>(
+pub async fn run_shared<T, A, F, Fut>(
     key: SharedBackendKey,
+    admit: impl Fn(AdapterKind, Vec<u8>) -> A + Send + Sync + 'static,
     on_session: F,
     scope_retired: CancellationToken,
     stop: CancellationToken,
@@ -149,7 +150,9 @@ pub async fn run_shared<F, Fut>(
     on_shutdown: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<()>
 where
-    F: Fn(Handshake, Vec<u8>, SharedSession, CancellationToken, CancellationToken) -> Fut
+    T: Send + 'static,
+    A: Future<Output = Result<T, AdmissionFailure>> + Send + 'static,
+    F: Fn(Handshake, T, SharedSession, CancellationToken, CancellationToken) -> Fut
         + Send
         + Sync
         + 'static,
@@ -162,6 +165,7 @@ where
     serve_shared(
         key,
         listener,
+        admit,
         Arc::new(on_session),
         scope_retired,
         stop,
@@ -174,9 +178,10 @@ where
 }
 
 #[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
-async fn serve_shared<L, F, Fut>(
+async fn serve_shared<L, T, A, F, Fut>(
     key: SharedBackendKey,
     listener: L,
+    admit: impl Fn(AdapterKind, Vec<u8>) -> A + Send + Sync + 'static,
     on_session: Arc<F>,
     scope_retired: CancellationToken,
     stop: CancellationToken,
@@ -187,12 +192,15 @@ async fn serve_shared<L, F, Fut>(
 ) -> anyhow::Result<()>
 where
     L: BrokerListener,
-    F: Fn(Handshake, Vec<u8>, SharedSession, CancellationToken, CancellationToken) -> Fut
+    T: Send + 'static,
+    A: Future<Output = Result<T, AdmissionFailure>> + Send + 'static,
+    F: Fn(Handshake, T, SharedSession, CancellationToken, CancellationToken) -> Fut
         + Send
         + Sync
         + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    let admit = Arc::new(admit);
     let active = Arc::new(AtomicU64::new(0));
     let warmed = Arc::new(AtomicBool::new(false));
     let shutdown = CancellationToken::new();
@@ -238,6 +246,7 @@ where
                 let active_guard = ActiveGuard::new(Arc::clone(&active));
                 idle_since = None;
                 let callback = Arc::clone(&on_session);
+                let admit = Arc::clone(&admit);
                 let key = key.clone();
                 let shutdown = shutdown.clone();
                 let scope_retired_session = session_retirement.clone();
@@ -253,7 +262,9 @@ where
                         Ok(context) => context,
                         Err(_) => return,
                     };
-                    drop(handshake_slot);
+                    let Ok(context) = admit_context(&mut conn, handshake_slot, admit(handshake.adapter, context)).await else {
+                        return;
+                    };
                     let session = match handshake.adapter {
                         AdapterKind::Mcp => {
                             let warmed = Arc::clone(&warmed);
@@ -992,7 +1003,7 @@ fn peer_authorized(_conn: &TokioStream) -> bool {
 #[cfg(test)]
 mod idle_boundary_tests {
     use super::*;
-    use crate::broker::transport::{client_handshake, write_session_context, AdapterKind};
+    use crate::broker::transport::{client_handshake, exchange_session_context, AdapterKind};
     use crate::broker::{SharedBackendIdentity, SharedBackendKey};
     use crate::{McpProfile, SharedState};
     use rmcp::service::RunningService;
@@ -1289,6 +1300,7 @@ mod idle_boundary_tests {
         let daemon = tokio::spawn(serve_shared(
             SharedBackendKey::new(identity.clone()),
             pipe.listener(),
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(move |_handshake, _context, session, shutdown, retired: CancellationToken| {
                 adapter_sessions.fetch_add(1, Ordering::SeqCst);
                 let pipe = adapter_pipe.clone();
@@ -1328,7 +1340,7 @@ mod idle_boundary_tests {
             &Handshake { identity: identity.clone(), adapter: AdapterKind::Mcp },
         )
         .await?;
-        write_session_context(&mut stream, &[]).await?;
+        exchange_session_context(&mut stream, &[]).await?;
         initialize(stream).await
     }
 
@@ -1635,7 +1647,7 @@ mod idle_boundary_tests {
         )
         .await
         .unwrap();
-        write_session_context(&mut probe, &[]).await.unwrap();
+        exchange_session_context(&mut probe, &[]).await.unwrap();
         drop(probe);
         join(shared.daemon).await;
         assert_reserved_exit(&pipe);
@@ -1911,7 +1923,7 @@ mod shared_tests {
     use super::*;
     use crate::broker::name::shared_backend_name;
     use crate::broker::transport::{
-        client_handshake, write_session_context, AdapterKind, MAX_HANDSHAKE_BYTES,
+        client_handshake, exchange_session_context, AdapterKind, MAX_HANDSHAKE_BYTES,
     };
     use crate::broker::{SharedBackendIdentity, SharedBackendKey};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2010,6 +2022,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |_hello, _context, mut session, shutdown: CancellationToken, _retired| {
                     let calls = Arc::clone(&callback_calls);
@@ -2083,7 +2096,7 @@ mod shared_tests {
         client_handshake(&mut client, &Handshake { identity, adapter: AdapterKind::Mcp })
             .await
             .unwrap();
-        write_session_context(&mut client, &[]).await.unwrap();
+        exchange_session_context(&mut client, &[]).await.unwrap();
         tokio::time::timeout(
             test_utils::wait::hang_guard(Duration::from_secs(3)),
             attached_rx.recv(),
@@ -2141,6 +2154,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |_hello, _context, mut session, shutdown: CancellationToken, _retired| {
                     let calls = Arc::clone(&calls);
@@ -2203,7 +2217,7 @@ mod shared_tests {
         )
         .await
         .expect("exact identity remains admissible after mismatches");
-        write_session_context(&mut compatible, &[]).await.unwrap();
+        exchange_session_context(&mut compatible, &[]).await.unwrap();
         tokio::time::timeout(
             test_utils::wait::hang_guard(Duration::from_secs(3)),
             attached_rx.recv(),
@@ -2343,6 +2357,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |_handshake: Handshake,
                       _context,
@@ -2385,7 +2400,7 @@ mod shared_tests {
                 )
                 .await
                 .unwrap();
-                write_session_context(&mut client, &[]).await.unwrap();
+                exchange_session_context(&mut client, &[]).await.unwrap();
             })
             .await
             .expect("the client's handshake and session context are bounded");
@@ -2440,6 +2455,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |_hello, _context, mut session, shutdown: CancellationToken, _retired| {
                     let attached = attached_tx.clone();
@@ -2472,7 +2488,7 @@ mod shared_tests {
             .unwrap();
         tokio::time::timeout(
             test_utils::wait::hang_guard(HANDSHAKE_TIMEOUT),
-            write_session_context(&mut client, &[]),
+            exchange_session_context(&mut client, &[]),
         )
         .await
         .expect("test session context write is bounded")
@@ -2562,6 +2578,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |_hello, _context, mut session, shutdown: CancellationToken, _retired| {
                     let attached = attached_tx.clone();
@@ -2603,7 +2620,7 @@ mod shared_tests {
             .unwrap();
         tokio::time::timeout(
             test_utils::wait::hang_guard(HANDSHAKE_TIMEOUT),
-            write_session_context(&mut client, &[]),
+            exchange_session_context(&mut client, &[]),
         )
         .await
         .expect("test session context write is bounded")
@@ -2652,6 +2669,7 @@ mod shared_tests {
         let daemon = tokio::spawn(serve_shared(
             key.clone(),
             listener,
+            |_, context| std::future::ready(Ok(context)),
             Arc::new(
                 move |handshake: Handshake,
                       _context,
@@ -2700,7 +2718,7 @@ mod shared_tests {
         )
         .await
         .unwrap();
-        write_session_context(&mut mcp, &[]).await.unwrap();
+        exchange_session_context(&mut mcp, &[]).await.unwrap();
         assert!(matches!(
             tokio::time::timeout(
                 test_utils::wait::hang_guard(Duration::from_secs(5)),
@@ -2717,7 +2735,7 @@ mod shared_tests {
         client_handshake(&mut lsp_wire, &Handshake { identity, adapter: AdapterKind::Lsp })
             .await
             .unwrap();
-        write_session_context(&mut lsp_wire, &[]).await.unwrap();
+        exchange_session_context(&mut lsp_wire, &[]).await.unwrap();
         let mut lsp = LspChannel::new(lsp_wire, || {});
         assert!(matches!(
             tokio::time::timeout(

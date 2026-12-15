@@ -6,9 +6,8 @@
 //! those take minutes, and while they build every question about a single file gets a retry
 //! envelope. A map of one module needs none of them — the parse of that module IS the answer —
 //! so this tool holds no resident, takes no lifecycle and returns no `loading`. That is the
-//! whole reason it exists as a tool of its own, and it is why [`answer`] takes no argument
-//! that could reach a resident, a graph or an index: the promise is enforced by the signature
-//! rather than asserted in prose.
+//! whole reason it exists as a tool of its own. In a worktree session, the file is opened
+//! through the session's pinned reader.
 //!
 //! What it does share is the addressing: the `(root_id, path)` pair, the reason vocabulary and
 //! the freshness envelope all come from [`crate::tools::file_request`] and
@@ -148,6 +147,7 @@ fn resolve(
     workspace_root: &Path,
     root_id: Option<&str>,
     path: &Path,
+    view: Option<&crate::worktree::View>,
 ) -> Result<RequestedFile, Refusal> {
     let resolved = resolve_rooted_path(roots, root_id, path).map_err(|error| {
         let detail = error.to_string();
@@ -165,27 +165,72 @@ fn resolve(
     // the classification below, where it is answered `not_in_workspace` — the same answer
     // `diagnostics file` gives it. Refusing here would make the two tools disagree about one
     // input, and then the shared code vocabulary stops being shared.
-    let abs = if resolved.is_absolute() { resolved } else { workspace_root.join(resolved) };
-    let abs = abs.canonicalize().unwrap_or(abs);
-
-    let location = answer_location(roots, root_id, path, &abs)
-        .map_err(|_| refuse("the path lies outside every registered source root"))?;
+    let walked = match view {
+        Some(view) => view.client_path(&resolved),
+        None if resolved.is_absolute() => resolved,
+        None => workspace_root.join(resolved),
+    };
+    // Keep the requested spelling all the way to the pinned reader. Checking only the
+    // target would discard both the owning directory and exclusions on the original path.
+    if let Some(view) = view {
+        if !view.permits_document(&walked).map_err(|detail| refuse(&detail))? {
+            return Err(refuse("the path lies outside the session's permitted sources"));
+        }
+    }
+    let canonical = walked.canonicalize().unwrap_or_else(|_| walked.clone());
+    let outside = || refuse("the path lies outside every registered source root");
+    let location = if view.is_some() {
+        let asserted = root_id.filter(|_| !path.is_absolute());
+        session_location(roots, &walked, &canonical, asserted).ok_or_else(|| {
+            refuse("the requested path and target must belong to the same session root")
+        })?
+    } else {
+        answer_location(roots, root_id, path, &canonical).map_err(|_| outside())?
+    };
     // The shared predicate, not a second extension check: this one compares without regard to
     // case and already serves the LSP server and the CLI, and a second procedure would differ
     // from it on exactly the inputs nobody tests.
-    if !project_model::is_bsl_source_path(&abs) {
+    if !project_model::is_bsl_source_path(&canonical) {
         return Err(refuse("the path does not name a `.bsl` source file"));
     }
     // Asked BEFORE the read, and about a REGULAR file. `read_to_string` reports a missing file
     // and a directory through the same error kind as an unreadable one, and answering either
     // `unreadable` would disagree with `diagnostics file`, which knows nothing of them and
     // says `not_in_workspace`.
-    if !abs.is_file() {
+    if !canonical.is_file() {
         return Err(refuse(
             "no regular file lies at that path: nothing is there, or it is a directory",
         ));
     }
+    let abs = if view.is_some() { walked } else { canonical };
     Ok(RequestedFile { abs, spelling, location })
+}
+
+/// Name the requested file against the session's most specific registered directory,
+/// including a Windows path supplied without the canonical verbatim prefix.
+fn session_location(
+    roots: &WorkspaceRoots,
+    path: &Path,
+    canonical: &Path,
+    asserted: Option<&str>,
+) -> Option<loc::Location> {
+    use stdx::path_exclusion::{simplify_verbatim, strip_within};
+
+    let path = simplify_verbatim(path.to_owned());
+    let target = roots.root_of(canonical, canonical)?;
+    let (_, owner, relative) = roots
+        .entries_with_canonical()
+        .flat_map(|(id, declared, canonical)| [(id, declared), (id, canonical)])
+        .filter_map(|(id, root)| {
+            let root = simplify_verbatim(root.to_owned());
+            let relative = strip_within(&path, &root)?;
+            Some((root.components().count(), id, relative))
+        })
+        .max_by_key(|(depth, _, _)| *depth)?;
+    if owner != target.root_id || asserted.is_some_and(|id| bsl_search::spell_as_key(id) != owner) {
+        return None;
+    }
+    Some(loc::Location::from_key(owner, &relative.to_string_lossy()))
 }
 
 /// The map of `symbols`, split per level into regions and declarations and fitted to a
@@ -434,9 +479,8 @@ fn single_file_db(path: &Path, text: &str) -> (RootDatabaseImpl, vfs::FileId) {
 
 /// The whole tool: a pair in, a map out.
 ///
-/// Note what is NOT in the signature — no resident, no graph, no search index, no shared state
-/// of any kind. The root table and the workspace root are values, both derivable from the
-/// project alone.
+/// The session supplies the file boundary and reader. Only the resulting text enters
+/// the single-file analysis.
 pub(crate) fn answer(
     roots: &WorkspaceRoots,
     workspace_root: &Path,
@@ -444,12 +488,17 @@ pub(crate) fn answer(
     path: &Path,
     mode: OutlineMode,
     max_output_tokens: usize,
+    view: Option<&crate::worktree::View>,
 ) -> Result<CallToolResult, McpError> {
-    let file = match resolve(roots, workspace_root, root_id, path) {
+    let file = match resolve(roots, workspace_root, root_id, path, view) {
         Ok(file) => file,
         Err(refusal) => return Ok(refusal.into_result(mode)),
     };
-    let text = match base_db::read_disk_text(&file.abs) {
+    let read = match view {
+        Some(view) => view.read_syntax(&file.abs),
+        None => base_db::read_disk_text(&file.abs),
+    };
+    let text = match read {
         Ok(text) => text,
         // Gone between the check above and the read: the file the caller named is not there,
         // which is the same fact `not_in_workspace` reports, not a reading failure.
@@ -547,6 +596,24 @@ mod tests {
         crate::project::workspace_roots(&project, &[]).0
     }
 
+    #[test]
+    fn session_location_requires_one_owner_for_both_spellings() {
+        use crate::diagnostics_state::test_support::{
+            extension_root_id, workspace_with_an_outside_extension, SHARED_MODULE_REL,
+        };
+        let (_dir, workspace, extension) = workspace_with_an_outside_extension();
+        let roots = roots_of(&workspace);
+        let id = extension_root_id(&workspace, &extension);
+        let declared = extension.join(SHARED_MODULE_REL);
+        let local = declared.canonicalize().unwrap();
+        let other = roots.configuration().unwrap().join(SHARED_MODULE_REL).canonicalize().unwrap();
+        for asserted in [None, Some(id.as_str())] {
+            let location = session_location(&roots, &declared, &local, asserted).unwrap();
+            assert_eq!(location.root_id, id);
+            assert!(session_location(&roots, &declared, &other, asserted).is_none());
+        }
+    }
+
     fn call(
         workspace: &Path,
         root_id: Option<&str>,
@@ -555,7 +622,7 @@ mod tests {
         max_output_tokens: usize,
     ) -> Value {
         let roots = roots_of(workspace);
-        answer(&roots, workspace, root_id, Path::new(path), mode, max_output_tokens)
+        answer(&roots, workspace, root_id, Path::new(path), mode, max_output_tokens, None)
             .expect("the tool answers in band")
             .structured_content
             .expect("a structured body")

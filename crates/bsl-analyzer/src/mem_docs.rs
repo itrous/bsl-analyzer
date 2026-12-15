@@ -11,51 +11,67 @@ use crate::lsp::PositionEncoding;
 
 #[derive(Debug, Clone, Default)]
 pub struct MemDocs {
-    docs: Arc<RwLock<FxHashMap<Url, DocumentData>>>,
+    docs: Arc<RwLock<Arc<FxHashMap<Url, DocumentData>>>>,
     next_identity: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
 struct DocumentData {
-    text: String,
-    version: i32,
-    line_index: LineIndex,
+    revision: FrozenDocument,
     identity: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct FrozenDocument {
+pub struct FrozenDocument(Arc<DocumentRevision>);
+
+struct DocumentRevision {
     text: String,
     version: i32,
     line_index: LineIndex,
+    _charge: Option<mcp_server::worktree::EditorReservation>,
+}
+
+impl std::fmt::Debug for DocumentRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentRevision")
+            .field("version", &self.version)
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// Editor text, in-progress edits, VFS/Salsa overlays and line offsets. A lone CR
+// per byte needs two u32 offset arrays; frozen request views share the revision.
+pub(crate) fn document_bytes(uri: &Url, length: usize) -> usize {
+    length.saturating_mul(16).saturating_add(uri.as_str().len()).saturating_add(1024)
 }
 
 impl FrozenDocument {
     pub fn text(&self) -> &str {
-        &self.text
+        &self.0.text
     }
 
     pub fn version(&self) -> i32 {
-        self.version
+        self.0.version
     }
 
     pub fn line_index(&self) -> &LineIndex {
-        &self.line_index
+        &self.0.line_index
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FrozenMemDocs {
-    docs: Arc<FxHashMap<Url, FrozenDocument>>,
+    docs: Arc<FxHashMap<Url, DocumentData>>,
 }
 
 impl FrozenMemDocs {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Url, &FrozenDocument)> {
-        self.docs.iter()
+        self.docs.iter().map(|(uri, doc)| (uri, &doc.revision))
     }
 
     pub fn get(&self, uri: &Url) -> Option<&FrozenDocument> {
-        self.docs.get(uri)
+        self.docs.get(uri).map(|d| &d.revision)
     }
 
     pub fn len(&self) -> usize {
@@ -73,10 +89,26 @@ impl MemDocs {
     }
 
     pub fn insert(&mut self, uri: Url, text: String, version: i32) {
+        self.insert_reserved(uri, text, version, None);
+    }
+
+    pub(crate) fn insert_reserved(
+        &mut self,
+        uri: Url,
+        text: String,
+        version: i32,
+        charge: Option<mcp_server::worktree::EditorReservation>,
+    ) {
         let line_index = LineIndex::new(&text);
         let identity = self.next_identity.fetch_add(1, Ordering::Relaxed) + 1;
-        let data = DocumentData { text, version, line_index, identity };
-        self.docs.write().insert(uri, data);
+        let revision = FrozenDocument(Arc::new(DocumentRevision {
+            text,
+            version,
+            line_index,
+            _charge: charge,
+        }));
+        let data = DocumentData { revision, identity };
+        Arc::make_mut(&mut self.docs.write()).insert(uri, data);
     }
 
     pub fn update(&mut self, uri: &Url, changes: Vec<TextDocumentContentChangeEvent>) {
@@ -91,7 +123,7 @@ impl MemDocs {
         changes: Vec<TextDocumentContentChangeEvent>,
         encoding: PositionEncoding,
     ) -> Result<()> {
-        self.apply_changes(uri, changes, encoding, None)
+        self.apply_changes(uri, changes, encoding, None, None)
     }
 
     pub fn update_versioned(
@@ -101,26 +133,27 @@ impl MemDocs {
         encoding: PositionEncoding,
         version: i32,
     ) -> Result<()> {
-        self.apply_changes(uri, changes, encoding, Some(version))
+        self.apply_changes(uri, changes, encoding, Some(version), None)
     }
 
-    fn apply_changes(
+    pub(crate) fn apply_changes(
         &mut self,
         uri: &Url,
         changes: Vec<TextDocumentContentChangeEvent>,
         encoding: PositionEncoding,
         version: Option<i32>,
+        mut charge: Option<mcp_server::worktree::EditorReservation>,
     ) -> Result<()> {
         let mut docs = self.docs.write();
 
-        if let Some(data) = docs.get_mut(uri) {
-            if version.is_some_and(|version| version <= data.version) {
+        if let Some(data) = Arc::make_mut(&mut docs).get_mut(uri) {
+            if version.is_some_and(|version| version <= data.revision.0.version) {
                 anyhow::bail!("document version did not advance");
             }
             // The batch lands whole or not at all: on an error the caller leaves
             // the VFS untouched, so a half-applied batch would split the two.
-            let mut text = data.text.clone();
-            let mut line_index = data.line_index.clone();
+            let mut text = data.revision.0.text.clone();
+            let mut line_index = data.revision.0.line_index.clone();
             for change in changes {
                 if let Some(range) = change.range {
                     let start = lsp_position_to_offset(&line_index, &text, range.start, encoding)?;
@@ -133,9 +166,16 @@ impl MemDocs {
 
                 line_index = LineIndex::new(&text);
             }
-            data.text = text;
-            data.line_index = line_index;
-            data.version = version.unwrap_or_else(|| data.version + 1);
+            if let Some(charge) = &mut charge {
+                charge.resize(document_bytes(uri, text.len()))?;
+            }
+            let version = version.unwrap_or_else(|| data.revision.0.version + 1);
+            data.revision = FrozenDocument(Arc::new(DocumentRevision {
+                text,
+                version,
+                line_index,
+                _charge: charge,
+            }));
             data.identity = self.next_identity.fetch_add(1, Ordering::Relaxed) + 1;
         } else {
             tracing::warn!("Attempted to update non-existent document: {}", uri);
@@ -145,15 +185,34 @@ impl MemDocs {
     }
 
     pub fn remove(&mut self, uri: &Url) {
-        self.docs.write().remove(uri);
+        Arc::make_mut(&mut self.docs.write()).remove(uri);
     }
 
     pub fn get(&self, uri: &Url) -> Option<String> {
-        self.docs.read().get(uri).map(|data| data.text.clone())
+        self.docs.read().get(uri).map(|data| data.revision.0.text.clone())
+    }
+
+    /// Peak candidate length before applying a wire batch, including transient edits.
+    pub(crate) fn edit_bytes(
+        &self,
+        uri: &Url,
+        changes: &[TextDocumentContentChangeEvent],
+    ) -> usize {
+        let mut length = self.docs.read().get(uri).map_or(0, |d| d.revision.0.text.len());
+        let mut peak = length;
+        for change in changes {
+            length = if change.range.is_some() {
+                length.saturating_add(change.text.len())
+            } else {
+                change.text.len()
+            };
+            peak = peak.max(length);
+        }
+        document_bytes(uri, peak)
     }
 
     pub fn get_version(&self, uri: &Url) -> Option<i32> {
-        self.docs.read().get(uri).map(|data| data.version)
+        self.docs.read().get(uri).map(|data| data.revision.0.version)
     }
 
     pub fn identity(&self, uri: &Url) -> Option<u64> {
@@ -162,13 +221,13 @@ impl MemDocs {
 
     /// Invalidate a request origin while keeping its authoritative editor buffer.
     pub fn invalidate_identity(&mut self, uri: &Url) {
-        if let Some(data) = self.docs.write().get_mut(uri) {
+        if let Some(data) = Arc::make_mut(&mut self.docs.write()).get_mut(uri) {
             data.identity = self.next_identity.fetch_add(1, Ordering::Relaxed) + 1;
         }
     }
 
     pub fn get_line_index(&self, uri: &Url) -> Option<LineIndex> {
-        self.docs.read().get(uri).map(|data| data.line_index.clone())
+        self.docs.read().get(uri).map(|data| data.revision.0.line_index.clone())
     }
 
     pub fn contains(&self, uri: &Url) -> bool {
@@ -188,21 +247,7 @@ impl MemDocs {
     }
 
     pub fn freeze(&self) -> FrozenMemDocs {
-        let live = self.docs.read();
-        let frozen: FxHashMap<Url, FrozenDocument> = live
-            .iter()
-            .map(|(uri, data)| {
-                (
-                    uri.clone(),
-                    FrozenDocument {
-                        text: data.text.clone(),
-                        version: data.version,
-                        line_index: data.line_index.clone(),
-                    },
-                )
-            })
-            .collect();
-        FrozenMemDocs { docs: Arc::new(frozen) }
+        FrozenMemDocs { docs: Arc::clone(&self.docs.read()) }
     }
 }
 

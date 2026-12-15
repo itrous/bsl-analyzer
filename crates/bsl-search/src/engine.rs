@@ -62,6 +62,23 @@ pub struct SearchHit {
     pub source_span: Option<crate::SourceSpan>,
 }
 
+impl SearchHit {
+    pub(crate) fn from_document(document: &crate::IndexedDocument, score: f32) -> Self {
+        Self {
+            source_span: document.source_span.clone(),
+            collection: document.collection.clone(),
+            root_id: document.root_id.clone(),
+            file_path: document.path.clone(),
+            symbol_name: document.symbol_name.clone(),
+            kind: document.kind.clone(),
+            text: document.text.clone(),
+            line_start: document.line_start,
+            line_end: document.line_end,
+            score,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferenceCollectionReplaceOutcome {
     pub committed_fingerprint: String,
@@ -1222,6 +1239,34 @@ impl SearchEngine {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Check the persisted profile before paying for a shared question vector.
+    pub fn worktree_semantic_ready(&self) -> Result<bool, SearchError> {
+        match self.embedder.as_ref() {
+            Some(embedder) if self.vector_count() > 0 => {
+                self.store.worktree_profile_matches(embedder)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Fetch candidates from persisted rows and qualify each with the file hash from the same
+    /// SQLite snapshot. Callers project root ids and match the saved generation's source hash.
+    pub fn worktree_persisted_hits(
+        &self,
+        query: crate::worktree::WorktreeQuery<'_>,
+        limit: usize,
+        candidate_limit: usize,
+        include: impl FnMut(&FileKey, &[u8]) -> bool,
+    ) -> Result<crate::worktree::WorktreeSharedHits, SearchError> {
+        self.store.worktree_persisted_hits(
+            query,
+            self.embedder.as_ref().map(|embedder| (embedder, &self.index)),
+            limit,
+            candidate_limit,
+            include,
+        )
     }
 
     /// Inject the graph-context provider (dependency-inverted). Once set, code chunks

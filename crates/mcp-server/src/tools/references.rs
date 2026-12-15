@@ -67,10 +67,42 @@ pub(crate) struct Params<'a> {
 
 /// What the tool answered, before it is stamped with the resident's identity.
 pub(crate) struct Answer {
+    anchor_file: Option<bsl_search::FileKey>,
     body: Map<String, Value>,
     /// Whose data composes the body — decided in `ide`, echoed here.
     source: BodySource,
     completeness: loc::Completeness,
+}
+
+impl Answer {
+    /// Projects dictionary and anchor links into the same file universe as the resident.
+    pub(crate) fn project_graph(
+        &mut self,
+        index: &crate::worktree::SessionIndex,
+        db: Option<&crate::graph_query::GraphDb>,
+    ) {
+        if let Some(anchor) = self.body.get_mut("anchor").and_then(Value::as_object_mut) {
+            if let Some(raw) = anchor.remove("graph_id") {
+                if let Some(id) = raw.as_str().and_then(|id| {
+                    index.graph.address(id, self.anchor_file.as_ref(), &index.files, db)
+                }) {
+                    anchor.insert("graph_id".into(), json!(id));
+                }
+            }
+        }
+        if let Some(lookup) = self.body.get_mut("lookup") {
+            if let Some(candidates) = lookup["candidates"].as_array_mut() {
+                index.graph.project_candidates(candidates, &index.files, db);
+            }
+            self.completeness = std::mem::take(&mut self.completeness).when(
+                true,
+                loc::ReasonCode::ModalityDegraded,
+                crate::worktree::graph::PARTIAL,
+            );
+            lookup["total_exact"] = json!(false);
+            self.body.insert("coverage".into(), crate::worktree::graph::coverage());
+        }
+    }
 }
 
 /// Whether this answer is worth one forced rescan and a retry.
@@ -218,7 +250,7 @@ fn anchor(
 
 /// Publish the answer with the identity of whoever composed its body.
 pub(crate) fn finish(answer: Answer, revision: u64, topology: u64, stale: bool) -> CallToolResult {
-    let Answer { mut body, source, completeness } = answer;
+    let Answer { mut body, source, completeness, .. } = answer;
     let freshness = match source {
         // A body of reference hits, or of a symbol the resident resolved, is the
         // resident's own answer at one revision — even when it was the name
@@ -510,6 +542,7 @@ fn render(
         body.insert("symbol".into(), json!(symbol));
     }
     let mut anchor_block = anchor_value(anchor, result);
+    let mut anchor_file = None;
     // The graph id of the ANCHOR, one per answer — not one per occurrence: the occurrences
     // are places in files, while the id names the node they all refer to. Present only when
     // the anchor settled on a single declaration the graph's grammar can address; a name that
@@ -518,6 +551,10 @@ fn render(
         let graph_root = ide::StripRoot::pinned(roots.workspace_canonical());
         if let Some(graph_id) = ide::graph_id_of_declaration(db, declaration, Some(&graph_root)) {
             if let Some(block) = anchor_block.as_object_mut() {
+                anchor_file = ide::resolve_file_range(db, declaration.file_id, None, None)
+                    .path
+                    .as_deref()
+                    .and_then(|path| roots.key_of_path(std::path::Path::new(path)));
                 block.insert("graph_id".into(), json!(graph_id));
             }
         }
@@ -822,6 +859,7 @@ fn render(
     }
 
     Answer {
+        anchor_file,
         body,
         source: result.body_source,
         completeness: completeness
@@ -2057,6 +2095,7 @@ mod tests {
                 body.insert("symbol".into(), json!(symbol));
             }
             Answer {
+                anchor_file: None,
                 body,
                 source: BodySource::Resident,
                 completeness: loc::Completeness::complete(),

@@ -3320,7 +3320,7 @@ pub fn semantic_hits(
     hits
 }
 
-fn cosine_similarity(lhs: &[f32], rhs: &[f32]) -> f32 {
+pub(crate) fn cosine_similarity(lhs: &[f32], rhs: &[f32]) -> f32 {
     if lhs.len() != rhs.len() || lhs.is_empty() {
         return 0.0;
     }

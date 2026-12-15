@@ -43,6 +43,20 @@ impl SessionAnalysisHost {
         }
     }
 
+    pub(crate) fn is_worktree(&self) -> bool {
+        self.owner().is_some_and(mcp_server::WorkspaceHandle::is_worktree)
+    }
+
+    /// An editor seed can finish after the saved workspace advanced. Its buffers
+    /// remain authoritative, but its disk inputs cannot answer semantic requests.
+    pub(crate) fn accepts_worktree_generation(&self, generation: u64) -> bool {
+        self.owner().is_none_or(|owner| {
+            !owner.is_worktree()
+                || matches!(owner.readiness(),
+                mcp_server::WorkspaceReadiness::Ready { generation: ready } if ready == generation)
+        })
+    }
+
     pub fn view(&self) -> Option<&EditorView> {
         match self {
             Self::Standalone(_) => None,
@@ -72,6 +86,13 @@ impl SessionAnalysisHost {
     }
 
     pub fn catch_up(&mut self) -> bool {
+        if let Some(owner) = self.owner().filter(|o| o.is_worktree()) {
+            if let Some(view) = self.view() {
+                if view.reserve_growth(&owner.catalog()).is_err() {
+                    return false;
+                }
+            }
+        }
         let result = match self.owner() {
             Some(owner) => match owner.catch_up(self.view().map_or(0, EditorView::generation)) {
                 mcp_server::WorkspaceRead::Ready(result) => result,
@@ -103,6 +124,7 @@ impl SessionAnalysisHost {
                     false
                 }
             }
+            CatchUp::Reseed(_) if self.is_worktree() => false,
             CatchUp::Reseed(snapshot) => {
                 if let Some(view) = self.view_mut() {
                     view.catch_up(*snapshot, &[]);
@@ -138,6 +160,9 @@ impl SessionAnalysisHost {
     /// an editor view has no published owner analysis: the empty fallback store would answer
     /// as an empty workspace instead of as one that is not ready.
     pub fn serving_analysis(&self) -> Option<Analysis> {
+        if self.view().is_some_and(|view| !self.accepts_worktree_generation(view.generation())) {
+            return None;
+        }
         match self {
             Self::Shared { owner, view: None, .. } => match owner.request_analysis() {
                 mcp_server::WorkspaceRead::Ready(analysis) => Some(analysis),

@@ -94,6 +94,7 @@ crates/mcp-server/src/tools/graph.rs	module	2	вне-класса: вид узл
 crates/mcp-server/src/tools/location.rs	module	1	вне-класса: вид узла графа
 crates/mcp-server/src/tools/diagnostics/snippet.rs	module	3	вне-класса: значение параметра code_kind и ключ вида модуля-хоста в ответе snippet
 crates/mcp-server/src/tools/symbol_info.rs	module	2	вне-класса: вид символа
+crates/mcp-server/src/worktree/graph.rs	module	1	вне-класса: поле объекта top_modules в ответе symbol_info
 crates/platform-help/src/installed.rs	bin	1	вне-класса: подкаталог установки платформы с архивами справки
 crates/bsl-metadata/src/rename_xml.rs	Form	1	вне-класса: XML QName корневого элемента управляемой формы
 crates/bsl-metadata/src/rename_xml/properties.rs	CommonModule	2	вне-класса: вид XML декларации метаданных в контракте свойств, не имя файла

@@ -226,6 +226,8 @@ pub struct Slot {
 
 const CURRENT: &str = "current";
 const LOCK: &str = "lock";
+const PENDING_CURRENT: &str = ".current.new";
+const PENDING_GENERATION: &str = ".generation.new";
 /// Counts publications; compared, not timed, so ordering does not depend on
 /// file-system clocks or timestamp granularity.
 const GENERATION: &str = "generation";
@@ -249,6 +251,16 @@ impl Slot {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Includes files opened for writing, which can resolve through links below the slot.
+    pub(crate) fn extend_output_paths(&self, paths: &mut Vec<PathBuf>) {
+        paths.extend([
+            self.dir.clone(),
+            self.dir.join(LOCK),
+            self.dir.join(PENDING_GENERATION),
+            self.dir.join(PENDING_CURRENT),
+        ]);
     }
 
     fn lock_file(&self) -> Result<fs::File, String> {
@@ -370,13 +382,13 @@ impl Slot {
         // The generation moves first: should the pointer then fail to change, a
         // slower writer still sees the slot as published again and leaves it
         // alone, so no failure between the two steps can lead to a rollback.
-        let counter = self.dir.join(format!(".{GENERATION}.new"));
+        let counter = self.dir.join(PENDING_GENERATION);
         fs::write(&counter, (generation + 1).to_string()).map_err(|error| io(&counter, error))?;
         fs::rename(&counter, self.dir.join(GENERATION)).map_err(|error| {
             let _ = fs::remove_file(&counter);
             io(&self.dir, error)
         })?;
-        let pointer = self.dir.join(format!(".{CURRENT}.new"));
+        let pointer = self.dir.join(PENDING_CURRENT);
         fs::write(&pointer, &name).map_err(|error| io(&pointer, error))?;
         fs::rename(&pointer, self.dir.join(CURRENT)).map_err(|error| {
             let _ = fs::remove_file(&pointer);

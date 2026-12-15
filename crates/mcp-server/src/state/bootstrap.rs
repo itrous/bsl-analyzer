@@ -3130,7 +3130,8 @@ impl SharedState {
         Ok(outcome.embedding_failure)
     }
 
-    fn reference_search_db_path() -> Option<PathBuf> {
+    /// Automatic reference storage. Session preflight checks this before starting a broker.
+    pub fn reference_search_db_path() -> Option<PathBuf> {
         if let Some(base) = dirs::cache_dir() {
             return Some(base.join("bsl-analyzer").join("reference-search.db"));
         }

@@ -86,10 +86,13 @@ fn validate_parameters(
         // Compared in the key spelling, so an id learned on Windows in the host spelling still
         // names its root; the refusals below echo what the caller sent.
         let key_root_id = bsl_search::spell_as_key(root_id);
-        let roots = state
-            .workspace_root()
-            .and_then(|root| crate::project::at(root).ok())
-            .map(|project| crate::project::workspace_roots(&project, &[]).0);
+        let roots = match &state.diagnostics().worktree {
+            Some(view) => Some(crate::project::workspace_roots(view.project(), &[]).0),
+            None => state
+                .workspace_root()
+                .and_then(|root| crate::project::at(root).ok())
+                .map(|project| crate::project::workspace_roots(&project, &[]).0),
+        };
         if !roots.as_ref().is_some_and(|roots| roots.contains_id(&key_root_id)) {
             return Err(McpError::invalid_params(format!("Неизвестный root_id: {root_id}"), None));
         }

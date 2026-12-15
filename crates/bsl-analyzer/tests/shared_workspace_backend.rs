@@ -1,4 +1,6 @@
 mod common;
+#[path = "shared_workspace_backend/worktree.rs"]
+mod worktree;
 
 use std::{
     io::{Read, Write},
@@ -60,9 +62,12 @@ const CALLER: &str =
     include_str!("fixtures/shared_workspace_analysis/CommonModules/Потребитель/Ext/Module.bsl");
 
 fn fixture() -> tempfile::TempDir {
+    copy_fixture("shared_workspace_analysis")
+}
+
+fn copy_fixture(name: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("disposable source workspace");
-    let fixture_root =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis");
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     for entry in walkdir::WalkDir::new(&fixture_root)
         .into_iter()
         .filter_entry(|entry| entry.path() != fixture_root.join("perf-shadow"))
@@ -338,14 +343,16 @@ fn cache_contains_file_named(cache: &Path, name: &str) -> bool {
         .any(|entry| entry.file_type().is_file() && entry.file_name().to_string_lossy() == name)
 }
 
-async fn mcp_client_mode_with_synthetic_stderr(
+async fn synthetic_broker(
     program: &Path,
     root: &Path,
-    mode: &str,
+    runtime: &Path,
+    extra: &[&str],
 ) -> (Client, Child) {
     let mut child = Command::new(program)
-        .args(["mcp", "serve", "--profile", "workspace", "--mode", mode, "-s"])
+        .args(["mcp", "serve", "--profile", "workspace", "--mode", "broker", "-s"])
         .arg(root)
+        .args(extra)
         .current_dir(root)
         .env_remove("BSL_ONEC_PASSWORD")
         .env_remove("BSL_ONEC_CONNECTIONS_FILE")
@@ -381,7 +388,10 @@ async fn mcp_client_mode_with_synthetic_stderr(
             let _ = child.kill().await;
             let _ = child.wait().await;
             let stderr = stderr_reader.await.expect("join synthetic stderr capture");
-            panic!("MCP initialize failed on synthetic fixture: {error}; stderr:\n{stderr}");
+            // The proxy can lose the connection before the first owner marker.
+            let log = std::fs::read(runtime.join("shared-daemon.log")).unwrap_or_default();
+            let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]);
+            panic!("MCP initialize failed on synthetic fixture: {error}; stderr:\n{stderr}\ndaemon:\n{tail}");
         }
     }
 }
@@ -1933,7 +1943,7 @@ async fn dotenv_configuration_root_change_rebinds_shared_lsp_and_retires_mcp() {
         resolved_configuration.display()
     );
     let (mcp, mut mcp_process) =
-        mcp_client_mode_with_synthetic_stderr(&executable.path, root.path(), "broker").await;
+        synthetic_broker(&executable.path, root.path(), runtime.path(), &[]).await;
     let mut editor = Lsp::start_unbounded_command(
         executable.lsp(),
         root.path(),

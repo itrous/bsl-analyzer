@@ -1,7 +1,7 @@
 use super::bounded;
 use mcp_server::broker::daemon::{self, SharedSession};
 use mcp_server::broker::transport::{
-    client_handshake, write_session_context, AdapterKind, Handshake,
+    client_handshake, exchange_session_context, AdapterKind, Handshake,
 };
 use mcp_server::broker::{proxy, SharedBackendIdentity, SharedBackendKey};
 use mcp_server::{McpProfile, McpServer, SharedState};
@@ -33,6 +33,7 @@ async fn a_live_shared_broker_keeps_its_sdk_client_across_bounded_log_rotations(
     let _stop_guard = stop.clone().drop_guard();
     let daemon = tokio::spawn(daemon::run_shared(
         key.clone(),
+        |_, context| std::future::ready(Ok(context)),
         move |_hello, context, session, shutdown, _retired| {
             let server = server.clone();
             started.fetch_add(1, Ordering::SeqCst);
@@ -66,7 +67,7 @@ async fn a_live_shared_broker_keeps_its_sdk_client_across_bounded_log_rotations(
     client_handshake(&mut stream, &Handshake { identity, adapter: AdapterKind::Mcp })
         .await
         .unwrap();
-    write_session_context(&mut stream, b"{}").await.unwrap();
+    exchange_session_context(&mut stream, b"{}").await.unwrap();
     let client = tokio::time::timeout(budget, ().serve(stream)).await.unwrap().unwrap();
     let expected = tokio::time::timeout(budget, client.list_all_tools()).await.unwrap().unwrap();
     assert!(!expected.is_empty());

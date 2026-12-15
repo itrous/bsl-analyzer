@@ -1,0 +1,488 @@
+use std::{fs, time::Duration};
+
+use super::*;
+use crate::{WorkspaceCacheLayout, WorkspaceRead, WorkspaceReadiness};
+
+fn wait(mut predicate: impl FnMut() -> bool) {
+    let bound = test_utils::wait::hang_guard(Duration::from_secs(30));
+    let limit = std::time::Instant::now() + bound;
+    while !predicate() {
+        assert!(std::time::Instant::now() < limit, "worktree worker made no progress");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn ready(handle: &WorkspaceHandle) -> bool {
+    match handle.readiness() {
+        WorkspaceReadiness::Ready { .. } => handle.validate_worktree_read().is_ok(),
+        WorkspaceReadiness::Loading => false,
+        other => panic!("worker failed to seed: {other:?}"),
+    }
+}
+
+#[test]
+fn worktree_close_cancels_waiters_and_growth_failure_keeps_the_neighbor_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["main", "original", "many", "small"] {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("Configuration.xml"),
+            r#"<MetaDataObject><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name></Properties></Configuration></MetaDataObject>"#).unwrap();
+        fs::write(path.join("Module.bsl"), "Procedure P()\nEndProcedure").unwrap();
+    }
+    fs::write(
+        root.join("bsl-analyzer.toml"),
+        "[source]\nroot='main'\nextensions=[{name='Extra',path='original'}]\n",
+    )
+    .unwrap();
+    let project = project_model::Project::new(&root).unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache =
+        WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
+    let state =
+        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
+            .unwrap();
+    let base = state.workspace_handle();
+    wait(|| ready(&base));
+    let limit = 5 * pool::INITIAL;
+    let pool = Pool::new(limit, 1, Duration::from_secs(1));
+    let admission = |name: &str| {
+        let view = project.with_worktree_extensions(&[("Extra".into(), name.into())]).unwrap();
+        pool.admit(view, cache.clone(), None)
+    };
+    let connect = |name: &str| state.worktree_handle(admission(name).unwrap().unwrap());
+    // A canonical alias shares the disk but has to retain its own pins.
+    let alias = connect("original");
+    assert!(!alias.is_worktree() && ready(&alias));
+    assert_eq!(pool.used(), pool::INITIAL);
+    let reserved = pool.reserve(limit - pool.used()).unwrap();
+    assert!(matches!(
+        admission("original"),
+        Err(crate::broker::transport::AdmissionFailure::Capacity)
+    ));
+    drop((alias, reserved));
+    assert_eq!(pool.used(), 0);
+    let busy = pool.acquire(|| false).unwrap();
+    let abandoned = connect("small");
+    assert_eq!(pool.used(), pool::INITIAL);
+    drop(abandoned);
+    wait(|| pool.used() == 0);
+    drop(busy);
+    let neighbor = connect("small");
+    wait(|| ready(&neighbor));
+    // Hold a reader until preparation has taken the old owner's snapshot.
+    // Publishing the base edit at that barrier must force a fresh seed.
+    let gate = neighbor.disk_gate();
+    let reader = gate.try_read().unwrap();
+    let local = root.join("small/Module.bsl");
+    let shared = root.join("main/Module.bsl");
+    let updated = "Procedure Updated()\nEndProcedure";
+    fs::write(&local, updated).unwrap();
+    assert!(neighbor.notify_changed_path(&local));
+    wait(|| gate.is_frozen());
+    assert!(neighbor.validate_worktree_read().is_err());
+    fs::write(&shared, updated).unwrap();
+    let revision = base_db::content_revision(updated);
+    let contains = |snapshot: &ide_host_core::WorkspaceSnapshot, path: &Path| {
+        snapshot.files.iter().any(|f| {
+            f.path == path && f.state == ide_host_core::DiskFileState::Readable { revision }
+        })
+    };
+    wait(
+        || matches!(base.refresh_saved_path(&shared), WorkspaceRead::Ready(ref snap) if contains(snap,&shared)),
+    );
+    drop(reader);
+    wait(|| {
+        ready(&neighbor)
+            && matches!(neighbor.snapshot(), WorkspaceRead::Ready(ref snap)
+        if contains(snap,&shared) && contains(snap,&local))
+    });
+    let small_usage = pool.used();
+    for i in 0..1025 {
+        fs::write(root.join(format!("many/mod{i}.bsl")), "").unwrap();
+    }
+    let many = connect("many");
+    wait(|| ready(&many));
+    let WorkspaceRead::Ready(snapshot) = many.snapshot() else { panic!("no snapshot") };
+    assert!(
+        snapshot.files.iter().filter(|f| f.path.starts_with(root.join("many"))).count() >= 1025
+    );
+    drop(snapshot);
+    let rest = limit - pool.used();
+    let full = pool.reserve(rest).unwrap();
+    assert!(matches!(
+        admission("small"),
+        Err(crate::broker::transport::AdmissionFailure::Capacity)
+    ));
+    let file = root.join("many/new.bsl");
+    fs::write(&file, "Procedure Another()\nEndProcedure").unwrap();
+    assert!(many.notify_changed_path(&file));
+    wait(|| matches!(many.readiness(), WorkspaceReadiness::Failed(ref e) if e == pool::EXHAUSTED));
+    assert!(matches!(many.snapshot(), WorkspaceRead::Failed(_)));
+    wait(|| pool.used() == small_usage + rest);
+    assert!(many.catalog().files().is_empty(), "retired view kept its interner");
+    assert!(ready(&base) && ready(&neighbor));
+    drop(full);
+    let next = connect("small");
+    wait(|| ready(&next));
+    assert_eq!(next.catalog().file_id(&file), None);
+    drop((next, many, neighbor));
+    wait(|| pool.used() == 0);
+    assert!(ready(&base));
+    drop(base);
+    state.shutdown();
+}
+
+#[test]
+fn worktree_notification_overflow_becomes_one_reconciliation() {
+    let mut pending = Pending::default();
+    for _ in 0..1100 {
+        pending.push(PathBuf::from("a".repeat(1024)));
+    }
+    assert!(pending.full && pending.paths.is_empty());
+    pending.push("later".into());
+    assert!(pending.paths.is_empty());
+}
+
+#[test]
+fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
+    use bsl_search::{Chunker, Store};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let common = "Procedure MainOnly() Export\nEndProcedure\n";
+    let stale = "Procedure Outdated() Export\nEndProcedure\n";
+    let same = "Procedure BothCopies() Export\nEndProcedure\n";
+    let hidden = "Procedure HiddenBase() Export\nEndProcedure\n";
+    let saved = "Procedure SavedWorktree() Export\nEndProcedure\n";
+    for folder in ["main", "base-ext", "changed-ext"] {
+        let path = root.join(folder);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("Configuration.xml"), "<Configuration/>").unwrap();
+    }
+    fs::write(
+        root.join("bsl-analyzer.toml"),
+        "[source]\nroot='main'\nextensions=[{name='Extra',path='base-ext'}]\n",
+    )
+    .unwrap();
+    for (name, text) in [
+        ("main/Module.bsl", common),
+        ("main/Stale.bsl", common),
+        ("base-ext/Module.bsl", hidden),
+        ("changed-ext/Module.bsl", saved),
+        ("base-ext/Same.bsl", same),
+        ("changed-ext/Same.bsl", same),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
+    let project = project_model::Project::new(&root).unwrap();
+    let cache =
+        WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
+    let state =
+        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
+            .unwrap();
+    let base = state.workspace_handle();
+    wait(|| ready(&base));
+    let pool = Pool::new(8 * pool::INITIAL, 1, Duration::MAX);
+    let permit = pool.acquire(|| false).unwrap();
+    let mut config = crate::SessionConfig::default();
+    let view = project.with_worktree_extensions(&[("Extra".into(), "changed-ext".into())]).unwrap();
+    config.set_worktree(pool.admit(view, cache.clone(), None).unwrap());
+    let session = state.for_session(config);
+    // Pause before the first publication. A semantic answer may race from
+    // "loading" through several disk snapshots during that same tool call.
+    let begin = |tool: &'static str| {
+        let request = rmcp::model::CallToolRequestParams::new(tool).with_arguments(
+            serde_json::from_value(serde_json::json!({"action":"validate"})).unwrap(),
+        );
+        request_view(&session, &request).unwrap().unwrap()
+    };
+    let cold = [begin("metadata"), begin("diagnostics"), begin("query")];
+    let outline = begin("outline");
+    drop(permit);
+    wait(|| matches!(session.worktree_index(), Ok(Some(_))));
+    let response = || Ok(rmcp::model::CallToolResult::success(Vec::new()).into());
+    for request in cold {
+        assert_eq!(request.finish(response()).unwrap_err().data.unwrap()["code"], LOADING);
+    }
+    outline.finish(response()).unwrap();
+    {
+        let index = session.worktree_index().unwrap().unwrap();
+        assert_eq!(index.files.modules.len(), 1);
+        let mut store = Store::open(&cache.search_db_path()).unwrap();
+        for (path, text) in [
+            ("main/Module.bsl", common),
+            ("main/Stale.bsl", stale),
+            ("base-ext/Module.bsl", hidden),
+            ("base-ext/Same.bsl", same),
+        ] {
+            let key = index.files.shared.key_of_path(&root.join(path)).unwrap();
+            store
+                .reindex_file(
+                    &key.root_id,
+                    &key.path,
+                    blake3::hash(text.as_bytes()).as_bytes(),
+                    &Chunker::chunk(text),
+                    None,
+                )
+                .unwrap();
+        }
+        let _busy = state.search_engine().lock().unwrap();
+        let cancel = CancellationToken::new();
+        let search = |query: &str| {
+            crate::tools::search::worktree_code(&session, &index, &cancel, query, 1)
+                .unwrap()
+                .structured_content
+                .unwrap()
+        };
+        for (name, origin) in
+            [("MainOnly", "shared"), ("BothCopies", "shared"), ("SavedWorktree", "session")]
+        {
+            let hit = search(name);
+            assert_eq!(hit["hits"][0]["origin"], origin, "{hit}");
+            assert_eq!(hit["hits"][0]["symbol"], name, "{hit}");
+            if name == "BothCopies" {
+                assert_eq!(hit["hits"][0]["root_id"], "changed-ext");
+            }
+        }
+        for name in ["HiddenBase", "Outdated"] {
+            let response = search(name);
+            assert_eq!(response["shown"], 0, "{response}");
+            assert_eq!(response["coverage"]["status"], "partial", "{response}");
+        }
+        assert!(store.text_search("SavedWorktree", 5, Some("code")).unwrap().is_empty());
+        cancel.cancel();
+        assert!(
+            crate::tools::search::worktree_code(&session, &index, &cancel, "MainOnly", 1).is_err()
+        );
+    }
+    drop(session);
+    wait(|| pool.used() == 0);
+    drop(base);
+    state.shutdown();
+}
+
+/// A real disk owner and one private MCP view for publication and release races.
+fn with_saved_module(
+    provider: Option<&str>,
+    check: impl FnOnce(&SharedState, SharedState, &Pool, &Path),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["main", "original", "replacement"] {
+        let path = root.join(folder);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("Configuration.xml"), "<Configuration/>").unwrap();
+        fs::write(path.join("Module.bsl"), format!("Procedure {folder}()\nEndProcedure\n"))
+            .unwrap();
+    }
+    fs::write(
+        root.join("bsl-analyzer.toml"),
+        "[source]\nroot='main'\nextensions=[{name='Extra',path='original'}]\n",
+    )
+    .unwrap();
+    let project = project_model::Project::new(&root).unwrap();
+    let cache =
+        WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
+    let owner =
+        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
+            .unwrap();
+    let base = owner.workspace_handle();
+    wait(|| ready(&base));
+    let ttl = if provider.is_some() { Duration::from_secs(60) } else { Duration::from_secs(3) };
+    let pool = Pool::new(6 * pool::INITIAL, 2, ttl);
+    if let Some(url) = provider {
+        let config = crate::state::test_support::mock_semantic_config(url);
+        let db = cache_dir.path().join("mock-search.db");
+        *owner.search_engine().lock().unwrap() =
+            Some(bsl_search::SearchEngine::new(&db, config).unwrap());
+    }
+    let mut config = crate::SessionConfig::default();
+    let view = project.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
+    let budget = provider.map(|_| (1, 65536));
+    config.set_worktree(pool.admit(view, cache, budget).unwrap());
+    let session = owner.for_session(config);
+    wait(|| matches!(session.worktree_index(), Ok(Some(_))));
+    check(&owner, session, &pool, &root.join("replacement/Module.bsl"));
+    wait(|| pool.used() == 0);
+    drop(base);
+    owner.shutdown();
+}
+
+#[test]
+fn worktree_reconciles_a_saved_module_changed_between_snapshot_and_index() {
+    with_saved_module(None, |owner, session, pool, path| {
+        let base = owner.diagnostics().workspace_snapshot().unwrap();
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        for delete in [true, false] {
+            let current = session.diagnostics().workspace_snapshot().unwrap();
+            let index = session.worktree_index().unwrap().unwrap();
+            let root = &index.files;
+            assert_eq!(root.modules.len(), 1);
+            // The real worker saw a readable BSL file. Change the disk before
+            // that snapshot's input is opened to build its search documents.
+            if delete {
+                fs::remove_file(path).unwrap();
+            } else {
+                fs::write(path, [0xff]).unwrap();
+            }
+            let mut charge = pool.reserve(0).unwrap();
+            let result = SessionFiles::build(
+                view.control.view.clone(),
+                &base,
+                &current,
+                root.shared.clone(),
+                root.roots.clone(),
+                &mut charge,
+                &|| false,
+            );
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            view.notify(path);
+            wait(|| {
+                matches!(session.worktree_index(), Ok(Some(ref live))
+                if live.files.modules.is_empty() && live.files.unread_files() == usize::from(!delete))
+            });
+            fs::write(path, "Procedure Restored()\nEndProcedure\n").unwrap();
+            view.notify(path);
+            wait(|| {
+                matches!(session.worktree_index(), Ok(Some(ref live))
+                if live.search.lexical_hits("Restored", 1).len() == 1)
+            });
+        }
+    });
+}
+
+#[test]
+fn worktree_editor_capacity_failure_precedes_resident_cleanup() {
+    with_saved_module(None, |owner, session, _, _| {
+        let handle = session.workspace_handle();
+        let writer = handle.disk_gate().begin_write(Duration::from_secs(5), &|| false).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        // Cleanup cannot acquire the resident until this request releases it.
+        // The editor must already see a terminal error, never the old snapshot.
+        let result = std::thread::scope(|scope| {
+            let mut observed = None;
+            crate::diagnostics_state::test_support::while_resident_busy(
+                session.diagnostics(),
+                || {
+                    scope.spawn(move || {
+                        let failure = handle.reserve_editor(usize::MAX).err().unwrap();
+                        assert_eq!(failure.kind(), io::ErrorKind::OutOfMemory);
+                        let status = handle.readiness();
+                        let unavailable = matches!(handle.snapshot(), WorkspaceRead::Failed(_));
+                        let rejected = matches!(handle.request_analysis(),
+                            WorkspaceRead::Failed(ref e) if e == pool::EXHAUSTED);
+                        let _ = send.send((status, unavailable, rejected));
+                    });
+                    observed = receive
+                        .recv_timeout(test_utils::wait::hang_guard(Duration::from_secs(3)))
+                        .ok();
+                },
+            );
+            observed.expect("editor waited for a busy resident")
+        });
+        assert!(matches!(result.0, WorkspaceReadiness::Failed(ref e) if e == pool::EXHAUSTED));
+        writer.finish();
+        assert!(result.1);
+        assert!(result.2, "a pending write hid the terminal failure");
+        assert!(ready(&owner.workspace_handle()));
+    });
+}
+
+#[test]
+fn worktree_close_releases_while_a_neighbor_still_holds_the_base_resident() {
+    with_saved_module(None, |owner, session, pool, _| {
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        let wake = view.control.events.clone();
+        let pins = view.control.opener.clone();
+        crate::diagnostics_state::test_support::while_resident_busy(owner.diagnostics(), || {
+            // Passing two wakes forces the worker to observe the busy resident.
+            // Neither the worker nor its directory watches should queue behind it.
+            let deadline = std::time::Instant::now() + pool.max_request_time() * 2;
+            for _ in 0..2 {
+                while wake.try_send(()).is_err() {
+                    assert!(std::time::Instant::now() < deadline, "blocked on the base reader");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            drop(session);
+            while pool.used() != 0 || pins.upgrade().is_some() {
+                assert!(std::time::Instant::now() < deadline, "still holding the session");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+    });
+}
+
+#[test]
+fn worktree_publication_has_priority_over_an_inflight_embedding_batch() {
+    let (url, latch) = crate::state::test_support::spawn_latched_embedding_server(vec![1., 0., 0.]);
+    with_saved_module(Some(&url), |_, session, pool, path| {
+        latch.wait_for_request();
+        // Keep enough for one publication, but not the publication plus
+        // the HTTP body. Hold this unrelated allocation throughout the test.
+        let _pressure = pool.reserve(6 * pool::INITIAL - pool.used() - 256 * 1024).unwrap();
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        fs::write(path, "Procedure Edited() Export\nEndProcedure\n").unwrap();
+        view.notify(path);
+        wait(|| {
+            pool.vector_is_yielding() || lock_recover(&view.control.published).failed.is_some()
+        });
+        latch.release();
+        wait(|| match session.worktree_index() {
+            Ok(Some(live)) => {
+                let hits = live.search.lexical_hits("Edited", 1);
+                if hits.is_empty() {
+                    return false;
+                }
+                let key = live.files.modules.keys().next().unwrap();
+                assert!(live.graph.method_id(key, "Edited").is_some());
+                let status = live.search.status();
+                assert_eq!(status.usage.requests, 1);
+                assert_eq!(status.embedded, 0);
+                true
+            }
+            Err(error) if error != LOADING => {
+                panic!("a temporary reservation killed the session: {error}")
+            }
+            _ => false,
+        });
+        assert_eq!(latch.request_count(), 1);
+    });
+}
+
+#[test]
+fn worktree_graph_status_during_publication_is_structured_without_retrying() {
+    use rmcp::ServiceExt;
+    with_saved_module(None, |_, session, pool, _| {
+        let _busy = [pool.acquire(|| false).unwrap(), pool.acquire(|| false).unwrap()];
+        let call = rmcp::model::CallToolRequestParams::new("metadata");
+        let read = request_view(&session, &call).unwrap().unwrap();
+        let stale_miss = rmcp::ErrorData::invalid_params("object not found", None);
+        session.diagnostics().worktree.as_ref().unwrap().rescan();
+        assert_eq!(read.finish(Err(stale_miss)).unwrap_err().data.unwrap()["code"], LOADING);
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+            async {
+                let server = crate::McpServer::new(crate::McpProfile::Workspace, session.clone());
+                let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+                let task = tokio::spawn(async move {
+                    server.serve(server_io).await.unwrap().waiting().await.unwrap()
+                });
+                let client = ().serve(client_io).await.unwrap();
+                let args = serde_json::from_value(serde_json::json!({"action":"status"})).unwrap();
+                let request = rmcp::model::CallToolRequestParams::new("graph").with_arguments(args);
+                let result = client.call_tool(request).await.unwrap();
+                let body = result.structured_content.unwrap();
+                assert_eq!(body["state"], "loading", "{body}");
+                assert!(body["indexing"].is_object(), "{body}");
+                assert_eq!(body["coverage"]["status"], "partial");
+                client.cancel().await.unwrap();
+                task.await.unwrap();
+            },
+        );
+    });
+}
