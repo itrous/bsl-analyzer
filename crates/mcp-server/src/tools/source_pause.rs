@@ -4,6 +4,10 @@
 //! watch-paused` with a deadline, `resume` removes it. Keeping one mechanism means a client
 //! with a session and a build step with only a shell are stopped, and released, by the same
 //! rule and the same lease.
+//!
+//! A `pause` answer comes back only after [`settle_after`]: reads that began before the signal
+//! cannot be cancelled and hold their file until they finish, so the caller that starts a dump on
+//! receipt of the answer starts it after they have drained (`stdx::read_gate::SETTLE`).
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,6 +19,11 @@ use stdx::read_gate;
 
 /// Pause length when the caller names none.
 pub const DEFAULT_PAUSE_SECONDS: u64 = 120;
+
+/// How long the answer to `action` is held back so that reads already in flight can finish.
+pub fn settle_after(action: &str) -> Option<Duration> {
+    (action == "pause").then_some(read_gate::SETTLE)
+}
 
 pub fn answer(
     workspace_root: &Path,
@@ -92,6 +101,14 @@ mod tests {
         assert!(!signal.exists());
         assert!(!read_gate::is_paused(&root.join("src/Module.bsl")));
         read_gate::unregister(&root);
+    }
+
+    #[test]
+    fn only_a_pause_is_answered_after_the_reads_in_flight_have_drained() {
+        assert_eq!(settle_after("pause"), Some(read_gate::SETTLE));
+        for action in ["resume", "status", "stop"] {
+            assert_eq!(settle_after(action), None, "{action} has nothing to wait for");
+        }
     }
 
     #[test]

@@ -28,6 +28,60 @@
 //!
 //! The state is re-read at most once per gate [`ttl`](PauseGate::with_ttl), so a reader asking
 //! once per file costs an atomic load and a clock read, not a file-system call.
+//!
+//! # What is gated, and what deliberately is not
+//!
+//! One question decides it per read: does the read touch a file the writer may hold, that is a
+//! file under a registered source root which a configuration dump rewrites (`Configuration.xml`,
+//! object descriptors, `Ext/*.bsl`, forms, templates, `ConfigDumpInfo.xml`, `ParentConfigurations.bin`)
+//! or sits in the project tree next to them (`bsl-analyzer.toml`, `.env`)? Yes: it goes through
+//! this module. No (our own caches, leases and baseline store, git metadata, the platform install and
+//! its help corpus, files named in a user-level configuration): it is left alone with a
+//! `gate-exempt:` reason, because a gate on such a path can only add a way to hang. The registry
+//! answers by path prefix, so gating a read whose path is outside every root costs nothing, but
+//! the rule keeps the two groups apart on purpose.
+//!
+//! Verdicts, crate by crate. Gated, each with a rule test (`tests/read_gate_rule.rs`) that
+//! fails on a new raw read and on an exemption without a read or a reason: `mcp-server`,
+//! `bsl-metadata`, `bsl-search`, `base-db`, `project-model` (configuration header, external object
+//! descriptor, `bsl-analyzer.toml` and its `extends` chain, `.env`, search baseline file),
+//! `bsl-debug` (module descriptors, the source around a stop), `bsl-analyzer` (the daemon part:
+//! the disk text of a closed file, the metadata rename input and its reloaded payloads),
+//! `ide-host-core` (rule only: its single read is the diagnostics baseline store, ours alone).
+//! `vfs-notify` is gated by construction and by its own test. Not gated, and why: `platform-help`
+//! (the platform install, our cache directory and corpus files named by the operator),
+//! `bsl-platform` (the install's help archives), `bsl-check-executor` (its own process; it reads
+//! its profile registry, an infobase copy and its logs, none under a dump tree).
+//!
+//! Only code that runs in the process which registered the root can be reached: the registry is
+//! process-wide, not machine-wide. Separate processes (`bsl-native-check`, the one-shot CLI
+//! commands under `bsl-analyzer/src/bin`) never register a root, so for them the gate is
+//! simply open. That is not a gap for `bsl-native-check` (it reads an infobase copy and its own
+//! logs, never the dump tree); for the CLI it is a decision, argued where the rule skips it.
+//!
+//! # Reads already in flight
+//!
+//! A blocking `std::fs::read` cannot be cancelled, so a pause cannot stop a read that holds
+//! its handle. The gate makes that window as small as it can be, and no smaller:
+//!
+//! * the pause is re-checked FRESH (no cached answer) right after the file is opened, and the
+//!   handle is given back at once when a pause began meanwhile. A read that starts after the
+//!   signal was written therefore never holds a file for longer than an `open` plus one
+//!   `metadata` call, instead of for the whole read plus up to [`DEFAULT_TTL`] of stale answer;
+//! * what remains is a read that had passed that fresh check BEFORE the signal appeared: it
+//!   holds its file for the duration of one read. A writer that signals and starts at once can
+//!   still lose that race; the signal's writer must let such reads drain. [`SETTLE`] is that wait:
+//!   the `source_pause` tool holds its `pause` answer for it, and a build step that writes the
+//!   file by hand sleeps it before the dump.
+//!
+//! Measured (debug build, Windows, 12.2026): the longest real source file on the build machine,
+//! a 35.8 MB classifier template, holds its handle for 15 ms (median of 7 gated reads), 27 ms on
+//! the first read in a process, 215 ms at worst; 10 MB takes 4 ms, 1 MB 0.3 ms, a typical 2 KB
+//! module 0.04 ms. The fresh re-check costs about 13 microseconds a read on a gated path (20000
+//! reads of 2 KB: 38.6 us gated against 25.6 us raw), so a 40 000-file load pays half a second
+//! for a window that no longer includes the cached answer's age. Residual window: one read's
+//! hold time, at most [`SETTLE`] (1.5 s) after the signal, a factor of seven above the worst
+//! outlier seen.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,6 +101,11 @@ pub const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_TTL: Duration = Duration::from_millis(50);
 /// Longest single sleep of [`wait_until_open`]: the bound on how late a resume is noticed.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
+/// How long the writer of a pause lets reads that began before the signal finish before it
+/// touches the sources. Every read that passed its fresh check earlier holds its file for one
+/// read; the longest real source file measured (a 35.8 MB classifier template) took 15 ms
+/// (median) and 215 ms at worst, so this is a factor of seven above the worst outlier.
+pub const SETTLE: Duration = Duration::from_millis(1500);
 
 /// The signal file of a source directory.
 pub fn signal_path(source_dir: &Path) -> PathBuf {
@@ -105,6 +164,13 @@ impl PauseGate {
             *seen = Some((Instant::now(), self.read_deadline(now)));
         }
         seen.as_ref().and_then(|(_, deadline)| *deadline).filter(|deadline| *deadline > now)
+    }
+
+    /// The end of the pause in force now, read from the signal file on this very call and never
+    /// from the cached answer. One `metadata` call when there is no signal.
+    pub fn deadline_fresh(&self) -> Option<SystemTime> {
+        self.forget();
+        self.deadline()
     }
 
     /// Forget what was seen, so the next question reads the file. For the process that has just
@@ -210,24 +276,76 @@ fn forget_seen(source_dir: &Path) {
     }
 }
 
+/// Open `path` for reading unless a pause is in force for it, checked fresh AFTER the open.
+///
+/// `Ok(None)` means a pause began (or was in force) and the handle has already been given back,
+/// so nothing is held. The cached answer of [`wait_until_open`] can be [`DEFAULT_TTL`] old; this
+/// check closes that gap, which is what keeps a read that starts after the signal from ever
+/// holding the file against the writer.
+pub fn open_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<std::fs::File>> {
+    let path = path.as_ref();
+    let opened = std::fs::File::open(path);
+    let paused = gates_for(path).iter().any(|gate| gate.deadline_fresh().is_some());
+    match (opened, paused) {
+        // A refused open during a pause is the writer's exclusive handle (a sharing violation),
+        // not a missing file: the caller waits and tries again. An open one is dropped here.
+        (_, true) => Ok(None),
+        (Ok(file), false) => Ok(Some(file)),
+        (Err(error), false) => Err(error),
+    }
+}
+
+/// Whole content of `path`, or `None` when a pause is in force for it (nothing is held then).
+/// For a reader that defers instead of waiting.
+pub fn read_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let Some(mut file) = open_unless_paused(path)? else { return Ok(None) };
+    let mut bytes = Vec::new();
+    if let Ok(metadata) = file.metadata() {
+        bytes.reserve(usize::try_from(metadata.len()).unwrap_or(0));
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// `std::fs::File::open` that waits for the pause covering `path` to end first and re-checks
+/// after the open (see [`open_unless_paused`]). For a reader that cannot defer; bounded like
+/// [`wait_until_open`].
+fn open_settled(path: &Path) -> io::Result<std::fs::File> {
+    loop {
+        wait_until_open(path, &|| false);
+        if let Some(file) = open_unless_paused(path)? {
+            return Ok(file);
+        }
+    }
+}
+
 /// `std::fs::read` that waits for the pause covering `path` to end first. For a reader that
 /// cannot defer; bounded like [`wait_until_open`]. Reading a source file in a crate that
 /// carries the guard test ([`unmarked_raw_reads`]) goes through here or through `vfs-notify`.
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-    wait_until_open(path.as_ref(), &|| false);
-    std::fs::read(path)
+    use std::io::Read as _;
+    let mut file = open_settled(path.as_ref())?;
+    let mut bytes = Vec::new();
+    if let Ok(metadata) = file.metadata() {
+        bytes.reserve(usize::try_from(metadata.len()).unwrap_or(0));
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// `std::fs::read_to_string` behind the pause gate; see [`read`].
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-    wait_until_open(path.as_ref(), &|| false);
-    std::fs::read_to_string(path)
+    use std::io::Read as _;
+    let mut file = open_settled(path.as_ref())?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// `std::fs::File::open` behind the pause gate; see [`read`].
 pub fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
-    wait_until_open(path.as_ref(), &|| false);
-    std::fs::File::open(path)
+    open_settled(path.as_ref())
 }
 
 /// Marker that exempts a raw read from [`unmarked_raw_reads`]: put it, with the reason, on the
@@ -663,6 +781,77 @@ mod tests {
         scan_text("x.rs", text, &mut found);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].starts_with("x.rs:1:") && found[1].starts_with("x.rs:10:"), "{found:?}");
+    }
+
+
+    #[test]
+    fn a_pause_that_began_inside_the_ttl_is_still_seen_by_the_reader_after_it_opened() {
+        let dir = Dir::new("gate-inflight");
+        let file = dir.0.join("a.xml");
+        std::fs::write(&file, "content").unwrap();
+        // A gate that trusts its first answer for an hour: the cached "open" is what the old
+        // pre-check would have gone by.
+        register_gate(PauseGate::with_ttl(&dir.0, Duration::from_secs(3600)));
+        assert!(!is_paused(&file), "primes the cache with `open`");
+        // Written behind the cache's back, as a build step does it.
+        write_signal(&dir, &epoch_in(3600));
+        assert!(!is_paused(&file), "the stale answer still says open");
+
+        assert_eq!(open_unless_paused(&file).unwrap().map(|_| ()), None, "caught after the open");
+        assert_eq!(read_unless_paused(&file).unwrap(), None);
+
+        let reader = {
+            let file = file.clone();
+            std::thread::spawn(move || read_to_string(&file).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!reader.is_finished(), "the read waits instead of holding the file");
+        resume(&dir.0).unwrap();
+        assert_eq!(reader.join().unwrap(), "content");
+        assert_eq!(read_unless_paused(&file).unwrap().as_deref(), Some(&b"content"[..]));
+        unregister(&dir.0);
+    }
+
+    /// The point of giving the handle back: while the reader waits, a writer that opens the file
+    /// with no sharing at all (what a dump does) gets it.
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_that_met_a_pause_after_its_open_holds_nothing_against_an_exclusive_writer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Dir::new("gate-inflight-writer");
+        let file = dir.0.join("Form.xml");
+        std::fs::write(&file, "x").unwrap();
+        register_gate(PauseGate::with_ttl(&dir.0, Duration::from_secs(3600)));
+        assert!(!is_paused(&file));
+        write_signal(&dir, &epoch_in(3600));
+        let reader = {
+            let file = file.clone();
+            std::thread::spawn(move || read(&file).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!reader.is_finished());
+        let writer = std::fs::OpenOptions::new().write(true).share_mode(0).open(&file);
+        assert!(writer.is_ok(), "the waiting reader holds no handle: {:?}", writer.err());
+        drop(writer);
+        resume(&dir.0).unwrap();
+        assert_eq!(reader.join().unwrap(), b"x");
+        unregister(&dir.0);
+    }
+
+    #[test]
+    fn the_fresh_deadline_ignores_the_cache_and_without_a_gate_nothing_extra_is_asked() {
+        let dir = Dir::new("gate-fresh");
+        let gate = PauseGate::with_ttl(&dir.0, Duration::from_secs(3600));
+        assert_eq!(gate.deadline(), None);
+        write_signal(&dir, &epoch_in(60));
+        assert_eq!(gate.deadline(), None, "cached");
+        assert!(gate.deadline_fresh().is_some());
+        // No registered root over the path: both new entries are plain reads.
+        let free = Dir::new("gate-fresh-free");
+        let file = free.0.join("a.txt");
+        std::fs::write(&file, "z").unwrap();
+        assert!(open_unless_paused(&file).unwrap().is_some());
+        assert_eq!(read(&file).unwrap(), b"z");
     }
 
     /// Why only content reads are gated: a listing and a stat do not collide with a writer's

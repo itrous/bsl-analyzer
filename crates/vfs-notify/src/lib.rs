@@ -1345,11 +1345,27 @@ fn forget_registrations_beneath(registered: &mut FxHashMap<PathBuf, RecursiveMod
     registered.retain(|target, _| !target.starts_with(path));
 }
 
+/// What the one content read found.
+enum Read {
+    /// The content, absent for a file that cannot be read.
+    Content(Option<Vec<u8>>),
+    /// A pause began after the gate's cached answer was taken, and the file was given back
+    /// before anything was read: the caller defers or waits, like for any paused path.
+    Paused,
+}
+
 /// The only place a file's CONTENT is read from disk. Nothing else in this crate may call it:
-/// go through [`read_or_defer`] or [`read_blocking`], so that every read honours the pause gate
-/// (`stdx::read_gate`). A test keeps count of its callers.
-fn read_ungated(path: &AbsPath) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+/// go through [`read_or_defer`], [`read_blocking`] or [`read_scan`], so that every read honours
+/// the pause gate (`stdx::read_gate`). It re-checks the pause right after the open, so a read that
+/// starts after the signal never holds the file against the writer. A test keeps count of its
+/// callers.
+fn read_checked(path: &AbsPath) -> Read {
+    let plain: &Path = path.as_ref();
+    match read_gate::read_unless_paused(plain) {
+        Ok(Some(bytes)) => Read::Content(Some(bytes)),
+        Ok(None) => Read::Paused,
+        Err(_) => Read::Content(None),
+    }
 }
 
 /// The outcome of a read that the pause gate may refuse.
@@ -1373,16 +1389,23 @@ fn read_through_gate<T>(path: &AbsPath, read: impl FnOnce(&AbsPath) -> T) -> Gat
 
 /// For a reader that can record the path and come back to it.
 fn read_or_defer(path: &AbsPath) -> Gated<Option<Vec<u8>>> {
-    read_through_gate(path, read_ungated)
+    match read_through_gate(path, read_checked) {
+        Gated::Done(Read::Content(content)) => Gated::Done(content),
+        Gated::Done(Read::Paused) | Gated::Deferred => Gated::Deferred,
+    }
 }
 
 /// For a reader that cannot defer: waits (bounded by the pause lease) until the path may be
 /// read. `None` when `cancelled` fired first, as for an unreadable file.
 fn read_blocking(path: &AbsPath, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     let plain: &Path = path.as_ref();
-    match read_gate::wait_until_open(plain, cancelled) {
-        Wait::Open => read_ungated(path),
-        Wait::Cancelled => None,
+    loop {
+        if read_gate::wait_until_open(plain, cancelled) == Wait::Cancelled {
+            return None;
+        }
+        if let Read::Content(content) = read_checked(path) {
+            return content;
+        }
     }
 }
 
@@ -1391,9 +1414,13 @@ fn read_blocking(path: &AbsPath, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>
 fn read_scan(path: &AbsPath, shutdown: &AtomicBool) -> Option<Option<Vec<u8>>> {
     let cancelled = || shutdown.load(Ordering::Relaxed);
     let plain: &Path = path.as_ref();
-    match read_gate::wait_until_open(plain, &cancelled) {
-        Wait::Open => Some(read_ungated(path)),
-        Wait::Cancelled => None,
+    loop {
+        if read_gate::wait_until_open(plain, &cancelled) == Wait::Cancelled {
+            return None;
+        }
+        if let Read::Content(content) = read_checked(path) {
+            return Some(content);
+        }
     }
 }
 
@@ -3013,6 +3040,40 @@ mod tests {
         AbsPathBuf::assert_utf8(path.to_path_buf())
     }
 
+    /// The cached answer of the gate can be `ttl` old. A pause that began inside it is caught by
+    /// the re-check after the open, and the read is deferred with nothing held.
+    #[test]
+    fn a_pause_inside_the_ttl_defers_the_read_after_its_open_and_a_blocking_read_waits() {
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
+        read_gate::register_gate(read_gate::PauseGate::with_ttl(
+            dir.path(),
+            Duration::from_secs(3600),
+        ));
+        let file = dir.path().join("Form.xml");
+        std::fs::write(&file, "x").unwrap();
+        let path = abs(&file);
+        assert!(matches!(read_or_defer(&path), Gated::Done(Some(_))), "control: no pause");
+
+        // Written behind the gate's cache, the way a build step writes it.
+        let signal = read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(signal.parent().unwrap()).unwrap();
+        std::fs::write(&signal, "").unwrap();
+        assert!(matches!(read_or_defer(&path), Gated::Deferred), "caught after the open");
+
+        let reader = std::thread::spawn({
+            let path = path.clone();
+            move || read_blocking(&path, &|| false)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !reader.is_finished(),
+            "a reader that cannot defer waits instead of holding the file"
+        );
+        read_gate::resume(dir.path()).unwrap();
+        assert_eq!(reader.join().unwrap().as_deref(), Some(&b"x"[..]));
+        read_gate::unregister(dir.path());
+    }
+
     #[test]
     fn a_paused_read_never_reaches_the_file_system() {
         let dir = gated_dir();
@@ -3141,17 +3202,20 @@ mod tests {
     }
 
     /// The rule that says which reads the gate covers, as a check on this file: file content is
-    /// read in exactly one function, and that function is called from exactly the two gated
-    /// wrappers. A new `fs::read` or a new caller of `read_ungated` fails here.
+    /// read in exactly one function (through the gate's own `read_unless_paused`), and that
+    /// function is called from exactly the gated wrappers. A new `fs::read` or a new caller of
+    /// `read_checked` fails here.
     #[test]
     fn every_content_read_goes_through_the_gate() {
         let source = include_str!("lib.rs").replace("\r\n", "\n");
         let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
         let raw_reads = production.matches("fs::read(").count();
-        assert_eq!(raw_reads, 1, "the one raw read lives in `read_ungated`");
-        let callers = production.matches("read_ungated(").count();
+        assert_eq!(raw_reads, 0, "no raw read: the content comes from `read_unless_paused`");
+        let gated = production.matches("read_gate::read_unless_paused(").count();
+        assert_eq!(gated, 1, "the one content read lives in `read_checked`");
+        let callers = production.matches("read_checked(").count();
         // The definition, `read_or_defer`'s argument is a path (no call), and the two waits.
         assert_eq!(callers, 3, "definition plus `read_blocking` and `read_scan`");
-        assert!(production.contains("read_through_gate(path, read_ungated)"));
+        assert!(production.contains("read_through_gate(path, read_checked)"));
     }
 }

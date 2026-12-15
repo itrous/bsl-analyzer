@@ -3322,7 +3322,13 @@ impl McpServer {
                 None,
             ));
         };
-        tools::source_pause::answer(&workspace_root, &p.action, p.seconds)
+        let answered = tools::source_pause::answer(&workspace_root, &p.action, p.seconds);
+        if answered.is_ok() {
+            if let Some(wait) = tools::source_pause::settle_after(&p.action) {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        answered
     }
 }
 
