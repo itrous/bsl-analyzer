@@ -389,8 +389,8 @@ fn every_unreadable_module_is_counted_and_warned() {
 #[test]
 fn non_jsonl_reporters_record_unreadable_files_without_counting_them_as_analyzed() {
     let dir = workspace();
-    let output_dir = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    let output_dir = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     write_common_modules(
         dir.path(),
         &[("ЧитаемыйМодуль", &[]), ("НечитаемыйМодуль", UNREADABLE_MODULE_BYTES)],

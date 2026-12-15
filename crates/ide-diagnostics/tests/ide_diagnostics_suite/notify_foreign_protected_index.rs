@@ -39,7 +39,7 @@ fn module_xml(name: &str, uuid_tail: u32) -> String {
 }
 
 fn stand() -> (RootDatabaseImpl, tempfile::TempDir) {
-    let root = tempfile::tempdir().expect("temp root");
+    let root = stdx::test_temp::tempdir().expect("temp root");
     std::fs::write(
         root.path().join("Configuration.xml"),
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><Configuration uuid="00000000-0000-0000-0000-000000000000"><Properties><Name>TestConfiguration</Name></Properties></Configuration></MetaDataObject>"#,

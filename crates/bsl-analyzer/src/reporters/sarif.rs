@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn failed_files_are_sorted_and_use_uri_paths() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let mut results = sample_results();
         results.failed_files = vec![
             super::super::FailedFile {
