@@ -566,7 +566,7 @@ mod tests {
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let report_for = |results: &AnalysisResults| {
-            let temp = TempDir::new().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             CodeQualityReporter.report(results, temp.path()).unwrap();
             read_report(&temp)
         };
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn failed_file_entries_follow_the_canonical_path_order() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let results = AnalysisResults {
             files_analyzed: 1,
             files_with_issues: 1,
