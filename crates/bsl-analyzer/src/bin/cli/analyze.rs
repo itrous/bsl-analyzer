@@ -790,11 +790,19 @@ fn analyze_salsa(
     // parse window, so only a deep trim drops them before the first chunk grows its own
     // working set.
     let prime_bindings = config.any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS);
+    let prime_notify_module_names = config.any_enabled(&[ide::DiagnosticCode::UnusedParameters]);
     // A panic here (a file changed under the run) resurfaces in the chunk, where the
     // asking file's own boundary reports it, as it would without the warm-up.
-    if prime_bindings
-        && catch_unwind(AssertUnwindSafe(|| db.prime_foreign_handler_bindings(source_root_id)))
-            .is_ok()
+    if (prime_bindings || prime_notify_module_names)
+        && catch_unwind(AssertUnwindSafe(|| {
+            if prime_bindings {
+                db.prime_foreign_handler_bindings(source_root_id);
+            }
+            if prime_notify_module_names {
+                db.prime_notify_module_names(source_root_id);
+            }
+        }))
+        .is_ok()
     {
         db.enforce_lru_deep();
         syntax::clear_shared_node_cache();

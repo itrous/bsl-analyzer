@@ -1359,6 +1359,13 @@ impl GlobalState {
             .any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS)
     }
 
+    /// The lexical reverse index is needed only by `UnusedParameters`; enabling other
+    /// form readers alone must not warm it.
+    pub(crate) fn notify_module_names_reader_enabled(&self) -> bool {
+        ide::DiagnosticsConfig::from_input(&self.diagnostics_config)
+            .any_enabled(&[ide::DiagnosticCode::UnusedParameters])
+    }
+
     pub(crate) fn start_foreign_handler_bindings_priming(&mut self) {
         use salsa::Database as _;
         let priming = &self.foreign_bindings_priming;
@@ -1373,7 +1380,9 @@ impl GlobalState {
         {
             return;
         }
-        if !self.foreign_bindings_readers_enabled() {
+        let prime_bindings = self.foreign_bindings_readers_enabled();
+        let prime_notify_module_names = self.notify_module_names_reader_enabled();
+        if !prime_bindings && !prime_notify_module_names {
             tracing::debug!("foreign handler bindings: every consumer disabled, priming skipped");
             self.foreign_bindings_priming.pending = false;
             return;
@@ -1386,7 +1395,12 @@ impl GlobalState {
         let spawned = self.task_pool.pool.try_spawn(move || {
             let _analysis_guard = analysis_guard;
             let task = foreign_handler_bindings_priming(move || {
-                db.prime_foreign_handler_bindings(base_db::BSL_SOURCE_ROOT)
+                if prime_bindings {
+                    db.prime_foreign_handler_bindings(base_db::BSL_SOURCE_ROOT)
+                }
+                if prime_notify_module_names {
+                    db.prime_notify_module_names(base_db::BSL_SOURCE_ROOT)
+                }
             });
             Task::DiskReadCompleted {
                 epoch: disk_read.epoch(),

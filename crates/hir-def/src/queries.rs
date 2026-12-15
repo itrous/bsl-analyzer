@@ -61,6 +61,30 @@ mod heap_estimate {
                 .sum::<usize>()
     }
 
+    pub(super) fn file_notify_module_names_heap(v: &Arc<super::FileNotifyModuleNames>) -> usize {
+        std::mem::size_of::<super::FileNotifyModuleNames>()
+            + vec_bytes::<intern::NormName>(v.module_names.len())
+    }
+
+    pub(super) fn notify_module_spellings_heap(v: &Arc<super::NotifyModuleSpellings>) -> usize {
+        std::mem::size_of::<super::NotifyModuleSpellings>()
+            + crate::heap_estimate::map_table_bytes::<String, intern::NormName>(v.by_folded.len())
+            + v.by_folded.keys().map(String::capacity).sum::<usize>()
+    }
+
+    pub(super) fn notify_module_name_index_heap(v: &Arc<super::NotifyModuleNameIndex>) -> usize {
+        let mut bytes = std::mem::size_of::<super::NotifyModuleNameIndex>()
+            + crate::heap_estimate::map_table_bytes::<intern::NormName, Box<[FileId]>>(
+                v.by_name.len(),
+            )
+            + vec_bytes::<FileId>(v.change_and_validate.len())
+            + vec_bytes::<FileId>(v.common_module_candidates.len());
+        for files in v.by_name.values() {
+            bytes += vec_bytes::<FileId>(files.len());
+        }
+        bytes
+    }
+
     fn call_target_name_heap(target: &CallTarget) -> usize {
         match target {
             CallTarget::QualifiedModule { module_name, method_name } => {
@@ -514,6 +538,197 @@ pub fn mentions_notify_constructor(text: &str) -> bool {
     bsl_platform::callback_description_type_spelling_keys()
         .iter()
         .any(|key| stdx::case::contains_ignore_case(text, key))
+}
+
+/// The compact lexical share of one file for common-module notification targets:
+/// which canonical common-module names its standalone name tokens mention, and whether
+/// the file carries a change-and-validate annotation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileNotifyModuleNames {
+    positive: bool,
+    module_names: Box<[intern::NormName]>,
+    has_change_and_validate: bool,
+}
+
+impl FileNotifyModuleNames {
+    pub fn is_positive(&self) -> bool {
+        self.positive
+    }
+
+    pub fn module_names(&self) -> &[intern::NormName] {
+        &self.module_names
+    }
+
+    pub fn has_change_and_validate(&self) -> bool {
+        self.has_change_and_validate
+    }
+}
+
+/// The source root's common-module spellings, built once per index. Its value changes
+/// only when the set of common-module names changes, so adding or removing an ordinary
+/// module file backdates it and retains the per-file lexical shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyModuleSpellings {
+    by_folded: FxHashMap<String, intern::NormName>,
+}
+
+#[salsa::tracked(
+    lru = 16,
+    heap_size = heap_estimate::notify_module_spellings_heap,
+    returns(clone)
+)]
+pub fn notify_module_spellings_query(
+    db: &dyn DefDatabase,
+    source_root_input: base_db::SourceRootInput,
+) -> Arc<NotifyModuleSpellings> {
+    let index = module_index_query(db, source_root_input);
+    let mut by_folded = FxHashMap::default();
+    for spelling in index.common_module_display_names() {
+        by_folded.insert(spelling.fold_lower(), intern::NormName::intern(spelling));
+    }
+    Arc::new(NotifyModuleSpellings { by_folded })
+}
+
+/// One positive file's lexical module-name share. Non-positive and unreadable files
+/// short-circuit to the empty value without lexing.
+#[salsa::tracked(
+    heap_size = heap_estimate::file_notify_module_names_heap,
+    returns(clone)
+)]
+pub fn file_notify_module_names_query<'db>(
+    db: &'db dyn DefDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> Arc<FileNotifyModuleNames> {
+    let file_id = file_id_input.file_id(db);
+    db.unwind_if_revision_cancelled();
+    if db.file_is_unread(file_id) || !file_mentions_notify_constructor_query(db, file_id_input) {
+        return Arc::new(FileNotifyModuleNames::default());
+    }
+    let source_root_id = db.file_source_root_input(file_id).source_root_id(db);
+    let spellings = notify_module_spellings_query(db, db.source_root_input(source_root_id));
+    let text = base_db::file_text_unmemoized(db, file_id);
+    let tokens: Vec<syntax::LineToken> =
+        parser::line_tokens(&text).into_iter().filter(|token| !token.kind.is_trivia()).collect();
+    let mut names: Vec<intern::NormName> = Vec::new();
+    let mut has_change_and_validate = false;
+    let mut folded = String::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if index & 0xfff == 0 {
+            db.unwind_if_revision_cancelled();
+        }
+        if token.kind == syntax::SyntaxKind::ANN_CHANGE_AND_VALIDATE {
+            has_change_and_validate = true;
+            continue;
+        }
+        if !token.kind.is_name_token() {
+            continue;
+        }
+        if tokens.get(index + 1).is_some_and(|next| next.kind == syntax::SyntaxKind::DOT) {
+            continue;
+        }
+        let start = usize::from(token.range.start());
+        let end = usize::from(token.range.end());
+        let Some(slice) = text.get(start..end) else { continue };
+        stdx::case::fold_lower_into(slice, &mut folded);
+        if let Some(&name) = spellings.by_folded.get(folded.as_str()) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable_by_key(|name| name.as_str());
+    names.dedup();
+    Arc::new(FileNotifyModuleNames {
+        positive: true,
+        module_names: names.into_boxed_slice(),
+        has_change_and_validate,
+    })
+}
+
+/// The source root's reverse lexical index: for every canonical common-module name the
+/// readable positive files that mention it as a standalone name token, plus the files
+/// with change-and-validate annotations and all positive files as the fallback for an
+/// owner the path index cannot name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyModuleNameIndex {
+    by_name: FxHashMap<intern::NormName, Box<[FileId]>>,
+    change_and_validate: Box<[FileId]>,
+    common_module_candidates: Box<[FileId]>,
+}
+
+impl NotifyModuleNameIndex {
+    /// Registrator files that may name this module: lexical mentions plus
+    /// change-and-validate files, whose spliced local context may change.
+    pub fn candidates_for_module(&self, module_name: &str) -> Vec<FileId> {
+        let key = intern::NormName::intern(module_name);
+        let mut files = Vec::new();
+        if let Some(by_name) = self.by_name.get(&key) {
+            files.extend_from_slice(by_name);
+        }
+        files.extend_from_slice(&self.change_and_validate);
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
+    /// Every positive file of the root, kept for an owner whose path does not map to a
+    /// module name — the path index does not prove such invisibility.
+    pub fn all_positive_candidates(&self) -> &[FileId] {
+        &self.common_module_candidates
+    }
+}
+
+#[salsa::tracked(
+    lru = 8,
+    heap_size = heap_estimate::notify_module_name_index_heap,
+    returns(clone)
+)]
+pub fn notify_module_name_index_query(
+    db: &dyn DefDatabase,
+    source_root_input: base_db::SourceRootInput,
+) -> Arc<NotifyModuleNameIndex> {
+    let _span = tracing::info_span!("notify_module_name_index").entered();
+    let mut by_name: FxHashMap<intern::NormName, Vec<FileId>> = FxHashMap::default();
+    let mut change_and_validate = Vec::new();
+    let mut all_positive = Vec::new();
+    for file_id in foreign_handler_binding_scan_files(db, source_root_input) {
+        db.unwind_if_revision_cancelled();
+        if db.file_is_unread(file_id) {
+            continue;
+        }
+        let input = FileIdInput::new(db, file_id);
+        let share = file_notify_module_names_query(db, input);
+        if !share.is_positive() {
+            continue;
+        }
+        all_positive.push(file_id);
+        if share.has_change_and_validate() {
+            change_and_validate.push(file_id);
+        }
+        for &name in share.module_names() {
+            by_name.entry(name).or_default().push(file_id);
+        }
+    }
+    let by_name = by_name
+        .into_iter()
+        .map(|(name, mut files)| {
+            files.sort_unstable();
+            files.dedup();
+            (name, files.into_boxed_slice())
+        })
+        .collect();
+    all_positive.sort_unstable();
+    all_positive.dedup();
+    change_and_validate.sort_unstable();
+    change_and_validate.dedup();
+    Arc::new(NotifyModuleNameIndex {
+        by_name,
+        change_and_validate: change_and_validate.into_boxed_slice(),
+        common_module_candidates: all_positive.into_boxed_slice(),
+    })
+}
+
+/// One file's share of [`notify_module_name_index_query`].
+pub fn prime_file_notify_module_names(db: &dyn DefDatabase, file_id: FileId) {
+    let _ = file_notify_module_names_query(db, FileIdInput::new(db, file_id));
 }
 
 #[salsa::tracked(lru = 256, heap_size = heap_estimate::module_call_summary_heap, returns(clone))]

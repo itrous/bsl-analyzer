@@ -1,11 +1,14 @@
 use hir_def::call_graph::NotifyReg;
 use hir_def::effective_module::EffectiveModuleId;
 use hir_def::execution_env::{self, EnvFlags, EnvOptions};
+use hir_def::resolver::Resolver;
 use hir_def::weaving::WeavingModuleId;
 use hir_def::{MethodId, ModuleId, Name};
-use rustc_hash::FxHashSet;
+use intern::NormName;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::HirDatabase;
+use crate::notify_targets::NotifyCandidate;
 
 /// Runtime models considered by notify projection, independent of which build a project editor
 /// currently selects. A registration is checked against source-supported environments; narrower
@@ -213,6 +216,108 @@ pub fn notify_methods_exported_in_registrations(
         }
     }
     exported
+}
+
+/// Exported procedures a proven common-module notification registration may call in
+/// another module. Registrations of the file are grouped by the pair of project
+/// identities `(module, callback)` with their possible environments unioned; each group
+/// resolves the common module's readable declaration bodies in resolver priority order.
+/// A body covers the environments of every same-name declaration it contains, so a
+/// lower-priority body is considered only where the higher one has no declaration at all.
+pub fn notify_foreign_module_methods<'a>(
+    db: &dyn HirDatabase,
+    caller_file: vfs::FileId,
+    candidates: impl IntoIterator<Item = &'a NotifyCandidate>,
+) -> Vec<MethodId> {
+    struct Group {
+        module_name: Name,
+        callback_name: Name,
+        possible: EnvFlags,
+    }
+
+    let mut groups: FxHashMap<(NormName, NormName), Group> = FxHashMap::default();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if index & 0xff == 0 {
+            db.unwind_if_revision_cancelled();
+        }
+        let Some(registration) = candidate.foreign_module_registration() else { continue };
+        let key = (
+            NormName::intern(registration.module_name.as_str()),
+            NormName::intern(registration.callback_name.as_str()),
+        );
+        groups
+            .entry(key)
+            .and_modify(|group| {
+                group.possible = group.possible | registration.possible_environments;
+            })
+            .or_insert_with(|| Group {
+                module_name: registration.module_name,
+                callback_name: registration.callback_name,
+                possible: registration.possible_environments,
+            });
+    }
+
+    let options = notify_env_options();
+    let resolver = Resolver::with_workspace_scope(ModuleId::new(caller_file));
+    let mut methods: Vec<MethodId> = Vec::new();
+    for group in groups.into_values() {
+        db.unwind_if_revision_cancelled();
+        if group.possible.is_empty() {
+            continue;
+        }
+        if db.resolve_common_module(caller_file, group.module_name.as_str()).is_none() {
+            continue;
+        }
+        let Ok(declarations) = resolver.resolve_qualified_method_declarations(
+            db,
+            &group.module_name,
+            &group.callback_name,
+        ) else {
+            continue;
+        };
+        let mut remaining = group.possible;
+        for body in &declarations.bodies {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut body_environments = EnvFlags::EMPTY;
+            let mut unknown_in_body = false;
+            for &method in body {
+                let Some(declaration) = db.interface_method(method) else {
+                    unknown_in_body = true;
+                    continue;
+                };
+                let Some(possible) = possible_method_env(db, method, &options) else {
+                    unknown_in_body = true;
+                    continue;
+                };
+                body_environments = body_environments | possible;
+                let is_exported_procedure = declaration.is_export && !declaration.is_function;
+                let is_interception =
+                    declaration.directives.iter().any(|directive| directive.is_interception());
+                if is_exported_procedure
+                    && !is_interception
+                    && method.module.file_id != caller_file
+                    && possible.intersects(remaining)
+                {
+                    methods.push(method);
+                }
+            }
+            remaining = remaining.without(body_environments);
+            if unknown_in_body {
+                break;
+            }
+        }
+    }
+    methods.sort_by(|left, right| {
+        (left.module.file_id.0, left.local_id.name.as_str(), left.local_id.ordinal).cmp(&(
+            right.module.file_id.0,
+            right.local_id.name.as_str(),
+            right.local_id.ordinal,
+        ))
+    });
+    methods.dedup();
+    methods
 }
 
 /// Checks conditional declarations in common-module bodies against the registration's
