@@ -417,11 +417,24 @@ impl WorkspaceCacheLayout {
     /// processes (measured: every "live" pid in 400 lease files belonged to node, cmd or
     /// python). A stale heartbeat alone is not enough either - an idle cache of a tree that
     /// still exists is wanted, and two digests of one existing tree prove nothing about which
-    /// is current - so a directory goes only when the tree it served is gone too.
+    /// is current - so a directory goes only when the tree it served is gone too, or when a
+    /// registration (see `register_live_scope`) names ANOTHER digest as current.
     fn sweep_family(&self) {
+        self.sweep_family_at(std::time::SystemTime::now());
+    }
+
+    /// [`Self::sweep_family`] at a given moment, so the age rules can be exercised.
+    ///
+    /// Besides a directory whose tree is gone, it takes one that is provably not the current
+    /// digest of a tree that is still there: another digest of the tree is registered by a live
+    /// backend, this one is registered by nobody and has not been written to for
+    /// [`SCOPE_REGISTRATION_TTL`], and nothing holds its lease. The rule is the one `cache
+    /// prune` reports as `Superseded` (`cache_inventory::sweep_supersedes`).
+    pub(crate) fn sweep_family_at(&self, now: std::time::SystemTime) {
         if self.origin != CacheOrigin::Default {
             return;
         }
+        let registrations = crate::cache_inventory::read_registrations(&self.family);
         let Ok(entries) = std::fs::read_dir(&self.family) else { return };
         for entry in entries.take(SWEEP_ENTRY_LIMIT).flatten() {
             let path = entry.path();
@@ -435,7 +448,9 @@ impl WorkspaceCacheLayout {
                 // An earlier sweep claimed it and was stopped mid-removal.
                 let _ = std::fs::remove_dir_all(&path);
                 forget_registration(&self.family, &name.to_string_lossy());
-            } else if is_abandoned(&path) {
+            } else if is_abandoned(&path)
+                || crate::cache_inventory::sweep_supersedes(&path, now, &registrations)
+            {
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
                 // half-removed directory may no longer hold what named its tree, so it would stay
                 // forever. A claimed name is finished by whichever sweep sees it next.
