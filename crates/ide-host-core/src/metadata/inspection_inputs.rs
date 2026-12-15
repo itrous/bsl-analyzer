@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn form_fingerprints_reject_changed_bytes_with_preserved_mtime_and_keep_other_roots() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let root = temporary.path().join("base");
         let other = temporary.path().join("other");
         let paths = [
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn ordinary_fingerprint_snapshot_is_immutable_until_the_owner_publishes_again() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let root = temporary.path();
         let path = root.join("CommonForms/Dialog/Ext/Form.bin");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

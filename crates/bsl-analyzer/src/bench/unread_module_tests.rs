@@ -34,7 +34,7 @@ fn index_build_spec() -> FeatureSpec {
 /// and a closed BSL file is disk-backed, so an unreadable one panics there instead
 /// of reaching the measurement.
 fn stand() -> (tempfile::TempDir, BenchEnv, ResolvedTarget, PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
     let module = dir.path().join("Module.bsl");
     std::fs::write(&module, FIXTURE).expect("write fixture");
     let env = boot(dir.path(), 60_000).expect("boot the one-module workspace");

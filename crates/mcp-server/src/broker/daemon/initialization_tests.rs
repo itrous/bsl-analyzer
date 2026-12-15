@@ -24,8 +24,8 @@ async fn attached(key: &SharedBackendKey) -> TokioStream {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loading_and_failed_graph_do_not_block_parallel_broker_initialize_and_tools_list() {
-    let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     let identity =
         SharedBackendIdentity::new(root.path(), cache.path(), [1; 32], [2; 32], [3; 32], [4; 32]);
     let key = SharedBackendKey::new(identity);
@@ -116,8 +116,8 @@ async fn loading_and_failed_graph_do_not_block_parallel_broker_initialize_and_to
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_shared_session_ending_before_the_first_poll_gets_its_full_idle_ttl() {
-    let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     let identity =
         SharedBackendIdentity::new(root.path(), cache.path(), [1; 32], [2; 32], [3; 32], [4; 32]);
     let key = SharedBackendKey::new(identity);
@@ -231,7 +231,7 @@ async fn assert_full_post_session_idle_ttl(
 async fn a_parked_session_ending_before_the_first_poll_gets_its_full_idle_ttl() {
     use tracing_subscriber::prelude::*;
 
-    let directory = tempfile::tempdir().unwrap();
+    let directory = stdx::test_temp::tempdir().unwrap();
     let log = directory.path().join("lifecycle.log");
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)

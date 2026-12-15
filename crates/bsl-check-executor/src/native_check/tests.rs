@@ -99,7 +99,7 @@ pub(super) fn canonical_tempdir() -> tempfile::TempDir {
 
     #[cfg(not(windows))]
     {
-        tempfile::tempdir().unwrap()
+        stdx::test_temp::tempdir().unwrap()
     }
 }
 
@@ -199,7 +199,7 @@ async fn module_without_an_explicit_context_is_not_reported_as_invalid_code() {
 async fn public_check_reports_dirty_owned_root_as_error_without_starting_a_platform() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     let work_root = root.path().join("work");
     let jobs = work_root.join("owned-jobs");
     let dirty_job = jobs.join("123-456-0");

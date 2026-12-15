@@ -30,7 +30,7 @@ fn designer_fixture() -> PathBuf {
 /// land in the repo tree and each run starts cold.
 fn stage_workspace() -> TempDir {
     let src = designer_fixture();
-    let dst = TempDir::new().expect("scratch workspace");
+    let dst = stdx::test_temp::tempdir().expect("scratch workspace");
     for entry in walkdir::WalkDir::new(&src) {
         let entry = entry.expect("walk fixture");
         let rel = entry.path().strip_prefix(&src).expect("path under fixture root");
@@ -301,7 +301,7 @@ fn write_common_module(root: &Path, name: &str, body: &str) {
 ///   two occurrences whose paths collide.
 fn stage_two_roots_sharing_a_path() -> (TempDir, TempDir) {
     let ws = stage_workspace();
-    let ext = TempDir::new().expect("scratch extension");
+    let ext = stdx::test_temp::tempdir().expect("scratch extension");
     // A declared extension is recognised by its `Configuration.xml`; without one the
     // topology refuses the declaration outright.
     std::fs::copy(ws.path().join("Configuration.xml"), ext.path().join("Configuration.xml"))

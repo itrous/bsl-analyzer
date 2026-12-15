@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn a_lease_of_a_live_session_is_not_reclaimed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let held = Lease::acquire(dir.path(), NAME, "id-1").unwrap().expect("first lease");
         assert!(matches!(Lease::reclaim(dir.path(), NAME).unwrap(), Reclaim::HeldByLiveSession));
         assert!(
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_lease_left_by_a_dead_session_hands_its_id_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Dropping without `release` is what a killed process leaves behind: the file stays,
         // the lock goes with the handle.
         drop(Lease::acquire(dir.path(), NAME, "id-dead").unwrap().expect("lease"));
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn a_released_lease_leaves_nothing_to_reclaim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         Lease::acquire(dir.path(), NAME, "id-1").unwrap().expect("lease").release();
         assert!(matches!(Lease::reclaim(dir.path(), NAME).unwrap(), Reclaim::NoLease));
     }
@@ -196,7 +196,7 @@ mod tests {
     /// which deleting the path after the unlock lost the second session's id.
     #[test]
     fn releasing_keeps_the_file_a_new_session_may_already_hold() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let first = Lease::acquire(dir.path(), NAME, "id-1").unwrap().expect("lease");
         let mut second =
             OpenOptions::new().read(true).write(true).open(dir.path().join(NAME)).unwrap();
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_shorter_id_overwrites_a_longer_one_completely() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         drop(Lease::acquire(dir.path(), NAME, "a-much-longer-identifier").unwrap());
         drop(Lease::acquire(dir.path(), NAME, "short").unwrap());
         match Lease::reclaim(dir.path(), NAME).unwrap() {
@@ -267,7 +267,7 @@ mod tests {
         assert!(lower.len() <= 255, "{lower} is {} bytes", lower.len());
         assert_ne!(lower, Lease::file_name("localhost", 1550, &"и".repeat(131)));
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         assert!(Lease::acquire(dir.path(), &upper, "id-1").unwrap().is_some());
     }
 }

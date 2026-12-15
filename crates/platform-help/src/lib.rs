@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn external_path_loads_package_and_legacy_json() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let corpus = std::fs::read(FIXTURE).unwrap();
         let package = dir.path().join("package");
         package::write_package(&package, &corpus, "fixture", Some("8.3.27.2214"), "test").unwrap();
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn failing_sources_are_missing_with_a_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let absent = load(&PlatformHelpRequest::ExternalPath(dir.path().join("nope.json")));
         assert!(absent.origin.is_none() && absent.snapshot.is_empty());
         assert!(absent.missing_reason.unwrap().contains("nope.json"));

@@ -231,7 +231,7 @@ mod tests {
     fn disk_transaction_rejects_a_writer_from_another_owner() {
         use crate::diagnostics_state::test_support::{sample_workspace, wait_ready};
 
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         sample_workspace(workspace.path());
         let state = DiagnosticsState::for_workspace(workspace.path().to_path_buf());
         let handle = WorkspaceHandle::new(state.clone());
@@ -247,7 +247,7 @@ mod tests {
     fn disk_transaction_hides_intermediate_bytes_and_publishes_one_generation() {
         use crate::diagnostics_state::test_support::{module_path, sample_workspace, wait_ready};
 
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         sample_workspace(workspace.path());
         let state = DiagnosticsState::for_workspace(workspace.path().to_path_buf());
         let handle = WorkspaceHandle::new(state.clone());
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn validated_project_and_exclusions_are_available_before_disk_seed() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(
             workspace.path().join("bsl-analyzer.toml"),

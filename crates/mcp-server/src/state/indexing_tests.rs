@@ -48,7 +48,7 @@ fn indexing_owner_lifecycles_reference() {
 
 #[test]
 fn indexing_local_qualification_projection() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let state = SharedState::shared();
     *state.search_engine.lock().unwrap() =
         Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
@@ -119,7 +119,7 @@ async fn indexing_workspace_responses() {
         assert_eq!(body["indexing"]["targets"][1]["kind"], "semantic");
         assert_eq!(body["indexing"]["targets"].as_array().unwrap().len(), 2);
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     *state.search_engine.lock().unwrap() =
         Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
     let mut pass = state.index_progress.begin_pass();
@@ -169,7 +169,7 @@ async fn indexing_workspace_responses() {
 
 #[tokio::test]
 async fn indexing_reference_responses() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     for profile in [McpProfile::Workspace, McpProfile::Reference] {
         let mut state = SharedState::shared();
         *state.reference_search.lifecycle.lock().unwrap() = ReferenceSearchLifecycle::Loading;
@@ -275,7 +275,7 @@ async fn indexing_workspace_dispatch_warming_and_degraded_hits_and_empty() {
     assert!(body["detail"].as_str().unwrap().contains("PostgreSQL"));
     assert_scope(&body, &["lexical", "semantic"]);
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
     let state = SharedState::shared();
     let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
@@ -427,7 +427,7 @@ fn reference_actor(
 #[tokio::test]
 async fn indexing_reference_dispatch_profiles_local_remote_fallback_hits_and_empty() {
     use crate::baseline::{BaselineRuntime, ConfiguredBaselineStatus, DeferredBaselineRuntime};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let url = super::test_support::spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
     for profile in [McpProfile::Workspace, McpProfile::Reference] {
         for mode in ["local", "remote", "fallback"] {
@@ -509,7 +509,7 @@ async fn indexing_reference_dispatch_profiles_local_remote_fallback_hits_and_emp
 
 #[tokio::test]
 async fn indexing_workspace_dispatch_qualified_semantic_hits_and_empty() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let url = super::test_support::spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
     for populated in [false, true] {
         let root = dir.path().join(format!("workspace-{populated}"));
@@ -551,7 +551,7 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
         BaselineRuntime, BaselineSemanticDetails, ConfiguredBaselineStatus,
         DeferredBaselineRuntime, ExternalBaselineState, ExternalBaselineStatus,
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let mut engine = SearchEngine::new(
         &dir.path().join("search.db"),
         super::test_support::mock_semantic_config("http://127.0.0.1:0"),
@@ -765,7 +765,7 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
 
 #[tokio::test]
 async fn indexing_query_provider_failure_preserves_qualified_index() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let path = dir.path().join("search.db");
     let url = super::test_support::spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
     std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();

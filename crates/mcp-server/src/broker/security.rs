@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn an_executable_reached_through_a_link_keeps_its_identity() {
         let exe = std::env::current_exe().unwrap();
-        let link_dir = tempfile::tempdir().unwrap();
+        let link_dir = stdx::test_temp::tempdir().unwrap();
         let linked = link_dir.path().join("linked-executable");
         std::os::unix::fs::symlink(&exe, &linked).unwrap();
 

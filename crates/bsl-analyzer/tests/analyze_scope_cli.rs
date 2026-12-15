@@ -45,7 +45,7 @@ fn run_git(dir: &Path, args: &[&str]) {
 /// Vendor commit with two broken modules, then a head state where only
 /// `Changed.bsl` differs from vendor.
 fn setup_repo() -> TempDir {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let root = temp.path();
 
     fs::write(root.join("Vendor.bsl"), BROKEN).expect("vendor file");

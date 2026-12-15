@@ -145,7 +145,7 @@ async fn http_initializes_lists_tools_and_calls_a_safe_tool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_http_preserves_the_metadata_meta_type_contract() {
-    let project = tempfile::tempdir().expect("temporary workspace should be created");
+    let project = stdx::test_temp::tempdir().expect("temporary workspace should be created");
     let state = SharedState::workspace(project.path().to_path_buf())
         .expect("temporary workspace should initialize");
     let server =

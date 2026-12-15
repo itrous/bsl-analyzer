@@ -5753,7 +5753,7 @@ mod tests {
     /// boot's lease I/O by the number of files.
     #[test]
     fn fingerprint_publication_takes_its_checkpoint_at_the_batch_step() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let store = Store::open(&dir.path().join("search.db")).unwrap();
         let rows = crate::engine::WORKSPACE_APPLY_BATCH_ROWS * 10 + 17;
         let entries: std::collections::HashMap<FileKey, PersistedFingerprint> = (0..rows)
@@ -5796,7 +5796,7 @@ mod tests {
     /// recreated everything.
     #[test]
     fn the_canonical_column_is_added_in_place_without_wiping() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         {
             let store = Store::open(&db_path).unwrap();
@@ -5843,7 +5843,7 @@ mod tests {
     /// longer implies "nothing changed on disk", and the survivors would tell a half-story.
     #[test]
     fn a_failed_replace_save_leaves_the_table_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let store = Store::open(&db_path).unwrap();
         let row = |fp: &str| PersistedFingerprint {
@@ -5884,7 +5884,7 @@ mod tests {
     /// file is materialized — the standalone pass has no business creating shared state.
     #[test]
     fn open_existing_does_not_create_a_missing_db() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("missing.db");
         assert!(Store::open_existing(&path).is_err());
         assert!(!path.exists(), "the refusal must leave no file behind");
@@ -5892,7 +5892,7 @@ mod tests {
 
     #[test]
     fn embedding_snapshot_is_read_only_while_peer_holds_writer_reservation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("snapshot.db");
         let store = Store::open(&path).unwrap();
         let generation = store.embedding_generation().unwrap();
@@ -6052,7 +6052,7 @@ mod tests {
 
     #[test]
     fn a_store_written_before_root_ids_keeps_every_row_and_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
 
@@ -6112,7 +6112,7 @@ mod tests {
     /// removal for ever (github#233).
     #[test]
     fn an_upgraded_store_drops_the_dead_tombstone_carrier() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
 
@@ -6226,7 +6226,7 @@ mod tests {
 
     #[test]
     fn checkpointed_root_migration_rolls_back_at_64_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
         let conn = Connection::open(&path).unwrap();
@@ -6334,7 +6334,7 @@ mod tests {
     /// invalidated.
     #[test]
     fn the_migrated_store_keeps_its_cascades_and_generation_triggers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
 
@@ -6369,7 +6369,7 @@ mod tests {
     /// silently shrink the warm store's results.
     #[test]
     fn documents_indexed_before_the_migration_are_still_found() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
 
@@ -6388,7 +6388,7 @@ mod tests {
     /// old constraint on any one of them blocks exactly one feature each.
     #[test]
     fn the_same_path_may_now_exist_under_two_roots() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
         let store = Store::open(&path).unwrap();
@@ -6486,7 +6486,7 @@ mod tests {
     /// default value is that rows are kept.
     #[test]
     fn the_upgrade_never_wipes_the_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         write_pre_root_id_store(&path);
 
@@ -6684,7 +6684,7 @@ mod tests {
     /// resolves its conflict by deleting still fires the insert trigger.
     #[test]
     fn every_baseline_write_moves_the_baseline_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let store = Store::open(&path).unwrap();
         let other = Store::open(&path).unwrap();
@@ -6735,7 +6735,7 @@ mod tests {
     /// before the wipe does not find its version again.
     #[test]
     fn a_wiped_store_does_not_come_back_to_an_old_baseline_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("search.db");
         let before = Store::open(&path).unwrap().baseline_version().unwrap();
         {
@@ -6756,7 +6756,7 @@ mod tests {
     /// bound could consume a brand-new mark.
     #[test]
     fn mark_seq_is_monotonic_across_clears_and_reopens() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db = dir.path().join("search.db");
         {
             let store = Store::open(&db).unwrap();
@@ -6782,7 +6782,7 @@ mod tests {
     /// a bounded clear then consumes the other writer's mark against a graph predating it.
     #[test]
     fn two_stores_on_one_file_never_duplicate_or_lower_a_mark_seq() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db = dir.path().join("search.db");
         let first = Store::open(&db).unwrap();
         let second = Store::open(&db).unwrap();
@@ -6814,7 +6814,7 @@ mod tests {
     /// every writer's stamps.
     #[test]
     fn the_persisted_mark_seq_sees_marks_this_store_did_not_stamp() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db = dir.path().join("search.db");
         let mine = Store::open(&db).unwrap();
         let other = Store::open(&db).unwrap();
@@ -6839,7 +6839,7 @@ mod tests {
     /// hold — the open seeds the counter from those rows.
     #[test]
     fn opening_a_pre_counter_database_seeds_above_surviving_marks() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db = dir.path().join("search.db");
         {
             let store = Store::open(&db).unwrap();
@@ -7008,7 +7008,7 @@ mod tests {
         use crate::index::VectorIndex;
 
         const DIM: usize = 4;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
 
         // Seed one embedded chunk and persist a vector index + sidecar beside the DB.
@@ -7064,7 +7064,7 @@ mod tests {
 
     #[test]
     fn structural_wipe_aborts_when_stale_sidecar_cannot_be_removed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
 
         {
@@ -7106,7 +7106,7 @@ mod tests {
         use crate::index::VectorIndex;
 
         const DIM: usize = 4;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
 
         {
@@ -7984,7 +7984,7 @@ mod tests {
 
     #[test]
     fn token_layout_accepts_real_module_header_ingest_and_reopen() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("header-layout.db");
         let claim = "profile-v1:header-layout-test";
         let source = "Перем А;\r\n  \r\n";
@@ -8100,7 +8100,7 @@ mod tests {
 
     #[test]
     fn token_layout_claim_persists_provenance_and_requires_matching_snapshot_claim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("token-layout.db");
         let claim = "profile-v1:token-layout-test";
         let vector = [vec![0.25_f32, 0.5]];
@@ -8766,7 +8766,7 @@ mod tests {
 
     #[test]
     fn embed_text_version_bump_clears_file_hashes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("s.db");
         {
             let mut store = Store::open(&path).unwrap();
@@ -8801,7 +8801,7 @@ mod tests {
 
     #[test]
     fn open_stamps_current_schema_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("s.db");
         let store = Store::open(&path).unwrap();
         let stored = Store::stored_schema_version(&store.conn).unwrap();
@@ -8810,7 +8810,7 @@ mod tests {
 
     #[test]
     fn schema_version_bump_wipes_derived_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("s.db");
         {
             let mut store = Store::open(&path).unwrap();
@@ -8896,7 +8896,7 @@ mod tests {
 
     #[test]
     fn pre_versioning_database_is_kept_and_stamped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("s.db");
         {
             let mut store = Store::open(&path).unwrap();
@@ -8932,7 +8932,7 @@ mod tests {
         fn in_memory_generation_initialization_does_not_remove_disk_artifacts() {
             let store = Store::in_memory().unwrap();
             store.conn.execute("DELETE FROM meta WHERE key = 'embedding_generation'", []).unwrap();
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             let sidecar = dir.path().join("search.db.usearch.json");
             std::fs::write(&sidecar, b"unrelated artifact").unwrap();
@@ -9495,7 +9495,7 @@ mod tests {
         }
         #[test]
         fn preserving_root_migration_and_legacy_cache_report_separate_losses() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             write_pre_root_id_store(&path);
             let records = capture(|| {
@@ -9561,7 +9561,7 @@ mod tests {
             for cancel in [false, true] {
                 let mut control = None;
                 for observe in [false, true] {
-                    let dir = tempfile::tempdir().unwrap();
+                    let dir = stdx::test_temp::tempdir().unwrap();
                     let path = dir.path().join("search.db");
                     let mut store = Store::open(&path).unwrap();
                     mixed(&mut store, "", "a");
@@ -9745,7 +9745,7 @@ mod tests {
         #[test]
         fn a_schema_mismatch_reset_is_visible_by_default_with_the_found_and_expected_version() {
             for found in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = stdx::test_temp::tempdir().unwrap();
                 let path = dir.path().join("search.db");
                 paid_store(&path);
                 stamp_schema(&path, found);
@@ -9772,7 +9772,7 @@ mod tests {
 
         #[test]
         fn a_compatible_reopen_keeps_rows_and_vectors_and_resets_nothing() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             paid_store(&path);
 
@@ -9802,7 +9802,7 @@ mod tests {
             for (root_id, key_path) in
                 [(r"cfe\one", "Module.bsl"), ("cfe/one", r"Common\Module.bsl")]
             {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = stdx::test_temp::tempdir().unwrap();
                 let path = dir.path().join("search.db");
                 paid_store(&path);
                 Connection::open(&path)
@@ -9837,7 +9837,7 @@ mod tests {
         /// the backslash is an ordinary file-name character and the row is never touched.
         #[test]
         fn a_backslash_key_is_reset_at_most_once_on_any_host() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             paid_store(&path);
             Connection::open(&path)
@@ -9864,7 +9864,7 @@ mod tests {
         /// a probe that resets unconditionally would pass the test above.
         #[test]
         fn slash_spelled_keys_at_the_current_version_are_not_reset() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             {
                 let mut store = Store::open(&path).unwrap();
@@ -9899,7 +9899,7 @@ mod tests {
         /// before root ids existed come through as bytes, and nothing reports a reset.
         #[test]
         fn a_root_migration_keeps_the_stored_vectors_and_reports_no_reset() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             write_pre_root_id_store(&path);
 
@@ -9925,7 +9925,7 @@ mod tests {
         /// rows and vectors, so no later open takes an emptied store for a finished one.
         #[test]
         fn a_reset_that_fails_midway_leaves_the_previous_store_as_it_was() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let path = dir.path().join("search.db");
             paid_store(&path);
             let found = SCHEMA_VERSION - 1;

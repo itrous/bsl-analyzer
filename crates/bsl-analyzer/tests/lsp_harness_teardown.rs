@@ -12,7 +12,7 @@ fn shutdown_returns_while_another_process_still_holds_the_server_stderr() -> std
     // of the server's stderr. It blocks until the test writes to the FIFO.
     const HOLDER: &str = r#"read _ < "$1"; echo holder-closing >&2"#;
 
-    let root = tempfile::tempdir()?;
+    let root = stdx::test_temp::tempdir()?;
     std::fs::write(root.path().join("bsl-analyzer.toml"), "")?;
     let pidfile = root.path().join("holder.pid");
     let fifo = root.path().join("holder.fifo");

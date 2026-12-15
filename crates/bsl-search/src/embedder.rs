@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn token_budget_guards_batch_planning_transport_and_query_inputs() {
         use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("tokenizer.json");
         let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2,"extra":3,"hello":4},"unk_token":"[UNK]"}}"#;
         std::fs::write(&path, artifact).unwrap();

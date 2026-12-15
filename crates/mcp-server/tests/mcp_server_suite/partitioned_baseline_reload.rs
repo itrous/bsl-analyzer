@@ -10,7 +10,7 @@ use ide::partitioned_diagnostics_baseline::{
 
 #[test]
 fn partitioned_baseline_reload_reuses_unchanged_arcs_and_observes_every_object() {
-    let root = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
     for source in ["src/cf", "src/cfe/Ext"] {
         fs::create_dir_all(root.path().join(source)).unwrap();
         fs::write(root.path().join(source).join("Configuration.xml"), "<Configuration/>").unwrap();

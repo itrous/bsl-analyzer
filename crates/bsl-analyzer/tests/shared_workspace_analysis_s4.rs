@@ -21,7 +21,7 @@ const XML_STRING_TYPE: &str = "<v8:Type>xs:string</v8:Type>";
 const XML_NUMBER_TYPE: &str = "<v8:Type>xs:decimal</v8:Type>";
 
 fn fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("fixture workspace");
+    let root = stdx::test_temp::tempdir().expect("fixture workspace");
     let fixture_root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis_s4");
     for entry in walkdir::WalkDir::new(&fixture_root) {

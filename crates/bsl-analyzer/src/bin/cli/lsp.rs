@@ -1012,7 +1012,7 @@ mod tests {
 
     #[test]
     fn resume_buffers_keep_the_current_text_and_wire_version() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(root.path().join("Модуль.bsl")).unwrap();
         let mut docs = bsl_analyzer::mem_docs::MemDocs::new();
         let encoding = bsl_analyzer::lsp::PositionEncoding::negotiate(&Default::default());
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn unparsable_document_notifications_are_skipped() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(root.path().join("Модуль.bsl")).unwrap();
         let mut docs = bsl_analyzer::mem_docs::MemDocs::new();
         let encoding = bsl_analyzer::lsp::PositionEncoding::negotiate(&Default::default());
@@ -1094,7 +1094,7 @@ mod tests {
 
     #[test]
     fn rebind_readiness_uses_current_publication_or_supported_refresh() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(root.path().join("Модуль.bsl")).unwrap();
         let other_uri =
             lsp_types::Url::from_file_path(root.path().join("Исключенный.bsl")).unwrap();
@@ -1160,7 +1160,7 @@ mod tests {
 
     #[test]
     fn daemon_command_clears_the_external_baseline_config_env() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let project = project_model::Project::new(root).unwrap();
         let cache =

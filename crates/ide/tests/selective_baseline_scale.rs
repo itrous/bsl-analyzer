@@ -250,7 +250,7 @@ fn large_selective_baseline_load_skips_unsuppressed_objects() {
         return;
     }
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path().join("baselines");
     std::fs::create_dir_all(&root).unwrap();
     let full = plan(DiagnosticsBaselineSelection::All);

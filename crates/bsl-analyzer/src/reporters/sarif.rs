@@ -368,14 +368,13 @@ mod tests {
 
     use ide::DiagnosticOutput;
     use serde_json::Value;
-    use tempfile::TempDir;
 
     use super::*;
     use crate::reporters::{AnalysisResults, FileAnalysis, Reporter};
 
     #[test]
     fn writes_sarif_document_with_rules_results_and_locations() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = sample_results();
 
         SarifReporter.report(&results, temp.path()).expect("write sarif");
@@ -438,7 +437,7 @@ mod tests {
 
     #[test]
     fn rule_carries_help_uri_only_when_a_standard_backs_it() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         // Два входа в одном документе: без второго реализация «писать helpUri
         // всегда» проходит, без первого — «не писать вовсе».
         let mut results = sample_results();
@@ -472,7 +471,7 @@ mod tests {
 
     #[test]
     fn deduplicates_rules_and_streams_every_result() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = AnalysisResults {
             files_analyzed: 2,
             files_with_issues: 2,
@@ -518,7 +517,7 @@ mod tests {
 
     #[test]
     fn orders_results_canonically_regardless_of_input_order() {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
         let results = AnalysisResults {
             files_analyzed: 2,
             files_with_issues: 2,
@@ -592,7 +591,7 @@ mod tests {
 
     #[test]
     fn sarif_baseline_summary_lives_in_run_properties_only() {
-        let temp = TempDir::new().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let mut results = sample_results();
         for state in [
             ide::diagnostics_baseline::DiagnosticsBaselineState::Disabled,

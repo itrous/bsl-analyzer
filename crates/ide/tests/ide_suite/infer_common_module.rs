@@ -221,7 +221,7 @@ fn declared_common_module_xml(name: &str, uuid_tail: u32) -> String {
 /// A configuration on disk whose `БезКаталога` common module is declared by its XML alone,
 /// so no `Module.bsl` of it reaches the path index; `/test.bsl` is the caller's body.
 fn setup_declared_without_body(code: &str) -> (tempfile::TempDir, RootDatabaseImpl, FileId) {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = stdx::test_temp::tempdir().expect("tempdir");
     let configuration = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
     <Configuration uuid="00000000-0000-0000-0000-000000000000">

@@ -816,7 +816,7 @@ fn perf_shadow_fixture() -> tempfile::TempDir {
         .expect("parse performance shadow manifest");
     assert_eq!(manifest["workspace_sha256"], PERF_SHADOW_MANIFEST_HASH);
 
-    let workspace = tempfile::tempdir().expect("performance shadow workspace");
+    let workspace = stdx::test_temp::tempdir().expect("performance shadow workspace");
     for entry in walkdir::WalkDir::new(&source) {
         let entry = entry.expect("performance shadow input entry");
         let relative = entry.path().strip_prefix(&source).expect("shadow relative path");
@@ -854,7 +854,7 @@ fn corpus_1000_v4() -> tempfile::TempDir {
     assert_eq!(manifest["module_count"], 1000);
     assert_eq!(manifest["workspace_sha256"], CORPUS_MANIFEST_HASH);
 
-    let workspace = tempfile::tempdir().expect("1000-module workspace");
+    let workspace = stdx::test_temp::tempdir().expect("1000-module workspace");
     for entry in walkdir::WalkDir::new(&source)
         .into_iter()
         .filter_entry(|entry| entry.file_name() != "input-manifest.json")
@@ -886,7 +886,7 @@ fn corpus_1000_v4() -> tempfile::TempDir {
 }
 
 fn clone_workspace(source: &Path) -> tempfile::TempDir {
-    let target = tempfile::tempdir().expect("cloned workspace");
+    let target = stdx::test_temp::tempdir().expect("cloned workspace");
     for entry in walkdir::WalkDir::new(source) {
         let entry = entry.expect("workspace clone entry");
         let relative = entry.path().strip_prefix(source).expect("workspace-relative path");
@@ -1309,7 +1309,7 @@ async fn scope_config_update_series(
     std::fs::write(&scope_caller_path, &initial_caller).expect("write scope caller");
     let config_path = workspace.join("bsl-analyzer.toml");
     let base_config = std::fs::read_to_string(&config_path).expect("read source config");
-    let cache = tempfile::tempdir().expect("owned source-scope cache");
+    let cache = stdx::test_temp::tempdir().expect("owned source-scope cache");
     let mut lsp = OwnedLsp::start(workspace, cache.path(), SCOPE_CALLER, &initial_caller);
     let lsp_pid = lsp.child.id();
     let mut excluded = Vec::with_capacity(METRIC_CYCLES);
@@ -1998,7 +1998,7 @@ async fn records_external_mcp_and_paired_lsp_workspace_metrics() {
             // Keep one workspace path per cache group so the warm cache is primed
             // and measured against the same source identity and path.
             let group_workspace = clone_workspace(source.path());
-            let warm_cache = tempfile::tempdir().expect("owned warm cache");
+            let warm_cache = stdx::test_temp::tempdir().expect("owned warm cache");
             if cache_group == "warm"
                 && (1..=RUNS_PER_GROUP)
                     .any(|run_index| selection.contains(dataset.name, cache_group, run_index))
@@ -2019,7 +2019,7 @@ async fn records_external_mcp_and_paired_lsp_workspace_metrics() {
                 reset_workspace(group_workspace.path(), source.path());
                 let cold_cache;
                 let cache = if cache_group == "cold" {
-                    cold_cache = tempfile::tempdir().expect("owned cold cache");
+                    cold_cache = stdx::test_temp::tempdir().expect("owned cold cache");
                     cold_cache.path()
                 } else {
                     warm_cache.path()

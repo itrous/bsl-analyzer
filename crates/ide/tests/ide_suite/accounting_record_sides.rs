@@ -46,7 +46,7 @@ fn register(n: u8, correspondence: &str) -> String {
 
 /// `UnresolvedField` messages for `body` run against a fresh record of `РегистрБухгалтерии<n>`.
 fn unresolved_fields(n: u8, body: &str) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     write(
         root,

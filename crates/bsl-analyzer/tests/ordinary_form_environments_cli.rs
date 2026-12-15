@@ -165,7 +165,7 @@ fn assert_managed_form_reports(managed: &[(String, String)]) {
 
 #[test]
 fn ordinary_form_is_not_judged_in_the_managed_thick_client_when_it_never_opens_there() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "false");
     let (ordinary, managed) = analyze(dir.path());
     assert!(
@@ -177,7 +177,7 @@ fn ordinary_form_is_not_judged_in_the_managed_thick_client_when_it_never_opens_t
 
 #[test]
 fn ordinary_form_is_judged_in_the_managed_thick_client_when_it_opens_there() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "true");
     let (ordinary, managed) = analyze(dir.path());
     assert_eq!(

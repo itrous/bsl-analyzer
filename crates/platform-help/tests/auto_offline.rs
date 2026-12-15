@@ -45,7 +45,7 @@ fn installation(root: &Path, text: &str) -> PathBuf {
 
 #[test]
 fn auto_without_an_installation_or_a_snapshot_serves_the_facts_offline() {
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     let help = load_with(&PlatformHelpRequest::Auto, &context(cache.path()));
     let reason = degraded_to_facts(help);
     assert!(reason.contains("no saved auto snapshot"), "{reason}");
@@ -55,8 +55,8 @@ fn auto_without_an_installation_or_a_snapshot_serves_the_facts_offline() {
 
 #[test]
 fn auto_with_an_installation_serves_it_and_then_its_saved_snapshot() {
-    let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+    let root = stdx::test_temp::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     installation(root.path(), "Installed text.");
     let ctx =
         LoadContext { discovery_roots: vec![root.path().to_path_buf()], ..context(cache.path()) };
@@ -70,7 +70,7 @@ fn auto_with_an_installation_serves_it_and_then_its_saved_snapshot() {
 
 #[test]
 fn explicit_sources_never_fall_back_to_the_facts() {
-    let cache = tempfile::tempdir().unwrap();
+    let cache = stdx::test_temp::tempdir().unwrap();
     let ctx = context(cache.path());
     let absent = cache.path().join("absent");
     for request in [

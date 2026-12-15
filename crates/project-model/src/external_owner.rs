@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn a_selected_owner_uses_project_relative_paths_and_is_not_the_default() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let legacy = directory.path().join("default");
         let selected = directory.path().join("owner");
         configuration(&legacy, "<Name>Modern</Name>");
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn the_legacy_default_is_a_compilation_choice_without_ownership_proof() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let owner =
             resolve_external_configuration_owner(directory.path(), None, Some(directory.path()))
                 .unwrap();
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn an_explicit_bad_owner_never_falls_back_to_the_project() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         configuration(directory.path(), "<Name>Default</Name>");
         for configured in ["", "missing"] {
             assert!(resolve_external_configuration_owner(

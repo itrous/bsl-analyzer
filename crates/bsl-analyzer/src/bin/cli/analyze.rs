@@ -1510,7 +1510,7 @@ mod analyze_walk_tests {
 
     #[test]
     fn the_analysis_walk_takes_a_case_variant_module_body() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("CommonModules/X/Ext")).unwrap();
         std::fs::write(dir.path().join("CommonModules/X/Ext/Module.BSL"), "").unwrap();
         let files = super::collect_bsl_files(&[dir.path().to_path_buf()]).unwrap();
@@ -1520,7 +1520,7 @@ mod analyze_walk_tests {
     #[cfg(unix)]
     #[test]
     fn the_analysis_walk_prunes_an_excluded_symlink_cycle_before_descent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let hidden = root.join(".tmp");
         std::fs::create_dir_all(&hidden).unwrap();
@@ -1539,7 +1539,7 @@ mod analyze_walk_tests {
 
     #[test]
     fn the_analysis_walk_honours_project_exclusions_before_descent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         for path in ["Allowed.bsl", ".tmp/Hidden.bsl", ".tmp2/Visible.bsl"] {
             let path = root.join(path);

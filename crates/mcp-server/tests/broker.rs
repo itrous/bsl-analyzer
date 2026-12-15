@@ -91,7 +91,7 @@ async fn connect_within(key: &BackendKey, budget: Duration) -> TokioStream {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn workspace_cache_scope_drift_retires_broker_and_reconnects_on_new_key() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     std::fs::write(
         src.path().join("Configuration.xml"),
         "<Configuration><Name>Main</Name></Configuration>",
@@ -165,7 +165,7 @@ async fn backend_survives_client_disconnect_and_stays_reusable() {
     // No `set_var` here: it races with other tests' `getenv` (a glibc env data race)
     // and would corrupt the resolved socket path. A unique source dir already gives a
     // unique socket name under the real runtime dir, so no isolation env is needed.
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     // Long graces so nothing idles out mid-test: this asserts survival, not exit.
@@ -248,7 +248,7 @@ fn hold_lease_lock(cache: &mcp_server::WorkspaceCacheLayout) -> std::fs::File {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn superseded_backend_lifecycle() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let root = src.path().to_path_buf();
     let project = mcp_server::project::at(&root).unwrap();
     let cache_base = src
@@ -308,7 +308,7 @@ async fn superseded_backend_lifecycle() {
         .expect_err("the backend closed the session it left");
     newer.shutdown();
 
-    let transient_src = TempDir::new().unwrap();
+    let transient_src = stdx::test_temp::tempdir().unwrap();
     let transient_root = transient_src.path().to_path_buf();
     let transient_project = mcp_server::project::at(&transient_root).unwrap();
     let transient_base = transient_src
@@ -354,7 +354,7 @@ async fn superseded_backend_lifecycle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn backend_idles_out_after_ttl() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     // Long orphan grace (so a never-used exit can't be the cause) but a short idle TTL.
@@ -387,7 +387,7 @@ async fn backend_idles_out_after_ttl() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn background_work_holds_the_backend_and_then_lets_it_go() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     let state = SharedState::shared();
@@ -428,7 +428,7 @@ async fn background_work_holds_the_backend_and_then_lets_it_go() {
 #[cfg(any(unix, windows))]
 #[ignore = "необязательный тест: прогрев различается только стеночным запасом между orphan grace и idle TTL отдельного процесса backend, поэтому вердикт зависит от скорости машины, событийной замены нет; детерминированно это держат broker::daemon::idle_boundary_tests::serve_is_not_warmed_by_a_connection_that_sends_nothing и serve_shared_is_not_warmed_by_a_probe_that_sends_nothing; запуск: cargo test -p mcp-server --test broker -- --ignored --exact silent_connection_does_not_warm_the_backend"]
 async fn silent_connection_does_not_warm_the_backend() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     // Short orphan grace, long idle TTL: if a silent connect wrongly warmed the backend it
@@ -460,7 +460,7 @@ async fn silent_connection_does_not_warm_the_backend() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn second_launch_defers_while_first_is_still_building() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     // First backend: a deliberately slow build so the window "bound but not built" is
@@ -515,7 +515,7 @@ async fn second_launch_defers_while_first_is_still_building() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg(any(unix, windows))]
 async fn client_closing_input_ends_session_and_backend_idles_out() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     // Long orphan grace so the backend stays up through connect; short idle TTL so it
@@ -569,7 +569,7 @@ async fn client_closing_input_ends_session_and_backend_idles_out() {
 #[cfg(any(unix, windows))]
 #[ignore = "необязательный тест: connect на границу простоя наводит реальная пауза длиной в idle TTL, а выход и перезапуск отдельного процесса backend ждутся по стеночным часам, так что попадание в окно и длительность зависят от скорости машины, событийной замены у отдельного процесса нет; инвариант детерминированно держат broker::daemon::idle_boundary_tests; запуск: cargo test -p mcp-server --test broker -- --ignored --exact successful_connect_is_always_served_at_idle_boundary"]
 async fn successful_connect_is_always_served_at_idle_boundary() {
-    let src = TempDir::new().unwrap();
+    let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
     let grace = Duration::from_secs(30);
@@ -633,7 +633,7 @@ async fn workspace_backend_serves_concurrent_sessions_without_deadlock() {
         ("search", "status"),
     ];
 
-    let ws = TempDir::new().unwrap();
+    let ws = stdx::test_temp::tempdir().unwrap();
     let server = McpServer::new(
         McpProfile::Workspace,
         SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project"),

@@ -227,7 +227,7 @@ mod tests {
     /// the sources in the one layout that reaches it.
     #[test]
     fn a_root_reached_through_dot_dot_is_seen_inside_the_hole() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let sources = outer.path().join("elsewhere").join("sources");
         let workspace = outer.path().join("ws");
         std::fs::create_dir_all(&sources).unwrap();
@@ -258,7 +258,7 @@ mod tests {
     /// and both must reach the same verdict.
     #[test]
     fn a_hole_under_a_linked_root_is_recognised_under_either_spelling() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let real = outer.path().join("real");
         let cache = real.join(".build");
         std::fs::create_dir_all(&cache).unwrap();
@@ -287,7 +287,7 @@ mod tests {
     /// rest of the hole shut.
     #[test]
     fn a_root_inside_a_hole_is_carved_out_of_it() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let cache = outer.path().join(".build");
         let vendored = cache.join("vendor");
         std::fs::create_dir_all(&vendored).unwrap();
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_user_exclusion_beats_an_equal_or_nested_root() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let hidden = outer.path().join("hidden");
         let nested_root = hidden.join("declared-root");
         std::fs::create_dir_all(&nested_root).unwrap();
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_user_exclusion_does_not_change_the_legacy_cache_carve_out() {
-        let outer = tempfile::tempdir().unwrap();
+        let outer = stdx::test_temp::tempdir().unwrap();
         let cache = outer.path().join(".build");
         let cache_root = cache.join("vendor");
         let user_hidden = cache_root.join("private");

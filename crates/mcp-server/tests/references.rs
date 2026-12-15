@@ -54,7 +54,7 @@ fn stage_workspace() -> TempDir {
 /// The checked-in metadata fixture alone, for stands that bring their own modules.
 fn stage_fixture() -> TempDir {
     let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));
-    let dst = TempDir::new().expect("scratch workspace");
+    let dst = stdx::test_temp::tempdir().expect("scratch workspace");
     for entry in walkdir::WalkDir::new(src) {
         let entry = entry.expect("walk fixture");
         let rel = entry.path().strip_prefix(src).expect("path under fixture root");
@@ -526,7 +526,7 @@ fn reason_codes(answer: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn narrowing_survives_a_root_declared_through_a_symlink() {
     let ws = stage_workspace();
-    let link_home = TempDir::new().expect("scratch dir for the link");
+    let link_home = stdx::test_temp::tempdir().expect("scratch dir for the link");
     let link = link_home.path().join("проект");
     std::os::unix::fs::symlink(ws.path(), &link).expect("symlink the workspace");
 
@@ -925,7 +925,7 @@ async fn a_root_beside_a_symbol_is_refused_rather_than_dropped() {
 /// then no file would be exclusive to either root.
 fn stage_two_roots() -> (TempDir, TempDir) {
     let ws = stage_workspace();
-    let ext = TempDir::new().expect("scratch extension");
+    let ext = stdx::test_temp::tempdir().expect("scratch extension");
     // A declared extension is recognised by its `Configuration.xml`, and without one the
     // topology refuses the declaration outright.
     std::fs::copy(ws.path().join("Configuration.xml"), ext.path().join("Configuration.xml"))

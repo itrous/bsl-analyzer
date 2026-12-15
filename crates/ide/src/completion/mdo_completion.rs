@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn complete_metadata_reference_subsystems_use_listed_substrate() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let root = temp.path().join("cf");
         let subsystem_path = root.join("Subsystems/МояПодсистема.xml");
         std::fs::create_dir_all(subsystem_path.parent().unwrap()).unwrap();

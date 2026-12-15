@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_miss_names_the_exclusion_only_for_an_excluded_document() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let source = root.path().join("src");
         std::fs::create_dir_all(source.join("excluded")).unwrap();
         std::fs::write(

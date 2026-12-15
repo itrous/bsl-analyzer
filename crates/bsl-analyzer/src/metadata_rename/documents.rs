@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn xml_versions_join_the_frozen_bsl_manifest_without_entering_bsl_mem_docs() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let bsl = state(&temporary.path().join("Module.bsl"), "A = 1;", 7, false);
         let xml = state(&temporary.path().join("Form.xml"), "<Form/>", 12, false);
         let mut server = MemDocs::new();
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn omitted_stale_or_unsynchronized_bsl_documents_are_refused() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut bsl = state(&temporary.path().join("Module.bsl"), "A = 1;", 7, false);
         let roots = [root(temporary.path())];
         let mut server = MemDocs::new();
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn duplicate_inputs_and_malformed_fingerprints_are_refused() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let mut xml = state(&temporary.path().join("Form.xml"), "<Form/>", 1, false);
         let roots = [root(temporary.path())];
         let server = MemDocs::new().freeze();
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn dirty_xml_is_preserved_for_the_common_snapshot_validator() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let xml = state(&temporary.path().join("Form.xml"), "<Form/>", 1, true);
         let manifest =
             freeze_document_manifest(&[root(temporary.path())], &MemDocs::new().freeze(), &[xml])
@@ -259,8 +259,8 @@ mod tests {
 
     #[test]
     fn unrelated_documents_do_not_enter_the_source_snapshot() {
-        let temporary = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let xml = state(&outside.path().join("Form.xml"), "<Form/>", 1, false);
         let manifest =
             freeze_document_manifest(&[root(temporary.path())], &MemDocs::new().freeze(), &[xml])
@@ -271,8 +271,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn another_editor_alias_is_bound_to_the_same_source_and_cannot_duplicate_it() {
-        let temporary = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let path = temporary.path().join("Form.xml");
         std::fs::write(&path, "<Form/>").unwrap();
         let alias = outside.path().join("alias");
@@ -289,8 +289,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn missing_paths_through_editor_aliases_are_bound_before_create_or_rename() {
-        let temporary = tempfile::tempdir().unwrap();
-        let alias_parent = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        let alias_parent = stdx::test_temp::tempdir().unwrap();
         let alias = alias_parent.path().join("alias");
         std::os::unix::fs::symlink(temporary.path(), &alias).unwrap();
         let missing = alias.join("NewObject/Module.bsl");
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_missing_path_uses_bound_root_case_semantics() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = stdx::test_temp::tempdir().unwrap();
         let source = temporary.path().join("Source");
         std::fs::create_dir(&source).unwrap();
         let mut bound = root(&source);
@@ -315,8 +315,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn alias_parent_cannot_reclassify_an_outside_target_as_a_source_document() {
-        let source = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let link = source.path().join("linked");
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
         let uri = Url::from_file_path(link.join("Missing.xml")).unwrap();

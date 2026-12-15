@@ -346,7 +346,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn anchored_report_matches_paths_through_a_symlinked_root() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let real = temp.path().join("real");
         std::fs::create_dir_all(real.join("src")).unwrap();
         let link = temp.path().join("link");
@@ -455,7 +455,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_report_matches_canonical_windows_files_without_a_suffix_fallback() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("src")).unwrap();
         std::fs::write(temp.path().join("src/Own.bsl"), "Перем А;\nПерем Наша;\n").unwrap();
         let root = temp.path().canonicalize().unwrap();

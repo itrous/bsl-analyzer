@@ -3,8 +3,6 @@
 //! with an explicit stack, so the run completes.
 use std::{fs, path::Path, process::Command};
 
-use tempfile::TempDir;
-
 /// Long enough to overflow an 8 MiB main-thread stack — the Linux and macOS default — in
 /// a debug build, so the test fails without the explicit analysis stack on every CI host,
 /// not only on Windows, where the main thread gets 1 MiB.
@@ -52,7 +50,7 @@ fn assert_run_completes(root: &Path) {
 /// so the parallel loop folds it in place.
 #[test]
 fn a_long_call_chain_does_not_abort_the_run() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     write_module(temp.path(), "Probe", &module_with_chain(LINKS));
 
     assert_run_completes(temp.path());
@@ -62,7 +60,7 @@ fn a_long_call_chain_does_not_abort_the_run() {
 /// worker of the global rayon pool, so the workers need the headroom too.
 #[test]
 fn a_long_call_chain_among_other_modules_does_not_abort_the_run() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     write_module(temp.path(), "Probe", &module_with_chain(LINKS));
     for index in 0..7 {
         write_module(

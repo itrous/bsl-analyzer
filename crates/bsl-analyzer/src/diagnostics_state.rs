@@ -127,7 +127,7 @@ mod tests {
     /// author believes the warnings are off while they keep coming.
     #[test]
     fn stale_codes_in_the_project_config_are_reported_by_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -167,7 +167,7 @@ MagicNumber = false
     /// feature, and the valid names reach the configuration the server runs on.
     #[test]
     fn an_unknown_excluded_name_in_the_project_config_is_reported_by_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -209,7 +209,7 @@ exclude = ["ТекущаяДата", "ТекущаяДатта"]
     /// input, or the findings keep the default grade.
     #[test]
     fn metadata_override_in_the_project_config_reaches_the_loader() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"

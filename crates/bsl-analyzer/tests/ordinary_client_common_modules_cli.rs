@@ -205,7 +205,7 @@ fn assert_managed_form_reports(found: &Findings) {
 
 #[test]
 fn ordinary_form_opened_in_the_managed_thick_client_cannot_call_an_ordinary_client_module() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "ManagedApplication", "true");
     let found = analyze(dir.path());
     let expected: Findings =
@@ -217,7 +217,7 @@ fn ordinary_form_opened_in_the_managed_thick_client_cannot_call_an_ordinary_clie
 
 #[test]
 fn ordinary_form_that_never_opens_in_the_managed_thick_client_is_not_judged_there() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "ManagedApplication", "false");
     let found = analyze(dir.path());
     assert!(found.ordinary_form.is_empty(), "{:?}", found.ordinary_form);
@@ -227,7 +227,7 @@ fn ordinary_form_that_never_opens_in_the_managed_thick_client_is_not_judged_ther
 
 #[test]
 fn ordinary_application_configuration_keeps_its_ordinary_forms_silent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "OrdinaryApplication", "false");
     let found = analyze(dir.path());
     assert!(found.ordinary_form.is_empty(), "{:?}", found.ordinary_form);

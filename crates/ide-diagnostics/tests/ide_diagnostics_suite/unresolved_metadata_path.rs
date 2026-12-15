@@ -186,7 +186,7 @@ fn reported_in(source: &str, with_extension: bool) -> Vec<String> {
 /// The messages of the rule with the source text each one points at; `loaded` is
 /// whether the host has finished loading the workspace.
 fn findings_in(source: &str, with_extension: bool, loaded: bool) -> Vec<(String, String)> {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let root = dir.path().join("cf");
     let root = root.as_path();
     write_configuration(root);
@@ -402,7 +402,7 @@ fn a_module_without_a_visible_configuration_is_silent() {
     ОткрытьФорму("Справочник.Услуги.ФормаСписка");
 КонецПроцедуры
 "#;
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let path = dir.path().join("Module.bsl");
     std::fs::write(&path, source).expect("write module");
 
@@ -463,7 +463,7 @@ const MISSING_CATALOG: &str = r#"
 
 #[test]
 fn a_module_of_an_extension_is_judged_against_the_main_configuration() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let (cf, cfe) = (dir.path().join("cf"), dir.path().join("cfe"));
     write_configuration(&cf);
     write_extension(&cfe);
@@ -481,7 +481,7 @@ fn a_module_of_an_extension_is_judged_against_the_main_configuration() {
 
 #[test]
 fn a_module_outside_the_configuration_roots_is_silent() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cf = dir.path().join("cf");
     write_configuration(&cf);
     assert_eq!(
@@ -498,7 +498,7 @@ fn a_module_outside_the_configuration_roots_is_silent() {
 
 #[test]
 fn an_external_data_processor_is_silent() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let (cf, epf) = (dir.path().join("cf"), dir.path().join("epf"));
     write_configuration(&cf);
     assert_eq!(
@@ -515,7 +515,7 @@ fn an_external_data_processor_is_silent() {
 
 #[test]
 fn a_workspace_of_extensions_only_is_silent() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cfe = dir.path().join("cfe");
     write_extension(&cfe);
     assert_eq!(
@@ -532,7 +532,7 @@ fn a_workspace_of_extensions_only_is_silent() {
 
 #[test]
 fn a_directory_of_sources_without_a_configuration_is_silent() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let src = dir.path().join("src");
     assert_eq!(
         reported_in_workspace(
@@ -587,7 +587,7 @@ fn predefined_items_that_cannot_be_read_are_not_judged() {
     З = ПредопределенноеЗначение("Справочник.Товары.Основной");
 КонецПроцедуры
 "#;
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cf = dir.path().join("cf");
     write_configuration(&cf);
     write(&cf, "Catalogs/Товары/Ext/Predefined.xml", "<PredefinedData");
@@ -610,7 +610,7 @@ fn a_catalog_without_predefined_items_file_is_not_judged() {
     З = ПредопределенноеЗначение("Справочник.Товары.Нет");
 КонецПроцедуры
 "#;
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cf = dir.path().join("cf");
     write_configuration(&cf);
     let judged = |cf: &Path| {
@@ -635,7 +635,7 @@ fn a_readable_empty_predefined_items_file_is_judged() {
     З = ПредопределенноеЗначение("Справочник.Товары.Основной");
 КонецПроцедуры
 "#;
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cf = dir.path().join("cf");
     write_configuration(&cf);
     write(
@@ -664,7 +664,7 @@ fn predefined_items_whose_file_is_not_text_are_not_judged() {
     З = ПредопределенноеЗначение("Справочник.Товары.Основной");
 КонецПроцедуры
 "#;
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let cf = dir.path().join("cf");
     write_configuration(&cf);
     // «Основной» in windows-1251: not UTF-8, so the file cannot be read as text.
@@ -819,7 +819,7 @@ fn type_names_the_platform_accepts_are_silent() {
 
 #[test]
 fn a_type_set_in_a_type_description_is_silent_in_an_external_data_processor() {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let (cf, epf) = (dir.path().join("cf"), dir.path().join("epf"));
     write_configuration(&cf);
     assert_eq!(

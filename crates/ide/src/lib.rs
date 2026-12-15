@@ -1061,7 +1061,7 @@ mod workspace_diagnostics_drift_tests {
 
     #[test]
     fn workspace_diagnostics_aborts_on_a_file_changed_under_analysis() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = two_file_analysis(dir.path(), BEFORE_THE_EDIT);
         let swept = salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
             analysis.workspace_diagnostics(
@@ -1078,7 +1078,7 @@ mod workspace_diagnostics_drift_tests {
 
     #[test]
     fn workspace_diagnostics_parallel_aborts_on_a_file_changed_under_analysis() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = two_file_analysis(dir.path(), BEFORE_THE_EDIT);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let swept = salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
@@ -1098,7 +1098,7 @@ mod workspace_diagnostics_drift_tests {
     #[test]
     fn workspace_diagnostics_parallel_registered_derivative_can_be_cancelled() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = two_file_analysis(dir.path(), BODY);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let registered = AtomicUsize::new(0);
@@ -1121,7 +1121,7 @@ mod workspace_diagnostics_drift_tests {
     #[test]
     fn workspace_diagnostics_parallel_registration_preserves_serial_results() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = two_file_analysis(dir.path(), BODY);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let files = [FileId(0), FileId(1)];
@@ -1152,7 +1152,7 @@ mod workspace_diagnostics_drift_tests {
     /// passing on a sweep that skips everything.
     #[test]
     fn workspace_diagnostics_skips_a_file_deleted_under_analysis() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = first_file_deleted(dir.path());
         let swept = analysis.workspace_diagnostics(
             &[FileId(0), FileId(1)],
@@ -1164,7 +1164,7 @@ mod workspace_diagnostics_drift_tests {
 
     #[test]
     fn workspace_diagnostics_parallel_skips_a_file_deleted_under_analysis() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let analysis = first_file_deleted(dir.path());
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let swept = analysis.workspace_diagnostics_parallel(

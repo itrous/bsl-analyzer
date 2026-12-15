@@ -13,7 +13,7 @@ const HANG_WATCHDOG: Duration = test_utils::wait::ceiling(Duration::from_secs(60
 
 #[test]
 fn cli_lsp_ranges_and_load_time_warnings_survive_real_config_reload() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = rules::project(dir.path());
     let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
         .args(["analyze", "-s", ".", "--format", "jsonl", "-q"])
@@ -41,7 +41,7 @@ fn cli_lsp_ranges_and_load_time_warnings_survive_real_config_reload() {
 
     // Outside the project root: the server watches that root recursively, so a log
     // inside it makes every log line a file change that reloads the project and logs again.
-    let log_dir = tempfile::tempdir().unwrap();
+    let log_dir = stdx::test_temp::tempdir().unwrap();
     let log_file = rules::log_template(log_dir.path());
     // In-process: under auto mode the project may load in a shared backend whose log is
     // not in this directory, depending on whether the backend answers in time.

@@ -26,7 +26,7 @@ struct Stand {
 }
 
 fn stand() -> Stand {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = stdx::test_temp::tempdir().expect("temp dir");
     let module = dir.path().join("CommonModules/Настройки/Ext/Module.bsl");
     std::fs::create_dir_all(module.parent().unwrap()).expect("module dir");
 

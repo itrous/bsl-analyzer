@@ -37,7 +37,7 @@ fn canonical(path: &Path) -> PathBuf {
 
 #[test]
 fn a_cli_source_set_changes_the_backend_identity() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     // A layout the auto-discovery walk cannot reach: `Project::new` searches two levels
     // down for `Configuration.xml`, and the configuration here sits three (`a/b/main`).

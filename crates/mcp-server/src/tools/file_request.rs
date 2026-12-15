@@ -282,7 +282,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_retargeted_registration_is_refused_before_the_pair_is_joined() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let targets = dir.path().join("targets");
@@ -326,7 +326,7 @@ mod tests {
     /// refusal echoing the spelling the caller sent.
     #[test]
     fn a_host_spelled_rooted_request_resolves_like_the_slash_spelled_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let configuration = workspace.join("cf");
         let ext_rel = Path::new("extensions").join("provider-a");

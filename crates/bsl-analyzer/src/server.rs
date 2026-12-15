@@ -440,7 +440,7 @@ mod shared_backend_tests {
 
     #[test]
     fn proxy_and_adapter_choose_the_same_explicit_root() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let explicit = root.path().join("explicit");
         let folder = root.path().join("folder");
         let params: InitializeParams = serde_json::from_value(serde_json::json!({
@@ -2961,7 +2961,7 @@ mod build_stamp_tests {
         let (server, client) = lsp_server::Connection::memory();
         let session =
             std::thread::spawn(move || crate::main_loop_shared(server, move || Ok(handle)));
-        let root = tempfile::tempdir().expect("create workspace");
+        let root = stdx::test_temp::tempdir().expect("create workspace");
         client
             .sender
             .send(Message::Request(Request::new(
@@ -3032,7 +3032,7 @@ mod tests {
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = crate::global_state::GlobalState::new(sender);
         state.init_empty_source_root();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("Module.bsl");
         let abs = paths::AbsPathBuf::assert_utf8(path.clone());
         let vfs_path = vfs::VfsPath::new(path.clone());
@@ -3797,7 +3797,7 @@ mod tests {
         crate::global_state::RequestAttemptKey,
         salsa::CancellationToken,
     ) {
-        let root = tempfile::tempdir().expect("create session-boundary project");
+        let root = stdx::test_temp::tempdir().expect("create session-boundary project");
         let caller_path = root.path().join("Caller.bsl");
         let caller_text = "Процедура Caller()\nКонецПроцедуры\n";
         std::fs::write(&caller_path, caller_text).expect("write session-boundary source");
@@ -3949,7 +3949,7 @@ mod tests {
                 ide_db::RootDatabaseImpl::new_with_salsa_events();
             state.init_empty_source_root();
 
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let caller = dir.path().join("Caller.bsl");
             let changed = dir.path().join("Other.bsl");
             let caller_text = "Процедура TargetProcedure()\nКонецПроцедуры\n\nПроцедура Caller()\n    TargetProcedure();\nКонецПроцедуры\n";
@@ -4472,7 +4472,7 @@ mod tests {
             let (sender, receiver) = crossbeam_channel::unbounded();
             let mut state = crate::global_state::GlobalState::new(sender);
             state.init_empty_source_root();
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             std::fs::write(root.path().join("bsl-analyzer.toml"), "[source\nroot = \"src\"\n")
                 .unwrap();
 
@@ -4523,7 +4523,7 @@ mod tests {
                 )
             }
 
-            let root = tempfile::tempdir().expect("create native loader workspace");
+            let root = stdx::test_temp::tempdir().expect("create native loader workspace");
             let root_path = root.path().canonicalize().expect("canonical workspace root");
             let caller = root_path.join("Caller.bsl");
             let removed = root_path.join("Removed.bsl");
@@ -4714,7 +4714,7 @@ mod tests {
                 .unwrap();
         }
 
-        let root = tempfile::tempdir().expect("create form workspace");
+        let root = stdx::test_temp::tempdir().expect("create form workspace");
         let root_path = root.path().canonicalize().unwrap();
         let form_module = root_path.join("Catalogs/Справочник/Forms/Ф/Ext/Form/Module.bsl");
         std::fs::create_dir_all(form_module.parent().unwrap()).unwrap();
@@ -4894,7 +4894,7 @@ mod tests {
                 }
             }
 
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let caller = root.path().join("Caller.bsl");
             let batch_file = root.path().join("Batch.bsl");
             let catalog_dir = root.path().join("Catalogs");
@@ -5640,7 +5640,7 @@ mod tests {
     fn g1_retry_limit_and_origin_guard_are_terminal() {
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = crate::global_state::GlobalState::new(sender);
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let path = root.path().join("Caller.bsl");
         std::fs::write(&path, "Процедура X() КонецПроцедуры").unwrap();
         state.workspace_root = Some(root.path().to_path_buf());
@@ -5970,7 +5970,7 @@ mod tests {
             use base_db::{SourceDatabase as _, SourceRoot, BSL_SOURCE_ROOT};
             use lsp_types::request::{Request as _, WorkspaceDiagnosticRequest};
 
-            let root = tempfile::tempdir().expect("create workspace-diagnostic fixture");
+            let root = stdx::test_temp::tempdir().expect("create workspace-diagnostic fixture");
             let config = root.path().join("bsl-analyzer.toml");
             std::fs::write(
                 &config,
@@ -6378,7 +6378,7 @@ mod tests {
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = crate::global_state::GlobalState::new(sender);
         state.init_empty_source_root();
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let source = root.path().join("src");
         std::fs::create_dir_all(source.join("excluded")).unwrap();
         let deleted_path = source.join("Deleted.bsl");
@@ -6524,7 +6524,7 @@ mod tests {
         let mut state = crate::global_state::GlobalState::new(sender);
         state.init_empty_source_root();
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         std::fs::write(canonical_root.join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .unwrap();
@@ -6780,7 +6780,7 @@ mod tests {
         // Model the boot window `set_workspace_root` opens on a real start.
         state.analysis_host.raw_database_mut().set_workspace_load_complete(false);
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, "Процедура Тест() КонецПроцедуры").expect("write");
         let uri = lsp_types::Url::from_file_path(&path).unwrap();
@@ -6853,7 +6853,7 @@ mod tests {
             "КонецФункции",
         ]
         .join("\n");
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let path = tmp.path().join("mod.bsl");
         std::fs::write(&path, &text).expect("write");
         let uri = lsp_types::Url::from_file_path(&path).unwrap();
@@ -6946,7 +6946,7 @@ mod tests {
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = crate::global_state::GlobalState::new(sender);
         state.init_empty_source_root();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join("generated");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let hidden_bsl = hidden_dir.join("Hidden.bsl");
@@ -6994,7 +6994,7 @@ mod tests {
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = crate::global_state::GlobalState::new(sender);
         state.init_empty_source_root();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join("generated");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let hidden = hidden_dir.join("Hidden.bsl");
@@ -8263,7 +8263,7 @@ mod tests {
     /// accepted, with the project read straight from the edited file.
     #[test]
     fn shared_reload_readmits_open_documents_the_exclusion_no_longer_covers() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         let config = root.path().join("bsl-analyzer.toml");
         std::fs::write(&config, "[source]\nroot = \".\"\n").expect("write project config");
         let hidden = root.path().join("Hidden");
@@ -8274,7 +8274,7 @@ mod tests {
         std::fs::write(&during, "Процедура ДискВо() КонецПроцедуры\n").expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8363,7 +8363,7 @@ mod tests {
     /// sibling nobody opened never enters.
     #[test]
     fn a_shared_session_analyses_an_opened_excluded_buffer_and_drops_it_on_close() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
@@ -8377,7 +8377,7 @@ mod tests {
         std::fs::write(&sibling, "Процедура Соседняя() КонецПроцедуры\n").expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8447,7 +8447,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn closing_one_spelling_of_a_client_named_file_hands_the_text_to_the_other() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
@@ -8457,12 +8457,12 @@ mod tests {
         std::fs::create_dir(&hidden).expect("create the excluded directory");
         let file = hidden.join("F.bsl");
         std::fs::write(&file, "Процедура НаДиске() КонецПроцедуры\n").expect("write source");
-        let alias = tempfile::tempdir().expect("create alias parent");
+        let alias = stdx::test_temp::tempdir().expect("create alias parent");
         let alias_dir = alias.path().join("Link");
         std::os::unix::fs::symlink(&hidden, &alias_dir).expect("symlink the excluded directory");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8526,7 +8526,7 @@ mod tests {
     #[test]
     fn a_shared_session_keeps_an_excluded_tab_opened_before_the_first_project() {
         use base_db::SourceDatabase as _;
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\nexclude = [\"Hidden\"]\n",
@@ -8538,7 +8538,7 @@ mod tests {
         std::fs::write(&opened, "Процедура НаДиске() КонецПроцедуры\n").expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8598,7 +8598,7 @@ mod tests {
     /// then closes it, the last open document.
     #[test]
     fn a_shared_session_keeps_one_editor_storage_across_open_and_close() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\n\n[features]\nworkspace_diagnostics = \"all\"\n",
@@ -8614,7 +8614,7 @@ mod tests {
         .expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8768,7 +8768,7 @@ mod tests {
         the_event_catches_up_in_place: bool,
         apply: impl FnOnce(&mut GlobalState, lsp_types::Url),
     ) {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .expect("write project config");
         let closed = root.path().join("Closed.bsl");
@@ -8781,7 +8781,7 @@ mod tests {
         std::fs::write(&touched, touched_text).expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -8933,7 +8933,7 @@ mod tests {
     fn assert_shared_disk_change_rebuilds_scope(
         apply: impl FnOnce(&mut GlobalState, &std::path::Path),
     ) {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(
             root.path().join("bsl-analyzer.toml"),
             "[source]\nroot = \".\"\n\n[analysis]\ndiff_base = \"HEAD\"\n",
@@ -8943,7 +8943,7 @@ mod tests {
         std::fs::write(&module, "Процедура Было() КонецПроцедуры\n").expect("write source");
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -9023,7 +9023,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn closing_one_spelling_of_a_shared_file_keeps_it_open_for_the_other() {
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n")
             .expect("write project config");
         let source = root.path().join("src");
@@ -9036,7 +9036,7 @@ mod tests {
         }
 
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -9155,7 +9155,7 @@ mod tests {
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.vfs_done = true;
-        let root = tempfile::tempdir().expect("create workspace");
+        let root = stdx::test_temp::tempdir().expect("create workspace");
         let uri = lsp_types::Url::from_file_path(root.path().join("Module.bsl")).unwrap();
 
         handle_request(
@@ -9254,7 +9254,7 @@ mod tests {
         use base_db::BSL_SOURCE_ROOT;
         use hir::DefDatabase as _;
 
-        let root = tempfile::tempdir().expect("create workspace");
+        let root = stdx::test_temp::tempdir().expect("create workspace");
         let module = |name: &str, text: &str| {
             let path = root.path().join("CommonModules").join(name).join("Ext/Module.bsl");
             std::fs::create_dir_all(path.parent().unwrap()).expect("create module directory");
@@ -9567,7 +9567,7 @@ mod tests {
     fn early_shared_events_leave_seeding_async_and_preserve_open_buffers() {
         use base_db::SourceDatabase as _;
 
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .expect("write project config");
         let first_path = root.path().join("First.bsl");
@@ -9577,7 +9577,7 @@ mod tests {
         std::fs::write(&first_path, disk_text).expect("write first source");
         std::fs::write(&kept_path, disk_text).expect("write kept source");
         let project = mcp_server::project::at(root.path()).expect("load project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -9683,7 +9683,7 @@ mod tests {
         use base_db::BSL_SOURCE_ROOT;
         use hir::DefDatabase as _;
 
-        let root = tempfile::tempdir().expect("create shared workspace");
+        let root = stdx::test_temp::tempdir().expect("create shared workspace");
         std::fs::write(root.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .expect("write project config");
         std::fs::write(
@@ -9693,7 +9693,7 @@ mod tests {
         )
         .expect("write source");
         let project = mcp_server::project::at(root.path()).expect("load test workspace project");
-        let cache_parent = tempfile::tempdir().expect("create disposable workspace cache");
+        let cache_parent = stdx::test_temp::tempdir().expect("create disposable workspace cache");
         let cache = mcp_server::WorkspaceCacheLayout::for_project(
             &project,
             Some(cache_parent.path()),
@@ -9756,7 +9756,7 @@ mod tests {
                 Ok(handle)
             })
         });
-        let root = tempfile::tempdir().expect("create workspace");
+        let root = stdx::test_temp::tempdir().expect("create workspace");
         let messages = [
             Message::Request(Request::new(
                 1.into(),
@@ -9804,7 +9804,7 @@ mod tests {
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.analysis_host.prepare_view();
         state.vfs_done = false;
-        let root = tempfile::tempdir().expect("create workspace");
+        let root = stdx::test_temp::tempdir().expect("create workspace");
         let opened = lsp_types::Url::from_file_path(root.path().join("Opened.bsl")).unwrap();
         let closed = lsp_types::Url::from_file_path(root.path().join("Closed.bsl")).unwrap();
         let excluded = lsp_types::Url::from_file_path(root.path().join("Excluded.bsl")).unwrap();
@@ -9941,7 +9941,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = &dir.path().canonicalize().unwrap();
         for source in ["src/cf", "src/cfe/Ext", "src/cfe/Dormant"] {
             std::fs::create_dir_all(root.join(source)).unwrap();

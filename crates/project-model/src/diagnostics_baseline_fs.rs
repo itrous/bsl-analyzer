@@ -375,7 +375,6 @@ fn link_error(path: &Path) -> io::Error {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use tempfile::tempdir;
 
     /// Bound of a wait for an event that a regression would never deliver: 60 s under
     /// `timing_contract`, and ten minutes otherwise.
@@ -392,7 +391,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_in_the_managed_directory_does_not_block_the_reader() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let fifo = root.path().join("baselines/manifest.json");
         let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
@@ -425,7 +424,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_path_security_uses_pinned_relative_operations() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let managed = ManagedBaselineDirectory::open(root.path(), "state/baselines", true).unwrap();
         let mut file = managed.create_file_new("objects/key/value.json").unwrap();
         file.write_all(b"ok").unwrap();
@@ -459,7 +458,7 @@ mod tests {
     fn directory_sync_keeps_the_pinned_directory_after_its_path_is_replaced() {
         use std::os::unix::fs::symlink;
 
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let managed = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         std::fs::rename(root.path().join("baselines"), root.path().join("moved")).unwrap();
         symlink(root.path().join("absent"), root.path().join("baselines")).unwrap();
@@ -472,8 +471,8 @@ mod tests {
     fn directory_sync_parent_uses_existing_directories_without_following_links() {
         use std::os::unix::fs::symlink;
 
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let managed = ManagedBaselineDirectory::open_project_root(root.path()).unwrap();
         managed.create_file_new("objects/value.json").unwrap();
         managed.sync_parent("objects/value.json").unwrap();
@@ -491,7 +490,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_publish_replaces_manifest_but_not_immutable_object() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let managed = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let mut old = managed.create_file_new("manifest.json").unwrap();
         old.write_all(b"old").unwrap();
@@ -527,8 +526,8 @@ mod tests {
     fn a_reading_describes_the_entry_and_walks_no_link_to_reach_it() {
         use std::os::unix::fs::symlink;
 
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::write(outside.path().join("target.json"), b"outside this project").unwrap();
         let managed = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         managed.create_file_new("objects/real.json").unwrap().write_all(b"ok").unwrap();
@@ -556,8 +555,8 @@ mod tests {
     fn partitioned_baseline_path_security_rejects_links() {
         use std::os::unix::fs::symlink;
 
-        let root = tempdir().unwrap();
-        let outside = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(root.path().join("state")).unwrap();
         symlink(outside.path(), root.path().join("state/baselines")).unwrap();
         assert!(ManagedBaselineDirectory::open(root.path(), "state/baselines", false).is_err());

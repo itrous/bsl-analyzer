@@ -28,7 +28,7 @@ fn install_bundled_facts() {
 #[test]
 fn effective_notify_projection_does_not_solve_query_facts() {
     install_bundled_facts();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -118,7 +118,7 @@ fn ordinary_notify_projection_does_not_solve_query_facts() {
 #[test]
 fn weaving_notify_projection_does_not_solve_query_facts_or_base_returns() {
     install_bundled_facts();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -215,7 +215,7 @@ fn ordinary_local_read_keeps_a_complete_projection_with_enough_budget() {
 #[test]
 fn effective_local_read_keeps_a_complete_projection_with_enough_budget() {
     install_bundled_facts();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();
@@ -276,7 +276,7 @@ fn effective_local_read_keeps_a_complete_projection_with_enough_budget() {
 #[test]
 fn weaving_base_returns_share_one_projection_budget() {
     install_bundled_facts();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let main_root = temp.path().join("src/cf");
     let ext_root = temp.path().join("src/cfe/X");
     std::fs::create_dir_all(&main_root).unwrap();

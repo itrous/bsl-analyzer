@@ -510,8 +510,6 @@ fn summarize_diagnostic_codes(codes: impl Iterator<Item = String>) -> String {
 mod tests {
     use std::fs;
 
-    use tempfile::tempdir;
-
     use super::{
         build_check_config_report, check_config, diagnostics_config_from_project,
         inspect_diagnostics_baseline, SourceProvider, SourceProviders, SourceSetArgs,
@@ -536,7 +534,7 @@ mod tests {
 
     #[test]
     fn check_config_accepts_toml_project_config() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (program, args) = credential_helper(dir.path());
         let config = dir.path().join("bsl-analyzer.toml");
         fs::write(
@@ -576,7 +574,7 @@ select_branch = "develop"
 
     #[test]
     fn check_config_accepts_helper_based_json_project_config() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (program, args) = credential_helper(dir.path());
         let config = dir.path().join(".bsl-analyzer.json");
         fs::write(
@@ -617,7 +615,7 @@ select_branch = "develop"
 
     #[test]
     fn check_config_rejects_invalid_toml() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = dir.path().join("bsl-analyzer.toml");
         fs::write(&config, "invalid {{{ toml").unwrap();
 
@@ -628,7 +626,7 @@ select_branch = "develop"
 
     #[test]
     fn check_config_rejects_invalid_postgres_baseline_config() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let config = dir.path().join("bsl-analyzer.toml");
         fs::write(
             &config,
@@ -658,7 +656,7 @@ backend = "postgres"
 
     #[test]
     fn check_config_baseline_reports_missing_file() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = baseline_project(dir.path());
         let summary = inspect_diagnostics_baseline(&project);
         assert!(summary.issue);
@@ -667,7 +665,7 @@ backend = "postgres"
 
     #[test]
     fn check_config_baseline_reports_unsupported_schema() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(
             dir.path().join("baseline.json"),
             r#"{"schema_version":99,"scope":{"source_root":"","extensions":[]},"diagnostics":[]}"#,
@@ -684,7 +682,7 @@ backend = "postgres"
 
     #[test]
     fn check_config_baseline_reports_corrupt_file_alongside_search_baseline() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("baseline.json"), "{").unwrap();
         let project = baseline_project(dir.path());
         let summary = inspect_diagnostics_baseline(&project);
@@ -765,7 +763,7 @@ backend = "postgres"
 
     #[test]
     fn report_lists_declared_externals_with_their_narrowing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         configuration_dir(dir.path(), "cf", false);
         let mut project_config = project_model::ProjectConfig {
             configuration_root: Some("cf".to_string()),
@@ -832,7 +830,7 @@ backend = "postgres"
 
     #[test]
     fn report_warns_only_when_the_root_is_itself_an_extension() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         configuration_dir(dir.path(), "cf", false);
         configuration_dir(dir.path(), "cfe", true);
 

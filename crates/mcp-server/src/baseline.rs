@@ -2257,7 +2257,6 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
-    use tempfile::tempdir;
 
     /// A postgres project config whose credential helper resolves synchronously (tiny
     /// python shim, same pattern as project-model's resolver tests) — enough for the
@@ -2653,7 +2652,7 @@ mod tests {
 
     #[test]
     fn workspace_policy_selection_uses_branch_chain() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         fs::create_dir_all(&git_dir).unwrap();
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/demo\n").unwrap();

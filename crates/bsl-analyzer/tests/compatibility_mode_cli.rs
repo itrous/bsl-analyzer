@@ -129,7 +129,7 @@ fn analyze(root: &Path) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn an_8_2_13_configuration_hides_str_split_in_its_modules_and_its_externals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "Version8_2_13", None);
     let (configuration, external) = analyze(dir.path());
     assert_eq!(configuration.len(), 1, "{configuration:?}");
@@ -142,7 +142,7 @@ fn an_8_2_13_configuration_hides_str_split_in_its_modules_and_its_externals() {
 #[test]
 fn a_later_mode_and_dont_use_are_silent() {
     for mode in ["Version8_3_17", "DontUse"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         project(dir.path(), mode, None);
         let (configuration, external) = analyze(dir.path());
         assert!(
@@ -154,12 +154,12 @@ fn a_later_mode_and_dont_use_are_silent() {
 
 #[test]
 fn the_setting_overrides_configuration_xml() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "Version8_2_13", Some("8.3.15"));
     let (configuration, external) = analyze(dir.path());
     assert!(configuration.is_empty() && external.is_empty(), "{configuration:?} {external:?}");
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), "Version8_3_17", Some("Version8_2_13"));
     let (configuration, external) = analyze(dir.path());
     assert_eq!((configuration.len(), external.len()), (1, 1), "{configuration:?} {external:?}");

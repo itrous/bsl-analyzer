@@ -262,7 +262,6 @@ mod tests {
     use ide_db::RootDatabaseImpl;
     use project_model::{FeaturesConfig, Project, ProjectConfig};
     use std::fs;
-    use tempfile::tempdir;
 
     fn resolve_features(project: Option<&Project>) -> FeaturesConfig {
         project.map(|p| p.config.features.clone()).unwrap_or_default()
@@ -293,7 +292,7 @@ mod tests {
 
     #[test]
     fn update_features_pipeline_threads_toml_flag_end_to_end() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -369,7 +368,7 @@ type_narrowing = false
 
     #[test]
     fn update_features_pipeline_threads_the_toml_map_key_types_flag() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "[features]\nmap_key_types = false\n")
             .unwrap();
         let project = Project::new(dir.path()).expect("valid test project");
@@ -417,7 +416,7 @@ type_narrowing = false
     fn checked_environments_thread_from_toml_to_env_options() {
         use hir::execution_env::EnvFlags;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(
             dir.path().join("bsl-analyzer.toml"),
             r#"
@@ -539,7 +538,7 @@ checked_environments = ["ТонкийКлиент", "Server", "Неизвест�
         use super::apply_ordinary_app_support_to_db;
 
         fn project_with(run_mode: &str, toml: &str) -> (tempfile::TempDir, Project) {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let cf = dir.path().join("src").join("cf");
             fs::create_dir_all(&cf).unwrap();
             fs::write(
@@ -602,7 +601,7 @@ checked_environments = ["ТонкийКлиент", "Server", "Неизвест�
     }
 
     fn project_with_configuration(run_mode: &str, toml: &str) -> (tempfile::TempDir, Project) {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cf = dir.path().join("src").join("cf");
         fs::create_dir_all(&cf).unwrap();
         fs::write(
@@ -677,7 +676,7 @@ checked_environments = ["ТонкийКлиент", "Server", "Неизвест�
     #[test]
     fn default_run_mode_reaches_the_execution_model() {
         fn run_mode_of(configuration: Option<&str>, toml: &str) -> bool {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let cf = dir.path().join("src").join("cf");
             fs::create_dir_all(&cf).unwrap();
             if let Some(run_mode) = configuration {

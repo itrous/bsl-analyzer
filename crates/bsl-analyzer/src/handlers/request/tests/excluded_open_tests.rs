@@ -73,7 +73,7 @@ fn stand() -> Stand {
     let mut state = create_test_state();
     state.init_empty_source_root();
     state.vfs_done = true;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let hidden_dir = dir.path().join("temp");
     std::fs::create_dir_all(&hidden_dir).unwrap();
     let excluded_path = hidden_dir.join("Opened.bsl");
@@ -186,7 +186,7 @@ fn copy_stand() -> CopyStand {
     let mut state = create_test_state();
     state.init_empty_source_root();
     state.vfs_done = true;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let module = |root: &std::path::Path| root.join("CommonModules/Общий/Ext/Module.bsl");
     let hidden_dir = dir.path().join(".tmp");
     let real = module(&dir.path().join("src"));

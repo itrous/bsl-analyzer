@@ -2804,7 +2804,7 @@ mod tests {
     fn hover_after_an_excluded_did_open_answers_from_the_buffer() {
         let mut state = create_test_state();
         state.init_empty_source_root();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let hidden_dir = dir.path().join("generated");
         std::fs::create_dir_all(&hidden_dir).unwrap();
         let hidden = hidden_dir.join("Hidden.bsl");
@@ -2917,7 +2917,7 @@ mod tests {
     fn find_references_returns_known_hits_when_metadata_coverage_is_partial() {
         use base_db::{SourceDatabase as _, SourceRoot, METADATA_SOURCE_ROOT};
 
-        let temp = tempfile::tempdir().expect("temp directory");
+        let temp = stdx::test_temp::tempdir().expect("temp directory");
         let xml_path = temp.path().join("Catalogs/Справочник1.xml");
         std::fs::create_dir_all(xml_path.parent().unwrap()).expect("metadata directory");
         let xml_text = include_str!(concat!(
@@ -3013,7 +3013,7 @@ mod tests {
     fn find_references_errors_when_partial_metadata_has_no_known_hits() {
         use base_db::{SourceDatabase as _, SourceRoot, METADATA_SOURCE_ROOT};
 
-        let temp = tempfile::tempdir().expect("temp directory");
+        let temp = stdx::test_temp::tempdir().expect("temp directory");
         let xml_path = temp.path().join("Catalogs/Справочник1.xml");
         std::fs::create_dir_all(xml_path.parent().unwrap()).expect("metadata directory");
         let xml_text = include_str!(concat!(
@@ -4333,7 +4333,7 @@ mod tests {
         // process-wide panic watch like any other: a test asserting the watch is clean
         // must not run beside it.
         let _guard = crate::panic_watch::panic_test_guard();
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let module_path = tmp.path().join("Ровный.bsl");
         let module_text = "Процедура ДрейфТестМетод() Экспорт\nКонецПроцедуры\n";
         std::fs::write(&module_path, module_text).expect("write module");
@@ -4416,7 +4416,7 @@ mod tests {
     fn workspace_symbol_locates_a_metadata_object_from_a_database_snapshot() {
         use base_db::{SourceDatabase as _, SourceRoot, METADATA_SOURCE_ROOT};
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let xml_path = tmp.path().join("Номенклатура.xml");
         let xml_text = "<MetaDataObject/>";
         std::fs::write(&xml_path, xml_text).expect("write xml");

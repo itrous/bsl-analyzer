@@ -177,7 +177,7 @@ enum Metadata {
 
 /// The uses the rule reports in `source`: the line (from 1) and the text under each.
 fn reported(source: &str, metadata: Metadata) -> Vec<(usize, String)> {
-    let dir = tempfile::tempdir().expect("create fixture directory");
+    let dir = stdx::test_temp::tempdir().expect("create fixture directory");
     let root = dir.path().join("cf");
     let mut db = RootDatabaseImpl::new();
     let file_id = FileId(0);

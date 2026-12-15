@@ -183,7 +183,7 @@ mod tests {
     /// panic. Reverting the `catch_unwind` in `try_snapshot_once` makes this test panic.
     #[test]
     fn snapshot_returns_none_on_revision_drift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -241,7 +241,7 @@ mod tests {
     /// build, so a single-file reindex degrades to the caller's own disk read.
     #[test]
     fn snapshot_none_when_resident_unbuilt_or_disabled() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let path = module_path(root, "Сервер");
@@ -261,7 +261,7 @@ mod tests {
     /// matches a plain disk read+parse, so the overlay can safely chunk the shared tree.
     #[test]
     fn snapshot_serves_text_and_parse_matching_disk() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 

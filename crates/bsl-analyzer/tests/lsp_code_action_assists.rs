@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 const SOURCE: &str = "Процедура Тест() Экспорт\r\n    ЭтаФорма.Закрыть();\r\nКонецПроцедуры\r\n";
 
 fn project() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src/Main.bsl"), SOURCE).unwrap();
     std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();

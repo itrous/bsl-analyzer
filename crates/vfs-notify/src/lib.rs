@@ -1246,7 +1246,7 @@ mod tests {
         if cfg!(timing_contract) { Duration::from_secs(60) } else { Duration::from_secs(10 * 60) };
 
     fn fixture(count: usize, bytes_per_file: usize) -> (tempfile::TempDir, loader::Directories) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         for i in 0..count {
             let path = dir.path().join(format!("file_{i}.txt"));
             std::fs::write(&path, vec![b'x'; bytes_per_file]).expect("write fixture");
@@ -1436,7 +1436,7 @@ mod tests {
         // degrade it rather than the read being silently dropped.
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let readable = dir.path().join("ok.txt");
         std::fs::write(&readable, b"hello").expect("write readable");
         let blocked = dir.path().join("blocked.txt");
@@ -1493,7 +1493,7 @@ mod tests {
         xml_count: usize,
         bytes_per_file: usize,
     ) -> (tempfile::TempDir, AbsPathBuf) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         for i in 0..bsl_count {
             let path = dir.path().join(format!("module_{i}.bsl"));
             std::fs::write(&path, vec![b'x'; bytes_per_file]).expect("write bsl fixture");
@@ -1560,7 +1560,7 @@ mod tests {
 
     #[test]
     fn explicit_watch_only_files_are_never_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = AbsPathBuf::assert_utf8(dir.path().join("baseline.json"));
         std::fs::write(path.as_path(), b"secret").unwrap();
         let loaded = Mutex::new(Vec::new());
@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn hard_exclusions_agree_across_count_and_initial_load() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap());
         let write = |relative: &str| {
             let path = AsRef::<Path>::as_ref(&root).join(relative);
@@ -1717,7 +1717,7 @@ mod tests {
 
     #[test]
     fn initial_walk_skips_files_and_directories_matched_by_exclusion_patterns() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap());
         let root_path = AsRef::<Path>::as_ref(&root);
         let write = |relative: &str| {
@@ -1876,7 +1876,7 @@ mod tests {
         );
 
         // A file OUTSIDE every watched directory still needs its own parent watch.
-        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_dir = stdx::test_temp::tempdir().unwrap();
         let outside = AbsPathBuf::assert_utf8(outside_dir.path().join("baseline.json"));
         actor.watched_only_file_entries.insert(outside.clone());
         assert_eq!(
@@ -1887,7 +1887,7 @@ mod tests {
 
     #[test]
     fn a_future_hard_exclusion_narrows_ancestors_and_is_never_watched() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap());
         let hidden = AsRef::<Path>::as_ref(&root).join("hidden");
         let future = AsRef::<Path>::as_ref(&root).join("future/deep");
@@ -1953,7 +1953,7 @@ mod tests {
 
     #[test]
     fn a_hard_exclusion_equal_to_the_watch_root_registers_nothing() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap());
         let root_path = AsRef::<Path>::as_ref(&root);
         let mut dirs = dirs_for(&root, &["bsl"], &["xml"]);
@@ -1980,7 +1980,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_excluded_v8_import_directory_can_be_deleted_and_recreated_on_windows() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap());
         let root_path = AsRef::<Path>::as_ref(&root);
         let service_parent = root_path.join(".v8vscedit");
@@ -2084,7 +2084,7 @@ mod tests {
 
     #[test]
     fn a_standing_registration_answers_only_for_what_it_covers() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let base = guard.path().canonicalize().unwrap();
         let root = base.join("root");
         let leaf = root.join("leaf");
@@ -2121,7 +2121,7 @@ mod tests {
 
     #[test]
     fn a_standing_recursive_registration_covers_descendant_directory_events() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let root = AbsPathBuf::assert_utf8(guard.path().canonicalize().unwrap().join("cf"));
         let root_path: &Path = root.as_ref();
         let partners = root_path.join("Catalogs/Partners");
@@ -2225,7 +2225,7 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn recursive_watch_coverage_preserves_raw_directory_aliases() {
-        let guard = tempfile::tempdir().unwrap();
+        let guard = stdx::test_temp::tempdir().unwrap();
         let base = guard.path().canonicalize().unwrap();
         let physical_root = base.join("cf");
         let external = base.join("external");
@@ -2321,7 +2321,7 @@ mod tests {
     /// same name looking already watched.
     #[test]
     fn a_registration_is_released_once_its_directory_is_gone() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         let live = root.join("live");
         std::fs::create_dir(&live).expect("create dir");
@@ -2435,7 +2435,7 @@ mod tests {
     /// a change made while no watch stands is not late — it is lost for good.
     #[test]
     fn a_write_during_the_scan_is_still_delivered() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         let file = root.join("a.txt");
         std::fs::write(&file, b"before").expect("write fixture");
@@ -2466,7 +2466,7 @@ mod tests {
     /// reaches the consumer only through a registration that was never taken down.
     #[test]
     fn a_reconfiguration_does_not_take_the_watch_down() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         let file = root.join("a.txt");
         std::fs::write(&file, b"before").expect("write fixture");
@@ -2597,7 +2597,7 @@ mod tests {
     /// runs, which is the window a loop that took the next message early would use.
     #[test]
     fn a_watch_only_update_arms_new_names_without_a_scan() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         write_files(&root, &["src/a.txt", "baseline/old.json", "fresh/new.json"]);
         let old = AbsPathBuf::assert_utf8(root.join("baseline/old.json"));
@@ -2664,7 +2664,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: ждёт событие наблюдателя ядра блокирующим recv без срока, при неработающем наблюдателе зависает; запуск: cargo test -p vfs-notify --lib -- --ignored --exact tests::a_write_to_a_name_added_by_a_watch_only_update_is_delivered"]
     fn a_write_to_a_name_added_by_a_watch_only_update_is_delivered() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         write_files(
             &root,
@@ -2709,7 +2709,7 @@ mod tests {
     /// directory of a name that left the list keeps its watch.
     #[test]
     fn a_watch_only_update_reclassifies_and_keeps_registrations() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         let root = dir.path().canonicalize().expect("canonical root");
         let (tx, rx) = unbounded::<loader::Message>();
         let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));

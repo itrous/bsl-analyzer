@@ -30,7 +30,7 @@ type Client = RunningService<RoleClient, ()>;
 type ServerTask = JoinHandle<anyhow::Result<()>>;
 
 fn fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("fixture workspace");
+    let root = stdx::test_temp::tempdir().expect("fixture workspace");
     let fixture_root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shared_workspace_analysis_s6");
     for entry in walkdir::WalkDir::new(&fixture_root) {
@@ -287,7 +287,7 @@ fn lsp_definition_at(
 
 #[test]
 fn closed_definition_target_comparison_uses_canonical_file_locations() {
-    let root = tempfile::tempdir().expect("definition URI fixture");
+    let root = stdx::test_temp::tempdir().expect("definition URI fixture");
     let target = root.path().join("target.bsl");
     let other = root.path().join("other.bsl");
     std::fs::write(&target, "target").expect("target file");
@@ -435,7 +435,7 @@ async fn invalid_project_config_preserves_lsp_and_rejects_mcp_until_repair() {
     .expect("provider A URI");
     let source_files_before = non_config_files(root.path(), &config_path);
 
-    let cache_parent = tempfile::tempdir().expect("owned MCP cache parent");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned MCP cache parent");
     let initial_project = mcp_server::project::at(root.path()).expect("initial project is valid");
     let cache = WorkspaceCacheLayout::for_project(
         &initial_project,
@@ -476,7 +476,8 @@ async fn invalid_project_config_preserves_lsp_and_rejects_mcp_until_repair() {
     wait_lsp_target(&mut lsp, 4, &consumer_uri, "ДатьСтроку", &provider_a_uri);
     assert_lsp_missing(&mut lsp, 5, &consumer_uri);
 
-    let rejected_cache_parent = tempfile::tempdir().expect("owned rejected-start cache parent");
+    let rejected_cache_parent =
+        stdx::test_temp::tempdir().expect("owned rejected-start cache parent");
     let rejected_cache = WorkspaceCacheLayout::for_project(
         &initial_project,
         Some(rejected_cache_parent.path()),
@@ -665,7 +666,7 @@ async fn unknown_and_excluded_rooted_paths_do_not_collide() {
     );
 
     let project = mcp_server::project::at(root.path()).expect("excluded fixture project parses");
-    let cache_parent = tempfile::tempdir().expect("owned MCP cache parent");
+    let cache_parent = stdx::test_temp::tempdir().expect("owned MCP cache parent");
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_parent.path()), root.path(), None)
             .expect("explicit cache scope for excluded fixture");

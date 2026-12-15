@@ -25,7 +25,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// register (`Организация`, the separator and `ОбщийКомментарий` all reach it), plus
 /// optionally an unreadable common attribute that leaves every field set open.
 fn common_attributes_root_with_record_form(unreadable: bool) -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = stdx::test_temp::tempdir().expect("tempdir");
     copy_dir(
         &PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -465,7 +465,7 @@ mod tests {
     async fn a_cancelled_call_frees_the_resident_slot() {
         let _serialised = WALK_GATE.lock().await;
         install();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         stand(dir.path());
 
         // The neighbour reports how long it waited and how far the first call's walk had got
@@ -549,7 +549,7 @@ mod tests {
     async fn a_cancelled_walk_stops_before_the_last_file() {
         let _serialised = WALK_GATE.lock().await;
         install();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         stand(dir.path());
 
         // Control: an uncancelled walk enters every calling file, so the counter is
@@ -593,7 +593,7 @@ mod tests {
     async fn a_cancelled_call_leaves_no_handle_blocking_the_incremental_apply() {
         let _serialised = WALK_GATE.lock().await;
         install();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         stand(dir.path());
         let state = ready_state(dir.path());
 
@@ -638,7 +638,7 @@ mod tests {
     async fn a_cancel_does_not_reach_the_next_call() {
         let _serialised = WALK_GATE.lock().await;
         install();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         stand(dir.path());
         let state = ready_state(dir.path());
 
@@ -663,7 +663,7 @@ mod tests {
     /// the lifecycle before `resident_call` any more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_loading_resident_does_not_outrun_the_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
         // Deliberately never brought to Ready: this is the first-call state.
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
@@ -693,7 +693,7 @@ mod tests {
         use std::panic::AssertUnwindSafe;
         use std::sync::atomic::Ordering;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write_common_module(
             dir.path(),
             "Модуль",
@@ -734,7 +734,7 @@ mod tests {
     fn a_detached_read_answers_to_this_requests_cancel() {
         use std::panic::AssertUnwindSafe;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cancel = Arc::new(RequestCancel::default());
         let session = ResidentSession {
             diag: DiagnosticsState::for_workspace(dir.path().to_path_buf()),
@@ -770,7 +770,7 @@ mod tests {
                 std::panic::resume_unwind(Box::new(cancelled));
             }
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         write(dir.path(), "bsl-analyzer.toml", "[source]\nroot = \".\"\n");
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
         let ct = || tokio_util::sync::CancellationToken::new();
@@ -813,7 +813,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::mpsc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let path = module_path(root, "Сервер");
         let original_text = "&НаСервере\nФункция Считать() Экспорт\n Возврат 1;\nКонецФункции\n";
@@ -993,7 +993,7 @@ mod tests {
     async fn applied_edit_reverted_on_disk_is_superseded_then_the_next_read_heals() {
         use crate::diagnostics_state::test_support::module_path;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let path = module_path(root, "Сервер");
         write_common_module(root, "Сервер", true, REVERTED_TEXT);
@@ -1024,7 +1024,7 @@ mod tests {
     async fn superseded_read_forces_the_next_poll_to_reread_the_disk_despite_the_storm_guard() {
         use crate::diagnostics_state::test_support::module_path;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let path = module_path(root, "Сервер");
         write_common_module(root, "Сервер", true, REVERTED_TEXT);
@@ -1069,7 +1069,7 @@ mod tests {
         use crate::diagnostics_state::test_support::module_path;
         use crate::diagnostics_state::types::ReloadState;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let path = module_path(root, "Сервер");
         write_common_module(root, "Сервер", true, REVERTED_TEXT);
@@ -1094,7 +1094,7 @@ mod tests {
         use crate::diagnostics_state::lifecycle::LAST_GOOD_INVALID_PROJECT;
         use crate::diagnostics_state::test_support::{module_path, sample_workspace};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let path = module_path(root, "Сервер");
@@ -1161,7 +1161,7 @@ mod tests {
     /// below reads what the walk found, this one pins the policy's shape.
     #[test]
     fn a_force_the_floor_declines_costs_one_wait_and_one_more_ask() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = a_state_the_storm_guard_is_protecting(dir.path());
         let session =
             ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
@@ -1201,7 +1201,7 @@ mod tests {
     /// a policy that never retried behind a declined force would pass this gate too.
     #[test]
     fn a_cancel_arriving_during_the_wait_stops_the_retry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = a_state_the_storm_guard_is_protecting(dir.path());
 
         let cancel = Arc::new(RequestCancel::default());
@@ -1254,7 +1254,7 @@ mod tests {
     /// per attempt; none would leave the caller a final-looking miss the disk contradicts.
     #[test]
     fn a_warranted_miss_forces_one_rescan_and_reads_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (state, session) = bare_session(dir.path());
         let reads = AtomicUsize::new(0);
 
@@ -1276,7 +1276,7 @@ mod tests {
     /// first outcome would satisfy every count the previous test makes.
     #[test]
     fn an_answer_after_a_forced_retry_is_the_second_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (_state, session) = bare_session(dir.path());
         let reads = AtomicUsize::new(0);
 
@@ -1300,7 +1300,7 @@ mod tests {
     /// consulted, and the tree is not walked for an answer nobody doubted.
     #[test]
     fn an_answer_the_predicate_declines_is_returned_without_a_rescan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (state, session) = bare_session(dir.path());
         let reads = AtomicUsize::new(0);
 
@@ -1322,7 +1322,7 @@ mod tests {
     /// re-scan cannot turn any of the three into a hit.
     #[test]
     fn an_outcome_that_is_not_ready_is_returned_without_a_rescan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (state, session) = bare_session(dir.path());
 
         for (name, make) in [
@@ -1353,7 +1353,7 @@ mod tests {
     /// cancel, so a policy that never retried at all could not pass both halves.
     #[test]
     fn a_cancel_arriving_before_the_retry_cancels_the_rescan_too() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
 
         let cancel = Arc::new(RequestCancel::default());
@@ -1429,7 +1429,7 @@ mod tests {
     /// but a hard refusal. "Behind the disk" is only representable as a file it has never
     /// seen.
     fn a_resident_behind_the_disk() -> (tempfile::TempDir, DiagnosticsState) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(root, "Сервер", true, MODULE);
 

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn unconditional_duplicate_is_a_blocker_even_when_the_external_owner_becomes_unknown() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -31,7 +31,7 @@ fn unconditional_duplicate_is_a_blocker_even_when_the_external_owner_becomes_unk
 
 #[test]
 fn managed_form_methods_in_distinct_contexts_do_not_conflict() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");
@@ -58,7 +58,7 @@ fn managed_form_methods_in_distinct_contexts_do_not_conflict() {
 
 #[test]
 fn ordinary_form_directives_do_not_create_distinct_method_namespaces() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     configuration(&root.join("modern"), "ModernOnly", "ManagedApplication", "Version8_3_27");
     configuration(&root.join("legacy"), "LegacyOnly", "OrdinaryApplication", "Version8_2_16");

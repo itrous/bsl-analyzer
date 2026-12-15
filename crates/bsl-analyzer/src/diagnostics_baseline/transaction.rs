@@ -484,7 +484,6 @@ mod tests {
     use super::*;
     use ide::diagnostics_baseline::{diagnostic_fingerprint, DiagnosticsBaselineRange};
     use project_model::DiagnosticsBaselinePartitionIdentity;
-    use tempfile::tempdir;
 
     fn partition(id: &str, bytes: &[u8]) -> PreparedPartition {
         PreparedPartition::Write {
@@ -496,7 +495,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_transaction_publishes_streamed_partition() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let partition = DiagnosticsBaselinePartition {
             id: "main".to_owned(),
@@ -538,7 +537,7 @@ mod tests {
     /// the managed directory. Cleanup must touch only content-addressed objects.
     #[test]
     fn cleanup_refuses_to_delete_a_path_that_is_not_an_object() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let scope = "a".repeat(64);
         let first =
@@ -572,7 +571,7 @@ mod tests {
     /// changed, and the deletion cannot be undone.
     #[test]
     fn publish_keeps_objects_of_partitions_missing_from_the_new_manifest() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let scope = "a".repeat(64);
         let first = publish_set(
@@ -627,7 +626,7 @@ mod tests {
     /// by one of them must stay repairable by the other.
     #[test]
     fn streamed_and_serialized_partitions_are_byte_identical() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let identity = DiagnosticsBaselinePartitionIdentity::Main { path: "src/cf".to_owned() };
         let partition = DiagnosticsBaselinePartition {
@@ -674,7 +673,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_transaction_failure_before_manifest_preserves_old_generation() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let first =
             publish_set(&directory, "a".repeat(64), vec![partition("main", b"one")], None).unwrap();
@@ -703,7 +702,7 @@ mod tests {
 
     #[test]
     fn partitioned_baseline_transaction_reuses_unchanged_objects() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let first = publish_set(
             &directory,
@@ -733,7 +732,7 @@ mod tests {
 
     #[test]
     fn cleanup_failure_does_not_change_committed_generation() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let published = publish_set_with_hook(
             &directory,
@@ -757,7 +756,7 @@ mod tests {
 
     #[test]
     fn concurrent_selected_updates_never_lose_a_commit() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let lock = directory.open_or_create_file(".baseline.lock").unwrap();
         lock.try_lock().unwrap();
@@ -768,7 +767,7 @@ mod tests {
 
     #[test]
     fn existing_content_addressed_object_is_verified_before_reuse() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let first =
             publish_set(&directory, "a".repeat(64), vec![partition("main", b"one")], None).unwrap();
@@ -791,7 +790,7 @@ mod tests {
 
     #[test]
     fn selective_baseline_transaction_is_atomic_under_fault_and_concurrency() {
-        let root = tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let directory = ManagedBaselineDirectory::open(root.path(), "baselines", true).unwrap();
         let first = publish_set(
             &directory,

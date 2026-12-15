@@ -478,7 +478,6 @@ mod tests {
     use rusqlite::Connection;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
-    use tempfile::tempdir;
 
     #[test]
     fn direct_semantic_refill_recovers_results_hidden_by_overlay() {
@@ -533,7 +532,7 @@ mod tests {
 
     #[test]
     fn semantic_core_reports_unavailable_when_runtime_failed() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("workspace-search.db");
         let engine = crate::state::shared_engine(Some(SearchEngine::fts_only(&db_path).unwrap()));
         let outcome = semantic_code_hits(
@@ -557,7 +556,7 @@ mod tests {
     /// cover the local edits. A clean overlay lets the same call through to the baseline check.
     #[test]
     fn overlay_debt_refuses_the_query_embed_before_it_happens() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(workspace.join("Changed.bsl"), "Процедура Правка()\nКонецПроцедуры")
             .unwrap();
@@ -644,7 +643,7 @@ mod tests {
         use bsl_search::{BaselineHashMode, FileKey, PublishOutcome};
         use std::ops::ControlFlow;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let config = SearchConfig {
             embedder: EmbedderConfig {
@@ -751,7 +750,7 @@ mod tests {
         use std::ops::ControlFlow;
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         // Two different scan debts: a file the walk saw but could not read (`unread_keys`) and
         // a subtree the walk could not even enter (an unclean scan, so removals are withheld).
@@ -839,7 +838,7 @@ mod tests {
 
     #[test]
     fn semantic_core_reports_pending_when_indexing() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("workspace-search.db");
         let engine = crate::state::shared_engine(Some(SearchEngine::fts_only(&db_path).unwrap()));
         let outcome = semantic_code_hits(
@@ -859,7 +858,7 @@ mod tests {
 
     #[test]
     fn semantic_core_degrades_to_lexical_when_query_embed_fails() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("workspace-search.db");
         let config = SearchConfig {
             embedder: EmbedderConfig {
@@ -891,7 +890,7 @@ mod tests {
 
     #[test]
     fn foreign_local_profile_degrades_before_query_embedding_and_preserves_legacy_blobs() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let db_path = workspace.join("workspace-search.db");
         std::fs::write(

@@ -1273,7 +1273,7 @@ mod idle_boundary_tests {
         idle_ttl: Duration,
         lease_state: impl Fn() -> (bool, bool) + Send + 'static,
     ) -> Shared {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             source.path().join("cache"),
@@ -1788,7 +1788,7 @@ mod idle_boundary_tests {
     async fn bound_endpoints() -> Vec<BoundEndpoint> {
         use interprocess::local_socket::{GenericNamespaced, ToNsName};
 
-        let backend_source = tempfile::tempdir().unwrap();
+        let backend_source = stdx::test_temp::tempdir().unwrap();
         let backend = crate::broker::BackendKey::new(
             backend_source.path(),
             backend_source.path().join("cache"),
@@ -1797,7 +1797,7 @@ mod idle_boundary_tests {
             0,
             std::collections::BTreeSet::new(),
         );
-        let shared_source = tempfile::tempdir().unwrap();
+        let shared_source = stdx::test_temp::tempdir().unwrap();
         let shared = SharedBackendKey::new(SharedBackendIdentity::new(
             shared_source.path(),
             shared_source.path().join("cache"),
@@ -1923,7 +1923,7 @@ mod shared_tests {
         use rmcp::ServiceExt;
         use tracing_subscriber::prelude::*;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let log = directory.path().join("lifecycle.log");
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -1990,7 +1990,7 @@ mod shared_tests {
 
     #[tokio::test]
     async fn incomplete_shared_handshakes_and_private_probe_do_not_warm_or_start_adapter() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             crate::WorkspaceCacheLayout::for_workspace(source.path()).root(),
@@ -2112,8 +2112,8 @@ mod shared_tests {
 
     #[tokio::test]
     async fn shared_endpoint_rejects_each_identity_mismatch_before_adapter_admission() {
-        let source = tempfile::tempdir().unwrap();
-        let other_source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
+        let other_source = stdx::test_temp::tempdir().unwrap();
         let cache = source.path().join("cache");
         let identity = |source_dir: &std::path::Path,
                         cache_dir: &std::path::Path,
@@ -2223,7 +2223,7 @@ mod shared_tests {
 
     #[tokio::test]
     async fn shared_client_handshake_rejects_a_legacy_raw_mcp_server() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             source.path().join("cache"),
@@ -2325,7 +2325,7 @@ mod shared_tests {
         ignore = "необязательный тест на Windows: a client still reaches the named pipe when a session hears of the retirement, so the endpoint closing first is not observable there; запуск: cargo test -p mcp-server --lib broker::daemon::shared_tests::a_session_learns_of_retirement_only_after_the_endpoint_closed -- --exact --ignored"
     )]
     async fn a_session_learns_of_retirement_only_after_the_endpoint_closed() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             source.path().join("cache"),
@@ -2419,7 +2419,7 @@ mod shared_tests {
 
     #[tokio::test]
     async fn supersession_closes_shared_endpoint_then_waits_for_graph_reads_before_sessions() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             crate::WorkspaceCacheLayout::for_workspace(source.path()).root(),
@@ -2541,7 +2541,7 @@ mod shared_tests {
 
     #[tokio::test]
     async fn a_stop_ends_the_superseded_wait_for_graph_reads() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             crate::WorkspaceCacheLayout::for_workspace(source.path()).root(),
@@ -2634,7 +2634,7 @@ mod shared_tests {
 
     #[tokio::test]
     async fn mixed_sessions_are_admitted_and_one_can_disconnect_independently() {
-        let source = tempfile::tempdir().unwrap();
+        let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
             crate::WorkspaceCacheLayout::for_workspace(source.path()).root(),

@@ -44,7 +44,7 @@ fn corpus_with_add_text(text: &str) -> String {
 }
 
 fn project(config: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
     std::fs::write(dir.path().join("a.json"), corpus_with_add_text("Corpus A text.")).unwrap();
     std::fs::write(dir.path().join("b.json"), corpus_with_add_text("Corpus B text.")).unwrap();
@@ -247,7 +247,7 @@ impl Drop for McpChild {
 }
 
 fn mcp_add_docs(root: &Path, profile: &str) -> String {
-    let cache_root = tempfile::tempdir().unwrap();
+    let cache_root = stdx::test_temp::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"));
     command
         .args(["mcp", "serve", "--mode", "stdio", "--profile", profile, "--source-dir"])
@@ -371,8 +371,8 @@ impl AutoBackends {
     fn new(root: &Path) -> Self {
         Self {
             root: root.canonicalize().unwrap(),
-            runtime: tempfile::tempdir().unwrap(),
-            cache: tempfile::tempdir().unwrap(),
+            runtime: stdx::test_temp::socket_tempdir().unwrap(),
+            cache: stdx::test_temp::tempdir().unwrap(),
             #[cfg(target_os = "linux")]
             seen: Default::default(),
         }
@@ -830,7 +830,7 @@ fn silent_server(dir: &Path) -> (Lsp, Vec<Box<dyn std::any::Any>>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_silent_child_fails_the_initialize_wait_instead_of_hanging() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let mut command = Command::new("sleep");
     command.arg("600");
     let failure = hang_failure(|| {
@@ -909,7 +909,7 @@ impl Drop for KillOnDrop {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_child_that_leaves_its_output_open_fails_the_process_wait_instead_of_hanging() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let grandchild = KillOnDrop(dir.path().join("grandchild.pid"));
     // The shell exits whenever it gets to; only the output, held by the grandchild, is on a bound.
     let failure = hang_failure(|| {

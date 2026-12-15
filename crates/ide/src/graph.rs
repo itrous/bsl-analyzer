@@ -4702,7 +4702,7 @@ mod tests {
         use hir::graph_index::{GraphIndex, GraphRowEncoder};
         use hir::ConfigsDatabase;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("ws");
         std::fs::create_dir_all(real.join("scripts")).unwrap();
         let linked = dir.path().join("link");
@@ -4948,7 +4948,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_root_declared_through_a_link_mints_the_id_its_real_path_mints() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("ws");
         std::fs::create_dir_all(real.join("Documents/Д/Forms/Ф/Ext/Form")).unwrap();
         let linked = dir.path().join("link");
@@ -4983,7 +4983,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn one_file_reached_by_two_spellings_has_one_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         let form = "Documents/Д/Forms/Ф/Ext/Form/Module.bsl";
         std::fs::create_dir_all(real.join("actual/Documents/Д/Forms/Ф/Ext/Form")).unwrap();

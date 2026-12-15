@@ -3218,7 +3218,7 @@ mod tests {
         use super::MetadataDb as _;
         use crate::RootDatabaseImpl;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let write_module = |directory: &str, name: &str| {
@@ -3260,7 +3260,7 @@ mod tests {
 
     #[test]
     fn extension_only_project_snapshot_has_no_synthetic_base_slot() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let extension = dir.path().join("Расширения/Feature");
         std::fs::create_dir_all(&extension).unwrap();
         std::fs::write(
@@ -3292,7 +3292,7 @@ mod tests {
     /// extensions keep the closures the topology gave them.
     #[test]
     fn an_external_object_sees_every_extension_and_is_seen_by_none() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cfe = "<Properties><ConfigurationExtensionPurpose>Customization\
                    </ConfigurationExtensionPurpose></Properties>";
         for name in ["A", "B"] {
@@ -3516,7 +3516,7 @@ mod tests {
     /// теряя её вовсе.
     #[test]
     fn command_module_loads_the_command_itself() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         let write_command = |collection: &str, name: &str, uuid_attr: &str, element: &str| {

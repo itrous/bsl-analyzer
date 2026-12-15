@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn run_boot_on_empty_tmpdir_succeeds() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let args = SmokeArgs {
             source_dir: tmp.path().to_path_buf(),
             scenarios: vec![Scenario::Boot],
@@ -1291,7 +1291,7 @@ mod tests {
     fn boot_large_loader_batch_keeps_verbatim_disk_inputs() {
         use base_db::{SourceDatabase, BSL_SOURCE_ROOT};
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = stdx::test_temp::tempdir().unwrap();
         let text = "\u{feff}// Кириллица\r\n";
         for index in 0..65 {
             std::fs::write(tmp.path().join(format!("Module{index}.bsl")), text).unwrap();
@@ -1344,7 +1344,7 @@ mod tests {
 
     #[test]
     fn run_first_paint_on_synthetic_workspace_succeeds() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let bsl = tmp.path().join("Module.bsl");
         std::fs::write(&bsl, "Процедура Test()\nКонецПроцедуры\n").expect("write bsl");
 
@@ -1367,7 +1367,7 @@ mod tests {
 
     #[test]
     fn run_first_paint_errors_when_workspace_has_no_bsl() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let args = SmokeArgs {
             source_dir: tmp.path().to_path_buf(),
             scenarios: vec![Scenario::FirstPaint],
@@ -1441,7 +1441,7 @@ mod tests {
 
     #[test]
     fn run_hover_on_synthetic_workspace_succeeds() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let bsl = tmp.path().join("Module.bsl");
         std::fs::write(&bsl, "Процедура Test()\n    Сообщить(\"hi\");\nКонецПроцедуры\n")
             .expect("write bsl");
@@ -1459,7 +1459,7 @@ mod tests {
 
     #[test]
     fn run_deps_on_synthetic_workspace_succeeds() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
         let bsl = tmp.path().join("Module.bsl");
         std::fs::write(&bsl, "Процедура Test()\nКонецПроцедуры\n").expect("write bsl");
 

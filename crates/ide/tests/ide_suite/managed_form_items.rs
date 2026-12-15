@@ -104,7 +104,7 @@ fn setup(module: &Path, root: &Path, text: &str) -> (RootDatabaseImpl, FileId) {
 /// The unresolved-field findings of a module of the synthetic form, as `(line, message)`
 /// with 0-based lines.
 fn findings(text: &str) -> (TempDir, Vec<(u32, String)>) {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let module = form_config(temp.path());
     let (db, file_id) = setup(&module, temp.path(), text);
     let found = ide_diagnostics::file_diagnostics(&db, file_id, &DiagnosticsConfig::all_enabled())
@@ -278,7 +278,7 @@ fn a_change_and_validate_insert_does_not_judge_an_extension_item() {
 
 #[test]
 fn without_the_form_nothing_is_judged() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
     let module = temp.path().join("CommonModules/Модуль1/Ext/Module.bsl");
     let text = procedure("\tЭлементы.НетТакогоЭлемента.Доступность = Истина;\n");
     let (db, file_id) = setup(&module, temp.path(), &text);

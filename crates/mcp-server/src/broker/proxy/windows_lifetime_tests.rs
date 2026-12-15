@@ -39,7 +39,7 @@ const ROOT: &str = "BSL_TEST_WINDOWS_LIFETIME_ROOT";
 pub(super) fn broker_temp_dir() -> std::io::Result<tempfile::TempDir> {
     match std::env::var_os("BSL_TEST_BROKER_TEMP_DIR") {
         Some(path) => tempfile::tempdir_in(path),
-        None => tempfile::tempdir(),
+        None => stdx::test_temp::tempdir(),
     }
 }
 

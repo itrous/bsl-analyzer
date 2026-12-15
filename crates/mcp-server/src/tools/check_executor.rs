@@ -1004,7 +1004,7 @@ if mode == 'exit1': sys.exit(1)
         mode: &str,
         mutate: impl FnOnce(&mut CheckExecutorProfile),
     ) -> CallToolResult {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let program = temp.path().join("executor.py");
         write_executable(&program, FAKE_EXECUTOR);
         let mut profile = test_profile();
@@ -1068,7 +1068,7 @@ if mode == 'exit1': sys.exit(1)
 
     #[tokio::test]
     async fn input_bounds_reject_before_ast_preflight_or_executor_spawn() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let program = temp.path().join("executor.py");
         write_executable(&program, FAKE_EXECUTOR);
         let marker = temp.path().join("spawned");
@@ -1100,7 +1100,7 @@ if mode == 'exit1': sys.exit(1)
 
     #[tokio::test]
     async fn check_syntax_routes_snippets_and_modules_by_profile_without_fallback() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let program = temp.path().join("route-executor.py");
         write_executable(&program, FAKE_EXECUTOR);
         let marker = temp.path().join("routes.log");
@@ -1334,7 +1334,7 @@ if mode == 'exit1': sys.exit(1)
         const DESCENDANT_HOLD_SECS: &str = "30";
 
         for mode in ["hang", "term-ignore", "early-term-exit", "descendant-pipe"] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             let ready = temp.path().join("stop-ready");
             let observed = ready.clone();
             let stop_ready = tokio::task::spawn_blocking(move || {
@@ -1423,7 +1423,7 @@ if mode == 'exit1': sys.exit(1)
             } else {
                 Duration::from_millis(40)
             };
-            let temp = tempfile::tempdir().unwrap();
+            let temp = stdx::test_temp::tempdir().unwrap();
             let program = temp.path().join("coordinated-executor.py");
             let event_path = temp.path().join("events");
             let manifest_path = temp.path().join("stop-manifest");
@@ -1541,7 +1541,7 @@ if mode == 'exit1': sys.exit(1)
 
     #[tokio::test]
     async fn queue_deadline_and_cancellation_do_not_spawn_executor() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let marker = temp.path().join("spawned");
         let program = temp.path().join("executor.py");
         write_executable(

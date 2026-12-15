@@ -133,7 +133,7 @@ fn write_config(root: &Path) {
 fn unresolved_calls(module: &str, bsl: &str) -> Vec<(String, UnresolvedMethodKind)> {
     use hir::HirDatabase;
 
-    let temp: TempDir = tempfile::tempdir().expect("create synthetic config tempdir");
+    let temp: TempDir = stdx::test_temp::tempdir().expect("create synthetic config tempdir");
     write_config(temp.path());
     let module_path = temp.path().join(module);
     std::fs::create_dir_all(module_path.parent().expect("module directory"))

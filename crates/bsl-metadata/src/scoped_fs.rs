@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn excluded_metadata_is_absent_from_every_filesystem_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let hidden = root.join("Catalogs/Hidden");
         let visible = root.join("Catalogs/Visible");
@@ -143,7 +143,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_metadata_symlink_cannot_alias_an_excluded_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let real = dir.path().join("real");
         let hidden = real.join("Hidden");
         std::fs::create_dir_all(&hidden).unwrap();

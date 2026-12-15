@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 const TAGGED_SOURCE: &str = "Процедура П(Параметр)\r\n    А = 1;\r\nКонецПроцедуры\r\n";
 
 fn tagged_project() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(dir.path().join("src/Main.bsl"), TAGGED_SOURCE).unwrap();
     std::fs::write(dir.path().join("bsl-analyzer.toml"), "[source]\nroot = \"src\"\n").unwrap();

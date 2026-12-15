@@ -1480,7 +1480,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_create_reports_text_and_machine_result() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = project(dir.path(), true);
         let result = apply(
             &project,
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_create_requires_configuration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let error = apply(
             &project(dir.path(), false),
             &[],
@@ -1512,7 +1512,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_create_rejects_missing_snippet_before_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let project = project(dir.path(), true);
         let mut file = file(dir.path());
         file.line_snippets.clear();
@@ -1527,7 +1527,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_create_never_overwrites_a_race_winner() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("baseline.json");
         publish_new(&target, b"winner").unwrap();
         assert!(publish_new(&target, b"loser").is_err());
@@ -1536,7 +1536,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_create_cleans_temp_after_unsupported_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("baseline.json");
         let error = publish_new_with(&target, b"value", |_, _| {
             Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "hard links unsupported"))
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_check_is_read_only_for_every_outcome() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (project, files, valid) = create_baseline(dir.path());
         assert_check_keeps_bytes(&project, &files, true);
 
@@ -1590,7 +1590,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_update_refreshes_fields_and_reports_counts() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (project, mut files, _) = create_baseline(dir.path());
         files[0].diagnostics[0].message = "refreshed".to_owned();
         files[0].diagnostics[0].start_line = 7;
@@ -1615,7 +1615,7 @@ mod tests {
 
     #[test]
     fn diagnostics_baseline_update_preserves_old_bytes_when_replace_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("baseline.json");
         std::fs::write(&target, b"old").unwrap();
         let error = replace_with(&target, b"new", |_, _| {
@@ -1629,7 +1629,7 @@ mod tests {
 
     #[test]
     fn analyze_diagnostics_baseline_filters_known_after_existing_suppressions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (project, mut files, _) = create_baseline(dir.path());
         let mut active = files[0].diagnostics[0].clone();
         active.code = "MagicNumber".to_owned();
@@ -1667,7 +1667,7 @@ mod tests {
 
     #[test]
     fn analyze_baseline_partial_scope_resolves_only_completed_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // The project resolves its root through the filesystem, so a root reached by a symlink
         // — every temporary directory on macOS — has to be resolved here too, or the relative
         // paths below are cut against a prefix the project never holds.
@@ -1764,7 +1764,7 @@ mod tests {
     /// resolve that entry, so the zero is the coverage at work, not an empty fixture.
     #[test]
     fn finality_scoped_coverage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let project = project(&root, true);
         let proof =
@@ -1830,7 +1830,7 @@ mod tests {
     fn finality_disabled_keeps_fast_path() {
         use ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let prepared = || CANDIDATE_PREPARATIONS.with(std::cell::Cell::get);
 
@@ -1896,7 +1896,7 @@ mod tests {
     #[test]
     fn finality_existing_baseline_and_reporter_identity() {
         for partitioned in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let project =
                 if partitioned { partitioned_project(&root) } else { project(&root, true) };

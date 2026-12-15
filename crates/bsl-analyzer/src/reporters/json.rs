@@ -50,7 +50,7 @@ mod tests {
 
     #[test]
     fn json_baseline_summary_is_a_backward_compatible_root_field() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = stdx::test_temp::tempdir().unwrap();
         let mut results = AnalysisResults {
             files_analyzed: 0,
             files_with_issues: 0,

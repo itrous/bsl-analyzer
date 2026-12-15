@@ -7,7 +7,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_check_has_no_wire_response_after_cleanup() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = stdx::test_temp::tempdir()?;
     let marker = temp.path().join("fake-executor.responded");
     let program = temp.path().join("fake-executor.py");
     // The valid answer is on stdout before the cancellation arrives, so the child never races

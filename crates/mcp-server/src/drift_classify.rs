@@ -180,7 +180,7 @@ mod tests {
     /// subtree removal a re-walk. No fingerprints are computed.
     #[test]
     fn stateless_policy_buckets_by_kind_and_extension() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let present_bsl = root.join("Present.bsl");
         std::fs::write(&present_bsl, "Процедура П() КонецПроцедуры").unwrap();
@@ -215,7 +215,7 @@ mod tests {
     /// rebuild — the old inline rules.
     #[test]
     fn baseline_policy_matches_inline_rules() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let modified = root.join("Modified.bsl");
         std::fs::write(&modified, "Процедура П() КонецПроцедуры").unwrap();
@@ -262,7 +262,7 @@ mod tests {
     /// A tracked `.xml` removal is a resolver input; both removals carry stats-delete keys.
     #[test]
     fn baseline_policy_gates_removals_on_the_baseline() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let tracked_bsl = root.join("Tracked.bsl");
         let untracked_bsl = root.join("Untracked.bsl");
@@ -299,7 +299,7 @@ mod tests {
     /// (search) policy matches case-insensitively, so the same path is classified.
     #[test]
     fn an_uppercase_extension_is_a_body_for_both_callers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let upper = root.join("Module.BSL");
         std::fs::write(&upper, "Процедура П() КонецПроцедуры").unwrap();

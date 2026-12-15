@@ -18,7 +18,7 @@ struct Stand {
 
 impl Stand {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path().join("1cv8");
         let cache = dir.path().join("cache");
         fs::create_dir_all(&root).unwrap();

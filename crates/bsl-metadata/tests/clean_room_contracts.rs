@@ -333,7 +333,7 @@ fn root_xml_flags_and_identity_survive_disk_loading() {
     assert_eq!(raw.uuid().to_string(), "15300000-0000-4000-8000-000000000006");
     assert!(raw.use_managed_form_in_ordinary_application());
     assert!(raw.use_ordinary_form_in_managed_application());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("Configuration.xml"), ROOT).unwrap();
     std::fs::create_dir(dir.path().join("CommonModules")).unwrap();
     std::fs::write(dir.path().join("CommonModules/ЁжModule.xml"), MODULE).unwrap();

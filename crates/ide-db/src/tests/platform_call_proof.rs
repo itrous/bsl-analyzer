@@ -23,7 +23,7 @@ fn write(root: &Path, relative: &str, text: &str) {
 
 impl Fixture {
     fn new(source: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let paths = ["base", "own", "other"].map(|name| directory.path().join(name));
         for root in &paths {
             write(root, "Configuration.xml", "<Configuration/>");

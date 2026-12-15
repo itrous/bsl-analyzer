@@ -85,7 +85,7 @@ fn findings_with(source_dir: &Path, flags: &[&str]) -> usize {
 
 #[test]
 fn a_config_at_the_project_root_applies_to_the_source_dir_below_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     write(
         &dir.path().join("bsl-analyzer.toml"),
@@ -96,14 +96,14 @@ fn a_config_at_the_project_root_applies_to_the_source_dir_below_it() {
 
 #[test]
 fn without_a_config_the_rule_still_reports() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     assert_eq!(findings(dir.path()), 1);
 }
 
 #[test]
 fn a_discovered_configs_relative_paths_resolve_against_its_own_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     write(
         &dir.path().join("ext/E/Configuration.xml"),
@@ -119,7 +119,7 @@ fn a_discovered_configs_relative_paths_resolve_against_its_own_directory() {
 
 #[test]
 fn extension_flags_stay_relative_to_the_source_dir_under_a_discovered_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     // A config above `-s` makes the project root differ from it; the flags are typed from `-s`.
     write(&dir.path().join("bsl-analyzer.toml"), "");
@@ -138,7 +138,7 @@ fn extension_flags_stay_relative_to_the_source_dir_under_a_discovered_config() {
 
 #[test]
 fn a_directory_without_a_configuration_is_not_replaced_by_one_above_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     write(&dir.path().join("bsl-analyzer.toml"), "");
     let loose = dir.path().join("loose");
@@ -167,7 +167,7 @@ fn a_directory_without_a_configuration_is_not_replaced_by_one_above_it() {
 
 #[test]
 fn a_configuration_nested_under_the_source_dir_stays_the_subject() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     fixture(dir.path());
     write(&dir.path().join("bsl-analyzer.toml"), "");
     write(&dir.path().join("src/old/Module.bsl"), "Процедура Старая() Экспорт\nКонецПроцедуры\n");
@@ -195,7 +195,7 @@ fn a_configuration_nested_under_the_source_dir_stays_the_subject() {
 
 #[test]
 fn an_extension_nested_under_the_source_dir_is_still_called_out() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let ext = dir.path().join("src/cfe/Ext");
     write(
         &ext.join("Configuration.xml"),
@@ -222,7 +222,7 @@ fn an_extension_nested_under_the_source_dir_is_still_called_out() {
 
 #[test]
 fn an_extension_named_by_the_source_dir_does_not_own_external_objects() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let ext = dir.path().join("src/cfe/Ext");
     write(
         &ext.join("Configuration.xml"),
@@ -262,7 +262,7 @@ fn an_extension_named_by_the_source_dir_does_not_own_external_objects() {
 fn a_source_dir_whose_name_is_not_utf8_is_not_swapped_for_its_lossy_spelling() {
     use std::os::unix::ffi::OsStringExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let requested = dir.path().join(std::ffi::OsString::from_vec(b"cf-\xff".to_vec()));
     fixture_at(&requested);
     // The spelling `to_string_lossy` gives the requested directory.

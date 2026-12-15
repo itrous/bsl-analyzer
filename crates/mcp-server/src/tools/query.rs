@@ -989,7 +989,7 @@ mod tests {
     /// literal `"extensions/provider-a"` would pass on Windows by luck and hide the defect.
     #[test]
     fn a_host_spelled_root_id_passes_the_gate() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let ext_rel = std::path::Path::new("extensions").join("provider-a");
         for (root, name) in [(dir.path().join("cf"), "Конфа"), (dir.path().join(&ext_rel), "Расш")]
         {

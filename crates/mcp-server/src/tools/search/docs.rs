@@ -306,7 +306,6 @@ mod tests {
     use rmcp::model::ErrorCode;
     use serde_json::json;
 
-    use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
     fn never() -> CancellationToken {
@@ -316,7 +315,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn find_docs_hits_carry_the_structured_listing_beside_the_text() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
         let document = crate::build_reference_documents()
@@ -358,7 +357,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn find_docs_returns_a_real_property_identity() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
         let (document, expected) = crate::build_reference_documents()
@@ -400,7 +399,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn search_docs_returns_a_real_constructor_identity_from_semantic_corpus() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mock = crate::state::test_support::spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let mut engine =
@@ -443,7 +442,7 @@ mod tests {
 
     #[test]
     fn doc_search_not_ready_and_empty_answers_are_structured_too() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
 
@@ -487,7 +486,7 @@ mod tests {
 
     #[test]
     fn search_docs_with_external_reference_baseline_uses_standard_semantic_validation() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
         let source = ExternalBaselineService::for_test(
@@ -522,7 +521,7 @@ mod tests {
 
     #[test]
     fn find_docs_rejects_local_fallback_when_reference_postgres_baseline_is_unavailable() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
 
@@ -558,7 +557,7 @@ mod tests {
 
     #[test]
     fn search_docs_rejects_reference_postgres_baseline_unavailability_before_semantic_validation() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
 
@@ -594,7 +593,7 @@ mod tests {
 
     #[test]
     fn search_docs_falls_back_to_local_sqlite_when_external_semantic_fails() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let engine = SearchEngine::fts_only(&db_path).unwrap();
 

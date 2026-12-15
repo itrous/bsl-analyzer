@@ -288,7 +288,7 @@ async fn opt_in_and_ast_admission_precede_any_http_request() {
 #[tokio::test]
 async fn selected_executor_failure_never_falls_back_to_epf() {
     let (listener, url) = listening();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let profile = crate::state::CheckExecutorProfile {
         program: temp.path().join("nonexistent-executor"),
         args: Vec::new(),

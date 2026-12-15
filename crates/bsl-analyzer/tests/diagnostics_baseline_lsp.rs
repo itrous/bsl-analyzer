@@ -87,7 +87,7 @@ fn drained_a_show_message(lsp: &Lsp) -> bool {
 
 #[test]
 fn legacy_extension_scope_warning_uses_lsp_channel_and_tracks_config_reload() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let main = dir.path().join("src/cf");
     let extension = dir.path().join("ext");
     std::fs::create_dir_all(&main).unwrap();

@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn clearing_the_build_cache_does_not_release_the_lock() {
-        let project = tempfile::tempdir().expect("temporary project should be created");
+        let project = stdx::test_temp::tempdir().expect("temporary project should be created");
         let source_dir = project.path().canonicalize().expect("project path should canonicalize");
         let _cleanup = RecordCleanup::for_key(McpProfile::Workspace, Some(&source_dir));
         let _first = ProcessRecordGuard::acquire(
@@ -284,7 +284,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_planted_in_the_project_is_never_written() {
-        let project = tempfile::tempdir().expect("temporary project should be created");
+        let project = stdx::test_temp::tempdir().expect("temporary project should be created");
         let source_dir = project.path().canonicalize().expect("project path should canonicalize");
         let victim = project.path().join("victim");
         std::fs::write(&victim, "keep").expect("victim file should be written");
@@ -312,8 +312,8 @@ mod tests {
 
     #[test]
     fn reference_servers_over_different_projects_do_not_exclude_each_other() {
-        let first_project = tempfile::tempdir().expect("first project should be created");
-        let second_project = tempfile::tempdir().expect("second project should be created");
+        let first_project = stdx::test_temp::tempdir().expect("first project should be created");
+        let second_project = stdx::test_temp::tempdir().expect("second project should be created");
 
         let _first_cleanup =
             RecordCleanup::for_key(McpProfile::Reference, Some(first_project.path()));
@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn exclusive_record_lock_rejects_a_second_server_and_is_released_on_drop() {
-        let project = tempfile::tempdir().expect("temporary project should be created");
+        let project = stdx::test_temp::tempdir().expect("temporary project should be created");
         let source_dir = project.path().canonicalize().expect("project path should canonicalize");
         let _cleanup = RecordCleanup::for_key(McpProfile::Workspace, Some(&source_dir));
         let first = ProcessRecordGuard::acquire(
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn process_record_tracks_actual_address_and_stopped_state() {
-        let project = tempfile::tempdir().expect("temporary project should be created");
+        let project = stdx::test_temp::tempdir().expect("temporary project should be created");
         let source_dir = project.path().canonicalize().expect("project path should canonicalize");
         let _cleanup = RecordCleanup::for_key(McpProfile::Workspace, Some(&source_dir));
         let mut guard = ProcessRecordGuard::acquire(

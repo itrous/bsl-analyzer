@@ -17,7 +17,7 @@ mod diagnostic_rules;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn diagnostic_rules_resident_preserves_occurrence_ranges_and_reloads_parameters() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let source = diagnostic_rules::project(dir.path());
     let client = client(dir.path()).await;
     let mut arguments = args("file");
@@ -168,7 +168,7 @@ async fn workspace_until_both_modules(client: &Client) {
 /// stays on one file system.
 #[cfg(unix)]
 fn replace_module(path: &Path, text: &str) {
-    let staging = tempfile::tempdir().unwrap();
+    let staging = stdx::test_temp::tempdir().unwrap();
     let staged = staging.path().join("Module.bsl");
     std::fs::write(&staged, text).unwrap();
     std::fs::rename(&staged, path).unwrap();
@@ -186,7 +186,7 @@ fn args(action: &str) -> Map<String, Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "необязательный тест: the whole MCP client path through the real watcher and resident, including the unreadable-file leg and its recovery; a lost kernel event or an apply that never happens raises no event, and calling the resident's apply directly would skip the path under test; запуск: cargo test -p mcp-server --test diagnostics_baseline -- --ignored"]
 async fn baseline_parity_partial_stale_error_recovery_and_cancellation() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     let first_rel = "CommonModules/Первый/Ext/Module.bsl";
     let first_body = "&НаСервере\nФункция Считать() Экспорт Возврат 1; КонецФункции\n";

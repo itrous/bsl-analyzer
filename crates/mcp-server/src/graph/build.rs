@@ -4407,7 +4407,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         fs::write(root.join("bsl-analyzer.toml"), "[source\n").unwrap();
@@ -4465,7 +4465,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -4552,11 +4552,11 @@ mod tests {
 
     #[test]
     fn workspace_cache_scope_graph_candidate_drift_rolls_back_before_publish() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let project = crate::project::at(root).unwrap();
-        let cache_parent = tempfile::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_project(
             &project,
             Some(&cache_parent.path().join("cache")),
@@ -4604,7 +4604,7 @@ mod tests {
     /// one — so the file has to be released on the way out or it stays for good.
     #[test]
     fn a_temp_build_file_is_removed_when_the_build_unwinds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("bsl-graph.db.building.1.0");
         std::fs::write(&path, b"a build in progress").unwrap();
 
@@ -4722,7 +4722,7 @@ mod tests {
         ignore = "необязательный тест: the stand must finish inside the installation wait; запуск: CARGO_TARGET_DIR=target-timing RUSTFLAGS='--cfg timing_contract' cargo test --workspace"
     )]
     fn a_replacement_waits_for_a_held_read_then_serves_the_next_generation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -4786,7 +4786,7 @@ mod tests {
         ignore = "необязательный тест: the stand must finish inside the installation wait; запуск: CARGO_TARGET_DIR=target-timing RUSTFLAGS='--cfg timing_contract' cargo test --workspace"
     )]
     fn a_replacement_waits_for_four_concurrent_reads() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -4829,7 +4829,7 @@ mod tests {
         ignore = "необязательный тест: the stand must finish inside the installation wait; запуск: CARGO_TARGET_DIR=target-timing RUSTFLAGS='--cfg timing_contract' cargo test --workspace"
     )]
     fn a_read_during_the_pause_is_refused_after_the_admission_wait() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -4861,7 +4861,7 @@ mod tests {
     /// renamed, the prepared replacement stays for the next attempt, and lending resumes.
     #[test]
     fn a_read_outlasting_the_wait_keeps_the_old_graph_and_the_replacement() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -4887,7 +4887,7 @@ mod tests {
     /// file is left behind.
     #[test]
     fn a_full_build_writes_one_counted_replacement_and_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let before = crate::graph_db::copy_audit();
@@ -4923,7 +4923,7 @@ mod tests {
     /// stopped before installing it, is installed instead of built again.
     #[test]
     fn a_replacement_left_before_installation_is_installed_without_rebuilding() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let format = crate::graph_db::SCHEMA_VERSION;
@@ -4942,7 +4942,7 @@ mod tests {
     /// hold on the graph — is not touched until that builder lets it go.
     #[test]
     fn a_replacement_held_by_another_builder_is_waited_for() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let candidate = graph_db_path(root).with_file_name("bsl-graph.pending.db");
@@ -4970,7 +4970,7 @@ mod tests {
     /// however finished its rows look.
     #[test]
     fn an_unfinished_replacement_is_rebuilt_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let format = crate::graph_db::SCHEMA_VERSION;
@@ -4987,7 +4987,7 @@ mod tests {
     #[test]
     fn a_replacement_is_not_reused_over_an_unclean_walk() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hidden = root.join("CommonModules").join("Hidden");
@@ -5015,7 +5015,7 @@ mod tests {
     /// the next build rather than installed.
     #[test]
     fn a_stale_replacement_of_this_program_is_rebuilt_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let format = crate::graph_db::SCHEMA_VERSION;
@@ -5030,7 +5030,7 @@ mod tests {
     /// used nor written over: the build stops and says where it is.
     #[test]
     fn a_replacement_of_unknown_origin_blocks_the_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let candidate = leave_a_candidate(root, None);
@@ -5053,7 +5053,7 @@ mod tests {
     /// spends a build on replacing it, nor renames anything over it.
     #[test]
     fn a_newer_database_format_is_neither_built_over_nor_replaced() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -5092,7 +5092,7 @@ mod tests {
     /// when file fingerprints match: the graph is rebuilt through the existing schema gate.
     #[test]
     fn previous_projection_format_is_rebuilt_before_serving() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -5120,7 +5120,7 @@ mod tests {
     /// the shared path by the rename makes the build stale, not the new answer.
     #[test]
     fn a_build_prepared_from_a_replaced_database_is_not_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, crate::graph::scan::workspace_fingerprint(root));
@@ -5144,7 +5144,7 @@ mod tests {
     /// it stands is the same one.
     #[test]
     fn every_publication_has_its_own_identity_and_a_reused_one_keeps_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let path = graph_db_path(root);
@@ -5176,7 +5176,7 @@ mod tests {
     /// removes.
     #[test]
     fn the_fused_writer_keys_each_module_by_its_own_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         let configuration = workspace.join("cf");
         let extension = dir.path().join("outside-ext");
@@ -5267,7 +5267,7 @@ mod tests {
     /// primary failure and minted a retry budget nothing had bought.
     #[test]
     fn a_failed_fused_build_answers_for_the_accounts_that_paid() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5313,7 +5313,7 @@ mod tests {
     /// that the file is momentarily held elsewhere.
     #[test]
     fn a_load_after_the_workspace_was_released_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5342,7 +5342,7 @@ mod tests {
     /// metadata says it could not read everything.
     #[test]
     fn a_warm_cache_publication_gives_its_claim_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5393,7 +5393,7 @@ mod tests {
 
     fn refused_boot_publication_gives_its_claim_back(stale: bool) {
         let which = if stale { "stale cache" } else { "fresh cache" };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let mut fingerprint = super::super::scan::workspace_fingerprint(root);
@@ -5444,7 +5444,7 @@ mod tests {
     #[test]
     fn an_incremental_patch_is_recorded_published_only_once_installed() {
         let body_edited = || {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path().to_path_buf();
             sample_workspace(&root);
             let graph = GraphState::for_workspace(root.clone());
@@ -5485,7 +5485,7 @@ mod tests {
 
     #[test]
     fn superseded_fused_writer_stops_mutating() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -5543,7 +5543,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5589,7 +5589,7 @@ mod tests {
     /// `Failed`, and it must be spent exactly once, not re-armed for ever.
     #[test]
     fn fresh_nudge_during_failed_build_rearms_graph_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -5619,7 +5619,7 @@ mod tests {
 
     #[test]
     fn original_transient_arms_withheld_build_until_trigger() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
         cache.ensure().unwrap();
@@ -5662,7 +5662,7 @@ mod tests {
 
     #[test]
     fn terminal_publish_refusals_do_not_rearm() {
-        let released_dir = tempfile::tempdir().unwrap();
+        let released_dir = stdx::test_temp::tempdir().unwrap();
         let released_cache = crate::cache::WorkspaceCacheLayout::for_workspace(released_dir.path());
         released_cache.ensure().unwrap();
         let released_lease = crate::workspace_lease::WorkspaceLease::claim_cache(&released_cache);
@@ -5686,7 +5686,7 @@ mod tests {
         released_graph.record_load_failure(false, released_error);
         assert!(!released_graph.owes_failed());
 
-        let superseded_dir = tempfile::tempdir().unwrap();
+        let superseded_dir = stdx::test_temp::tempdir().unwrap();
         let superseded_cache =
             crate::cache::WorkspaceCacheLayout::for_workspace(superseded_dir.path());
         superseded_cache.ensure().unwrap();
@@ -5715,7 +5715,7 @@ mod tests {
 
     #[test]
     fn operation_error_waits_for_fresh_work_without_losing_its_origin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5759,7 +5759,7 @@ mod tests {
     /// the observable because it is what the build persists.
     #[test]
     fn a_cold_build_does_not_take_modules_from_its_own_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -5794,7 +5794,7 @@ mod tests {
     fn fresh_and_cached_publication_paths_propagate_final_install_refusal() {
         let refuse_install = super::super::snapshot::refuse_snapshot_install_for_test;
 
-        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_dir = stdx::test_temp::tempdir().unwrap();
         let fresh_root = fresh_dir.path();
         sample_workspace(fresh_root);
         let fresh = GraphState::for_workspace(fresh_root.to_path_buf());
@@ -5824,7 +5824,7 @@ mod tests {
         ));
         assert!(fresh.snapshot().is_none(), "fresh publish never becomes ready");
 
-        let clean_dir = tempfile::tempdir().unwrap();
+        let clean_dir = stdx::test_temp::tempdir().unwrap();
         let clean_root = clean_dir.path();
         sample_workspace(clean_root);
         seed_cache(clean_root, workspace_fingerprint(clean_root));
@@ -5838,7 +5838,7 @@ mod tests {
         assert!(clean.owes_failed());
         assert!(clean.snapshot().is_none(), "clean adoption never becomes ready");
 
-        let stale_dir = tempfile::tempdir().unwrap();
+        let stale_dir = stdx::test_temp::tempdir().unwrap();
         let stale_root = stale_dir.path();
         sample_workspace(stale_root);
         let mut stale_fingerprint = workspace_fingerprint(stale_root);
@@ -5859,7 +5859,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn incremental_publication_retries_changed_snapshot_install() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -5968,7 +5968,7 @@ mod tests {
     /// publication afterwards, nothing is copied or replaced, and nothing is left beside it.
     #[test]
     fn a_point_patch_is_written_into_the_published_file_and_copies_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -6010,7 +6010,7 @@ mod tests {
     /// rolled back, the file still holds the publication it held, and the refusal says why.
     #[test]
     fn lost_ownership_before_the_commit_rolls_the_patch_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let fixture = patch_fixture(root);
         let before = fs::read(&fixture.db).unwrap();
@@ -6051,7 +6051,7 @@ mod tests {
         ignore = "waits on file-change events without a bound of its own, and a run under load on Windows outlasted any limit"
     )]
     fn a_hub_event_between_post_scan_and_commit_catches_up_a_private_candidate() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -6121,7 +6121,7 @@ mod tests {
 
     #[test]
     fn a_full_candidate_catches_up_an_aba_body_edit_before_installation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -6167,7 +6167,7 @@ mod tests {
 
     #[test]
     fn a_full_candidate_publishes_the_fingerprint_after_catch_up() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -6213,7 +6213,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_full_candidate_resumes_its_catchup_without_a_second_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let hub = crate::graph::test_support::workspace_hub(root);
@@ -6302,7 +6302,7 @@ mod tests {
     /// twice is not tried a third time.
     #[test]
     fn a_patch_that_outlasts_its_budget_is_rolled_back_and_the_repeat_is_counted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let fixture = patch_fixture(root);
 
@@ -6328,7 +6328,7 @@ mod tests {
 
     #[test]
     fn a_budgeted_patch_is_applied_to_a_private_backup_without_a_full_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let fixture = patch_fixture(dir.path());
         let full_builds = fixture.graph.full_builds_started.load(Ordering::SeqCst);
         let super::super::snapshot::Pausing::Paused(pause) =
@@ -6372,7 +6372,7 @@ mod tests {
 
     #[test]
     fn a_full_sqlite_candidate_preserves_the_good_publication_and_operation_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let fixture = patch_fixture(dir.path());
         let base = publication_base(&fixture.db).unwrap();
         let before = fs::read(&fixture.db).unwrap();
@@ -6408,7 +6408,7 @@ mod tests {
 
     #[test]
     fn an_expired_incremental_candidate_deadline_keeps_the_backup_private() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let fixture = patch_fixture(dir.path());
         let base = publication_base(&fixture.db).unwrap();
         let before = fs::read(&fixture.db).unwrap();
@@ -6454,7 +6454,7 @@ mod tests {
     /// is refused for a later attempt with nothing written.
     #[test]
     fn a_patch_does_not_wait_long_for_another_writer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let fixture = patch_fixture(root);
         let other = rusqlite::Connection::open(&fixture.db).unwrap();
@@ -6571,7 +6571,7 @@ mod tests {
             announce_and_wait(&fixture.db.display().to_string());
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let (child, db) = spawn_patch_child(TEST, "BEFORE", root);
         let db = PathBuf::from(db);
@@ -6619,7 +6619,7 @@ mod tests {
             announce_and_wait(&format!("{length} {}", fixture.db.display()));
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (child, announced) = spawn_patch_child(TEST, "SPILL", dir.path());
         let (length, db) = announced.split_once(' ').unwrap();
         let (length, db) = (length.parse::<u64>().unwrap(), PathBuf::from(db));
@@ -6667,7 +6667,7 @@ mod tests {
             announce_and_wait(&fixture.db.display().to_string());
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (child, db) = spawn_patch_child(TEST, "BOOT", dir.path());
         kill(child);
         let mut journal = PathBuf::from(&db).into_os_string();
@@ -6717,7 +6717,7 @@ mod tests {
             announce_and_wait(&format!("{} {}", fixture.meta.publication_id, fixture.db.display()));
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let (child, announced) = spawn_patch_child(TEST, "AFTER", dir.path());
         let (publication, db) = announced.split_once(' ').unwrap();
         let (publication, db) = (publication.to_owned(), PathBuf::from(db));
@@ -6739,7 +6739,7 @@ mod tests {
     fn a_point_patch_refreshes_the_search_context_against_its_own_publication() {
         use super::super::test_support::{wait_publish_pass_within, WAIT_CEILING};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let signals = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6779,7 +6779,7 @@ mod tests {
 
     #[test]
     fn invalid_cached_graph_falls_back_without_rearming_ownership_retry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let path = graph_db_path(root);
@@ -6796,7 +6796,7 @@ mod tests {
 
     #[test]
     fn full_reload_changed_install_serves_no_stale_generation_and_retries() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -6824,7 +6824,7 @@ mod tests {
     /// when the backoff runs out.
     #[test]
     fn a_failed_reload_is_owed_behind_its_backoff() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         // Keep a hub for the graph's observation boundary, but record this test's fact
@@ -6874,7 +6874,7 @@ mod tests {
     /// the failed reload owed: the graph still reads behind and the alarm stays armed.
     #[test]
     fn a_failed_reload_whose_retry_is_held_stays_owed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let lease = crate::workspace_lease::WorkspaceLease::claim_cache_without_heartbeat(
@@ -6933,7 +6933,7 @@ mod tests {
     /// failure itself arms the alarm, with no drift needed to have arrived meanwhile.
     #[test]
     fn a_refused_first_build_is_owed_a_retry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -6950,7 +6950,7 @@ mod tests {
     /// the workspace and serves overview/node/neighbors from the opened handle.
     #[test]
     fn loads_workspace_and_serves_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -6999,8 +6999,8 @@ mod tests {
 
     #[test]
     fn explicit_cache_layout_builds_graph_outside_workspace() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache = stdx::test_temp::tempdir().unwrap();
         let root = workspace.path();
         sample_workspace(root);
         let layout = crate::cache::WorkspaceCacheLayout::from_root(cache.path().to_path_buf());
@@ -7017,7 +7017,7 @@ mod tests {
     /// rebuild — so its `revision` and `built_at` survive the load.
     #[test]
     fn reuses_a_matching_cached_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -7035,7 +7035,7 @@ mod tests {
 
     #[test]
     fn fresh_generation_reuses_completed_cache() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -7135,7 +7135,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../bsl-metadata/fixtures/extension_metadata"
         ));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let base = root.join("src/cf/Base");
         copy_dir(&fixture.join("base"), &base);
@@ -7251,7 +7251,7 @@ extensions = [
     #[test]
     fn a_publication_with_a_hidden_subtree_is_marked_force_stale() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let closed = root.join("closed");
@@ -7319,7 +7319,7 @@ extensions = [
     /// The positive control for the verdict wiring: a healthy tree publishes clean.
     #[test]
     fn a_publication_over_a_healthy_tree_is_not_force_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -7337,7 +7337,7 @@ extensions = [
     #[test]
     fn a_cache_is_not_adopted_fresh_over_an_unclean_scan() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, workspace_fingerprint(root));
@@ -7365,7 +7365,7 @@ extensions = [
     /// post-scan bracket reports the straddle instead.
     #[test]
     fn the_build_does_not_see_files_added_after_the_pre_scan() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let project = crate::graph::ProjectSnapshot::load(root);
@@ -7415,7 +7415,7 @@ extensions = [
     fn published_roots_come_from_the_same_project_snapshot_as_the_graph() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let configuration = root.join("cf");
         fs::create_dir_all(&configuration).unwrap();
@@ -7456,7 +7456,7 @@ extensions = [
     /// on the calling thread, and parallel tests cannot pollute the reading.
     #[test]
     fn a_full_publication_walks_the_tree_exactly_twice() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -7479,7 +7479,7 @@ extensions = [
 
     #[test]
     fn strict_context_provider_check_rejects_file_drift_and_force_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -7537,7 +7537,7 @@ extensions = [
     /// bracket's post-scan. Historically this path walked six times.
     #[test]
     fn an_incremental_reload_walks_the_tree_exactly_twice() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -7571,7 +7571,7 @@ extensions = [
     #[test]
     fn an_unclean_scan_disables_the_incremental_path() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let graph = GraphState::for_workspace(root.to_path_buf());
@@ -7604,7 +7604,7 @@ extensions = [
 
     #[test]
     fn incremental_publish_propagates_transient_refusal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
@@ -7644,7 +7644,7 @@ extensions = [
     /// "still indexing" — while the pre-claimed catch-up reload replaces it.
     #[test]
     fn serves_stale_cache_and_catches_up() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         seed_cache(root, {
@@ -7680,7 +7680,7 @@ extensions = [
     /// freshness would report phantom drift after every hub-patched entry.
     #[test]
     fn fp_map_fold_matches_walk_fold() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -7706,7 +7706,7 @@ extensions = [
     /// a coherent snapshot) is never reused even if its fingerprint matches.
     #[test]
     fn rebuilds_when_cached_build_is_force_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let fp = workspace_fingerprint(root);
@@ -7731,7 +7731,7 @@ extensions = [
     /// one — only a build that rewrites the module restores its rows.
     #[test]
     fn an_unreadable_module_is_recorded_in_the_artefact() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let blind = root.join("CommonModules/Слепой/Ext/Module.bsl");
@@ -7802,7 +7802,7 @@ extensions = [
     /// rewrites, and a module nobody edits is never rewritten again.
     #[test]
     fn a_patch_records_only_the_holes_whose_rows_it_rewrote() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // The artefact keys rows by the walk's canonical spelling, and production
         // hands the patch paths from that same walk. A root reached through a link
         // (the temp dir is one on macOS) would have this stand comparing spellings
@@ -7897,7 +7897,7 @@ extensions = [
     /// node-kind tallies, edge counts, durable ids, dispatch and in-degree.
     #[test]
     fn sqlite_build_matches_in_memory_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -7976,7 +7976,7 @@ extensions = [
     /// edge under `edge_kinds=["query_ref"]`.
     #[test]
     fn neighbors_edge_kinds_filter_isolates_one_kind() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -8073,7 +8073,7 @@ extensions = [
     /// and covering only `node` is how `overview` would ship without a location at all.
     #[test]
     fn served_nodes_carry_a_location_or_a_machine_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8145,7 +8145,7 @@ extensions = [
     /// BOTH ranges; the pair itself stays, because the file is still that file.
     #[test]
     fn a_drifted_file_loses_its_ranges_but_keeps_its_pair() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8203,7 +8203,7 @@ extensions = [
     /// the wrong bytes.
     #[test]
     fn a_body_edit_drops_the_enclosing_range_while_the_name_survives() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8269,7 +8269,7 @@ extensions = [
     #[cfg(unix)]
     #[test]
     fn a_projection_that_cannot_use_a_file_does_not_open_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8337,7 +8337,7 @@ extensions = [
 
     #[test]
     fn node_bodies_respect_output_budget() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8382,7 +8382,7 @@ extensions = [
     /// with no methods reports `not_found`.
     #[test]
     fn module_node_resolves_on_demand_and_lists_members() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8441,7 +8441,7 @@ extensions = [
     /// case.
     #[test]
     fn cross_batch_mdo_node_id_matches_fold() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
 
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -8517,7 +8517,7 @@ extensions = [
     /// replaces — same fields, signatures, bodies, edges and budget behaviour.
     #[test]
     fn sqlite_serving_matches_in_memory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -8666,7 +8666,7 @@ extensions = [
     /// to the in-memory renderer for the same facts.
     #[test]
     fn graph_context_renders_method_outbound_facts_from_sqlite() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         // A client method that calls a server method and reads a catalog via a manager.
         write_common_module(
@@ -8759,7 +8759,7 @@ extensions = [
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -8837,7 +8837,7 @@ extensions = [
     fn fused_writer_preserves_embeddings_for_unchanged_files() {
         use ide::FusedChunkSink;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let source = dir.path();
         let file = source.join("CommonModule.bsl");
         fs::write(&file, "Процедура Делать() Экспорт\nКонецПроцедуры").unwrap();
@@ -8917,7 +8917,7 @@ extensions = [
         use ide::FusedChunkSink;
 
         for rooted in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let source = dir.path().join("workspace");
             let metadata = source.join("CommonModules/Eligible/Ext/Module.bsl");
             let epf = source.join("Ext/ObjectModule.bsl");
@@ -8996,7 +8996,7 @@ extensions = [
     /// the concurrent `map_with` path is exercised, not the one-module-per-batch case.
     #[test]
     fn parallel_multi_module_batch_matches_in_memory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write(
@@ -9122,7 +9122,7 @@ extensions = [
     /// `(in_degree desc, durable id asc)`. Guards the tie-break parity.
     #[test]
     fn neighbors_tie_break_matches_across_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Ядро", true, "&НаСервере\nФункция Цель() Экспорт КонецФункции");
@@ -9193,7 +9193,7 @@ extensions = [
     /// case-insensitively on its type and object name.
     #[test]
     fn sqlite_serving_bad_id_and_case_insensitive_mdo() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write(
@@ -9271,7 +9271,7 @@ extensions = [
 
     #[test]
     fn fingerprint_changes_on_bsl_edit_and_xml_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -9298,7 +9298,7 @@ extensions = [
     /// files-only, this drift would be invisible forever.
     #[test]
     fn fingerprint_topology_component_tracks_a_depends_on_only_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         let base = workspace_fingerprint(root);
@@ -9312,7 +9312,7 @@ extensions = [
     /// Adding a valid, explicitly scoped extension must change the topology component.
     #[test]
     fn a_scoped_extension_changes_the_topology_component() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(root, "Configuration.xml", "<Configuration/>");
@@ -9336,7 +9336,7 @@ extensions = [
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         seed_cache(root, workspace_fingerprint(root));
@@ -9377,7 +9377,7 @@ extensions = [
     /// workspace's answer.
     #[test]
     fn a_stale_cache_from_another_topology_is_not_published() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         seed_cache(root, workspace_fingerprint(root));
@@ -9538,7 +9538,7 @@ extensions = [
     /// even when project files and extension topology are identical, so the old graph is rebuilt.
     #[test]
     fn none_to_auto_invalidates_cached_graph_across_process_restarts() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let executable = std::env::current_exe().unwrap();
         for mode in ["none", "auto"] {
@@ -9562,7 +9562,7 @@ extensions = [
     /// declared topology changes, even though not one indexed file moved.
     #[test]
     fn cached_build_is_not_reused_after_a_topology_only_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         seed_cache(root, workspace_fingerprint(root));
@@ -9582,7 +9582,7 @@ extensions = [
     /// a later reload can classify drift granularly. `sig_hash` is NULL for now.
     #[test]
     fn build_persists_per_file_fingerprints_for_bsl_and_xml() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -9652,7 +9652,7 @@ extensions = [
     /// the body-only fast path relies on.
     #[test]
     fn sig_hash_stable_across_body_edit_changes_on_signature_edit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(
@@ -9782,7 +9782,7 @@ extensions = [
     /// rows, would disagree with one of the two edges in the same answer.
     #[test]
     fn an_edge_carries_one_place_per_call_and_each_place_cuts_that_call() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -9868,7 +9868,7 @@ extensions = [
     /// request and nothing else.
     #[test]
     fn an_edge_not_asked_about_is_silent_and_an_edge_without_a_place_names_why() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -9911,7 +9911,7 @@ extensions = [
     /// no call site at all, and says it with the other code.
     #[test]
     fn a_metadata_derived_edge_says_it_has_no_call_site() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -9944,7 +9944,7 @@ extensions = [
     /// truncation, and that is the answer this rule exists to forbid.
     #[test]
     fn one_drifted_span_takes_the_whole_place_list_with_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -9992,7 +9992,7 @@ extensions = [
     /// passes every other gate here and fails this pair.
     #[test]
     fn a_capped_place_list_is_declared_and_still_counts_what_it_did_not_show() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -10041,7 +10041,7 @@ extensions = [
 
     #[test]
     fn a_cross_batch_callback_registration_resolves_its_external_handler() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(
@@ -10100,7 +10100,7 @@ extensions = [
     /// call satisfies would degrade this whole class into a false drift, silently.
     #[test]
     fn every_body_derived_edge_kind_publishes_its_place_on_a_fresh_build() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10166,7 +10166,7 @@ extensions = [
     /// the input it cannot fail.
     #[test]
     fn a_span_that_slid_onto_a_longer_name_is_drift_and_not_a_confirmation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(
             root,
@@ -10386,7 +10386,7 @@ extensions = [
     /// referenced elsewhere) without touching any signature.
     #[test]
     fn incremental_update_matches_full_rebuild() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10462,7 +10462,7 @@ extensions = [
     /// counts and resolves them (case-insensitively, localized type accepted).
     #[test]
     fn sqlite_build_includes_form_nodes_and_contains_edges() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10535,7 +10535,7 @@ extensions = [
     /// XML, not the body, and the incremental reprojection never re-derives it.
     #[test]
     fn incremental_body_edit_preserves_form_nodes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10597,7 +10597,7 @@ extensions = [
     /// elements off the form, and each form attribute off the form.
     #[test]
     fn sqlite_build_models_form_hierarchy_and_attributes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10709,7 +10709,7 @@ extensions = [
     /// never re-derived by the incremental reprojection).
     #[test]
     fn incremental_body_edit_preserves_form_hierarchy_and_attributes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -10770,7 +10770,7 @@ extensions = [
     /// touched by no code still gets its attribute / tabular-section / column nodes.
     #[test]
     fn sqlite_build_includes_mdo_attribute_catalog() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         // Контрагенты has attributes + a tabular section but is referenced by NO code.
@@ -10857,7 +10857,7 @@ extensions = [
     /// re-derived incrementally, and the catalog is stable under body edits.
     #[test]
     fn incremental_body_edit_preserves_mdo_attribute_catalog() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog_with_attributes(root, "Контрагенты", 1);
@@ -10910,7 +10910,7 @@ extensions = [
     /// path produce no edge (no dangling).
     #[test]
     fn sqlite_build_links_form_data_to_object_fields() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog_with_attributes(root, "Контрагенты", 1);
@@ -11051,7 +11051,7 @@ extensions = [
     /// byte-identical to a full rebuild — build-only, never re-derived incrementally.
     #[test]
     fn incremental_body_edit_preserves_data_binding_edges() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog_with_attributes(root, "Контрагенты", 1);
@@ -11104,7 +11104,7 @@ extensions = [
     /// spelling a full rebuild would adopt but the DB-pinned fast path cannot).
     #[test]
     fn incremental_update_bails_on_aux_casing_drift() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -11151,7 +11151,7 @@ extensions = [
     /// different canonical spelling on a full rebuild).
     #[test]
     fn incremental_update_bails_on_dropped_shared_aux() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -11189,7 +11189,7 @@ extensions = [
     /// consistent (the fast path cannot reconstruct cross-module first-seen ordering).
     #[test]
     fn incremental_update_bails_on_recorded_casing_variant() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Номенклатура", 1);
@@ -11249,7 +11249,7 @@ extensions = [
     /// so a later single-module reload refuses the fast path for it.
     #[test]
     fn incremental_update_records_newly_introduced_casing_variant() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_catalog(root, "Товары", 1);
@@ -11337,7 +11337,7 @@ extensions = [
     /// rebuild. The reprojection set is the one `caller_delta_plan` derives.
     #[test]
     fn caller_delta_update_matches_full_rebuild_on_method_removal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(
@@ -11418,7 +11418,7 @@ extensions = [
     /// reverse index, not `edges_to`. Byte-identical to a full rebuild.
     #[test]
     fn caller_delta_update_matches_full_rebuild_on_method_addition() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Ядро", true, "&НаСервере\nПроцедура М() Экспорт КонецПроцедуры");
@@ -11509,7 +11509,7 @@ extensions = [
     #[test]
     fn a_cross_batch_unread_base_body_still_bars_the_extension_from_answering() {
         fn build_and_dump(base_body_unreadable: bool) -> Vec<String> {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
             write_common_module(
@@ -11581,7 +11581,7 @@ extensions = [
     /// exactly the same nothing.
     #[test]
     fn an_incremental_unread_transition_declines_the_body_only_fast_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         // Readable but empty: the call falls through to the extension body.
@@ -11659,7 +11659,7 @@ extensions = [
     /// next door; they have to be found by the module SCOPE they were barred from.
     #[test]
     fn healing_a_body_reprojects_callers_barred_into_a_sibling_body() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Сервер", true, "");
@@ -11759,7 +11759,7 @@ extensions = [
     /// across batches an unregistered file answers "readable" and the case hides.
     #[test]
     fn caller_delta_update_heals_a_target_that_was_unread_at_build_time() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Ядро", true, "&НаСервере\nПроцедура М() Экспорт КонецПроцедуры");
@@ -11826,7 +11826,7 @@ extensions = [
     /// full rebuild.
     #[test]
     fn incremental_body_edit_refreshes_unresolved_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Ядро", true, "&НаСервере\nПроцедура М() Экспорт КонецПроцедуры");
@@ -11874,7 +11874,7 @@ extensions = [
     /// bucket, and `.xml` drift is flagged for the (forced) full-rebuild path.
     #[test]
     fn classify_changes_buckets_add_remove_modify_and_flags_xml() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
 
@@ -11938,10 +11938,10 @@ extensions = [
 
     #[test]
     fn external_change_paths_log_with_root_identity_and_relative_file_path() {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
         let configuration = workspace.path().join("src/cf");
         fs::create_dir_all(&configuration).unwrap();
-        let external = tempfile::tempdir().unwrap();
+        let external = stdx::test_temp::tempdir().unwrap();
         // Assembled by component: a stored key resolves back to a host path, and a mixed
         // spelling of the same file (host and `/` separators together) would not equal it.
         let external_file = ["CommonModules", "Ext", "Ext", "Module.bsl"]
@@ -11985,7 +11985,7 @@ extensions = [
             "src/cf/Catalogs/Товары.xml",
             "paths under the workspace keep their existing relative spelling"
         );
-        let unregistered = tempfile::tempdir().unwrap();
+        let unregistered = stdx::test_temp::tempdir().unwrap();
         assert_eq!(
             relative_event_path(
                 &unregistered.path().join("secret/Module.bsl"),
@@ -12002,7 +12002,7 @@ extensions = [
     /// where the removed method (and its caller's edge) is gone.
     #[test]
     fn drift_with_signature_change_reloads_via_caller_delta() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(
@@ -12129,7 +12129,7 @@ extensions = [
     /// dedup collapses the duplicate reachable paths identically).
     #[test]
     fn scan_file_stats_matches_reference() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         write_common_module(root, "Сервер", true, "&НаСервере\nФункция Ч() Экспорт КонецФункции");
@@ -12160,7 +12160,7 @@ extensions = [
         // A scan-root that is itself a FILE (a misconfigured extension path), which the
         // partitioning must still stat rather than silently drop. It lives OUTSIDE the
         // directory roots so it is reachable ONLY as an explicit file-root.
-        let ext_dir = tempfile::tempdir().unwrap();
+        let ext_dir = stdx::test_temp::tempdir().unwrap();
         let file_root = ext_dir.path().join("Standalone.xml");
         std::fs::write(&file_root, "<Configuration/>").unwrap();
         let mut roots = scan_roots(root);
@@ -12287,13 +12287,13 @@ mod form_twin_tests {
     #[test]
     fn a_case_variant_form_module_builds_the_same_graph_shape() {
         let body = "&НаКлиенте\nПроцедура ПриОткрытии() Сервер.Считать();\nКонецПроцедуры";
-        let lower = tempfile::tempdir().unwrap();
+        let lower = stdx::test_temp::tempdir().unwrap();
         sample_workspace(lower.path());
         write(lower.path(), "Catalogs/C/Forms/F/Ext/Form/Module.bsl", body);
         let lower_out = lower.path().join("out/graph.db");
         build(lower.path(), &lower_out);
 
-        let upper = tempfile::tempdir().unwrap();
+        let upper = stdx::test_temp::tempdir().unwrap();
         sample_workspace(upper.path());
         write(upper.path(), "Catalogs/C/Forms/F/Ext/Form/Module.BSL", body);
         let upper_out = upper.path().join("out/graph.db");
@@ -12317,7 +12317,7 @@ mod form_twin_tests {
 
     #[test]
     fn local_mdo_attribute_and_form_xml_delta_matches_cold_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write_catalog_attribute(root, "Товары", "ИНН");
@@ -12500,7 +12500,7 @@ mod form_twin_tests {
 
     #[test]
     fn adding_and_removing_form_module_with_existing_xml_matches_cold_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         write(
@@ -12702,7 +12702,7 @@ mod form_twin_tests {
 
     #[test]
     fn removing_and_restoring_the_sole_form_module_matches_cold_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         std::fs::remove_file(root.join("CommonModules/Клиент/Ext/Module.bsl")).unwrap();
@@ -12721,7 +12721,7 @@ mod form_twin_tests {
 
     #[test]
     fn removing_and_restoring_the_sole_ordinary_module_matches_cold_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         std::fs::remove_file(root.join("CommonModules/Клиент/Ext/Module.bsl")).unwrap();
@@ -12735,7 +12735,7 @@ mod form_twin_tests {
 
     #[test]
     fn public_reload_roundtrips_the_sole_form_module_with_custom_catalog_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         setup_custom_catalog_workspace(root);
         let module_rel = "Catalogs/Товары/Forms/Карточка/Ext/Form/Module.bsl";
@@ -12746,7 +12746,7 @@ mod form_twin_tests {
 
     #[test]
     fn public_reload_roundtrips_the_sole_ordinary_module_with_custom_catalog_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         setup_custom_catalog_workspace(root);
         let module_rel = "CommonModules/Единственный/Ext/Module.bsl";
@@ -12757,7 +12757,7 @@ mod form_twin_tests {
 
     #[test]
     fn public_reload_accepts_empty_fingerprints_for_current_schema_zero_module_graph() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         std::fs::remove_file(root.join("CommonModules/Клиент/Ext/Module.bsl")).unwrap();
@@ -12805,7 +12805,7 @@ mod form_twin_tests {
 
     #[test]
     fn adding_and_removing_a_bsl_module_matches_a_cold_projection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         crate::graph::test_support::write_common_module(
@@ -12949,7 +12949,7 @@ mod form_twin_tests {
 
     #[test]
     fn metadata_version_bump_and_touch_publish_without_bsl_reprojection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
         let config_xml_v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -13118,7 +13118,7 @@ mod cache_refusal_tests {
     /// loader as a stale one while it catches up, which looks the same from outside.
     #[test]
     fn a_complete_current_cache_is_published_as_current_without_a_refusal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let db = seeded(root);
 
@@ -13136,7 +13136,7 @@ mod cache_refusal_tests {
 
     #[test]
     fn a_missing_graph_file_is_named_missing_with_its_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let db = graph_path(root);
@@ -13163,7 +13163,7 @@ mod cache_refusal_tests {
     #[cfg(unix)]
     #[test]
     fn an_unreachable_graph_file_is_not_named_missing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let db = graph_path(root);
@@ -13184,7 +13184,7 @@ mod cache_refusal_tests {
 
     #[test]
     fn a_file_that_is_not_sqlite_reports_the_sqlite_cause_and_falls_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let db = graph_path(root);
@@ -13205,7 +13205,7 @@ mod cache_refusal_tests {
     fn a_b0_schema_cache_is_rebuilt_before_serving() {
         const B0_SCHEMA_VERSION: u32 = 25;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let db = seeded(root);
         let expected = crate::graph_db::SCHEMA_VERSION;
@@ -13228,7 +13228,7 @@ mod cache_refusal_tests {
 
     #[test]
     fn a_newer_schema_names_found_and_expected_and_is_not_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let db = seeded(root);
         let expected = crate::graph_db::SCHEMA_VERSION;
@@ -13259,7 +13259,7 @@ mod cache_refusal_tests {
             ("nodes", "is missing node/edge counts (incomplete build)"),
             ("edges", "is missing node/edge counts (incomplete build)"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let root = dir.path();
             let db = seeded(root);
             edit_meta(&db, &format!("DELETE FROM meta WHERE key = '{key}'"));
@@ -13274,7 +13274,7 @@ mod cache_refusal_tests {
 
     #[test]
     fn a_force_stale_cache_is_named_incomplete_and_not_served() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         let db = seeded(root);
         edit_meta(&db, "INSERT OR REPLACE INTO meta (key, value) VALUES ('force_stale', '1')");
@@ -13290,7 +13290,7 @@ mod cache_refusal_tests {
     /// refusal keeps SQLite's own cause, and nothing is published or declared usable.
     #[test]
     fn a_journal_that_cannot_be_recovered_keeps_its_sqlite_cause() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
         let db = graph_path(root);

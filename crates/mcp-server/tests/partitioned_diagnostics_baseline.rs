@@ -91,7 +91,7 @@ fn args(action: &str) -> Map<String, Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_baseline_uses_one_snapshot_for_file_workspace_error_and_recovery() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = stdx::test_temp::tempdir().unwrap();
     let root = temp.path();
     for source in ["src/cf", "src/cfe/A", "src/cfe/B"] {
         write(root, &format!("{source}/Configuration.xml"), "<Configuration/>");

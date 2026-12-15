@@ -610,7 +610,7 @@ mod case_parity_tests {
     /// поставить нечем.
     #[test]
     fn configuration_level_modules_resolve_by_their_bare_kind_label() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         root_with_config(root, "Configuration.xml");
         write(&root.join("Ext/ManagedApplicationModule.bsl"), "//");
@@ -631,7 +631,7 @@ mod case_parity_tests {
 
     #[test]
     fn an_object_module_at_the_ext_root_names_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         root_with_config(root, "Configuration.xml");
         write(&root.join("Ext/ObjectModule.bsl"), "//");
@@ -647,7 +647,7 @@ mod case_parity_tests {
     /// неконвенционное имя тела остаётся индексируемым, как и раньше.
     #[test]
     fn an_unconventional_single_module_file_is_still_indexed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         root_with_config(root, "Configuration.xml");
         write(
@@ -665,7 +665,7 @@ mod case_parity_tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn every_branch_of_the_index_takes_case_variant_conventional_segments() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         // Корень: CONFIGURATION.XML целиком в другом регистре + корневой модуль.
         root_with_config(root, "CONFIGURATION.XML");
@@ -699,7 +699,7 @@ mod case_parity_tests {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn the_command_branch_takes_case_variant_segments() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         root_with_config(root, "Configuration.xml");
         write(

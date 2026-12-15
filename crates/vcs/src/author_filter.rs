@@ -547,7 +547,7 @@ mod tests {
         t.write("Module.bsl", &vendor_file());
         t.commit_as(VENDOR.0, VENDOR.1, "vendor");
 
-        let outside = tempfile::tempdir().unwrap();
+        let outside = stdx::test_temp::tempdir().unwrap();
         let path = outside.path().join("Ext.bsl");
         std::fs::write(&path, "Перем Внешняя;\n").unwrap();
 
@@ -627,14 +627,14 @@ mod tests {
 
     #[test]
     fn missing_repository_is_a_typed_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let err = AuthorFilter::new(dir.path(), vec!["x".into()]).unwrap_err();
         assert!(matches!(err, AuthorFilterError::NoRepository(_)), "{err}");
     }
 
     #[test]
     fn bare_and_unborn_repositories_retain_their_typed_errors() {
-        let bare = tempfile::tempdir().unwrap();
+        let bare = stdx::test_temp::tempdir().unwrap();
         let _repo = Repository::init_bare(bare.path()).unwrap();
         let err = AuthorFilter::new(bare.path(), vec![VENDOR.0.to_string()]).unwrap_err();
         assert!(matches!(err, AuthorFilterError::BareRepository), "{err}");

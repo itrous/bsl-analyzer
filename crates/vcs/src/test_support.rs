@@ -12,7 +12,7 @@ pub(crate) struct TestRepo {
 
 impl TestRepo {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let repo = Repository::init(dir.path()).unwrap();
         {
             let mut config = repo.config().unwrap();

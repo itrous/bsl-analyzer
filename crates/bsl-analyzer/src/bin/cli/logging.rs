@@ -290,7 +290,7 @@ mod tests {
         use rmcp::ServiceExt;
         use std::{io::Write, time::Duration};
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let path = directory.path().join("daemon.log");
         let mut writer = bounded::BoundedLog::open(&path, true).unwrap();
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -428,7 +428,7 @@ mod tests {
             return;
         }
         const TEST: &str = "an_explicit_log_file_is_appended_across_starts";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         fs::write(&log, SENTINEL).unwrap();
 
@@ -444,7 +444,7 @@ mod tests {
             return;
         }
         const TEST: &str = "a_pid_log_file_a_new_process_inherits_is_appended";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         // Two processes the OS gave the same pid, one after the other.
         let log = expand_log_file_path(dir.path().join("run-{pid}.log"), 4242);
         assert_eq!(log, dir.path().join("run-4242.log"));
@@ -464,7 +464,7 @@ mod tests {
             return;
         }
         const TEST: &str = "a_setup_error_after_the_file_is_opened_keeps_its_bytes";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         fs::write(&log, SENTINEL).unwrap();
 
@@ -483,7 +483,7 @@ mod tests {
         }
         const TEST: &str =
             "an_unwritable_explicit_log_fails_and_a_default_one_falls_back_to_stderr";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let unwritable = dir.path().join("a-directory");
         fs::create_dir(&unwritable).unwrap();
 
@@ -514,7 +514,7 @@ mod tests {
             return;
         }
         const TEST: &str = "a_log_over_the_threshold_is_rotated_to_its_trail";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         let trail = dir.path().join("run.log.prev");
         write_log_with_tail(&log, SENTINEL, SENTINEL, OVER);
@@ -536,7 +536,7 @@ mod tests {
             return;
         }
         const TEST: &str = "a_log_below_the_threshold_is_appended_and_leaves_no_trail";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         // Short of the threshold by more than the one line the child writes.
         write_log_with_tail(&log, SENTINEL, SENTINEL, bounded::EXPLICIT_LOG_BYTES - 4096);
@@ -557,7 +557,7 @@ mod tests {
             return;
         }
         const TEST: &str = "the_daemon_default_log_rotates_at_the_daemon_limit";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         write_log_with_tail(&log, SENTINEL, SENTINEL, bounded::LOG_BYTES + 128);
 
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn writing_past_the_threshold_rotates_while_running_and_replaces_existing_trail() {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("run.log");
         let trail = dir.path().join("run.log.prev");
         fs::write(&trail, "an older trail").unwrap();
@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn writing_below_the_threshold_leaves_no_trail() {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("run.log");
         let mut log = bounded::BoundedLog::with_limit(&path, true, 100).unwrap();
 
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn shared_explicit_and_daemon_writers_follow_the_same_live_file_across_rotations() {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let path = dir.path().join("shared.log");
         let trail = dir.path().join("shared.log.prev");
         let mut explicit_a = bounded::BoundedLog::with_limit(&path, true, 128).unwrap();
@@ -638,7 +638,7 @@ mod tests {
             return;
         }
         const TEST: &str = "explicit_log_rejects_symlinks_without_modifying_the_target";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let target = dir.path().join("target.log");
         let link = dir.path().join("current.log");
         fs::write(&target, "untouched").unwrap();
@@ -659,7 +659,7 @@ mod tests {
             return;
         }
         const TEST: &str = "a_rotation_that_cannot_happen_keeps_the_old_log_and_starts";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let log = dir.path().join("run.log");
         let trail = dir.path().join("run.log.prev");
         fs::create_dir(&trail).unwrap();
@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn pruning_removes_only_old_dead_siblings_of_the_pid_pattern() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let pattern = dir.path().join("run-{pid}.log");
         let own = dir.path().join("run-100.log");
@@ -759,7 +759,7 @@ mod tests {
             return;
         }
         const TEST: &str = "pruning_preserves_real_live_process_log_and_removes_exited_child_log";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
 
         let dead_pid = exited_child_pid(TEST);
@@ -793,7 +793,7 @@ mod tests {
     /// the process's own expanded log path, never from the process's working directory.
     #[test]
     fn pruning_scans_the_directory_of_the_own_log_not_of_the_pattern() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let own = dir.path().join("bsl-analyzer-100.log");
         let old_match = dir.path().join("bsl-analyzer-200.log");
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn pruning_handles_repeated_pid_placeholders_and_prev_suffix_patterns() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
 
         let multi_pattern = dir.path().join("run-{pid}-{pid}.log");
@@ -854,7 +854,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pruning_skips_symlinks_matching_the_pid_pattern() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let pattern = dir.path().join("run-{pid}.log");
         let own = dir.path().join("run-100.log");
@@ -877,7 +877,7 @@ mod tests {
             return;
         }
         const TEST: &str = "start_logging_ignores_env_pid_pattern_when_caller_passes_none";
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let day = Duration::from_secs(24 * 60 * 60);
         let log = dir.path().join("other.log");
         let dead_pid = exited_child_pid(TEST);

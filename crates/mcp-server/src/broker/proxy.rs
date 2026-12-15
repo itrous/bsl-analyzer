@@ -446,7 +446,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_supervised_connect_neither_launches_nor_falls_back() {
-        let src = TempDir::new().unwrap();
+        let src = stdx::test_temp::tempdir().unwrap();
         let key = key_for(&src);
 
         let error = connect_existing(&key, std::process::id())
@@ -470,7 +470,6 @@ mod tests {
             use std::time::Duration;
 
             use rmcp::ServiceExt;
-            use tempfile::TempDir;
 
             use super::{connect, connect_existing, key_for, TokioStream};
             use crate::broker::{self, BackendKey};
@@ -493,7 +492,7 @@ mod tests {
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
             async fn the_supervised_connect_takes_only_the_named_daemon() {
-                let src = TempDir::new().unwrap();
+                let src = stdx::test_temp::tempdir().unwrap();
                 let key = key_for(&src);
                 let backend = tokio::spawn(broker::daemon::run(
                     || Ok(reference_server()),

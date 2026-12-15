@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn package_round_trips_and_detects_tampering() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let package = dir.path().join("pkg");
         let manifest =
             write_package(&package, b"{\"types\":[]}", "fixture", Some("8.3.27.1"), "test")
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn explicit_output_never_replaces_an_existing_directory() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let taken = dir.path().join("taken");
         fs::create_dir_all(&taken).unwrap();
         fs::write(taken.join("keep.txt"), b"keep").unwrap();
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn slot_serves_the_latest_publication_and_concurrent_writers_all_succeed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let slot = std::sync::Arc::new(Slot::new(dir.path().join("slot")));
         assert!(slot.read().is_err());
         slot.publish(b"{\"a\":1}", "a", None, "t", &[("source.json", b"one")]).unwrap();
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_publication_whose_generation_cannot_move_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let slot = Slot::new(dir.path().join("slot"));
         slot.publish(b"{\"v\":1}", "v", None, "t", &[]).unwrap();
         // The generation file cannot be replaced: a directory stands in its way.
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn publish_removes_superseded_packages_and_crash_leftovers() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let slot = Slot::new(dir.path().join("slot"));
         slot.publish(b"{\"v\":0}", "v", None, "t", &[]).unwrap();
         let first = fs::read_to_string(slot.dir().join(CURRENT)).unwrap();
@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn directory_without_manifest_is_refused_and_legacy_json_is_accepted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         assert!(read_local(dir.path()).unwrap_err().contains(MANIFEST_FILE_NAME));
         let legacy = dir.path().join("corpus.json");
         fs::write(&legacy, b"{}").unwrap();

@@ -2097,7 +2097,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tempfile::tempdir;
 
     /// How many times the embedding pass has entered the publication fence on this lease — a
     /// refused attempt and its retry both count, and the count is how a test knows the pass
@@ -2139,7 +2138,7 @@ mod tests {
         test_utils::with_subscriber(
             tracing_subscriber::registry().with(Capture(records.clone())),
             || {
-                let directory = tempdir().unwrap();
+                let directory = stdx::test_temp::tempdir().unwrap();
                 let path = directory.path().join("unused.db");
                 let flight = super::EmbedFlight::in_flight_for_test();
                 SharedState::spawn_embed_pass(
@@ -2474,7 +2473,7 @@ mod tests {
     /// extension from the root table carried by the graph's exact project snapshot.
     #[test]
     fn production_publish_hook_transitions_live_search_roots() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_root_layout(&workspace, true);
 
@@ -2579,9 +2578,9 @@ mod tests {
         fn assemble(
             first_build: impl FnOnce(&std::path::Path) -> crate::graph::GraphState,
         ) -> Self {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let workspace = dir.path().to_path_buf();
-            let outside = tempdir().unwrap();
+            let outside = stdx::test_temp::tempdir().unwrap();
             let targets: Vec<std::path::PathBuf> = ["one", "two"]
                 .iter()
                 .map(|name| {
@@ -2791,10 +2790,10 @@ mod tests {
     /// and the root table would stay frozen at its boot contents.
     #[test]
     fn publish_hook_transitions_roots_when_the_cache_lives_outside_the_workspace() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_root_layout(&workspace, true);
-        let external = tempdir().unwrap();
+        let external = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::from_root(external.path().to_path_buf());
         cache.ensure().unwrap();
 
@@ -2846,7 +2845,7 @@ mod tests {
     /// holding the outer engine mutex that serializes `search_code`.
     #[test]
     fn production_root_validation_runs_off_the_engine_mutex() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_root_layout(&workspace, true);
         let db_path = crate::cache::search_db_path(&workspace);
@@ -2909,7 +2908,7 @@ mod tests {
     #[test]
     #[ignore = "необязательный тест: флак полного прогона, https://github.com/itrous/bsl-analyzer/issues/589"]
     fn event_across_root_validation_keeps_the_old_table_and_retry_obligation() {
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_root_layout(&workspace, true);
         let db_path = crate::cache::search_db_path(&workspace);
@@ -3049,7 +3048,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -3088,7 +3087,7 @@ mod tests {
         let _lock = env_lock();
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let mut engine =
             SearchEngine::new(&workspace.join("search.db"), mock_semantic_config(&mock)).unwrap();
@@ -3131,7 +3130,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let closed = workspace.join("closed");
         std::fs::create_dir(&closed).unwrap();
@@ -3192,7 +3191,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         let broken = workspace.join("Broken.bsl");
         std::fs::write(&broken, "Процедура Ломкая()\nКонецПроцедуры").unwrap();
@@ -3255,7 +3254,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         // A chunk with NO embedding (pending): the kick must fill it.
         {
@@ -3339,7 +3338,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         // A chunk that is already embedded (no pending), so a proceeding pass returns fast.
         {
@@ -3410,7 +3409,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         // A real CommonModule so its method resolves to a graph id and the graph renders context.
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
@@ -3542,7 +3541,7 @@ mod tests {
         use bsl_search::{PointPublish, SearchEngine, Store};
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         // Server-only as declared: the graph renders "Dispatch: server | сервер" for its method.
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
@@ -3784,7 +3783,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, Store};
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -3953,7 +3952,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4059,7 +4058,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4180,7 +4179,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let leftover_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4303,7 +4302,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let leftover_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4423,7 +4422,7 @@ mod tests {
         use bsl_search::{Chunk, ChunkKind, SearchEngine, Store};
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4529,7 +4528,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4604,7 +4603,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
         write_common_module(&workspace, "Сервер", "Функция Считать() Экспорт КонецФункции");
         let module_rel = "CommonModules/Сервер/Ext/Module.bsl";
@@ -4735,7 +4734,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let seed = |db: &std::path::Path| {
             let mut store = Store::open(db).unwrap();
@@ -4791,7 +4790,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         let chunk = |name: &str| Chunk {
             kind: ChunkKind::Procedure,
@@ -4907,7 +4906,7 @@ mod tests {
     fn payload_lifecycle_workspace_failure_is_retained_until_an_admitted_retry() {
         let _lock = env_lock();
         let (server, calls) = spawn_counting_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         seed_pending_embedding(&db_path);
         let engine = crate::state::shared_engine(Some(
@@ -4962,7 +4961,7 @@ mod tests {
         let _lock = env_lock();
         let _reset = ResetEmbeddingRefusals;
         let (server, calls) = spawn_counting_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         force_embed_refusals(&cache.search_db_path(), 1, 0);
 
@@ -4983,8 +4982,8 @@ mod tests {
         let _reset = ResetEmbeddingRefusals;
         let (bystander_server, _) = spawn_counting_embedding_server();
         let (victim_server, victim_calls) = spawn_counting_embedding_server();
-        let bystander_dir = tempdir().unwrap();
-        let victim_dir = tempdir().unwrap();
+        let bystander_dir = stdx::test_temp::tempdir().unwrap();
+        let victim_dir = stdx::test_temp::tempdir().unwrap();
         let bystander_cache =
             crate::cache::WorkspaceCacheLayout::for_workspace(bystander_dir.path());
         let victim_cache = crate::cache::WorkspaceCacheLayout::for_workspace(victim_dir.path());
@@ -5010,7 +5009,7 @@ mod tests {
         let _lock = env_lock();
         let _reset = ResetEmbeddingRefusals;
         let (server, calls) = spawn_counting_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         force_embed_refusals(&cache.search_db_path(), 0, 1);
 
@@ -5038,8 +5037,8 @@ mod tests {
 
         let _lock = env_lock();
         let (server, calls) = spawn_counting_embedding_server();
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         let project = crate::project::at(workspace.path()).unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_project(
@@ -5131,8 +5130,8 @@ mod tests {
 
         let _lock = env_lock();
         let (server, calls) = spawn_counting_embedding_server();
-        let workspace = tempdir().unwrap();
-        let cache_parent = tempdir().unwrap();
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
         std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(workspace.path().join("bsl-analyzer.toml"), "[source]\nroot = \".\"\n")
             .unwrap();
@@ -5247,7 +5246,7 @@ mod tests {
         for request_rerun in [false, true] {
             let _reset = ResetEmbeddingRefusals;
             let (server, calls) = spawn_counting_embedding_server();
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
             cache.ensure().unwrap();
             let db_path = cache.search_db_path();
@@ -5323,7 +5322,7 @@ mod tests {
         let _lock = env_lock();
         let _reset = ResetEmbeddingRefusals;
         let (server, _) = spawn_counting_embedding_server();
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         // The PUBLICATION, which is what this test is named for. Forcing the preflight instead
         // exercised the admission check and left the publish path — the one the deadline is
@@ -5349,7 +5348,7 @@ mod tests {
         let mock = spawn_mock_embedding_server(vec![1.0, 0.0, 0.0]);
         let _env = mock_embedding_env(&mock);
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         cache.ensure().unwrap();
         let db_path = cache.search_db_path();
@@ -5453,7 +5452,7 @@ mod tests {
             super::EmbedFencePoint::Apply(2),
             super::EmbedFencePoint::Swap,
         ] {
-            let dir = tempdir().unwrap();
+            let dir = stdx::test_temp::tempdir().unwrap();
             let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
             cache.ensure().unwrap();
             let db_path = cache.search_db_path();
@@ -5513,7 +5512,7 @@ mod tests {
         }
         *super::EMBED_FENCE_HOOK.lock().unwrap() = None;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
         cache.ensure().unwrap();
         let db_path = cache.search_db_path();
@@ -5581,7 +5580,7 @@ mod tests {
         super::FORCE_EMBED_PASS_PANIC.store(true, Ordering::SeqCst);
         let _reset = ResetPanic;
 
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("search.db");
         {
             let mut store = Store::open(&db_path).unwrap();
@@ -5655,7 +5654,6 @@ mod lexical_first_pass_tests {
         env_lock, mock_semantic_config, spawn_latched_embedding_server,
     };
     use bsl_search::SearchEngine;
-    use tempfile::tempdir;
 
     fn roots(workspace: &std::path::Path) -> bsl_search::WorkspaceRoots {
         bsl_search::WorkspaceRoots::build(workspace, workspace, &[]).0
@@ -5668,7 +5666,7 @@ mod lexical_first_pass_tests {
     fn a_local_edit_serves_lexically_before_a_slow_embedder_answers() {
         let _lock = env_lock();
         let (url, latch) = spawn_latched_embedding_server(vec![1.0, 0.0, 0.0]);
-        let dir = tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
         std::fs::write(
             workspace.join("Changed.bsl"),

@@ -4348,7 +4348,7 @@ mod tests {
     fn ibcmd_path_keeps_linux_name_and_executable_validation() {
         use std::os::unix::fs::PermissionsExt;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let designer = directory.path().join("1cv8");
         let ibcmd = directory.path().join("ibcmd");
         fs::write(&designer, b"designer stub").unwrap();
@@ -4444,7 +4444,7 @@ mod tests {
         );
         assert_eq!(result.failure.as_ref().unwrap().code, "position_unavailable");
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let workspace = JobWorkspace { path: root.path().join("already-removed-owned-job") };
         let result = super::super::tests::guard_future(
             finish_with_cleanup(result, workspace),
@@ -4514,7 +4514,7 @@ mod tests {
 
     #[test]
     fn native_module_writer_preserves_second_and_later_line_boms() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let path = directory.path().join("module.bsl");
         create_private_file(&path).unwrap();
         let double_bom = prepare_native_module(
@@ -4680,7 +4680,7 @@ mod tests {
         use std::time::{Duration, Instant};
         use tokio_util::sync::CancellationToken;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let designer = root.path().join("1cv8");
         let ibcmd = root.path().join("ibcmd");
         fs::write(&designer, b"stub").unwrap();
@@ -4967,7 +4967,7 @@ mod tests {
             ("Russian", "English", ScriptVariant::English),
             ("English", "Russian", ScriptVariant::Russian),
         ] {
-            let root = tempfile::tempdir().unwrap();
+            let root = stdx::test_temp::tempdir().unwrap();
             let base_xml = root.path().join("base");
             let extension_xml = root.path().join("extension");
             for (path, variant) in [(&base_xml, base), (&extension_xml, extension)] {
@@ -5046,7 +5046,7 @@ mod tests {
 
     #[test]
     fn synthetic_common_module_is_discoverable_from_its_owned_source_tree() {
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let common_modules = root.path().join("CommonModules");
         fs::create_dir(&common_modules).unwrap();
         fs::write(
@@ -5078,8 +5078,8 @@ mod tests {
         use crate::native_check::commands::CheckModulesMode as Mode;
         use crate::native_check::types::ModuleType;
 
-        let base = tempfile::tempdir().unwrap();
-        let extension = tempfile::tempdir().unwrap();
+        let base = stdx::test_temp::tempdir().unwrap();
+        let extension = stdx::test_temp::tempdir().unwrap();
         fs::write(
             base.path().join("Configuration.xml"),
             "<Configuration><UseManagedFormInOrdinaryApplication>true</UseManagedFormInOrdinaryApplication></Configuration>",
@@ -5138,7 +5138,7 @@ mod tests {
     async fn startup_cleanup_removes_only_owned_directories_and_never_follows_symlinks() {
         use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5178,7 +5178,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5258,7 +5258,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        let directory = tempfile::tempdir().unwrap();
+        let directory = stdx::test_temp::tempdir().unwrap();
         let ready = directory.path().join("group-ready");
         let child_pid_path = directory.path().join("descendant-pid");
         let body = format!(
@@ -5332,7 +5332,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = stdx::test_temp::tempdir().unwrap();
         let jobs = root.path().join("owned-jobs");
         fs::create_dir(&jobs).unwrap();
         fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
@@ -5510,8 +5510,8 @@ mod tests {
             }
         }
 
-        let owned = tempfile::tempdir().unwrap().path().canonicalize().unwrap();
-        let foreign = tempfile::tempdir().unwrap().path().canonicalize().unwrap();
+        let owned = stdx::test_temp::tempdir().unwrap().path().canonicalize().unwrap();
+        let foreign = stdx::test_temp::tempdir().unwrap().path().canonicalize().unwrap();
         let pid = 1416293;
         let pgid = 1416290;
         let start = 68553836;

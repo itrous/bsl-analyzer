@@ -46,7 +46,7 @@ async fn mcp_file(client: &McpClient, path: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_baseline_cli_mcp_lsp_parity() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path();
     for source in ["src/cf", "src/cfe/Ext"] {
         std::fs::create_dir_all(root.join(source)).unwrap();

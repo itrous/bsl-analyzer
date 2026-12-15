@@ -398,13 +398,13 @@ mod tests {
 
     #[test]
     fn missing_file_is_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         assert_eq!(VendorSupport::load(dir.path()).unwrap(), None);
     }
 
     #[test]
     fn file_is_found_under_ext() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let ext = dir.path().join(bsl_conventions::ConventionalName::Ext.canonical());
         std::fs::create_dir(&ext).unwrap();
         std::fs::write(ext.join(PARENT_CONFIGURATIONS_BIN), fixture(&[(1, EDITABLE, EDITABLE)]))
@@ -418,7 +418,7 @@ mod tests {
     /// reads its uuid next to the map.
     #[test]
     fn configuration_root_uuid_is_read_with_the_map() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let ext = dir.path().join(bsl_conventions::ConventionalName::Ext.canonical());
         std::fs::create_dir(&ext).unwrap();
         std::fs::write(ext.join(PARENT_CONFIGURATIONS_BIN), fixture(&[(1, ROOT, ROOT)])).unwrap();
@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn configuration_uuid_accepts_xml_whitespace_and_long_preambles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("Ext")).unwrap();
         std::fs::write(
             dir.path().join("Ext/ParentConfigurations.bin"),
