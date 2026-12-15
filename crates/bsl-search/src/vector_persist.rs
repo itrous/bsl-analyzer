@@ -348,7 +348,7 @@ fn fsync_file(path: &Path) -> Result<(), SearchError> {
 /// itself is already atomic for in-process consistency, this only hardens crash durability).
 fn fsync_parent_dir(path: &Path) {
     if let Some(dir) = path.parent() {
-        // gate-exempt: the vector cache file, not a configuration source
+        // gate-exempt: a handle on the cache directory, opened only to fsync it; no content is read
         if let Ok(handle) = fs::File::open(dir) {
             let _ = handle.sync_all();
         }

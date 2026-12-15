@@ -362,16 +362,35 @@ pub const EXEMPT_MARKER: &str = "gate-exempt:";
 /// names directories (relative to `src_dir`) whose reads are not source reads at all, each of
 /// which the caller has to defend.
 pub fn unmarked_raw_reads(src_dir: &Path, skip_dirs: &[&str]) -> Vec<String> {
-    let mut found = Vec::new();
-    scan_dir(src_dir, src_dir, skip_dirs, &mut found);
-    found.sort();
-    found
+    scan_tree(src_dir, skip_dirs).0
 }
 
-fn scan_dir(root: &Path, dir: &Path, skip_dirs: &[&str], found: &mut Vec<String>) {
+/// The exemptions under `src_dir` that do not hold up: a [`EXEMPT_MARKER`] with no reason (fewer
+/// than [`MIN_REASON_WORDS`] words) or one that covers no raw read. A marker covers exactly ONE
+/// read, the first raw read on its line or within four lines below it, so a reason written for
+/// one read cannot silently shelter its neighbour; a marker left behind when the read under it
+/// was gated or removed is reported rather than kept as a standing excuse.
+pub fn exemption_defects(src_dir: &Path, skip_dirs: &[&str]) -> Vec<String> {
+    scan_tree(src_dir, skip_dirs).1
+}
+
+/// Fewest words a `gate-exempt:` reason may have.
+pub const MIN_REASON_WORDS: usize = 3;
+
+fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut defects = Vec::new();
     let mut test_only = Vec::new();
-    declared_test_modules(dir, &mut test_only);
-    scan_dir_inner(root, dir, skip_dirs, &test_only, found);
+    declared_test_modules(src_dir, &mut test_only);
+    scan_dir_inner(src_dir, src_dir, skip_dirs, &test_only, &mut found, &mut defects);
+    found.sort();
+    defects.sort();
+    (found, defects)
+}
+
+/// `#[cfg(test)]`, or `#[cfg(all(test, ...))]` (test code that is also platform-specific).
+fn is_test_cfg(line: &str) -> bool {
+    line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,")
 }
 
 /// Names of the modules the crate declares `#[cfg(test)] mod name;`, whose files hold nothing
@@ -387,7 +406,7 @@ fn declared_test_modules(dir: &Path, out: &mut Vec<String>) {
             let text = text.replace("\r\n", "\n");
             let lines: Vec<&str> = text.lines().map(str::trim).collect();
             for pair in lines.windows(2) {
-                if pair[0] == "#[cfg(test)]" && pair[1].ends_with(';') {
+                if is_test_cfg(pair[0]) && pair[1].ends_with(';') {
                     let declaration = pair[1].trim_end_matches(';');
                     if let Some(name) = declaration.rsplit(' ').next() {
                         if declaration.contains("mod ") {
@@ -406,6 +425,7 @@ fn scan_dir_inner(
     skip_dirs: &[&str],
     test_only: &[String],
     found: &mut Vec<String>,
+    defects: &mut Vec<String>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -421,22 +441,44 @@ fn scan_dir_inner(
             if skip_dirs.contains(&relative.as_str()) {
                 continue;
             }
-            scan_dir_inner(root, &path, skip_dirs, test_only, found);
+            scan_dir_inner(root, &path, skip_dirs, test_only, found, defects);
         } else if name.ends_with(".rs") {
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            scan_text(&relative, &text, found);
+            scan_text_full(&relative, &text, found, defects);
         }
     }
 }
 
+#[cfg(test)]
 fn scan_text(file: &str, text: &str, found: &mut Vec<String>) {
+    scan_text_full(file, text, found, &mut Vec::new());
+}
+
+/// A `gate-exempt:` comment seen by the scan, and whether a raw read has claimed it.
+struct Marker {
+    line: usize,
+    reason_words: usize,
+    claimed: bool,
+}
+
+/// The reason after the marker on `line`, when `line` carries a comment with one.
+fn marker_reason(line: &str) -> Option<usize> {
+    let at = line.find(EXEMPT_MARKER)?;
+    if !line[..at].contains("//") {
+        return None;
+    }
+    Some(line[at + EXEMPT_MARKER.len()..].split_whitespace().count())
+}
+
+fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut Vec<String>) {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
+    let mut markers: Vec<Marker> = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let code = lines[index].trim_start();
         // A `#[cfg(test)] mod name {` is skipped to its closing brace, wherever it is nested.
-        if code == "#[cfg(test)]" {
+        if is_test_cfg(code) {
             // Other attributes may sit between the cfg and the module they apply to.
             let mut at = index + 1;
             while lines.get(at).is_some_and(|next| next.trim_start().starts_with("#[")) {
@@ -454,7 +496,7 @@ fn scan_text(file: &str, text: &str, found: &mut Vec<String>) {
                 // unreliable over a whole test module (braces inside strings and chars), and
                 // production code does not follow one. A nested module is counted out.
                 if !lines[index].starts_with(' ') {
-                    return;
+                    break;
                 }
                 let mut depth = 0i32;
                 index = at;
@@ -469,19 +511,37 @@ fn scan_text(file: &str, text: &str, found: &mut Vec<String>) {
                 continue;
             }
         }
+        if let Some(reason_words) = marker_reason(lines[index]) {
+            markers.push(Marker { line: index, reason_words, claimed: false });
+        }
         let raw = !code.starts_with("//")
             && ["fs::read(", "fs::read_to_string(", "File::open("]
                 .iter()
                 .any(|needle| code.contains(needle))
             && !code.contains("read_gate::");
         if raw {
-            let exempt =
-                lines[index.saturating_sub(4)..=index].iter().any(|l| l.contains(EXEMPT_MARKER));
-            if !exempt {
-                found.push(format!("{file}:{}: {}", index + 1, code.trim_end()));
+            let claimed = markers
+                .iter_mut()
+                .rev()
+                .find(|marker| !marker.claimed && marker.line + 4 >= index && marker.line <= index);
+            match claimed {
+                Some(marker) => marker.claimed = true,
+                None => found.push(format!("{file}:{}: {}", index + 1, code.trim_end())),
             }
         }
         index += 1;
+    }
+    for marker in &markers {
+        if !marker.claimed {
+            defects
+                .push(format!("{file}:{}: `{EXEMPT_MARKER}` covers no raw read", marker.line + 1));
+        }
+        if marker.reason_words < MIN_REASON_WORDS {
+            defects.push(format!(
+                "{file}:{}: `{EXEMPT_MARKER}` needs a reason of at least {MIN_REASON_WORDS} words",
+                marker.line + 1
+            ));
+        }
     }
 }
 
@@ -783,6 +843,46 @@ mod tests {
         assert!(found[0].starts_with("x.rs:1:") && found[1].starts_with("x.rs:10:"), "{found:?}");
     }
 
+    #[test]
+    fn an_exemption_covers_one_read_has_a_reason_and_is_not_left_behind() {
+        let (mut found, mut defects) = (Vec::new(), Vec::new());
+        let text = "// gate-exempt: our own cache file\n\
+                    fn a() { std::fs::read(p); }\n\
+                    fn a2() { std::fs::read_to_string(q); }\n\
+                    fn b() {\n\
+                    // gate-exempt: cache\n\
+                    std::fs::read(r);\n\
+                    // gate-exempt: this one reads nothing at all\n\
+                    }\n";
+        scan_text_full("x.rs", text, &mut found, &mut defects);
+        // The marker shelters the first read below it and only that: the second read is
+        // unmarked, though both are within four lines of the comment.
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("x.rs:3:"), "{found:?}");
+        defects.sort();
+        assert_eq!(defects.len(), 2, "{defects:?}");
+        assert!(defects[0].contains("x.rs:5") && defects[0].contains("at least 3 words"));
+        assert!(defects[1].contains("x.rs:7") && defects[1].contains("covers no raw read"));
+    }
+
+    #[test]
+    fn a_platform_specific_test_module_is_test_code_too() {
+        let mut found = Vec::new();
+        let text = "fn prod() { std::fs::read(p); }\n\
+                    #[cfg(all(test, unix))]\nmod tests {\n    fn t() { std::fs::read(p); }\n}\n";
+        scan_text("x.rs", text, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("x.rs:1:"), "{found:?}");
+    }
+
+    #[test]
+    fn control_a_marked_read_with_a_real_reason_is_clean() {
+        let (mut found, mut defects) = (Vec::new(), Vec::new());
+        let text = "fn a() {\n    // gate-exempt: the lease file this tool writes\n    std::fs::read(p);\n}\n\
+                    fn b() { std::fs::read(p); // gate-exempt: the lease file this tool writes\n}\n";
+        scan_text_full("x.rs", text, &mut found, &mut defects);
+        assert!(found.is_empty() && defects.is_empty(), "{found:?} {defects:?}");
+    }
 
     #[test]
     fn a_pause_that_began_inside_the_ttl_is_still_seen_by_the_reader_after_it_opened() {

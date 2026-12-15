@@ -688,6 +688,7 @@ fn file_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
         let hashed: Vec<_> = (0..workers)
             .map(|worker| {
                 scope.spawn(move || -> io::Result<Vec<(usize, blake3::Hash)>> {
+                    // gate-exempt: the daemon executable hashed for its identity, not a source
                     let mut file = std::fs::File::open(path)?;
                     let mut buf = Vec::with_capacity(CHUNK as usize);
                     let mut out = Vec::new();

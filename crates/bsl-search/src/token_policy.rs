@@ -32,7 +32,7 @@ impl TokenPolicy {
         if max_tokens == 0 || expected_sha256.len() != 64 {
             return Err(invalid_config());
         }
-        // gate-exempt: the token policy config file, not a configuration source
+        // gate-exempt: the tokenizer model file named by the search config, not a configuration source
         let bytes = std::fs::read(path).map_err(|_| invalid_config())?;
         let tokenizer_sha256 =
             Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
