@@ -12,6 +12,7 @@ use super::{lifecycle::lock_inner, resident::HoleOrigin, DiagnosticsState, Diagn
 pub(crate) struct BasePublication {
     pub(crate) snapshot: WorkspaceSnapshot,
     pub(crate) changes: Option<Vec<ide_host_core::PublishedChange>>,
+    pub(crate) holes: Vec<String>,
     pub(crate) project: project_model::Project,
 }
 
@@ -53,7 +54,12 @@ impl DiagnosticsState {
             CatchUp::Changes(deltas) => (resident.db.snapshot(), Some(deltas)),
             CatchUp::Reseed(snapshot) => (*snapshot, None),
         };
-        Some(BasePublication { snapshot, changes, project: resident.project().clone() })
+        Some(BasePublication {
+            snapshot,
+            changes,
+            holes: resident.holes.keys().cloned().collect(),
+            project: resident.project().clone(),
+        })
     }
 
     pub(crate) fn take_worktree_backend(&self) -> Option<WorkspaceBackend> {
@@ -69,6 +75,7 @@ impl DiagnosticsState {
         snapshot: &WorkspaceSnapshot,
         roots: bsl_search::WorkspaceRoots,
         project: project_model::Project,
+        shared_holes: Vec<String>,
     ) {
         let mut by_path = HashMap::new();
         let mut holes = HashMap::new();
@@ -88,6 +95,9 @@ impl DiagnosticsState {
                 }
                 DiskFileState::Deleted => {}
             }
+        }
+        for path in shared_holes {
+            holes.entry(path).or_insert(HoleOrigin::Admitted);
         }
         let resident = Self::resident_from_backend(project, roots, None, db, by_path, holes);
         let mut inner = lock_inner(&self.inner);

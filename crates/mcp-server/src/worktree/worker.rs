@@ -14,7 +14,7 @@ use std::{
 };
 
 use bsl_search::worktree::{WorktreeSearchIndex, WorktreeSearchSession, WorktreeVectorError};
-use ide_host_core::{WorkspaceBackend, WorkspaceSnapshot, WorktreeBackend};
+use ide_host_core::{DiskFileState, WorkspaceBackend, WorkspaceSnapshot, WorktreeBackend};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use project_model::WorktreeRootReader;
 
@@ -150,10 +150,10 @@ pub(super) fn run(
     let mut pause = None;
     while !control.stopped() {
         let reconcile_due = Instant::now() >= next_reconcile;
-        if reconcile_due {
+        if reconcile_due && worker.replacement_sources_changed() {
             // File events can be missed (a write through a hard link or another
-            // host on a network volume); periodically re-verify the pinned roots.
-            control.request_reconcile();
+            // host on a network volume); only a real difference fences requests.
+            control.rescan();
         }
         if last_drain.elapsed() >= Duration::from_millis(500) {
             if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = drain.try_send(()) {
@@ -170,7 +170,6 @@ pub(super) fn run(
                 };
                 if generation != base
                     || published != control.sequence.load(Ordering::Acquire)
-                    || reconcile_due
                     || worker.profile_changed(index.as_deref())
                 {
                     drop(index);
@@ -226,6 +225,49 @@ impl Builder<'_> {
         }
         let guard = self.owner.search_engine().try_snapshot().ok_or(())?;
         Ok(guard.as_ref().and_then(|engine| engine.embedder_clone()))
+    }
+
+    fn replacement_sources_changed(&self) -> bool {
+        let Ok(snapshot) = self.disk.workspace_snapshot() else { return false };
+        let Some(opener) = snapshot.disk_file_opener() else { return false };
+        for file in &snapshot.files {
+            if file.root_id != base_db::BSL_SOURCE_ROOT
+                && file.root_id != base_db::METADATA_SOURCE_ROOT
+            {
+                continue;
+            }
+            if !self
+                .ticket
+                .view
+                .replacements
+                .iter()
+                .any(|root| root.relative_path(&file.path).is_some())
+            {
+                continue;
+            }
+            match file.state {
+                DiskFileState::Readable { revision: 0 } => {
+                    if !file.path.exists() {
+                        return true;
+                    }
+                }
+                DiskFileState::Readable { revision } => {
+                    match base_db::read_disk_revision_with(|| opener.open(&file.path)) {
+                        Ok((actual, _)) if actual == revision => {}
+                        _ => return true,
+                    }
+                }
+                DiskFileState::Unreadable => {
+                    match base_db::read_disk_revision_with(|| opener.open(&file.path)) {
+                        Ok(_) => return true,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+                        Err(_) => {}
+                    }
+                }
+                DiskFileState::Deleted => {}
+            }
+        }
+        false
     }
 
     fn embedding_batch_size(&self) -> Option<usize> {
@@ -290,9 +332,24 @@ impl Builder<'_> {
             .ok_or_else(interrupted)?;
         let base = publication.snapshot;
         let project = publication.project;
+        let shared_holes: Vec<String> = publication
+            .holes
+            .into_iter()
+            .filter(|path| {
+                !control.view.replacements.iter().any(|root| root.covers_original(Path::new(path)))
+            })
+            .collect();
+        let bindings: Vec<_> = control
+            .view
+            .bindings
+            .iter()
+            .map(|binding| (binding.name.clone(), binding.declared.clone()))
+            .collect();
+        let fresh_view = project.with_worktree_extensions(&bindings).map_err(io::Error::other)?;
+        let resident_project = fresh_view.project;
         self.ticket.cache.verify_project(&project)?;
         let excluded = self.ticket.cache.exclusions(&project.root);
-        let (roots, rejected) = crate::project::workspace_roots(&control.view.project, &excluded);
+        let (roots, rejected) = crate::project::workspace_roots(&resident_project, &excluded);
         if !rejected.is_empty() {
             return Err(io::Error::other("ambiguous roots for worktree sources"));
         }
@@ -367,7 +424,7 @@ impl Builder<'_> {
                 let (shared, _) = crate::project::workspace_roots(&project, &excluded);
                 let files =
                     IndexInputs { base: &base, current: &current, roots: roots.clone(), shared };
-                Some(self.index(&backend, files, search, prior.as_deref())?)
+                Some(self.index(&backend, files, search, prior.as_deref(), shared_holes.len())?)
             }
         } else {
             None
@@ -382,7 +439,7 @@ impl Builder<'_> {
         self.ticket.storage.resize(
             pool::INITIAL.saturating_add(WorktreeBackend::storage_estimate(&self.disk.catalog)),
         )?;
-        self.disk.publish_worktree(backend, &current, roots, project);
+        self.disk.publish_worktree(backend, &current, roots, resident_project, shared_holes);
         let mut published = lock_recover(&control.published);
         if cancelled() {
             return Err(interrupted());
@@ -413,6 +470,7 @@ impl Builder<'_> {
         input: IndexInputs<'_>,
         search: &WorktreeSearchSession,
         previous: Option<&SessionIndex>,
+        shared_unreadable: usize,
     ) -> io::Result<Arc<SessionIndex>> {
         let generation = input.current.generation;
         let topology = crate::graph::scan::topology_u64(&input.current.configs);
@@ -420,7 +478,7 @@ impl Builder<'_> {
             input.current.files.len().saturating_mul(384).saturating_add(search.estimated_bytes()),
         )?;
         let cancelled = || self.control.stopped();
-        let files = SessionFiles::build(
+        let mut files = SessionFiles::build(
             self.ticket.view.clone(),
             input.base,
             input.current,
@@ -429,6 +487,7 @@ impl Builder<'_> {
             &mut charge,
             &cancelled,
         )?;
+        files.add_unreadable(shared_unreadable);
         let search = search
             .prepare_cancellable(
                 files.modules.iter().map(|(key, text)| (key.clone(), text.as_ref())),

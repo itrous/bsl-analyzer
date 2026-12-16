@@ -128,14 +128,6 @@ impl Control {
         self.send(PathBuf::new());
     }
 
-    // A periodic reconciliation is only a probe until it finds a change; it must
-    // not invalidate an in-flight request merely by running.
-    fn request_reconcile(&self) {
-        let mut pending = lock_recover(&self.pending);
-        pending.full = true;
-        let _ = self.events.try_send(());
-    }
-
     // Never lock the resident while rejecting a read. Its mutex can already
     // be held by the caller. The writer drops the resident after waking.
     fn reject(&self, message: String) {

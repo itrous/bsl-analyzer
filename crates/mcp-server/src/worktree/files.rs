@@ -256,6 +256,10 @@ impl SessionFiles {
         })
     }
 
+    pub(crate) fn add_unreadable(&mut self, count: usize) {
+        self.unreadable = self.unreadable.saturating_add(count);
+    }
+
     pub(crate) fn unread_files(&self) -> usize {
         self.unreadable
     }
