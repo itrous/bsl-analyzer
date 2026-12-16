@@ -231,7 +231,23 @@ impl Builder<'_> {
         self.ticket.opener.validate_binding()?;
         changed.sort();
         changed.dedup();
-        if self.watcher.is_none() || full || changed.iter().any(|p| p.is_dir() || !p.exists()) {
+        let tracked = self.disk.workspace_snapshot().ok();
+        let missing_replaces_sources = changed.iter().any(|path| {
+            !path.exists()
+                && (control
+                    .view
+                    .replacements
+                    .iter()
+                    .any(|root| path == &root.declared || path == &root.canonical)
+                    || tracked.as_ref().is_some_and(|snapshot| {
+                        snapshot.files.iter().any(|file| file.path.starts_with(path))
+                    }))
+        });
+        if self.watcher.is_none()
+            || full
+            || changed.iter().any(|path| path.is_dir())
+            || missing_replaces_sources
+        {
             let mut charge = pool.reserve(0)?;
             self.watcher = Some((watch(control, &mut charge)?, charge));
         }
@@ -318,11 +334,18 @@ impl Builder<'_> {
             backend.publish_full_rebuild_from(previous);
             current = backend.snapshot();
         }
+        let reuse_index = current.generation == previous
+            && previous_base == base.generation
+            && prior.as_ref().is_some_and(|index| !self.profile_changed(Some(index)));
         let index = if let Some(search) = &self.search {
-            let (shared, _) = crate::project::workspace_roots(&project, &excluded);
-            let files =
-                IndexInputs { base: &base, current: &current, roots: roots.clone(), shared };
-            Some(self.index(&backend, files, search, prior.as_deref())?)
+            if reuse_index {
+                prior
+            } else {
+                let (shared, _) = crate::project::workspace_roots(&project, &excluded);
+                let files =
+                    IndexInputs { base: &base, current: &current, roots: roots.clone(), shared };
+                Some(self.index(&backend, files, search, prior.as_deref())?)
+            }
         } else {
             None
         };

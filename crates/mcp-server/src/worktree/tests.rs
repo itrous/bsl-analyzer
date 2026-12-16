@@ -330,6 +330,19 @@ fn diagnostics_findings_use_the_session_graph_method_id() {
 }
 
 #[test]
+fn content_free_rescan_keeps_the_published_index() {
+    with_saved_module(None, |_, session, _, _| {
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        let index = session.worktree_index().unwrap().unwrap();
+        let sequence = lock_recover(&view.control.published).sequence;
+        view.rescan();
+        wait(|| lock_recover(&view.control.published).sequence > sequence);
+        let current = session.worktree_index().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&index, &current), "a content-free rescan rebuilt the session index");
+    });
+}
+
+#[test]
 fn unreadable_request_retry_keeps_an_unchanged_publication() {
     with_saved_module(None, |_, session, _, path| {
         let view = session.diagnostics().worktree.as_ref().unwrap();
