@@ -110,35 +110,155 @@ enum ParseState {
     ObjectKeyOrEnd,
     Colon,
     AfterValue,
-    String {
-        is_key: bool,
-        capture: Capture,
-        token: Vec<u8>,
-        escaped: bool,
-        hasher: Option<Box<blake3::Hasher>>,
-    },
-    SkipString {
-        is_key: bool,
-        escaped: bool,
-    },
-    SkipContainer {
-        depth: usize,
-        in_string: bool,
-        escaped: bool,
-    },
-    Number {
-        capture: Capture,
-        raw: Vec<u8>,
-        overflow: bool,
-    },
+    String { is_key: bool, capture: Capture, decoder: Box<StringDecoder> },
+    SkipString { is_key: bool, escaped: bool },
+    SkipContainer { depth: usize, in_string: bool, escaped: bool },
+    Number { capture: Capture, raw: Vec<u8>, overflow: bool },
     SkipNumber,
-    Literal {
-        capture: Capture,
-        raw: Vec<u8>,
-        overflow: bool,
-    },
+    Literal { capture: Capture, raw: Vec<u8>, overflow: bool },
     SkipLiteral,
     Done,
+}
+
+#[derive(Clone, Copy)]
+enum Escape {
+    None,
+    AfterBackslash,
+    Unicode { high: Option<u16>, code: u16, digits: u8 },
+    ExpectLowBackslash(u16),
+    ExpectLowU(u16),
+}
+
+/// Decodes one JSON string value incrementally. Up to `MAX_HEAD_TOKEN` decoded bytes are
+/// kept as the string itself; a longer value is replaced by a digest of its decoded bytes,
+/// so equal ids have equal keys whichever representation they arrived in.
+struct StringDecoder {
+    decoded: Vec<u8>,
+    hasher: Option<Box<blake3::Hasher>>,
+    escape: Escape,
+    invalid: bool,
+}
+
+impl StringDecoder {
+    fn new() -> Self {
+        Self { decoded: Vec::new(), hasher: None, escape: Escape::None, invalid: false }
+    }
+
+    fn emit_byte(&mut self, b: u8) {
+        if self.invalid {
+            return;
+        }
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(&[b]);
+        } else if self.decoded.len() < MAX_HEAD_TOKEN {
+            self.decoded.push(b);
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&self.decoded);
+            hasher.update(&[b]);
+            self.decoded.clear();
+            self.hasher = Some(Box::new(hasher));
+        }
+    }
+
+    fn emit_char(&mut self, code: u32) {
+        let Some(ch) = char::from_u32(code) else {
+            self.invalid = true;
+            return;
+        };
+        let mut buf = [0u8; 4];
+        for byte in ch.encode_utf8(&mut buf).bytes() {
+            self.emit_byte(byte);
+        }
+    }
+
+    /// Feeds one raw byte inside a string; returns `true` when the closing quote arrived.
+    fn feed(&mut self, b: u8) -> bool {
+        match self.escape {
+            Escape::None => {
+                if b == b'\\' {
+                    self.escape = Escape::AfterBackslash;
+                } else if b == b'"' {
+                    return true;
+                } else {
+                    self.emit_byte(b);
+                }
+            }
+            Escape::AfterBackslash => {
+                self.escape = Escape::None;
+                match b {
+                    b'"' => self.emit_byte(b'"'),
+                    b'\\' => self.emit_byte(b'\\'),
+                    b'/' => self.emit_byte(b'/'),
+                    b'b' => self.emit_byte(0x08),
+                    b'f' => self.emit_byte(0x0c),
+                    b'n' => self.emit_byte(b'\n'),
+                    b'r' => self.emit_byte(b'\r'),
+                    b't' => self.emit_byte(b'\t'),
+                    b'u' => self.escape = Escape::Unicode { high: None, code: 0, digits: 0 },
+                    _ => self.invalid = true,
+                }
+            }
+            Escape::Unicode { high, mut code, mut digits } => {
+                let Some(value) = (b as char).to_digit(16) else {
+                    self.invalid = true;
+                    self.escape = Escape::None;
+                    return false;
+                };
+                code = (code << 4) | value as u16;
+                digits += 1;
+                if digits < 4 {
+                    self.escape = Escape::Unicode { high, code, digits };
+                    return false;
+                }
+                self.escape = Escape::None;
+                match high {
+                    None if (0xD800..=0xDBFF).contains(&code) => {
+                        self.escape = Escape::ExpectLowBackslash(code);
+                    }
+                    None if (0xDC00..=0xDFFF).contains(&code) => self.invalid = true,
+                    None => self.emit_char(u32::from(code)),
+                    Some(high) => {
+                        if (0xDC00..=0xDFFF).contains(&code) {
+                            let combined = 0x10000
+                                + (u32::from(high - 0xD800) << 10)
+                                + u32::from(code - 0xDC00);
+                            self.emit_char(combined);
+                        } else {
+                            self.invalid = true;
+                        }
+                    }
+                }
+            }
+            Escape::ExpectLowBackslash(high) => {
+                if b == b'\\' {
+                    self.escape = Escape::ExpectLowU(high);
+                } else {
+                    self.invalid = true;
+                    self.escape = Escape::None;
+                }
+            }
+            Escape::ExpectLowU(high) => {
+                if b == b'u' {
+                    self.escape = Escape::Unicode { high: Some(high), code: 0, digits: 0 };
+                } else {
+                    self.invalid = true;
+                    self.escape = Escape::None;
+                }
+            }
+        }
+        false
+    }
+
+    fn finish(self) -> Option<String> {
+        if self.invalid {
+            return None;
+        }
+        if let Some(hasher) = self.hasher {
+            return Some(format!("long:{}", hasher.finalize().to_hex()));
+        }
+        String::from_utf8(self.decoded).ok()
+    }
 }
 
 enum Scalar {
@@ -181,15 +301,17 @@ struct HeadScanner {
     frames: Vec<JsonFrame>,
     capture: Capture,
     heads: Vec<ParsedHead>,
+    framing: Framing,
 }
 
 impl HeadScanner {
-    fn new() -> Self {
+    fn new(framing: Framing) -> Self {
         Self {
             state: ParseState::Value,
             frames: Vec::new(),
             capture: Capture::None,
             heads: Vec::new(),
+            framing,
         }
     }
 
@@ -273,9 +395,7 @@ impl HeadScanner {
                     self.state = ParseState::String {
                         is_key: false,
                         capture,
-                        token: vec![b'"'],
-                        escaped: false,
-                        hasher: None,
+                        decoder: Box::new(StringDecoder::new()),
                     };
                 }
             }
@@ -302,9 +422,7 @@ impl HeadScanner {
             ParseState::String {
                 is_key: true,
                 capture: Capture::None,
-                token: vec![b'"'],
-                escaped: false,
-                hasher: None,
+                decoder: Box::new(StringDecoder::new()),
             }
         } else {
             ParseState::SkipString { is_key: true, escaped: false }
@@ -319,10 +437,16 @@ impl HeadScanner {
                 Some("params") => Capture::Params,
                 _ => Capture::None,
             },
-            Some(JsonFrame::Object { kind: ObjectKind::Params, .. }) => match key.as_deref() {
-                Some("requestId") | Some("id") => Capture::Id,
-                _ => Capture::None,
-            },
+            Some(JsonFrame::Object { kind: ObjectKind::Params, .. }) => {
+                let cancel_field = match self.framing {
+                    Framing::Lines => "requestId",
+                    Framing::ContentLength => "id",
+                };
+                match key.as_deref() {
+                    Some(field) if field == cancel_field => Capture::Id,
+                    _ => Capture::None,
+                }
+            }
             _ => Capture::None,
         };
         self.state = ParseState::Colon;
@@ -434,35 +558,13 @@ impl HeadScanner {
                         self.state = ParseState::Done;
                     }
                 }
-                ParseState::String { is_key, capture, mut token, mut escaped, mut hasher } => {
+                ParseState::String { is_key, capture, mut decoder } => {
                     i += 1;
-                    if let Some(hasher) = hasher.as_mut() {
-                        hasher.update(&[b]);
-                    } else if token.len() < MAX_HEAD_TOKEN + 2 {
-                        token.push(b);
-                    } else {
-                        let mut long = blake3::Hasher::new();
-                        long.update(&token);
-                        long.update(&[b]);
-                        token.clear();
-                        hasher = Some(Box::new(long));
-                    }
-                    let mut closed = false;
-                    if escaped {
-                        escaped = false;
-                    } else if b == b'\\' {
-                        escaped = true;
-                    } else if b == b'"' {
-                        closed = true;
-                    }
+                    let closed = decoder.feed(b);
                     if !closed {
-                        self.state = ParseState::String { is_key, capture, token, escaped, hasher };
+                        self.state = ParseState::String { is_key, capture, decoder };
                     } else {
-                        let decoded = if let Some(hasher) = hasher {
-                            Some(format!("long:{}", hasher.finalize().to_hex()))
-                        } else {
-                            serde_json::from_slice::<String>(&token).ok()
-                        };
+                        let decoded = decoder.finish();
                         if is_key {
                             self.finish_key(decoded);
                         } else {
@@ -603,13 +705,109 @@ enum BodyContent {
 struct Scanner {
     framing: Framing,
     buf: Vec<u8>,
+    /// Raw bytes of the current line, including its newline when complete.
+    line_len: usize,
+    /// First bytes of the line, kept until a UTF-8 BOM can be ruled out or stripped.
+    line_start: Vec<u8>,
+    discarding_line: bool,
+    line_limit: Option<usize>,
     oversized_line: Option<HeadScanner>,
     content_body: Option<OpenBody>,
 }
 
 impl Scanner {
     fn new(framing: Framing) -> Self {
-        Self { framing, buf: Vec::new(), oversized_line: None, content_body: None }
+        Self::with_line_limit(framing, None)
+    }
+
+    fn with_line_limit(framing: Framing, line_limit: Option<usize>) -> Self {
+        Self {
+            framing,
+            buf: Vec::new(),
+            line_len: 0,
+            line_start: Vec::new(),
+            discarding_line: false,
+            line_limit,
+            oversized_line: None,
+            content_body: None,
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.buf.clear();
+        self.line_len = 0;
+        self.line_start.clear();
+        self.discarding_line = false;
+        self.oversized_line = None;
+    }
+
+    fn feed_line_body(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(scanner) = self.oversized_line.as_mut() {
+            scanner.feed(bytes);
+        } else if self.buf.len() + bytes.len() > MAX_TRACKED_MESSAGE {
+            let mut scanner = HeadScanner::new(self.framing);
+            scanner.feed(&self.buf);
+            self.buf.clear();
+            scanner.feed(bytes);
+            self.oversized_line = Some(scanner);
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+    }
+
+    fn feed_line_part(&mut self, part: &[u8], complete: bool, out: &mut Vec<Scanned>) {
+        self.line_len = self.line_len.saturating_add(part.len() + usize::from(complete));
+        if self.discarding_line {
+            if complete {
+                self.reset_line();
+            }
+            return;
+        }
+        if self.line_limit.is_some_and(|limit| self.line_len > limit) {
+            self.buf.clear();
+            self.line_start.clear();
+            self.oversized_line = None;
+            if complete {
+                self.reset_line();
+            } else {
+                self.discarding_line = true;
+            }
+            return;
+        }
+        if self.line_start.len() < 3 {
+            let take = (3 - self.line_start.len()).min(part.len());
+            self.line_start.extend_from_slice(&part[..take]);
+            let rest = &part[take..];
+            if self.line_start.len() < 3 && !complete {
+                return;
+            }
+            let is_bom = self.line_start == [0xEF, 0xBB, 0xBF];
+            let start = if is_bom { Vec::new() } else { std::mem::take(&mut self.line_start) };
+            if is_bom {
+                self.line_start.clear();
+            }
+            self.feed_line_body(&start);
+            self.feed_line_body(rest);
+        } else {
+            self.feed_line_body(part);
+        }
+        if complete {
+            if let Some(scanner) = self.oversized_line.take() {
+                let heads = scanner.finish();
+                if !heads.is_empty() {
+                    out.push(Scanned::Heads(heads));
+                }
+            } else {
+                let line = std::mem::take(&mut self.buf);
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    out.push(Scanned::Body(line));
+                }
+            }
+            self.reset_line();
+        }
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Vec<Scanned> {
@@ -619,42 +817,10 @@ impl Scanner {
                 while let Some(at) = bytes.iter().position(|b| *b == b'\n') {
                     let (head, rest) = bytes.split_at(at);
                     bytes = &rest[1..];
-                    if let Some(mut scanner) = self.oversized_line.take() {
-                        scanner.feed(head);
-                        let heads = scanner.finish();
-                        if !heads.is_empty() {
-                            out.push(Scanned::Heads(heads));
-                        }
-                    } else if self.buf.len() + head.len() > MAX_TRACKED_MESSAGE {
-                        let mut scanner = HeadScanner::new();
-                        scanner.feed(&self.buf);
-                        self.buf.clear();
-                        scanner.feed(head);
-                        let heads = scanner.finish();
-                        if !heads.is_empty() {
-                            out.push(Scanned::Heads(heads));
-                        }
-                    } else {
-                        self.buf.extend_from_slice(head);
-                        let line = std::mem::take(&mut self.buf);
-                        if !line.iter().all(u8::is_ascii_whitespace) {
-                            out.push(Scanned::Body(line));
-                        }
-                    }
+                    self.feed_line_part(head, true, &mut out);
                 }
                 if !bytes.is_empty() {
-                    if let Some(mut scanner) = self.oversized_line.take() {
-                        scanner.feed(bytes);
-                        self.oversized_line = Some(scanner);
-                    } else if self.buf.len() + bytes.len() > MAX_TRACKED_MESSAGE {
-                        let mut scanner = HeadScanner::new();
-                        scanner.feed(&self.buf);
-                        self.buf.clear();
-                        scanner.feed(bytes);
-                        self.oversized_line = Some(scanner);
-                    } else {
-                        self.buf.extend_from_slice(bytes);
-                    }
+                    self.feed_line_part(bytes, false, &mut out);
                 }
             }
             Framing::ContentLength => loop {
@@ -711,7 +877,7 @@ impl Scanner {
                     self.buf.drain(..end + 4);
                     let Some(length) = length else { continue };
                     if length > MAX_TRACKED_MESSAGE {
-                        let mut scanner = HeadScanner::new();
+                        let mut scanner = HeadScanner::new(self.framing);
                         let take = length.min(self.buf.len());
                         scanner.feed(&self.buf[..take]);
                         self.buf.drain(..take);
@@ -751,11 +917,11 @@ impl Scanner {
     }
 }
 
-fn heads_of(scanned: Scanned) -> Vec<ParsedHead> {
+fn heads_of(scanned: Scanned, framing: Framing) -> Vec<ParsedHead> {
     match scanned {
         Scanned::Heads(heads) => heads,
         Scanned::Body(body) => {
-            let mut scanner = HeadScanner::new();
+            let mut scanner = HeadScanner::new(framing);
             scanner.feed(&body);
             scanner.finish()
         }
@@ -772,15 +938,21 @@ struct SessionState {
 /// whatever the client never got an answer to.
 pub(crate) struct SessionTraffic {
     traffic: Arc<Traffic>,
+    framing: Framing,
     state: Mutex<SessionState>,
 }
 
 impl SessionTraffic {
     pub(crate) fn new(traffic: Arc<Traffic>, framing: Framing) -> Arc<Self> {
+        let inbound_limit = match framing {
+            Framing::Lines => Some(rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH),
+            Framing::ContentLength => None,
+        };
         Arc::new(Self {
             traffic,
+            framing,
             state: Mutex::new(SessionState {
-                inbound: Scanner::new(framing),
+                inbound: Scanner::with_line_limit(framing, inbound_limit),
                 outbound: Scanner::new(framing),
                 pending: HashSet::new(),
             }),
@@ -794,10 +966,14 @@ impl SessionTraffic {
     pub(crate) fn inbound(&self, bytes: &[u8]) {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let cancel_method = match self.framing {
+            Framing::Lines => "notifications/cancelled",
+            Framing::ContentLength => "$/cancelRequest",
+        };
         for scanned in state.inbound.feed(bytes) {
-            for head in heads_of(scanned) {
+            for head in heads_of(scanned, self.framing) {
                 let Some(method) = head.method.as_deref() else { continue };
-                if method == "notifications/cancelled" || method == "$/cancelRequest" {
+                if method == cancel_method {
                     self.retire(&mut state, head.cancel_id);
                 } else if let Some(id) = head.id {
                     if state.pending.insert(id) {
@@ -812,7 +988,7 @@ impl SessionTraffic {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for scanned in state.outbound.feed(bytes) {
-            for head in heads_of(scanned) {
+            for head in heads_of(scanned, self.framing) {
                 if !head.has_method {
                     self.retire(&mut state, head.id);
                 }
@@ -875,6 +1051,39 @@ impl<S> TrafficProbe<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> TrafficProbe<S> {
+    fn send_farewell(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some((bytes, written)) = self.farewell.as_mut() {
+            while *written < bytes.len() {
+                match Pin::new(&mut self.inner).poll_write(cx, &bytes[*written..]) {
+                    Poll::Ready(Ok(n)) if n > 0 => *written += n,
+                    Poll::Ready(_) => {
+                        self.farewell = None;
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => self.farewell = None,
+            }
+        }
+        Poll::Ready(())
+    }
+
+    fn observe_retirement(&mut self, cx: &mut Context<'_>) {
+        if !self.retirement_seen && self.retirement.as_mut().poll(cx).is_ready() {
+            self.retirement_seen = true;
+            // A farewell written into the middle of a message would corrupt it: say it only
+            // between messages, and otherwise just close.
+            if !self.at_message_boundary {
+                self.farewell = None;
+            }
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -882,32 +1091,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.retirement_seen && this.retirement.as_mut().poll(cx).is_ready() {
-            this.retirement_seen = true;
-            // A farewell written into the middle of a message would corrupt it: say it only
-            // between messages, and otherwise just close.
-            if !this.at_message_boundary {
-                this.farewell = None;
-            }
-        }
+        this.observe_retirement(cx);
         if this.retirement_seen {
-            if let Some((bytes, written)) = this.farewell.as_mut() {
-                while *written < bytes.len() {
-                    match Pin::new(&mut this.inner).poll_write(cx, &bytes[*written..]) {
-                        Poll::Ready(Ok(n)) if n > 0 => *written += n,
-                        Poll::Ready(_) => {
-                            this.farewell = None;
-                            break;
-                        }
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-                if this.farewell.is_some() {
-                    match Pin::new(&mut this.inner).poll_flush(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(_) => this.farewell = None,
-                    }
-                }
+            if this.send_farewell(cx).is_pending() {
+                return Poll::Pending;
             }
             return Poll::Ready(Ok(()));
         }
@@ -932,6 +1119,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TrafficProbe<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        this.observe_retirement(cx);
+        if this.retirement_seen && this.send_farewell(cx).is_pending() {
+            return Poll::Pending;
+        }
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll {
             if *n > 0 {
@@ -1097,6 +1288,51 @@ mod tests {
     }
 
     #[test]
+    fn an_rmcp_line_that_exceeds_its_limit_is_not_counted() {
+        let (traffic, session) = session(Framing::Lines);
+        let long = format!(
+            "{} {}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            " ".repeat(rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH)
+        );
+        session.inbound(long.as_bytes());
+        assert_eq!(traffic.in_flight(), 0);
+        session.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+        assert_eq!(traffic.in_flight(), 1);
+    }
+
+    #[test]
+    fn a_bom_prefixed_request_is_counted() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n");
+        assert_eq!(traffic.in_flight(), 1);
+    }
+
+    #[test]
+    fn an_escaped_long_request_id_matches_its_unescaped_answer() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(
+            format!("{{\"id\":\"{}\",\"method\":\"ping\"}}\n", "\\u0061".repeat(11_000)).as_bytes(),
+        );
+        assert_eq!(traffic.in_flight(), 1);
+        session.outbound(
+            format!("{{\"id\":\"{}\",\"result\":{{}}}}\n", "a".repeat(11_000)).as_bytes(),
+        );
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn cancellation_uses_the_field_of_its_own_protocol() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"{\"id\":1,\"method\":\"ping\"}\n{\"id\":2,\"method\":\"ping\"}\n");
+        session.inbound(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"id\":2}}\n",
+        );
+        session.outbound(b"{\"id\":2,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
     fn a_deeply_nested_response_retires_its_request() {
         let (traffic, session) = session(Framing::ContentLength);
         let frame = |body: String| format!("Content-Length: {}\r\n\r\n{body}", body.len());
@@ -1145,6 +1381,30 @@ mod tests {
         let mut said = String::new();
         client.read_to_string(&mut said).await.unwrap();
         assert_eq!(said, "{\"id\":1,\"result\":{}}\nbye\n");
+    }
+
+    #[tokio::test]
+    async fn a_farewell_in_progress_precedes_the_next_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_traffic, session) = session(Framing::Lines);
+        let retirement = CancellationToken::new();
+        let (mut peer, io) = tokio::io::duplex(4);
+        let mut probe =
+            TrafficProbe::new(io, session, || {}, retirement.clone(), b"abcdef\n".to_vec());
+        retirement.cancel();
+        let mut b = [0u8; 1];
+        assert!(tokio::time::timeout(Duration::from_millis(10), probe.read(&mut b)).await.is_err());
+        let mut got = [0u8; 4];
+        peer.read_exact(&mut got).await.unwrap();
+        let drain = async {
+            let mut extra = [0u8; 5];
+            peer.read_exact(&mut extra).await.unwrap();
+            extra
+        };
+        let (written, extra) = tokio::join!(probe.write_all(b"X\n"), drain);
+        written.unwrap();
+        assert_eq!(probe.read(&mut b).await.unwrap(), 0);
+        assert_eq!([&got[..], &extra[..]].concat(), b"abcdef\nX\n");
     }
 
     #[tokio::test]

@@ -59,12 +59,24 @@ fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
     }
 }
 
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// The running process's executable, remembered as it was at start, against what the
 /// launcher resolves now.
 pub struct ExeWatch {
     path: PathBuf,
     running_mtime: SystemTime,
     running_build: [u8; 32],
+    running_executable: bool,
     /// The last change stamp that was hashed and what the hash decided, so a newer file
     /// is read once, not on every tick.
     judged: Mutex<Option<(ChangeStamp, bool)>>,
@@ -75,12 +87,14 @@ pub struct ExeWatch {
 impl ExeWatch {
     pub fn for_current_exe() -> io::Result<Self> {
         let path = current_exe_path()?;
+        let running_executable = is_executable(&std::fs::metadata(&path)?);
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
         let running_mtime = SharedBackendIdentity::current_exe_build_mtime()?;
         Ok(Self {
             path,
             running_mtime,
             running_build,
+            running_executable,
             judged: Mutex::new(None),
             observed: Mutex::new(None),
         })
@@ -88,12 +102,15 @@ impl ExeWatch {
 
     #[cfg(test)]
     fn for_file(path: PathBuf) -> io::Result<Self> {
-        let running_mtime = std::fs::metadata(&path)?.modified()?;
+        let metadata = std::fs::metadata(&path)?;
+        let running_mtime = metadata.modified()?;
+        let running_executable = is_executable(&metadata);
         let running_build = hash_file(&path)?;
         Ok(Self {
             path,
             running_mtime,
             running_build,
+            running_executable,
             judged: Mutex::new(None),
             observed: Mutex::new(None),
         })
@@ -124,7 +141,10 @@ impl ExeWatch {
     pub fn superseded(&self) -> bool {
         let Ok(metadata) = std::fs::metadata(&self.path) else { return false };
         let Some(stamp) = change_stamp(&metadata) else { return false };
-        if stamp.len == 0 || !exe_supersedes(self.running_mtime, stamp.modified) {
+        if stamp.len == 0
+            || !exe_supersedes(self.running_mtime, stamp.modified)
+            || (self.running_executable && !is_executable(&metadata))
+        {
             return false;
         }
         if !self.settled(stamp) {
@@ -195,6 +215,21 @@ mod tests {
             watch.superseded(),
             "a different build under the same newer mtime still supersedes"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_executable_replacement_does_not_supersede() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("app");
+        write_at(&exe, b"old", 1_000);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let watch = ExeWatch::for_file(exe.clone()).unwrap();
+        std::fs::rename(&exe, dir.path().join("old")).unwrap();
+        write_at(&exe, b"partial", 2_000);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!watch.superseded(), "a file the launcher cannot execute supersedes nothing");
     }
 
     #[test]
