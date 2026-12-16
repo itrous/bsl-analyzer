@@ -64,7 +64,7 @@ impl Traffic {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Framing {
     /// One JSON message per line (MCP over a stream).
     Lines,
@@ -132,6 +132,11 @@ enum Escape {
 /// Decodes one JSON string value incrementally. Up to `MAX_HEAD_TOKEN` decoded bytes are
 /// kept as the string itself; a longer value is replaced by a digest of its decoded bytes,
 /// so equal ids have equal keys whichever representation they arrived in.
+enum DecodedString {
+    Text(String),
+    Hashed(String),
+}
+
 struct StringDecoder {
     decoded: Vec<u8>,
     hasher: Option<Box<blake3::Hasher>>,
@@ -250,33 +255,51 @@ impl StringDecoder {
         false
     }
 
-    fn finish(self) -> Option<String> {
+    fn finish(self) -> Option<DecodedString> {
         if self.invalid {
             return None;
         }
         if let Some(hasher) = self.hasher {
-            return Some(format!("long:{}", hasher.finalize().to_hex()));
+            return Some(DecodedString::Hashed(hasher.finalize().to_hex().to_string()));
         }
-        String::from_utf8(self.decoded).ok()
+        String::from_utf8(self.decoded).ok().map(DecodedString::Text)
     }
 }
 
 enum Scalar {
     String(Option<String>),
+    Hashed(String),
     Number(Option<String>),
     Literal(Option<String>),
+}
+
+fn normalized_number_id(raw: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(raw).ok()? {
+        serde_json::Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                return Some(value.to_string());
+            }
+            if let Some(value) = number.as_u64() {
+                return Some(value.to_string());
+            }
+            let value = number.as_f64()?;
+            if value.fract() == 0.0 && value >= i64::MIN as f64 && value <= i64::MAX as f64 {
+                Some((value as i64).to_string())
+            } else {
+                Some(serde_json::Value::Number(number).to_string())
+            }
+        }
+        serde_json::Value::Null => None,
+        other => Some(other.to_string()),
+    }
 }
 
 impl Scalar {
     fn id_key(self) -> Option<String> {
         match self {
             Scalar::String(Some(text)) => serde_json::to_string(&text).ok(),
-            Scalar::Number(Some(raw)) => {
-                serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|value| match value {
-                    serde_json::Value::Null => None,
-                    other => Some(other.to_string()),
-                })
-            }
+            Scalar::Hashed(digest) => Some(format!("\0{digest}")),
+            Scalar::Number(Some(raw)) => normalized_number_id(&raw),
             Scalar::Literal(Some(raw)) if raw != "null" => Some(raw),
             _ => None,
         }
@@ -381,6 +404,10 @@ impl HeadScanner {
             b'[' => {
                 self.mark_container_method(capture);
                 if self.frames.is_empty() {
+                    if self.framing == Framing::Lines {
+                        self.state = ParseState::Done;
+                        return;
+                    }
                     self.frames.push(JsonFrame::Array { top_level: true });
                     self.state = ParseState::ValueOrArrayEnd;
                 } else {
@@ -429,7 +456,11 @@ impl HeadScanner {
         };
     }
 
-    fn finish_key(&mut self, key: Option<String>) {
+    fn finish_key(&mut self, key: Option<DecodedString>) {
+        let key = match key {
+            Some(DecodedString::Text(text)) => Some(text),
+            Some(DecodedString::Hashed(_)) | None => None,
+        };
         self.capture = match self.frames.last() {
             Some(JsonFrame::Object { kind: ObjectKind::Tracked, .. }) => match key.as_deref() {
                 Some("id") => Capture::Id,
@@ -568,7 +599,12 @@ impl HeadScanner {
                         if is_key {
                             self.finish_key(decoded);
                         } else {
-                            self.finish_scalar(capture, Scalar::String(decoded));
+                            let scalar = match decoded {
+                                Some(DecodedString::Text(text)) => Scalar::String(Some(text)),
+                                Some(DecodedString::Hashed(digest)) => Scalar::Hashed(digest),
+                                None => Scalar::String(None),
+                            };
+                            self.finish_scalar(capture, scalar);
                         }
                     }
                 }
@@ -709,6 +745,7 @@ struct Scanner {
     line_len: usize,
     /// First bytes of the line, kept until a UTF-8 BOM can be ruled out or stripped.
     line_start: Vec<u8>,
+    line_prefix_done: bool,
     discarding_line: bool,
     line_limit: Option<usize>,
     oversized_line: Option<HeadScanner>,
@@ -726,6 +763,7 @@ impl Scanner {
             buf: Vec::new(),
             line_len: 0,
             line_start: Vec::new(),
+            line_prefix_done: false,
             discarding_line: false,
             line_limit,
             oversized_line: None,
@@ -737,6 +775,7 @@ impl Scanner {
         self.buf.clear();
         self.line_len = 0;
         self.line_start.clear();
+        self.line_prefix_done = false;
         self.discarding_line = false;
         self.oversized_line = None;
     }
@@ -777,13 +816,14 @@ impl Scanner {
             }
             return;
         }
-        if self.line_start.len() < 3 {
+        if !self.line_prefix_done {
             let take = (3 - self.line_start.len()).min(part.len());
             self.line_start.extend_from_slice(&part[..take]);
             let rest = &part[take..];
             if self.line_start.len() < 3 && !complete {
                 return;
             }
+            self.line_prefix_done = true;
             let is_bom = self.line_start == [0xEF, 0xBB, 0xBF];
             let start = if is_bom { Vec::new() } else { std::mem::take(&mut self.line_start) };
             if is_bom {
@@ -971,6 +1011,17 @@ impl SessionTraffic {
             Framing::ContentLength => "$/cancelRequest",
         };
         for scanned in state.inbound.feed(bytes) {
+            if self.framing == Framing::Lines {
+                if let Scanned::Body(body) = &scanned {
+                    if serde_json::from_slice::<rmcp::service::RxJsonRpcMessage<rmcp::RoleServer>>(
+                        body,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                }
+            }
             for head in heads_of(scanned, self.framing) {
                 let Some(method) = head.method.as_deref() else { continue };
                 if method == cancel_method {
@@ -1176,11 +1227,15 @@ mod tests {
     #[test]
     fn a_cancelled_request_and_a_dropped_session_give_their_requests_back() {
         let (traffic, first) = session(Framing::Lines);
-        first.inbound(b"{\"id\":1,\"method\":\"x\"}\n");
-        first.inbound(b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
+        first.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}\n");
+        first.inbound(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+        );
         assert_eq!(traffic.in_flight(), 0);
         let second = SessionTraffic::new(Arc::clone(&traffic), Framing::Lines);
-        second.inbound(b"{\"id\":2,\"method\":\"x\"}\n{\"id\":3,\"method\":\"y\"}\n");
+        second.inbound(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"y\"}\n",
+        );
         assert_eq!(traffic.in_flight(), 2);
         drop(second);
         assert_eq!(traffic.in_flight(), 0);
@@ -1260,7 +1315,7 @@ mod tests {
     #[test]
     fn an_oversized_cancel_notification_retires_its_request() {
         let (traffic, session) = session(Framing::Lines);
-        session.inbound(b"{\"id\":1,\"method\":\"tools/call\"}\n");
+        session.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n");
         assert_eq!(traffic.in_flight(), 1);
         let cancel = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1276,10 +1331,15 @@ mod tests {
         let (traffic, session) = session(Framing::Lines);
         let id = "a".repeat(MAX_HEAD_TOKEN + 1);
         session.inbound(
-            format!("{}\n", serde_json::json!({"id": id, "method": "tools/call"})).as_bytes(),
+            format!(
+                "{}\n",
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call"})
+            )
+            .as_bytes(),
         );
         assert_eq!(traffic.in_flight(), 1);
         let response = serde_json::json!({
+            "jsonrpc": "2.0",
             "id": id,
             "result": "x".repeat(MAX_TRACKED_MESSAGE)
         });
@@ -1312,11 +1372,16 @@ mod tests {
     fn an_escaped_long_request_id_matches_its_unescaped_answer() {
         let (traffic, session) = session(Framing::Lines);
         session.inbound(
-            format!("{{\"id\":\"{}\",\"method\":\"ping\"}}\n", "\\u0061".repeat(11_000)).as_bytes(),
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"ping\"}}\n",
+                "\\u0061".repeat(11_000)
+            )
+            .as_bytes(),
         );
         assert_eq!(traffic.in_flight(), 1);
         session.outbound(
-            format!("{{\"id\":\"{}\",\"result\":{{}}}}\n", "a".repeat(11_000)).as_bytes(),
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"result\":{{}}}}\n", "a".repeat(11_000))
+                .as_bytes(),
         );
         assert_eq!(traffic.in_flight(), 0);
     }
@@ -1352,15 +1417,54 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_request_and_its_answers_are_counted() {
+    fn a_batch_request_is_not_counted_over_rmcp() {
         let (traffic, session) = session(Framing::Lines);
-        session.inbound(
-            b"[{\"id\":1,\"method\":\"a\"},{\"id\":2,\"method\":\"b\"},{\"method\":\"notifications/ping\"}]\n",
-        );
-        assert_eq!(traffic.in_flight(), 2);
-        session.outbound(b"[{\"id\":1,\"result\":{}},{\"id\":2,\"result\":{}}]\n");
+        let line = br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#;
+        assert!(serde_json::from_slice::<rmcp::service::RxJsonRpcMessage<rmcp::RoleServer>>(line)
+            .is_err());
+        session.inbound(b"[{\"id\":1,\"method\":\"a\"},{\"id\":2,\"method\":\"b\"} ]\n");
         assert_eq!(traffic.in_flight(), 0);
-        assert_eq!(session.pending(), 0);
+        session.outbound(
+            b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"}}\n",
+        );
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_integral_float_id_matches_its_normalized_answer() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":1.0,\"method\":\"ping\"}\n");
+        assert_eq!(traffic.in_flight(), 1);
+        session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_hashed_long_id_does_not_collide_with_its_literal_form() {
+        let (traffic, session) = session(Framing::Lines);
+        let long = "a".repeat(MAX_HEAD_TOKEN + 1);
+        let literal = format!("long:{}", blake3::hash(long.as_bytes()).to_hex());
+        for id in [&long, &literal] {
+            session.inbound(
+                format!("{}\n", serde_json::json!({"jsonrpc":"2.0","id":id,"method":"ping"}))
+                    .as_bytes(),
+            );
+        }
+        assert_eq!(traffic.in_flight(), 2);
+        session.outbound(
+            format!("{}\n", serde_json::json!({"jsonrpc":"2.0","id":literal,"result":{}}))
+                .as_bytes(),
+        );
+        assert_eq!(traffic.in_flight(), 1);
+    }
+
+    #[test]
+    fn a_bom_inside_a_line_is_not_stripped_on_the_next_fragment() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":\"a");
+        session.inbound(b"\xef\xbb\xbfb\",\"method\":\"ping\"}\n");
+        session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":\"a\xef\xbb\xbfb\",\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
     }
 
     #[tokio::test]

@@ -60,13 +60,16 @@ fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
 }
 
 #[cfg(unix)]
-fn is_executable(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    metadata.permissions().mode() & 0o111 != 0
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 #[cfg(not(unix))]
-fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
@@ -87,7 +90,7 @@ pub struct ExeWatch {
 impl ExeWatch {
     pub fn for_current_exe() -> io::Result<Self> {
         let path = current_exe_path()?;
-        let running_executable = is_executable(&std::fs::metadata(&path)?);
+        let running_executable = is_executable(&path);
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
         let running_mtime = SharedBackendIdentity::current_exe_build_mtime()?;
         Ok(Self {
@@ -104,7 +107,7 @@ impl ExeWatch {
     fn for_file(path: PathBuf) -> io::Result<Self> {
         let metadata = std::fs::metadata(&path)?;
         let running_mtime = metadata.modified()?;
-        let running_executable = is_executable(&metadata);
+        let running_executable = is_executable(&path);
         let running_build = hash_file(&path)?;
         Ok(Self {
             path,
@@ -126,11 +129,7 @@ impl ExeWatch {
         let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
         match *observed {
-            Some((seen, since))
-                if seen == stamp && now.duration_since(since) >= REPLACEMENT_SETTLE =>
-            {
-                true
-            }
+            Some((seen, since)) if seen == stamp => now.duration_since(since) >= REPLACEMENT_SETTLE,
             _ => {
                 *observed = Some((stamp, now));
                 false
@@ -143,7 +142,7 @@ impl ExeWatch {
         let Some(stamp) = change_stamp(&metadata) else { return false };
         if stamp.len == 0
             || !exe_supersedes(self.running_mtime, stamp.modified)
-            || (self.running_executable && !is_executable(&metadata))
+            || (self.running_executable && !is_executable(&self.path))
         {
             return false;
         }
@@ -230,6 +229,20 @@ mod tests {
         write_at(&exe, b"partial", 2_000);
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!watch.superseded(), "a file the launcher cannot execute supersedes nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_permission_is_checked_for_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("app");
+        write_at(&exe, b"#!/bin/sh\nexit 0\n", 1_000);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let watch = ExeWatch::for_file(exe.clone()).unwrap();
+        write_at(&exe, b"#!/bin/sh\nexit 1\n", 2_000);
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o645)).unwrap();
+        assert!(!watch.superseded(), "an executable only for others supersedes nothing");
     }
 
     #[test]

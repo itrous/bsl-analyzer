@@ -758,6 +758,7 @@ fn remembered(
 fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], SystemTime)> {
     #[cfg(test)]
     tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // gate-exempt: the daemon executable hashed for its identity, not a source
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     let modified = metadata.modified()?;
@@ -772,6 +773,7 @@ fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], SystemTim
 /// that hashes a file of its own must not count against the "read the executable once"
 /// contract.
 pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    // gate-exempt: the daemon executable hashed for its identity, not a source
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     hash_open_file(&file, len)
