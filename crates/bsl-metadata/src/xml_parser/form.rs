@@ -380,13 +380,13 @@ pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
     )
     .unwrap_or_else(|| forms_dir.join(format!("{}.xml", form_name)));
 
-    let metadata_xml = std::fs::read_to_string(&metadata_xml_path);
+    let metadata_xml = stdx::read_gate::read_to_string(&metadata_xml_path);
     let descriptor_absent =
         matches!(&metadata_xml, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     let metadata = metadata_xml.ok().and_then(|xml| parse_form_metadata_xml(&xml).ok());
 
     let descriptor_ordinary = metadata.as_ref().is_some_and(|m| m.form_type == FormType::Ordinary);
-    let mut form = match std::fs::read_to_string(&ext_form_xml_path) {
+    let mut form = match stdx::read_gate::read_to_string(&ext_form_xml_path) {
         Ok(ext_form_xml) if !descriptor_ordinary => parse_form_xml(&ext_form_xml)?,
         // An ORDINARY descriptor wins over a leftover managed `Ext/Form.xml`:
         // the ordinary form keeps its dialog in the binary

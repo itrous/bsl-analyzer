@@ -132,7 +132,9 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
             walked: PathBuf::new(),
             mtime,
             len: meta.len(),
-            content_hash: std::fs::read(path).ok().map(|bytes| *blake3::hash(&bytes).as_bytes()),
+            content_hash: stdx::read_gate::read(path)
+                .ok()
+                .map(|bytes| *blake3::hash(&bytes).as_bytes()),
             stat: super::content_hash::StatIdentity::of(&meta),
             observed_at_ns: None,
             text_revision: None,
@@ -501,7 +503,7 @@ pub(crate) fn xml_semantic_hash_u64(xml_text: &str) -> u64 {
 }
 
 pub(crate) fn xml_semantic_hash_file(path: &Path) -> Option<[u8; 32]> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = stdx::read_gate::read_to_string(path).ok()?;
     Some(xml_semantic_hash(&content))
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn content_of(canonical: &Path, stat: StatIdentity) -> ContentRead {
     // Taken before the read: a write landing during the read then falls inside the racy window
     // of this observation instead of after it.
     let observed_at_ns = now_ns();
-    match std::fs::read(canonical) {
+    match stdx::read_gate::read(canonical) {
         Ok(bytes) => {
             let hash = *blake3::hash(&bytes).as_bytes();
             let text_revision =

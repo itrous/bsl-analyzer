@@ -132,7 +132,7 @@ pub fn resolve_external_configuration_owner(
     let path = project_root.join(configured);
     let header = configuration_xml_in(&path)
         .ok_or_else(|| ExternalOwnerError::ConfigurationNotReadable(path.clone()))?;
-    let text = std::fs::read_to_string(&header)
+    let text = stdx::read_gate::read_to_string(&header)
         .map_err(|_| ExternalOwnerError::ConfigurationNotReadable(path.clone()))?;
     let configuration = bsl_metadata::Configuration::from_xml_str(&text)
         .map_err(|_| ExternalOwnerError::InvalidConfigurationHeader(path.clone()))?;

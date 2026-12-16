@@ -11,6 +11,8 @@ pub mod daemon;
 mod name;
 pub mod proxy;
 pub(crate) mod security;
+pub mod supersede;
+pub(crate) mod traffic;
 pub mod transport;
 
 /// Internal log destination passed from a detached proxy to its daemon.

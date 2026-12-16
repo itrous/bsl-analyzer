@@ -185,7 +185,7 @@ fn capture_input(path: &Path, required: bool) -> Result<MetadataContextInput> {
     if !std::fs::metadata(&canonical)?.is_file() {
         bail!("metadata project input is not a regular file");
     }
-    let bytes = std::fs::read(&canonical)?;
+    let bytes = stdx::read_gate::read(&canonical)?;
     let fingerprint = metadata_source_fingerprint(&bytes);
     let text_sha256 = base_db::decode_disk_bytes(&bytes)
         .map(|text| ide::metadata_rename_plan::metadata_document_fingerprint(&text));
@@ -204,6 +204,27 @@ fn capture_input(path: &Path, required: bool) -> Result<MetadataContextInput> {
         case_sensitive,
         snapshot,
     })
+}
+
+#[cfg(test)]
+mod gated_input_tests {
+    use super::*;
+
+    #[test]
+    fn a_metadata_input_waits_out_a_source_pause_and_is_captured_without_one() {
+        let temporary = stdx::test_temp::tempdir().unwrap();
+        // The input is read under its canonical spelling, which is what a registered root has
+        // to cover.
+        let root = temporary.path().canonicalize().unwrap();
+        let file = root.join("Partners.xml");
+        std::fs::write(&file, "<MetaDataObject/>").unwrap();
+        let captured = {
+            let file = file.clone();
+            move || capture_input(&file, true).map(|input| input.canonical_path.is_some()).ok()
+        };
+        assert_eq!(stdx::read_gate::assert_reads_unpaused(&root, captured.clone()), Some(true));
+        assert_eq!(stdx::read_gate::assert_waits_for_pause(&root, captured), Some(true));
+    }
 }
 
 #[cfg(test)]

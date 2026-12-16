@@ -2233,6 +2233,7 @@ fn inspect_candidate(
     if !candidate.exists() {
         return CandidateState::Absent;
     }
+    // gate-exempt: graph cache candidate marker, not a configuration source
     let marker = std::fs::read_to_string(candidate_marker_path(candidate))
         .ok()
         .and_then(|text| serde_json::from_str::<CandidateMarker>(&text).ok());
@@ -2600,6 +2601,7 @@ fn resume_pending_full_candidate(
     {
         return Ok(None);
     }
+    // gate-exempt: graph cache candidate marker, not a configuration source
     let marker_text = match std::fs::read_to_string(candidate_marker_path(&pending.path)) {
         Ok(text) => text,
         Err(_) => return Ok(None),
@@ -2628,6 +2630,7 @@ fn resume_pending_full_candidate(
         Ok(Some((fingerprint, true))) => {
             let marker_path = candidate_marker_path(&pending.path);
             let marker_text =
+                // gate-exempt: graph cache candidate marker, not a configuration source
                 std::fs::read_to_string(&marker_path).map_err(LoadFailure::operation)?;
             let mut marker: CandidateMarker =
                 serde_json::from_str(&marker_text).map_err(LoadFailure::operation)?;
@@ -3279,6 +3282,7 @@ fn apply_patch_candidate_inner(
         revision
     } else {
         if candidate.exists() {
+            // gate-exempt: graph cache candidate marker, not a configuration source
             let marker = std::fs::read_to_string(candidate_marker_path(&candidate))
                 .ok()
                 .and_then(|text| serde_json::from_str::<CandidateMarker>(&text).ok());
@@ -3589,6 +3593,7 @@ fn apply_patch_candidate_inner(
         });
         if graph.observation() > coherence_cutoff || fp_post != target {
             let marker_path = candidate_marker_path(&candidate);
+            // gate-exempt: graph cache candidate marker, not a configuration source
             if let Ok(text) = std::fs::read_to_string(&marker_path) {
                 if let Ok(mut marker) = serde_json::from_str::<CandidateMarker>(&text) {
                     marker.complete = false;
@@ -4238,7 +4243,7 @@ impl ide::FusedChunkSink for FusedChunkWriter<'_> {
                         "failed to record the fused writer's path spelling: {error}"
                     );
                 }
-                let bytes = match std::fs::read(&disk_path) {
+                let bytes = match stdx::read_gate::read(&disk_path) {
                     Ok(b) => b,
                     Err(_) => {
                         bsl_search::lifecycle::decision(

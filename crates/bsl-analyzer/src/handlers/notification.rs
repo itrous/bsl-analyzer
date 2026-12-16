@@ -888,7 +888,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
             // If it isn't readable from disk (e.g. never saved), keep the
             // overlay as a safe fallback rather than leave a dangling revision.
             let vfs_path = state.vfs.read().file_path(file_id).clone();
-            let disk = std::fs::read_to_string(vfs_path.as_path()).ok();
+            let disk = disk_text_unless_paused(vfs_path.as_path());
             if let Some(content) = disk {
                 // Route the disk text through the VFS so its content hash
                 // reflects what is actually on disk. Leaving the last editor
@@ -2466,5 +2466,42 @@ mod tests {
         let mut unscoped = workspace.state(workspace.snapshot(2), None, true);
         unscoped.workspace_root = None;
         assert_eq!(pushed_self_assign_lines(&mut unscoped, &uri), vec![2, 3, 4], "control");
+    }
+}
+
+/// The text on disk of a file that was just closed. A pause leaves the overlay in place, like a
+/// file that cannot be read: the main loop must not wait out a source pause, and the watcher
+/// re-reads the file on resume.
+fn disk_text_unless_paused(path: &std::path::Path) -> Option<String> {
+    stdx::read_gate::read_unless_paused(path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+#[cfg(test)]
+mod gated_close_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_closed_file_is_read_from_disk_unless_a_source_pause_is_in_force() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let file = dir.path().join("Module.bsl");
+        std::fs::write(&file, "text").unwrap();
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            dir.path(),
+            Duration::ZERO,
+        ));
+        assert_eq!(disk_text_unless_paused(&file).as_deref(), Some("text"), "control");
+
+        stdx::read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(disk_text_unless_paused(&file), None, "the overlay stays");
+        assert!(started.elapsed() < Duration::from_secs(2), "the main loop never waits");
+
+        stdx::read_gate::resume(dir.path()).unwrap();
+        assert_eq!(disk_text_unless_paused(&file).as_deref(), Some("text"));
+        stdx::read_gate::unregister(dir.path());
     }
 }

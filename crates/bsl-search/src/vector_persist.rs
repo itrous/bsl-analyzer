@@ -180,6 +180,7 @@ fn sibling(db_path: &Path, ext: &str) -> PathBuf {
 
 fn file_blake3(path: &Path) -> Result<String, (SearchError, Reason)> {
     let mut hasher = blake3::Hasher::new();
+    // gate-exempt: the vector cache file, not a configuration source
     let mut file = fs::File::open(path)
         .map_err(|e| (SearchError::Index(format!("open index for hashing: {e}")), io_reason(&e)))?;
     std::io::copy(&mut file, &mut hasher)
@@ -315,6 +316,7 @@ fn io_reason(error: &std::io::Error) -> Reason {
 }
 
 fn read_sidecar(path: &Path) -> Result<Sidecar, Reason> {
+    // gate-exempt: the vector cache file, not a configuration source
     let bytes = fs::read(path).map_err(|error| io_reason(&error))?;
     serde_json::from_slice(&bytes).map_err(|_| Reason::ArtifactInvalid)
 }
@@ -346,6 +348,7 @@ fn fsync_file(path: &Path) -> Result<(), SearchError> {
 /// itself is already atomic for in-process consistency, this only hardens crash durability).
 fn fsync_parent_dir(path: &Path) {
     if let Some(dir) = path.parent() {
+        // gate-exempt: a handle on the cache directory, opened only to fsync it; no content is read
         if let Ok(handle) = fs::File::open(dir) {
             let _ = handle.sync_all();
         }

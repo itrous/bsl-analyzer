@@ -36,7 +36,7 @@ use crate::{McpProfile, McpServer};
 /// Consumers should require an exact major and a minimum minor. Bump this by hand in the
 /// same commit that changes the surface; the snapshot test over [`document`] puts the
 /// version field next to the change in the diff.
-pub const CONTRACT_VERSION: &str = "3.7";
+pub const CONTRACT_VERSION: &str = "3.8";
 
 /// URI of the MCP resource carrying [`document`].
 pub const CONTRACT_URI: &str = "bsl-analyzer://contract";
@@ -137,6 +137,9 @@ const DIAGNOSTICS_ACTIONS: &[ActionDecl] = &[
     action("workspace", &[]),
 ];
 
+const SOURCE_PAUSE_ACTIONS: &[ActionDecl] =
+    &[action("status", &[]), action("pause", &[]), action("resume", &[])];
+
 const REFERENCE_SEARCH_ACTIONS: &[ActionDecl] = &[
     action("find_docs", &["query"]),
     action("search_docs", &["query"]),
@@ -200,6 +203,7 @@ const WORKSPACE_TOOLS: &[ToolDecl] = &[
         default_enabled: true,
     },
     tool("outline", &[]),
+    tool("source_pause", SOURCE_PAUSE_ACTIONS),
     SYNTAX_HELP,
 ];
 
@@ -543,7 +547,7 @@ mod tests {
     #[test]
     fn indexing_discovery_contract() {
         use crate::indexing::{Indexing, Kind, State, Target};
-        assert_eq!(CONTRACT_VERSION, "3.7");
+        assert_eq!(CONTRACT_VERSION, "3.8");
         let indexing = serde_json::to_value(Indexing::single(Target::new(
             Kind::Reference,
             State::Ready,
@@ -1005,7 +1009,7 @@ mod tests {
         doc.insert("mcp".into(), mcp_surface());
         expect![[r#"
             {
-              "contract_version": "3.7",
+              "contract_version": "3.8",
               "mcp": {
                 "profiles": {
                   "reference": {
@@ -2120,6 +2124,36 @@ mod tests {
                             "nullable": true,
                             "required": false,
                             "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "actions": [
+                          {
+                            "name": "status",
+                            "required": []
+                          },
+                          {
+                            "name": "pause",
+                            "required": []
+                          },
+                          {
+                            "name": "resume",
+                            "required": []
+                          }
+                        ],
+                        "name": "source_pause",
+                        "params": [
+                          {
+                            "name": "action",
+                            "required": true,
+                            "type": "string"
+                          },
+                          {
+                            "name": "seconds",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
                           }
                         ]
                       },

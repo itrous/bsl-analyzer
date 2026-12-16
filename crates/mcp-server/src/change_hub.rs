@@ -4104,7 +4104,7 @@ impl Poller {
     /// file is read to its end; `Some(false)`: the budget ran out first; `None`: unreadable.
     fn read_some(path: &Path, reading: &mut PartialRead, left: &mut u64) -> Option<bool> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut file = stdx::read_gate::open(path).ok()?;
         file.seek(SeekFrom::Start(reading.offset)).ok()?;
         let mut buffer = vec![0u8; VERIFY_CHUNK];
         loop {
