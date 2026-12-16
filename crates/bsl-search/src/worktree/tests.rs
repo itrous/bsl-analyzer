@@ -27,6 +27,39 @@ fn prepare(
 }
 
 #[test]
+fn worktree_one_unpreparable_file_does_not_block_other_vectors() {
+    use sha2::{Digest, Sha256};
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
+    std::fs::write(&path, artifact).unwrap();
+    let hash =
+        Sha256::digest(artifact).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let policy = crate::TokenPolicy::load(&path, &hash, 1000).unwrap();
+    let server = PayloadServer::new(success);
+    let mut config = server.config(512);
+    config.token_policy = Some(policy);
+    let session = WorktreeSearchSession::new(Some((10, 65536))).unwrap();
+    let long_name = "A".repeat(600);
+    let bad = format!("Procedure {long_name}()\nEndProcedure");
+    let index = session.prepare(
+        [
+            (FileKey::new("extension", "Bad.bsl"), bad.as_str()),
+            (FileKey::new("extension", "Good.bsl"), "Procedure P()\nEndProcedure"),
+        ],
+        Some(Embedder::new(config)),
+        None,
+    );
+    assert_eq!(index.status().reason, Some(WorktreeVectorError::Pending));
+    assert!(index.vector_reserve_bytes() > 0);
+    embed(&index, |_| Ok(())).unwrap();
+    assert_eq!(index.status().embedded, 1);
+    assert_eq!(server.requests().len(), 1);
+    assert!(matches!(index.status().reason, Some(WorktreeVectorError::Embedding(_))));
+    assert_eq!(index.lexical_hits("P", 1).len(), 1);
+}
+
+#[test]
 fn worktree_lexical_and_vector_permissions_are_connection_local() {
     let server = PayloadServer::new(success);
     let config = server.config(4096);

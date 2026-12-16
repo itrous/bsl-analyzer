@@ -141,7 +141,7 @@ impl WorktreeSearchSession {
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Arc<WorktreeSearchIndex>, WorktreeVectorError> {
         let embedder = self.0.limits.and(embedder).map(|e| e.for_worktree(self.0.max_request_time));
-        let mut reason = if self.0.limits.is_none() {
+        let reason = if self.0.limits.is_none() {
             Some(WorktreeVectorError::Disabled)
         } else if embedder.is_none() {
             Some(WorktreeVectorError::ProviderUnavailable)
@@ -158,6 +158,7 @@ impl WorktreeSearchSession {
         let mut documents = Vec::new();
         let mut inputs = BTreeMap::<Arc<str>, Option<Arc<[f32]>>>::new();
         let mut bytes = size_of::<WorktreeSearchIndex>();
+        let mut document_error = None;
         for (key, source) in files {
             if cancelled() {
                 return Err(WorktreeVectorError::Cancelled);
@@ -166,7 +167,7 @@ impl WorktreeSearchSession {
                 match prepare_indexed_documents(&key, source, None, embedder.as_ref()) {
                     Ok((docs, _)) => (docs, embedder.is_some()),
                     Err(error) => {
-                        reason = Some(error.into());
+                        document_error.get_or_insert_with(|| error.into());
                         let (docs, _) = crate::document::prepare_indexed_documents_chunked(
                             &key,
                             source,
@@ -220,6 +221,7 @@ impl WorktreeSearchSession {
             documents,
             vectors: Mutex::new(inputs),
             preparation_error: reason,
+            document_error,
             last_error: Mutex::new(None),
             bytes,
         }))
@@ -235,6 +237,7 @@ pub struct WorktreeSearchIndex {
     documents: Vec<(IndexedDocument, Option<Arc<str>>)>,
     vectors: Mutex<VectorsByInput>,
     preparation_error: Option<WorktreeVectorError>,
+    document_error: Option<WorktreeVectorError>,
     last_error: Mutex<Option<WorktreeVectorError>>,
     bytes: usize,
 }
@@ -322,13 +325,16 @@ impl WorktreeSearchIndex {
             .iter()
             .filter(|(_, k)| k.as_ref().and_then(|k| vectors.get(k)).is_some_and(Option::is_some))
             .count();
+        let pending = vectors.values().any(Option::is_none);
+        let last_error = *self.last_error.lock().unwrap();
         WorktreeVectorStatus {
             documents: self.documents.len(),
             embedded,
             usage: *self.connection.usage.lock().unwrap(),
-            reason: self.last_error.lock().unwrap().or(self.preparation_error).or_else(|| {
-                (embedded < self.documents.len()).then_some(WorktreeVectorError::Pending)
-            }),
+            reason: last_error
+                .or(self.preparation_error)
+                .or_else(|| pending.then_some(WorktreeVectorError::Pending))
+                .or(self.document_error),
         }
     }
 
@@ -414,7 +420,8 @@ impl WorktreeSearchIndex {
                 }
             }
         }
-        current()?.preparation_error.map_or(Ok(()), Err)
+        let _ = current()?;
+        Ok(())
     }
 }
 
