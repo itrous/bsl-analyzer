@@ -78,7 +78,7 @@ impl Target {
             let path = uri
                 .to_file_path()
                 .map_err(|_| anyhow::anyhow!("cannot rebind a non-file worktree URI"))?;
-            if !mcp_server::worktree::permits_buffer_replay(view, &path)? {
+            if !matches!(mcp_server::worktree::permits_buffer_replay(view, &path), Ok(true)) {
                 self.withdrawn.insert(uri.clone());
             }
         }
@@ -1211,13 +1211,22 @@ mod tests {
         let view =
             base.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
         let uri = |rel: &str| lsp_types::Url::from_file_path(root.join(rel)).unwrap();
-        let tabs =
-            [uri("replacement/Module.bsl"), uri("original/Module.bsl"), uri("outside/Module.bsl")];
+        let dangling = root.join("replacement/dangling.bsl");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing.bsl", &dangling).unwrap();
+        let tabs = [
+            uri("replacement/Module.bsl"),
+            uri("original/Module.bsl"),
+            uri("outside/Module.bsl"),
+            lsp_types::Url::from_file_path(&dangling).unwrap(),
+        ];
         let mut target = Target::default();
         target.withdraw_unreplayable(&view, &tabs).unwrap();
         assert!(!target.withdrawn.contains(&tabs[0]));
         assert!(target.withdrawn.contains(&tabs[1]));
         assert!(target.withdrawn.contains(&tabs[2]));
+        #[cfg(unix)]
+        assert!(target.withdrawn.contains(&tabs[3]));
     }
 
     #[test]
