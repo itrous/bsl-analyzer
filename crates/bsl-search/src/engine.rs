@@ -6197,13 +6197,13 @@ impl SearchEngine {
         self.search_persisted(query, limit, collection)
     }
 
-    /// Clone the configured embedder (rebuilds its HTTP agents from config), so the request path
-    /// can embed the query *without* holding the engine lock. `None` when semantic is unconfigured.
     /// Configured batch size for embedding requests on this engine.
     pub fn embedding_batch_size(&self) -> usize {
         self.batch_size.max(1)
     }
 
+    /// Clone the configured embedder (rebuilds its HTTP agents from config), so the request path
+    /// can embed the query *without* holding the engine lock. `None` when semantic is unconfigured.
     pub fn embedder_clone(&self) -> Option<Embedder> {
         self.embedder.clone()
     }
