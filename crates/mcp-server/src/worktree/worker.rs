@@ -142,8 +142,16 @@ pub(super) fn run(
     let mut worker = Builder { control, disk, owner, ticket, search, watcher: None };
     let mut last_drain = Instant::now();
     let mut next_retry = Instant::now();
+    let reconcile = disk.worktree_reconcile_interval();
+    let mut next_reconcile = Instant::now() + reconcile;
     let mut pause = None;
     while !control.stopped() {
+        if Instant::now() >= next_reconcile {
+            // File events can be missed (a write through a hard link or another
+            // host on a network volume); periodically re-verify the pinned roots.
+            control.rescan();
+            next_reconcile = Instant::now() + reconcile;
+        }
         if last_drain.elapsed() >= Duration::from_millis(500) {
             if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = drain.try_send(()) {
                 return Err(io::Error::other("workspace change monitoring stopped"));

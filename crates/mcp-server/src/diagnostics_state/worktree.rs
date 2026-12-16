@@ -22,6 +22,10 @@ impl DiagnosticsState {
         self.worktree_generation().ok().flatten()
     }
 
+    pub(crate) fn worktree_reconcile_interval(&self) -> std::time::Duration {
+        self.reconcile_interval
+    }
+
     pub(crate) fn worktree_generation(&self) -> std::io::Result<Option<u64>> {
         let Some(inner) = self.inner.try_lock() else { return Ok(None) };
         match &inner.status {
