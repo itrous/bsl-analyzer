@@ -639,6 +639,8 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
         flush_paused_removed_recursive(state);
         flush_paused_config_reload(state)?;
         flush_paused_view_config(state);
+        flush_paused_load_finish(state)?;
+        flush_paused_metadata_rename_rescan(state)?;
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
         } else {
@@ -953,7 +955,9 @@ pub(crate) fn finish_metadata_rename(
 ) -> Result<()> {
     crate::metadata_rename::runtime::finish(state, completion)?;
     if std::mem::take(&mut state.metadata_rename.needs_rescan) {
-        if let Some(root) = state.workspace_root.clone() {
+        if state.project_roots_paused() {
+            state.pending_paused_metadata_rename_rescan = true;
+        } else if let Some(root) = state.workspace_root.clone() {
             state.set_workspace_root(root)?;
             state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
         }
@@ -984,103 +988,11 @@ pub(crate) fn handle_loader_msg(
             use vfs::loader::LoadingProgress;
             match n_done {
                 LoadingProgress::Finished => {
-                    let finalize_start = std::time::Instant::now();
-                    tracing::info!("VFS loading complete");
-
-                    // Boot-phase memory breakdown. Source batches were drained
-                    // into Salsa incrementally as they streamed, so the text
-                    // high-water (`boot_peak_text_bytes`) stayed near one loader
-                    // chunk and this final `process_changes` is a near no-op; the
-                    // remaining resident growth is the metadata substrate.
-                    let mb = |b: u64| b / (1024 * 1024);
-                    let rss_peak = state.boot_peak_rss_bytes;
-                    let text_high_water = state.boot_peak_text_bytes;
-
-                    state.process_changes(true);
-                    let rss_after_load = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-                    let root_start = std::time::Instant::now();
-                    state.init_source_root();
-                    let root_elapsed = root_start.elapsed();
-                    let bootstrap_start = std::time::Instant::now();
-                    // Reopen the whole-config loader gate closed at
-                    // `set_workspace_root`: the bootstrap and warm-up below run
-                    // against the now-complete workspace, and the input flip
-                    // invalidates anything resolved against the boot-window stub.
-                    state.analysis_host.raw_database_mut().set_workspace_load_complete(true);
-                    state.bootstrap_metadata_substrate();
-                    let bootstrap_elapsed = bootstrap_start.elapsed();
-                    let rss_after_substrate = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-                    state.report_progress(
-                        "Loading",
-                        Progress::Report,
-                        Some("Loading metadata...".into()),
-                        Some(0.95),
-                    );
-                    let warm_start = std::time::Instant::now();
-                    state.warm_metadata_cache();
-                    let rss_steady = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-                    tracing::info!(
-                        source_root_ms = root_elapsed.as_millis() as u64,
-                        substrate_ms = bootstrap_elapsed.as_millis() as u64,
-                        metadata_warm_ms = warm_start.elapsed().as_millis() as u64,
-                        rss_after_substrate_mb = mb(rss_after_substrate),
-                        rss_peak_mb = mb(rss_peak),
-                        rss_after_load_mb = mb(rss_after_load),
-                        rss_steady_mb = mb(rss_steady),
-                        text_high_water_mb = mb(text_high_water),
-                        metadata_resident_mb = mb(rss_steady.saturating_sub(rss_after_load)),
-                        "boot memory profile: source text drained incrementally during load",
-                    );
-
-                    state.degraded_files_count = state.skipped_bsl.len();
-                    let extra_violations = state.assert_total_vfs_invariant();
-                    if extra_violations > 0 {
-                        tracing::error!(
-                            extra_violations,
-                            "total-VFS invariant violated unexpectedly — B1/B2-A missed a path",
-                        );
+                    if state.project_roots_paused() {
+                        state.pending_paused_load_finish = Some(transaction_scan_finished);
+                        return Ok(());
                     }
-                    if state.degraded_files_count > 0 {
-                        tracing::warn!(
-                            degraded = state.degraded_files_count,
-                            "{} BSL paths skipped (unreadable or non-UTF-8)",
-                            state.degraded_files_count,
-                        );
-                    }
-
-                    state.vfs_done = true;
-                    state.report_progress("Loading", Progress::End, Some("Done".into()), Some(1.0));
-
-                    // Started before the open documents are scheduled, so a form module
-                    // opened right after the load does not build the fold on its own worker.
-                    state.prime_foreign_handler_bindings();
-
-                    // Documents opened during the load had their dependency
-                    // preload and diagnostics deferred; replay both now that
-                    // the source root and metadata substrate are complete.
-                    for uri in state.mem_docs.uris() {
-                        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
-                            crate::handlers::notification::preload_dependencies(state, file_id);
-                        }
-                        crate::handlers::notification::schedule_diagnostics(state, &uri);
-                    }
-
-                    state.request_semantic_tokens_refresh();
-                    // Diagnostics for closed files only become available now; nudge a pull-capable
-                    // client to re-pull the open document (workspace pull stays unadvertised so a
-                    // long-poll client does not stall the open file behind a whole-workspace sweep).
-                    state.request_workspace_diagnostic_refresh();
-                    // Whole-project coverage for closed files ships as a deferred push batch
-                    // (Stream B), started off the critical path now that analysis is ready.
-                    state.mark_workspace_batch_dirty();
-
-                    tracing::info!(
-                        elapsed_ms = finalize_start.elapsed().as_millis() as u64,
-                        "vfs_done finalize complete (process_changes + init_source_root + warm_metadata)",
-                    );
+                    finalize_vfs_load(state)?;
                 }
                 LoadingProgress::Scanning => {
                     tracing::info!("VFS scanning workspace...");
@@ -1170,24 +1082,130 @@ pub(crate) fn handle_loader_msg(
         }
     }
     if transaction_scan_finished {
-        state.metadata_rename.rescan_version = None;
-        crate::handlers::notification::replay_open_documents_after_disk_transaction(state)?;
-        if let Some(writer) = state.metadata_rename.writer.take() {
-            if let Err(error) = crate::metadata_rename::runtime::finish_publication(state, writer) {
-                if let Some(response) = state.metadata_rename.pending_response.take() {
-                    state.respond(lsp_server::Response::new_err(
-                        response.id,
-                        lsp_server::ErrorCode::RequestFailed as i32,
-                        format!("recovery_required: {error}"),
-                    ));
-                }
+        finish_metadata_rename_scan(state)?;
+    }
+    Ok(())
+}
+
+fn finish_metadata_rename_scan(state: &mut GlobalState) -> Result<()> {
+    state.metadata_rename.rescan_version = None;
+    crate::handlers::notification::replay_open_documents_after_disk_transaction(state)?;
+    if let Some(writer) = state.metadata_rename.writer.take() {
+        if let Err(error) = crate::metadata_rename::runtime::finish_publication(state, writer) {
+            if let Some(response) = state.metadata_rename.pending_response.take() {
+                state.respond(lsp_server::Response::new_err(
+                    response.id,
+                    lsp_server::ErrorCode::RequestFailed as i32,
+                    format!("recovery_required: {error}"),
+                ));
             }
         }
-        if let Some(response) = state.metadata_rename.pending_response.take() {
-            state.respond(response);
-        }
-        crate::handlers::notification::refresh_after_shared_catch_up(state);
     }
+    if let Some(response) = state.metadata_rename.pending_response.take() {
+        state.respond(response);
+    }
+    crate::handlers::notification::refresh_after_shared_catch_up(state);
+    Ok(())
+}
+
+fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
+    let finalize_start = std::time::Instant::now();
+    tracing::info!("VFS loading complete");
+
+    // Boot-phase memory breakdown. Source batches were drained
+    // into Salsa incrementally as they streamed, so the text
+    // high-water (`boot_peak_text_bytes`) stayed near one loader
+    // chunk and this final `process_changes` is a near no-op; the
+    // remaining resident growth is the metadata substrate.
+    let mb = |b: u64| b / (1024 * 1024);
+    let rss_peak = state.boot_peak_rss_bytes;
+    let text_high_water = state.boot_peak_text_bytes;
+
+    state.process_changes(true);
+    let rss_after_load = crate::smoke::read_rss_bytes().unwrap_or(0);
+
+    let root_start = std::time::Instant::now();
+    state.init_source_root();
+    let root_elapsed = root_start.elapsed();
+    let bootstrap_start = std::time::Instant::now();
+    // Reopen the whole-config loader gate closed at
+    // `set_workspace_root`: the bootstrap and warm-up below run
+    // against the now-complete workspace, and the input flip
+    // invalidates anything resolved against the boot-window stub.
+    state.analysis_host.raw_database_mut().set_workspace_load_complete(true);
+    state.bootstrap_metadata_substrate();
+    let bootstrap_elapsed = bootstrap_start.elapsed();
+    let rss_after_substrate = crate::smoke::read_rss_bytes().unwrap_or(0);
+
+    state.report_progress(
+        "Loading",
+        Progress::Report,
+        Some("Loading metadata...".into()),
+        Some(0.95),
+    );
+    let warm_start = std::time::Instant::now();
+    state.warm_metadata_cache();
+    let rss_steady = crate::smoke::read_rss_bytes().unwrap_or(0);
+
+    tracing::info!(
+        source_root_ms = root_elapsed.as_millis() as u64,
+        substrate_ms = bootstrap_elapsed.as_millis() as u64,
+        metadata_warm_ms = warm_start.elapsed().as_millis() as u64,
+        rss_after_substrate_mb = mb(rss_after_substrate),
+        rss_peak_mb = mb(rss_peak),
+        rss_after_load_mb = mb(rss_after_load),
+        rss_steady_mb = mb(rss_steady),
+        text_high_water_mb = mb(text_high_water),
+        metadata_resident_mb = mb(rss_steady.saturating_sub(rss_after_load)),
+        "boot memory profile: source text drained incrementally during load",
+    );
+
+    state.degraded_files_count = state.skipped_bsl.len();
+    let extra_violations = state.assert_total_vfs_invariant();
+    if extra_violations > 0 {
+        tracing::error!(
+            extra_violations,
+            "total-VFS invariant violated unexpectedly — B1/B2-A missed a path",
+        );
+    }
+    if state.degraded_files_count > 0 {
+        tracing::warn!(
+            degraded = state.degraded_files_count,
+            "{} BSL paths skipped (unreadable or non-UTF-8)",
+            state.degraded_files_count,
+        );
+    }
+
+    state.vfs_done = true;
+    state.report_progress("Loading", Progress::End, Some("Done".into()), Some(1.0));
+
+    // Started before the open documents are scheduled, so a form module
+    // opened right after the load does not build the fold on its own worker.
+    state.prime_foreign_handler_bindings();
+
+    // Documents opened during the load had their dependency
+    // preload and diagnostics deferred; replay both now that
+    // the source root and metadata substrate are complete.
+    for uri in state.mem_docs.uris() {
+        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
+            crate::handlers::notification::preload_dependencies(state, file_id);
+        }
+        crate::handlers::notification::schedule_diagnostics(state, &uri);
+    }
+
+    state.request_semantic_tokens_refresh();
+    // Diagnostics for closed files only become available now; nudge a pull-capable
+    // client to re-pull the open document (workspace pull stays unadvertised so a
+    // long-poll client does not stall the open file behind a whole-workspace sweep).
+    state.request_workspace_diagnostic_refresh();
+    // Whole-project coverage for closed files ships as a deferred push batch
+    // (Stream B), started off the critical path now that analysis is ready.
+    state.mark_workspace_batch_dirty();
+
+    tracing::info!(
+        elapsed_ms = finalize_start.elapsed().as_millis() as u64,
+        "vfs_done finalize complete (process_changes + init_source_root + warm_metadata)",
+    );
     Ok(())
 }
 
@@ -1200,10 +1218,35 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     }
     state.pending_paused_config_reload = false;
     if state.reload_project_config() {
+        state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
         state.reset_workspace_batch();
         for uri in state.opened_document_uris() {
             crate::handlers::notification::schedule_diagnostics(state, &uri);
         }
+    }
+    Ok(())
+}
+
+fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
+    if state.pending_paused_load_finish.is_none() || state.project_roots_paused() {
+        return Ok(());
+    }
+    let transaction_scan_finished = state.pending_paused_load_finish.take().unwrap_or(false);
+    finalize_vfs_load(state)?;
+    if transaction_scan_finished {
+        finish_metadata_rename_scan(state)?;
+    }
+    Ok(())
+}
+
+fn flush_paused_metadata_rename_rescan(state: &mut GlobalState) -> Result<()> {
+    if !state.pending_paused_metadata_rename_rescan || state.project_roots_paused() {
+        return Ok(());
+    }
+    state.pending_paused_metadata_rename_rescan = false;
+    if let Some(root) = state.workspace_root.clone() {
+        state.set_workspace_root(root)?;
+        state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
     }
     Ok(())
 }
@@ -1365,6 +1408,8 @@ fn paused_work_pending(state: &GlobalState) -> bool {
         || !state.pending_paused_removed_recursive.is_empty()
         || state.pending_paused_config_reload
         || state.pending_paused_view_config
+        || state.pending_paused_load_finish.is_some()
+        || state.pending_paused_metadata_rename_rescan
         || (state.scope_build_queued && state.project_roots_paused())
 }
 

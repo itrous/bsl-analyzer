@@ -691,7 +691,13 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
     let mut bytes = 0;
     let mut files = 0;
     let mut complete = true;
-    let mut newest: Option<SystemTime> = None;
+    let mut newest = match std::fs::metadata(dir).and_then(|meta| meta.modified()) {
+        Ok(modified) => Some(modified),
+        Err(_) => {
+            complete = false;
+            None
+        }
+    };
     for entry in walkdir::WalkDir::new(dir).follow_links(false) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -700,11 +706,6 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
                 continue;
             }
         };
-        // Our own writer lock is bookkeeping, not cache content: creating or taking it must
-        // not make the directory look freshly written or change its measured age.
-        if entry.file_name() == crate::cache::LEASE_LOCK_FILE {
-            continue;
-        }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(_) => {
@@ -712,14 +713,9 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
                 continue;
             }
         };
-        let depth = entry.depth();
         if !meta.is_dir() {
             bytes += meta.len();
             files += 1;
-        } else if depth == 0 {
-            // The root's own mtime also moves when the lock file is created; files and nested
-            // directories carry the writes that matter for age and removal checks.
-            continue;
         }
         match meta.modified() {
             Ok(modified) => {
@@ -764,24 +760,30 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
         ));
     }
     refuse_if_in_use(family, entry)?;
+    let digest = entry.name.strip_prefix(crate::cache::SWEPT_DIR_PREFIX).unwrap_or(&entry.name);
+    let lock_path = crate::cache::digest_lock_path(family, digest);
+    let _lock = match crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is being registered or removed concurrently", entry.name),
+            ))
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "cannot lock {} for removal: {error}",
+                entry.name
+            )))
+        }
+    };
+    // Re-check under the digest lock: a backend that registered after the first check either
+    // finished before this lock was taken (and is seen now) or cannot write its registration
+    // until this removal is over.
+    refuse_if_in_use(family, entry)?;
     let claimed = if entry.name.starts_with(SWEPT_DIR_PREFIX) {
         entry.path.clone()
     } else {
-        let lock_path = entry.path.join(crate::cache::LEASE_LOCK_FILE);
-        let Some(_lock) = crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
-            .map_err(|error| {
-                io::Error::other(format!("cannot lock {} for removal: {error}", entry.name))
-            })?
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} now holds a live writer lock", entry.name),
-            ));
-        };
-        // Re-check under the digest lock: a backend that registered after the first check
-        // either finished before this lock was taken (and is seen now) or cannot write its
-        // registration until this removal is over.
-        refuse_if_in_use(family, entry)?;
         let claimed = family.join(format!("{SWEPT_DIR_PREFIX}{}", entry.name));
         // A previously interrupted removal of the same name can have left its claim behind;
         // the claim is that same directory by construction, so finishing it is the way through
@@ -866,7 +868,12 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             format!("{} could not be measured for removal", entry.name),
         ));
     }
-    if matches!((newest, entry.modified), (Some(now), Some(when_read)) if now > when_read) {
+    let written_since_plan = match (newest, entry.modified) {
+        (Some(now), Some(when_read)) => now > when_read,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if written_since_plan {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} was written to while the plan was being made", entry.name),
@@ -935,6 +942,7 @@ mod tests {
             let mut names: Vec<String> = std::fs::read_dir(self.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.ends_with(crate::cache::DIGEST_LOCK_SUFFIX))
                 .collect();
             names.sort();
             names

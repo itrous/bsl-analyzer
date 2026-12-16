@@ -149,6 +149,8 @@ struct NotifyActor {
     /// Paths of explicit `invalidate` requests refused the same way; read as asked, with no
     /// classification, once open.
     deferred_invalidations: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Source roots registered on this actor's behalf for the active config.
+    owned_roots: RefCell<FxHashSet<AbsPathBuf>>,
 }
 
 #[derive(Debug)]
@@ -194,6 +196,7 @@ impl NotifyActor {
             deferred_removed_subtrees: RefCell::default(),
             deferred_appeared: RefCell::default(),
             deferred_invalidations: RefCell::default(),
+            owned_roots: RefCell::default(),
         }
     }
 
@@ -201,6 +204,26 @@ impl NotifyActor {
         !self.deferred_events.borrow().is_empty()
             || !self.deferred_removed_subtrees.borrow().is_empty()
             || !self.deferred_invalidations.borrow().is_empty()
+    }
+
+    /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path.
+    /// Checked by walking the event's own ancestors against the deferred sets so a long
+    /// stream of unrelated events stays O(path depth), not O(deferred paths).
+    fn deferred_affects(&self, paths: &[&Path]) -> bool {
+        fn set_contains(set: &RefCell<FxHashSet<AbsPathBuf>>, path: &Path) -> bool {
+            let Ok(utf8) = Utf8PathBuf::from_path_buf(path.to_path_buf()) else { return false };
+            let Ok(abs) = AbsPathBuf::try_from(utf8) else { return false };
+            set.borrow().contains(abs.as_path())
+        }
+        let sets = [
+            &self.deferred_events,
+            &self.deferred_removed_subtrees,
+            &self.deferred_appeared,
+            &self.deferred_invalidations,
+        ];
+        paths.iter().any(|path| {
+            path.ancestors().any(|ancestor| sets.iter().any(|set| set_contains(set, ancestor)))
+        })
     }
 
     fn next_event(&self, receiver: &Receiver<Message>) -> Option<Event> {
@@ -314,12 +337,8 @@ impl NotifyActor {
             // Events keep the receiver busy, so an inactivity timeout would never fire under
             // a continuous stream. Check on elapsed time as well as on Idle.
             if self.deferred_pending()
-                && (!matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
+                && (matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
             {
-                // An open deferred queue is replayed BEFORE a newer event is applied: a
-                // removal held during a pause and a fresh creation under that same path
-                // would otherwise reach the consumer in the opposite order, and the stale
-                // removal would delete the directory that now exists.
                 self.flush_deferred();
                 last_deferred_check = Instant::now();
             }
@@ -361,11 +380,32 @@ impl NotifyActor {
 
                         let config_version = config.version;
 
-                        for entry in &config.load {
-                            if let loader::Entry::Directories(dirs) = entry {
-                                for root in &dirs.include {
-                                    read_gate::register(root.as_ref());
-                                }
+                        let desired_roots: FxHashSet<AbsPathBuf> = config
+                            .load
+                            .iter()
+                            .filter_map(|entry| match entry {
+                                loader::Entry::Directories(dirs) => Some(dirs.include.iter()),
+                                _ => None,
+                            })
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        {
+                            let mut owned = self.owned_roots.borrow_mut();
+                            let stale: Vec<AbsPathBuf> =
+                                owned.difference(&desired_roots).cloned().collect();
+                            for root in stale {
+                                read_gate::release_owned("vfs-notify", abs_as_path(root.as_path()));
+                                owned.remove(&root);
+                            }
+                            let added: Vec<AbsPathBuf> =
+                                desired_roots.difference(&owned).cloned().collect();
+                            for root in added {
+                                read_gate::register_owned(
+                                    "vfs-notify",
+                                    abs_as_path(root.as_path()),
+                                );
+                                owned.insert(root);
                             }
                         }
 
@@ -522,7 +562,16 @@ impl NotifyActor {
                             dir: None,
                         });
                     }
-                    Message::Invalidate(path) => self.invalidate_path(path),
+                    Message::Invalidate(path) => {
+                        let plain: &Path = abs_as_path(path.as_path());
+                        if self.deferred_pending()
+                            && !read_gate::is_paused(plain)
+                            && self.deferred_affects(&[plain])
+                        {
+                            self.flush_deferred();
+                        }
+                        self.invalidate_path(path);
+                    }
                     Message::WatchOnlyFiles(files) => self.set_watch_only_files(files),
                 },
                 Event::NotifyEvent(event) => {
@@ -542,14 +591,22 @@ impl NotifyActor {
                 }
             }
         }
+        for root in self.owned_roots.borrow().iter() {
+            read_gate::release_owned("vfs-notify", abs_as_path(root.as_path()));
+        }
     }
 
     /// Turn the paths of one file-system event into loader messages. The single place event
     /// paths are read, so a deferred path re-enters here exactly as a live one does.
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
-        if self.deferred_pending() && paths.iter().any(|path| !read_gate::is_paused(path.as_path()))
-        {
-            self.flush_deferred();
+        if self.deferred_pending() {
+            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            if refs.iter().any(|path| !read_gate::is_paused(path)) && self.deferred_affects(&refs) {
+                // A removal held during a pause and a fresh creation under that same path
+                // must reach the consumer in the opposite order, or the stale removal would
+                // delete the directory that now exists.
+                self.flush_deferred();
+            }
         }
         let mut changed_files: Vec<(AbsPathBuf, Option<Vec<u8>>)> = Vec::new();
         let mut changed_bytes = 0usize;
@@ -1534,6 +1591,10 @@ fn read_scan(path: &AbsPath, shutdown: &AtomicBool) -> Option<Option<Vec<u8>>> {
 }
 
 /// Remove and return the paths of `set` whose root is not paused any more.
+fn abs_as_path(path: &AbsPath) -> &Path {
+    <AbsPath as AsRef<Path>>::as_ref(path)
+}
+
 fn take_open(set: &RefCell<FxHashSet<AbsPathBuf>>) -> Vec<AbsPathBuf> {
     let mut set = set.borrow_mut();
     let open: Vec<AbsPathBuf> = set

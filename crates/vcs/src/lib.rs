@@ -98,6 +98,9 @@ pub fn generate_workdir_diff_report(
     let head_commit = resolve_commit(&repo, "HEAD")?;
     let base_tree = merge_base_tree(&repo, base, &head_commit)?;
 
+    // A workdir diff opens the working files; an external tool rewriting the sources
+    // has asked this process to stay away until the pause ends.
+    stdx::read_gate::wait_until_open(&workdir, &|| false);
     let mut diff_opts = diff_options(bsl_only);
     diff_opts.include_untracked(true).recurse_untracked_dirs(true);
 

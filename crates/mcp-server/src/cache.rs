@@ -22,6 +22,10 @@ pub(crate) const SWEPT_DIR_PREFIX: &str = ".swept-";
 /// `lease_path` and the sweep reads it in sibling directories, so both take the name from here.
 pub(crate) const LEASE_FILE: &str = "writer.lease";
 pub(crate) const LEASE_LOCK_FILE: &str = "writer.lease.lock";
+/// Lock file that serializes a digest's scope registration with its removal. It lives in the
+/// cache family, never inside the digest directory: on Windows an open handle inside a
+/// directory makes renaming that directory fail.
+pub(crate) const DIGEST_LOCK_SUFFIX: &str = ".lock";
 pub(crate) const STALL_REPORT_FILE: &str = "bsl-graph-stall-report.txt";
 /// Records which workspace a cache directory was derived for; see `write_workspace_marker`.
 pub(crate) const WORKSPACE_MARKER_FILE: &str = "workspace.path";
@@ -35,6 +39,10 @@ pub const SCOPE_REGISTRATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 6
 pub const WORKSPACE_CACHE_SCOPE_ENV: &str = "BSL_MCP_CACHE_SCOPE";
 pub const WORKSPACE_CACHE_BASE_ENV: &str = "BSL_CACHE_DIR";
 const SCOPE_DOMAIN: &[u8] = b"bsl-analyzer/workspace-derived-cache/v1";
+
+pub(crate) fn digest_lock_path(family: &Path, digest: &str) -> PathBuf {
+    family.join(format!("{digest}{DIGEST_LOCK_SUFFIX}"))
+}
 
 pub fn expected_scope_from_env() -> std::io::Result<Option<String>> {
     std::env::var_os(WORKSPACE_CACHE_SCOPE_ENV)
@@ -365,11 +373,15 @@ impl WorkspaceCacheLayout {
     pub(crate) fn register_live_scope(&self) {
         let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
         let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
-        let lock_path = self.root.join(LEASE_LOCK_FILE);
+        let lock_path = digest_lock_path(&self.family, digest);
         let Ok(Some(_lock)) = crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
         else {
             return;
         };
+        // The directory may have been removed while this start waited for the lock.
+        if !self.root.is_dir() {
+            return;
+        }
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -447,10 +459,17 @@ impl WorkspaceCacheLayout {
                 continue;
             }
             let name = entry.file_name();
+            let raw_name = name.to_string_lossy().into_owned();
+            let digest = raw_name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(&raw_name);
+            let lock_path = digest_lock_path(&self.family, digest);
             if name.as_encoded_bytes().starts_with(SWEPT_DIR_PREFIX.as_bytes()) {
                 // An earlier sweep claimed it and was stopped mid-removal.
-                let _ = std::fs::remove_dir_all(&path);
-                forget_registration(&self.family, &name.to_string_lossy());
+                if let Ok(Some(_lock)) =
+                    crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                    forget_registration(&self.family, &raw_name);
+                }
             } else {
                 let abandoned = is_abandoned(&path);
                 let superseded = |registrations: &crate::cache_inventory::Registrations| {
@@ -466,41 +485,32 @@ impl WorkspaceCacheLayout {
                 let mut claimed = OsString::from(SWEPT_DIR_PREFIX);
                 claimed.push(&name);
                 let claimed = self.family.join(claimed);
-                let renamed = {
-                    // Take the digest's own writer lock before the final check and rename, so a
-                    // claim that passed its scope registration cannot start between them.
-                    let lock_path = path.join(LEASE_LOCK_FILE);
-                    let Ok(Some(_claim_lock)) =
-                        crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
-                    else {
-                        continue;
-                    };
-                    let abandoned_now = is_abandoned(&path);
-                    let removable_now = if abandoned_now {
-                        // A workspace whose tree is provably gone is swept whether or not a
-                        // recent registration still names this digest: registration only
-                        // decides between two digests of a tree that still exists.
-                        true
-                    } else {
-                        match crate::cache_inventory::try_read_registrations(&self.family) {
-                            Ok(found) => {
-                                !crate::cache_inventory::digest_is_live_in(
-                                    &found,
-                                    &name.to_string_lossy(),
-                                    now,
-                                ) && superseded(&found)
-                            }
-                            Err(_) => false,
-                        }
-                    };
-                    if !removable_now {
-                        continue;
-                    }
-                    std::fs::rename(&path, &claimed).is_ok()
+                // The lock lives in the family, outside the directory being renamed, and is
+                // shared with registration so a start cannot slip between the final check
+                // and the rename.
+                let Ok(Some(_claim_lock)) =
+                    crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+                else {
+                    continue;
                 };
-                if renamed {
+                let abandoned_now = is_abandoned(&path);
+                let removable_now = if abandoned_now {
+                    // A workspace whose tree is provably gone is swept whether or not a
+                    // recent registration still names this digest: registration only
+                    // decides between two digests of a tree that still exists.
+                    true
+                } else {
+                    match crate::cache_inventory::try_read_registrations(&self.family) {
+                        Ok(found) => {
+                            !crate::cache_inventory::digest_is_live_in(&found, &raw_name, now)
+                                && superseded(&found)
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if removable_now && std::fs::rename(&path, &claimed).is_ok() {
                     let _ = std::fs::remove_dir_all(&claimed);
-                    forget_registration(&self.family, &name.to_string_lossy());
+                    forget_registration(&self.family, &raw_name);
                 }
             }
         }
@@ -2159,6 +2169,7 @@ mod tests {
             let left: Vec<_> = std::fs::read_dir(family.dir.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
+                .filter(|name| !name.to_string_lossy().ends_with(DIGEST_LOCK_SUFFIX))
                 .collect();
             assert_eq!(left, [OsString::from("current")]);
         }

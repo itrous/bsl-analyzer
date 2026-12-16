@@ -5173,7 +5173,7 @@ mod tests {
         // A directory cannot be opened for writing by anyone, root included; a read-only
         // file would be opened by root, which is how CI runs. The registration took the
         // lock once, so replace that regular file with the denied target.
-        std::fs::remove_file(cache.lease_lock_path()).unwrap();
+        let _ = std::fs::remove_file(cache.lease_lock_path());
         std::os::unix::fs::symlink(cache_parent.path(), cache.lease_lock_path()).unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim_cache(&cache);
         assert!(lease.is_managed());

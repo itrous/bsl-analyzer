@@ -653,6 +653,11 @@ pub struct GlobalState {
     pub(crate) pending_paused_view_config: bool,
     /// RemovedRecursive batches deferred by a source pause.
     pub(crate) pending_paused_removed_recursive: Vec<paths::AbsPathBuf>,
+    /// VFS loading finished while a source pause covered the workspace; the boolean is
+    /// whether this finish also completes a metadata-rename rescan.
+    pub(crate) pending_paused_load_finish: Option<bool>,
+    /// A metadata-rename rescan deferred because a source pause covers the workspace.
+    pub(crate) pending_paused_metadata_rename_rescan: bool,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -855,6 +860,8 @@ impl GlobalState {
             pending_paused_config_reload: false,
             pending_paused_view_config: false,
             pending_paused_removed_recursive: Vec::new(),
+            pending_paused_load_finish: None,
+            pending_paused_metadata_rename_rescan: false,
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,

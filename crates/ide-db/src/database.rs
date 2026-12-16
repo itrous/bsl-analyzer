@@ -369,6 +369,11 @@ impl RootDatabaseImpl {
         }
     }
 
+    /// The walked spelling recorded for a canonical disk path, if any.
+    pub fn disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        self.frozen_file_content.get().and_then(|snapshot| snapshot.disk_alias(canonical))
+    }
+
     /// Derive a walked spelling for a newly added canonical path from known aliases.
     pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
         self.frozen_file_content.get().and_then(|snapshot| snapshot.derived_disk_alias(canonical))

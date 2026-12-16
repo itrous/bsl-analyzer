@@ -66,7 +66,11 @@ impl DiagnosticsState {
         if root.as_deref().is_some_and(stdx::read_gate::is_paused)
             || path.as_deref().is_some_and(stdx::read_gate::is_paused)
         {
-            return false;
+            // The editor's only event for this path must not vanish behind a pause: keep a
+            // forced disk walk armed for when the sources open again.
+            self.mark_in_use();
+            self.force_rescan_after_drift();
+            return true;
         }
         let frozen = self.freeze_if_invalid_or_frozen();
         self.mark_in_use();
@@ -576,8 +580,15 @@ impl DiagnosticsState {
                 return false;
             }
             if resident.holes.keys().any(|key| {
-                only.is_none_or(|wanted| wanted == key)
-                    && stdx::read_gate::is_paused(Path::new(key))
+                only.is_none_or(|wanted| wanted == key) && {
+                    let path = Path::new(key);
+                    let walked = resident
+                        .db
+                        .disk_alias(path)
+                        .or_else(|| resident.db.derived_disk_alias(path));
+                    stdx::read_gate::is_paused(path)
+                        || walked.is_some_and(|walked| stdx::read_gate::is_paused(&walked))
+                }
             }) {
                 return false;
             }
@@ -831,13 +842,17 @@ impl DiagnosticsState {
             .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
             .cloned()
             .collect();
-        self.apply_metadata_and_body_drift(
+        if self.apply_metadata_and_body_drift(
             &xml_paths,
             &added_bsl,
             &modified_bsl,
             &removed_bsl,
             scan,
-        );
+        ) {
+            self.force_scan.store(true, Ordering::SeqCst);
+            self.invalidate_scan_cache();
+            return false;
+        }
         true
     }
 
@@ -1119,7 +1134,7 @@ impl DiagnosticsState {
         modified_bsl: &[String],
         removed_bsl: &[String],
         scan: &OwnedScan,
-    ) {
+    ) -> bool {
         if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
             || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
             || added_bsl
@@ -1127,10 +1142,10 @@ impl DiagnosticsState {
                 .chain(modified_bsl)
                 .any(|path| stdx::read_gate::is_paused(Path::new(path)))
         {
-            return;
+            return true;
         }
         if self.freeze_if_invalid_or_frozen() {
-            return;
+            return false;
         }
         let new_fp: HashMap<&str, u64> =
             scan.stats.iter().map(|s| (s.path.as_str(), s.fingerprint())).collect();
@@ -1147,19 +1162,19 @@ impl DiagnosticsState {
         {
             let mut inner = lock_inner(&self.inner);
             if inner.invalid_configuration.is_some() {
-                return;
+                return false;
             }
             // A full rebuild already in flight will publish a fresh resident; defer to it
             // rather than mutating a resident that is about to be replaced.
             if inner.reload == ReloadState::Running {
-                return;
+                return false;
             }
             // Another caller may have reconciled this exact scan already (both passed the
             // throttle, then serialised here); bail so we neither re-walk the roots nor
             // double-bump the generation.
             let (residual, config_moved) = scan_drift(&inner, scan);
             if residual.is_empty() && !config_moved {
-                return;
+                return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
             // different worlds and their diff runs backwards (Ф12): a file added since
@@ -1184,13 +1199,13 @@ impl DiagnosticsState {
                 // grows, so this one can never become applicable.
                 drop(inner);
                 self.invalidate_scan_cache();
-                return;
+                return false;
             }
             let Inner {
                 resident: Some(resident), stats, generation, status, baseline_epoch, ..
             } = &mut *inner
             else {
-                return;
+                return false;
             };
             match apply_resident_changes(
                 resident,
@@ -1260,15 +1275,14 @@ impl DiagnosticsState {
             }
         }
         if deferred {
-            self.force_scan.store(true, Ordering::SeqCst);
-            self.invalidate_scan_cache();
-            return;
+            return true;
         }
         if needs_rebuild {
             self.kick_full_reload();
         } else if let Some((root, base)) = rescope {
             self.rescope_out_of_lock(&root, &base);
         }
+        false
     }
 
     /// Recompute the vendor-diff scope OUTSIDE the resident lock (the git diff
@@ -6328,6 +6342,30 @@ mod tests {
         assert!(
             resident_has_file(&state, &new_module),
             "the event stayed in the hub and applies after resume"
+        );
+        stdx::read_gate::unregister(root);
+    }
+
+    #[test]
+    fn an_editor_event_during_a_pause_is_reconciled_after_resume() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.ensure_loading();
+        wait_ready(&state);
+        state.drain_and_discard_cursor();
+
+        let new_module = root.join("New.bsl");
+        stdx::read_gate::register(root);
+        stdx::read_gate::pause(root, Duration::from_secs(60)).unwrap();
+        std::fs::write(&new_module, "Функция Н() Экспорт КонецФункции\n").unwrap();
+        assert!(state.notify_changed_path(&new_module));
+        stdx::read_gate::resume(root).unwrap();
+        let _ = state.read(|_, _| ());
+        assert!(
+            resident_has_file(&state, &new_module),
+            "the editor event raised a rescan that runs after resume"
         );
         stdx::read_gate::unregister(root);
     }

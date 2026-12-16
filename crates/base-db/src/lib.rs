@@ -95,38 +95,53 @@ impl FrozenFileContentSnapshot {
         self.disk_aliases.read().unwrap_or_else(|e| e.into_inner()).get(canonical).cloned()
     }
 
-    /// Derive a walked spelling for a path not yet in the table by carrying the longest
-    /// shared canonical component prefix over to a known walked spelling. This lets a file
-    /// added under an already-seen symlinked directory inherit its alias immediately.
+    /// Derive a walked spelling for a path not yet in the table by mapping the
+    /// canonical directory prefix of a known alias onto its walked prefix. The two
+    /// spellings of one directory may differ in component depth, so only the suffix
+    /// shared by the known pair is stripped, never a fixed component count.
     pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
         let table = self.disk_aliases.read().unwrap_or_else(|e| e.into_inner());
         let canonical_components: Vec<_> = canonical.components().collect();
         let mut best: Option<(usize, PathBuf)> = None;
         for (known_canonical, known_walked) in table.iter() {
-            let known_components: Vec<_> = known_canonical.components().collect();
-            let common = canonical_components
+            let known_canonical_components: Vec<_> = known_canonical.components().collect();
+            let known_walked_components: Vec<_> = known_walked.components().collect();
+            let shared_suffix = known_canonical_components
                 .iter()
-                .zip(&known_components)
+                .rev()
+                .zip(known_walked_components.iter().rev())
                 .take_while(|(left, right)| left == right)
                 .count();
-            if common == 0 || common == canonical_components.len() {
+            if shared_suffix >= known_canonical_components.len()
+                || shared_suffix >= known_walked_components.len()
+            {
                 continue;
             }
-            let walked_components: Vec<_> = known_walked.components().collect();
-            if walked_components.len() < common {
+            let canonical_dir =
+                &known_canonical_components[..known_canonical_components.len() - shared_suffix];
+            let walked_dir =
+                &known_walked_components[..known_walked_components.len() - shared_suffix];
+            if canonical_components.len() <= canonical_dir.len() {
+                continue;
+            }
+            if !canonical_components[..canonical_dir.len()]
+                .iter()
+                .zip(canonical_dir)
+                .all(|(left, right)| left == right)
+            {
                 continue;
             }
             let mut walked = PathBuf::new();
-            for component in &walked_components[..common] {
+            for component in walked_dir {
                 walked.push(component.as_os_str());
             }
-            for component in &canonical_components[common..] {
+            for component in &canonical_components[canonical_dir.len()..] {
                 walked.push(component.as_os_str());
             }
             if walked != canonical
-                && best.as_ref().is_none_or(|(best_common, _)| common > *best_common)
+                && best.as_ref().is_none_or(|(best_len, _)| canonical_dir.len() > *best_len)
             {
-                best = Some((common, walked));
+                best = Some((canonical_dir.len(), walked));
             }
         }
         best.map(|(_, walked)| walked)
@@ -1390,6 +1405,19 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn derived_disk_aliases_keep_the_walked_prefix_depth() {
+        let snapshot = FrozenFileContentSnapshot::new(Arc::default(), Arc::default())
+            .with_disk_aliases([(
+                PathBuf::from("/tmp/real/Old.bsl"),
+                PathBuf::from("/tmp/a/b/ws/link/Old.bsl"),
+            )]);
+        assert_eq!(
+            snapshot.derived_disk_alias(Path::new("/tmp/real/New.bsl")),
+            Some(PathBuf::from("/tmp/a/b/ws/link/New.bsl"))
+        );
     }
 
     #[test]

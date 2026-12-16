@@ -510,6 +510,7 @@ mod tests {
             let mut names: Vec<String> = fs::read_dir(self.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.ends_with(".lock"))
                 .collect();
             names.sort();
             names

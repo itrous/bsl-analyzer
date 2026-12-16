@@ -97,11 +97,23 @@ pub(super) fn retry_resident_holes(
 
     let mut healed = Vec::new();
     let mut vanished = Vec::new();
-    let candidates: Vec<(String, HoleOrigin)> = resident
+    let raw_candidates: Vec<(String, HoleOrigin)> = resident
         .holes
         .iter()
         .filter(|(key, _)| only.is_none_or(|wanted| wanted == key.as_str()))
         .map(|(k, o)| (k.clone(), *o))
+        .collect();
+    let candidates: Vec<(String, HoleOrigin, Option<PathBuf>)> = raw_candidates
+        .into_iter()
+        .map(|(key, origin)| {
+            let path = Path::new(&key);
+            let alias =
+                resident.db.disk_alias(path).or_else(|| resident.db.derived_disk_alias(path));
+            if let Some(walked) = &alias {
+                resident.db.record_disk_alias(path, walked);
+            }
+            (key, origin, alias)
+        })
         .collect();
 
     let effects = {
@@ -112,12 +124,13 @@ pub(super) fn retry_resident_holes(
         let mut candidates = candidates.into_iter();
         let changes = std::iter::from_fn(|| {
             loop {
-                let (key, origin) = candidates.next()?;
+                let (key, origin, walked_alias) = candidates.next()?;
                 let path = Path::new(&key);
+                let walked = walked_alias.as_deref().unwrap_or(path);
                 // Stat before reading so the baseline describes the bytes applied.
-                let fp_before = crate::graph::scan::file_fingerprint(path);
+                let fp_before = crate::graph::scan::file_fingerprint_aliased(path, walked);
                 // Absence is established by opening the file, not by another walk.
-                match base_db::read_disk_text(path) {
+                match base_db::read_disk_text_aliased(path, walked) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let file_id =
                             retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
@@ -3684,32 +3697,31 @@ mod tests {
             "&НаСервере\nФункция Ч() Экспорт КонецФункции",
         );
         std::os::unix::fs::symlink(real.join("CommonModules"), root.join("CommonModules")).unwrap();
+
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        // Created only after the initial walk, so the alias table cannot already hold it.
         let new_module = real.join("CommonModules/Новый/Ext/Module.bsl");
         std::fs::create_dir_all(new_module.parent().unwrap()).unwrap();
         std::fs::write(&new_module, "Процедура Н() КонецПроцедуры\n").unwrap();
-
-        let state = DiagnosticsState::for_workspace(root.clone());
-        state.ensure_loading();
-        wait_ready(&state);
         let key = canonical_key(&new_module);
-        let outcome = state.read_mut(|resident, _| {
-            let outcome = apply_resident_changes(
-                resident,
-                &[],
-                std::slice::from_ref(&key),
-                &[],
-                &[],
-                &HashMap::new(),
-                |_| None,
-                &HashMap::new(),
-            );
-            assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
-            resident.by_path[&key]
-        });
-        let ResidentOutcome::Ready(id, _) = outcome else {
-            panic!("expected Ready");
-        };
-        let analysis = state.workspace_analysis().expect("resident is ready");
+        assert!(!resident.by_path.contains_key(&key), "the file must be genuinely new");
+        assert!(
+            !resident.db.disk_aliases().iter().any(|(path, _)| path == Path::new(&key)),
+            "its alias cannot be known before the add"
+        );
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::new(),
+            |_| None,
+            &HashMap::new(),
+        );
+        assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
+        let id = resident.by_path[&key];
+        let analysis = resident.analysis();
         let held = stdx::read_gate::assert_waits_for_pause(&root, move || {
             analysis.file_text(id).to_string()
         });

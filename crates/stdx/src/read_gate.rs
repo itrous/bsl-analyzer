@@ -83,11 +83,11 @@
 //! hold time, at most [`SETTLE`] (1.5 s) after the signal, a factor of seven above the worst
 //! outlier seen.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Directory of the signal file inside the source directory.
@@ -223,17 +223,58 @@ impl PauseGate {
 static GATES: RwLock<Vec<Arc<PauseGate>>> = RwLock::new(Vec::new());
 /// Lets a process that never registered a gate skip the lock on every question.
 static GATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Roots explicitly registered through [`register`] / [`register_gate`].
+static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+/// Owners that registered a root without taking over its lifetime, e.g. a watcher whose
+/// configuration can later stop covering it.
+static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), ()>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cover `root` (a source directory) with a gate. Registering a root twice returns the first
 /// gate.
 pub fn register(root: &Path) -> Arc<PauseGate> {
+    EXPLICIT_ROOTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(root.to_path_buf());
     register_gate(PauseGate::new(root))
+}
+
+/// Register `root` on behalf of `owner`; another owner may release it without dropping
+/// a gate that was explicitly registered or is still owned elsewhere.
+pub fn register_owned(owner: &str, root: &Path) -> Arc<PauseGate> {
+    OWNED_ROOTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert((owner.to_owned(), root.to_path_buf()), ());
+    register_gate(PauseGate::new(root))
+}
+
+/// Release one owner's hold on `root`, removing the gate only when no explicit
+/// registration and no other owner remains.
+pub fn release_owned(owner: &str, root: &Path) {
+    let mut owned = OWNED_ROOTS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    owned.remove(&(owner.to_owned(), root.to_path_buf()));
+    let still_owned = owned.keys().any(|(_, owned_root)| owned_root == root);
+    let explicit =
+        EXPLICIT_ROOTS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(root);
+    if still_owned || explicit {
+        return;
+    }
+    let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.retain(|gate| gate.root != root);
+    GATE_COUNT.store(gates.len(), Ordering::Release);
 }
 
 /// [`register`] with a gate the caller built, for a custom `ttl`.
 pub fn register_gate(gate: PauseGate) -> Arc<PauseGate> {
+    EXPLICIT_ROOTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(gate.root.clone());
     let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = gates.iter().find(|existing| existing.root == gate.root) {
         // A symlink root may have been retargeted since the first registration.
@@ -248,6 +289,11 @@ pub fn register_gate(gate: PauseGate) -> Arc<PauseGate> {
 
 /// Stop covering `root`.
 pub fn unregister(root: &Path) {
+    EXPLICIT_ROOTS.write().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(root);
+    OWNED_ROOTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(_, owned_root), _| owned_root != root);
     let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     gates.retain(|gate| gate.root != root);
     GATE_COUNT.store(gates.len(), Ordering::Release);
@@ -1219,7 +1265,7 @@ fn read_calls(masked: &str, line_offsets: &[usize]) -> Vec<(usize, usize)> {
             && read_aliases.contains(token.text)
             && tokens
                 .get(at.wrapping_sub(1))
-                .is_none_or(|previous| !matches!(previous.text, "." | "::" | "fn"));
+                .is_none_or(|previous| !matches!(previous.text, "." | "fn"));
         if path_match || imported_match {
             calls.push((token.position, token.line));
         }
@@ -1845,6 +1891,17 @@ mod tests {
             "x.rs",
             "use disk::read_to_string as load;\nuse std::fs as disk;\n\
              pub fn f(p: &str) { let _ = load(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn an_imported_read_is_found_through_a_module_path() {
+        let mut found = Vec::new();
+        scan_text(
+            "lib.rs",
+            "use std::fs::read as load;\nmod child { pub fn f(p: &str) { let _ = super::load(p); } }\n",
             &mut found,
         );
         assert_eq!(found.len(), 1, "{found:?}");

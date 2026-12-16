@@ -3860,11 +3860,11 @@ struct Poller {
     hashes: HashMap<PathBuf, blake3::Hash>,
     verify_next: usize,
     /// A file whose reading a tick's budget cut short, resumed where it stopped.
-    partial: Option<PartialRead>,
+    partial: HashMap<PathBuf, PartialRead>,
     /// The same for the first reading of a root that has just turned blind. Kept apart, because
     /// that reading and the ordinary rotation take turns, and one slot would throw the other's
     /// progress away on every turn.
-    baseline_partial: Option<PartialRead>,
+    baseline_partial: HashMap<PathBuf, PartialRead>,
     /// Whose turn the next content check is while a first reading is under way.
     baseline_turn: bool,
     /// The first picture is taken. A file first read after it may have changed since the
@@ -3885,7 +3885,6 @@ struct Poller {
 
 /// How far the content check has read one file, and the hash so far.
 struct PartialRead {
-    key: PathBuf,
     stamp: (Option<SystemTime>, u64),
     offset: u64,
     hasher: blake3::Hasher,
@@ -4060,10 +4059,10 @@ impl Poller {
             let file = &self.files[key];
             (file.raw.clone(), file.stamp)
         };
-        let slot = if baseline { &mut self.baseline_partial } else { &mut self.partial };
-        let mut reading = match slot.take() {
-            Some(partial) if partial.key == *key && partial.stamp == stamp => partial,
-            _ => PartialRead { key: key.clone(), stamp, offset: 0, hasher: blake3::Hasher::new() },
+        let slots = if baseline { &mut self.baseline_partial } else { &mut self.partial };
+        let mut reading = match slots.remove(key) {
+            Some(partial) if partial.stamp == stamp => partial,
+            _ => PartialRead { stamp, offset: 0, hasher: blake3::Hasher::new() },
         };
         match Self::read_some(&raw, &mut reading, left, self.stop.as_deref()) {
             // Unreadable now: nothing to compare, and the stat walk still sees it. Nor is there
@@ -4073,15 +4072,13 @@ impl Poller {
                 true
             }
             // A pause on this path stops only this path, not the verification of every other
-            // root: keep its partial slot and let the caller move on to the next key.
+            // root: keep its partial progress and let the caller move on to the next key.
             ReadStep::Paused => {
-                *(if baseline { &mut self.baseline_partial } else { &mut self.partial }) =
-                    Some(reading);
+                slots.insert(key.clone(), reading);
                 true
             }
             ReadStep::Partial => {
-                *(if baseline { &mut self.baseline_partial } else { &mut self.partial }) =
-                    Some(reading);
+                slots.insert(key.clone(), reading);
                 false
             }
             ReadStep::Done => {
