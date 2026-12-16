@@ -104,12 +104,6 @@ fn complete_executable(path: &std::path::Path) -> bool {
     if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
         return mach_o_complete(&mut file, bytes, len, false);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (&mut file, len);
-        return true;
-    }
-    #[cfg(unix)]
     false
 }
 
@@ -183,9 +177,32 @@ fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     if &pe[..4] != b"PE\0\0" {
         return false;
     }
+    let num_sections = u16::from_le_bytes([pe[6], pe[7]]) as u64;
     let optional_size = u16::from_le_bytes([pe[20], pe[21]]) as u64;
     let Some(headers_end) = pe_end.checked_add(optional_size) else { return false };
-    headers_end <= len
+    if num_sections == 0 || num_sections > 96 {
+        return false;
+    }
+    let section_table = headers_end;
+    let Some(section_end) = section_table.checked_add(num_sections * 40) else { return false };
+    if len < section_end {
+        return false;
+    }
+    let mut sections = vec![0u8; (num_sections * 40) as usize];
+    if file.seek(SeekFrom::Start(section_table)).is_err() || file.read_exact(&mut sections).is_err()
+    {
+        return false;
+    }
+    for section in sections.as_chunks::<40>().0 {
+        let raw_size =
+            u32::from_le_bytes([section[16], section[17], section[18], section[19]]) as u64;
+        let raw_ptr =
+            u32::from_le_bytes([section[20], section[21], section[22], section[23]]) as u64;
+        if raw_size > 0 && raw_ptr.checked_add(raw_size).is_none_or(|end| end > len) {
+            return false;
+        }
+    }
+    true
 }
 
 fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: bool) -> bool {

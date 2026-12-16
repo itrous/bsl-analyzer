@@ -1151,6 +1151,14 @@ impl<S> TrafficProbe<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> crate::broker::daemon::BrokerIo
+    for TrafficProbe<S>
+{
+    fn touch(&self) {
+        self.session.touch();
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> TrafficProbe<S> {
     fn send_farewell(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if let Some((bytes, written)) = self.farewell.as_mut() {

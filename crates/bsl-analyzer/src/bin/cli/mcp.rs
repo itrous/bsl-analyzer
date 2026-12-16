@@ -1106,6 +1106,7 @@ fn run_mcp_broker(
     let cache =
         workspace_cache.ok_or_else(|| io::Error::other("workspace broker requires cache"))?;
     shared::prepare_platform_identity(&source)?;
+    mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
     let identity = shared::identity(&source, &cache)?;
     let prefixes = resolve_embedding_prefixes(Some(&source))?;
     let pool_max =
@@ -1182,6 +1183,7 @@ fn run_mcp_broker_required(
         .backend_pid
         .ok_or_else(|| io::Error::other("required broker requires --backend-pid"))?;
     shared::prepare_platform_identity(&source)?;
+    mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
     let identity = shared::identity(&source, &cache)?;
     let context = serde_json::to_vec(&shared::McpContext {
         enable_tools: args.enable_tools.clone(),

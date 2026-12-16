@@ -174,9 +174,7 @@ fn fingerprint_platform_source(
             } else {
                 let snapshot = installed::AutoSnapshot::new(&context);
                 stamp_slot_snapshot(hasher, snapshot.location());
-                if !snapshot.location().exists() {
-                    hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
-                }
+                // Bundled help is stamped by the executable build fingerprint.
             }
         }
         Request::ExternalUrl(url) => {
@@ -193,8 +191,8 @@ fn fingerprint_platform_source(
             }
         }
         Request::Bundled => {
+            // The build fingerprint already identifies the bundled help version.
             hasher.update(b"bundled\0");
-            hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
         }
         Request::None => {
             hasher.update(b"none\0");
@@ -570,13 +568,19 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
             };
             match session {
                 SharedSession::Mcp(stream) => {
-                    let server = match startup::wait_for_mcp_owner(
-                        &mcp_readiness,
-                        initialized,
-                        stop.clone(),
-                    )
-                    .await
-                    {
+                    let ready = {
+                        let wait =
+                            startup::wait_for_mcp_owner(&mcp_readiness, initialized, stop.clone());
+                        tokio::pin!(wait);
+                        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+                        loop {
+                            tokio::select! {
+                                result = &mut wait => break result,
+                                _ = tick.tick() => stream.touch(),
+                            }
+                        }
+                    };
+                    let server = match ready {
                         Ok(Some(server)) => server,
                         Ok(None) => return Ok(()),
                         Err(failure) => {

@@ -238,6 +238,7 @@ impl LspChannel {
         let managed = traffic.is_some();
         let guard_session = traffic.clone();
         let outbound_traffic = traffic.clone();
+        let outbound_session = traffic.clone();
         let outbound_task = tokio::spawn(async move {
             let mut app_read = app_read;
             let mut wire_write = wire_write;
@@ -265,6 +266,9 @@ impl LspChannel {
                 }
             }
             let _ = wire_write.shutdown().await;
+            if let Some(session) = &outbound_session {
+                session.clear_pending();
+            }
         });
 
         let inbound_task = tokio::spawn(async move {
@@ -311,6 +315,9 @@ impl LspChannel {
                 }
             }
             let _ = app_write.shutdown().await;
+            if let Some(session) = &traffic {
+                session.clear_pending();
+            }
         });
 
         Self {

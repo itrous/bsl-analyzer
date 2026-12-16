@@ -131,9 +131,10 @@ where
 }
 
 /// A connection accepted by the mixed-protocol broker.
-pub trait BrokerIo: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> BrokerIo for T {}
+pub trait BrokerIo: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Report socket activity for the session's quiet accounting.
+    fn touch(&self) {}
+}
 
 pub type BoxedBrokerStream = Box<dyn BrokerIo>;
 
