@@ -636,18 +636,17 @@ fn hold_shared_test_gate(variable: &str) {
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
         flush_paused_watch_only(state)?;
+        flush_paused_removed_recursive(state);
         flush_paused_config_reload(state)?;
+        flush_paused_view_config(state);
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
         } else {
             state.task_pool.receiver.clone()
         };
+        let pause_poll = paused_work_pending(state);
         let idle_tick =
-            if state.pending_paused_watch_only.is_empty() && !state.pending_paused_config_reload {
-                IDLE_TRIM_TICK
-            } else {
-                std::time::Duration::from_millis(250)
-            };
+            if pause_poll { std::time::Duration::from_millis(250) } else { IDLE_TRIM_TICK };
         select! {
             recv(receiver) -> msg => {
                 state.note_loop_activity();
@@ -672,7 +671,9 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
             }
 
             default(idle_tick) => {
-                handle_idle_tick(state);
+                if !pause_poll {
+                    handle_idle_tick(state);
+                }
             }
         }
 
@@ -1158,27 +1159,14 @@ pub(crate) fn handle_loader_msg(
             process_watch_only(state, files)?;
         }
         vfs::loader::Message::RemovedRecursive { paths } => {
-            // A removed directory subtree (a watch backend reported only the
-            // directory, not each child). Expand it against the file set and
-            // tombstone descendants; ignore during the initial scan.
-            if state.vfs_done {
-                let n = paths.len();
-                let bsl_removed = state.remove_directories(&paths);
-                // A removed subtree can also drop metadata MDOs; re-discovering the
-                // owning roots tombstones them from the per-MDO listings.
-                let removed: Vec<std::path::PathBuf> = paths
-                    .iter()
-                    .map(|p| AsRef::<std::path::Path>::as_ref(p).to_path_buf())
-                    .collect();
-                let meta_changed = state.refresh_metadata_substrate(&removed);
-                if bsl_removed || meta_changed {
-                    for uri in state.opened_document_uris() {
-                        crate::handlers::notification::schedule_diagnostics(state, &uri);
-                    }
-                    state.request_semantic_tokens_refresh();
-                }
-                tracing::info!(removed_paths = n, "processed removed directory subtree");
+            if paths.iter().any(|path| {
+                let plain: &std::path::Path = path.as_ref();
+                stdx::read_gate::is_paused(plain)
+            }) {
+                state.pending_paused_removed_recursive.extend(paths);
+                return Ok(());
             }
+            process_removed_recursive(state, paths);
         }
     }
     if transaction_scan_finished {
@@ -1207,7 +1195,7 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     if !state.pending_paused_config_reload {
         return Ok(());
     }
-    if state.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+    if state.project_roots_paused() {
         return Ok(());
     }
     state.pending_paused_config_reload = false;
@@ -1320,6 +1308,64 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
     }
     tracing::debug!(count, vfs_done = state.vfs_done, "registered WatchOnly batch",);
     Ok(())
+}
+
+fn flush_paused_removed_recursive(state: &mut GlobalState) {
+    if state.pending_paused_removed_recursive.is_empty() {
+        return;
+    }
+    let pending = std::mem::take(&mut state.pending_paused_removed_recursive);
+    let (ready, mut retry): (Vec<_>, Vec<_>) = pending.into_iter().partition(|path| {
+        let plain: &std::path::Path = path.as_ref();
+        !stdx::read_gate::is_paused(plain)
+    });
+    if !ready.is_empty() {
+        process_removed_recursive(state, ready);
+    }
+    if !retry.is_empty() {
+        retry.extend(std::mem::take(&mut state.pending_paused_removed_recursive));
+        state.pending_paused_removed_recursive = retry;
+    }
+}
+
+fn process_removed_recursive(state: &mut GlobalState, paths: Vec<paths::AbsPathBuf>) {
+    // A removed directory subtree (a watch backend reported only the
+    // directory, not each child). Expand it against the file set and
+    // tombstone descendants; ignore during the initial scan.
+    if !state.vfs_done {
+        return;
+    }
+    let n = paths.len();
+    let bsl_removed = state.remove_directories(&paths);
+    // A removed subtree can also drop metadata MDOs; re-discovering the
+    // owning roots tombstones them from the per-MDO listings.
+    let removed: Vec<std::path::PathBuf> =
+        paths.iter().map(|p| AsRef::<std::path::Path>::as_ref(p).to_path_buf()).collect();
+    let meta_changed = state.refresh_metadata_substrate(&removed);
+    if bsl_removed || meta_changed {
+        for uri in state.opened_document_uris() {
+            crate::handlers::notification::schedule_diagnostics(state, &uri);
+        }
+        state.request_semantic_tokens_refresh();
+    }
+    tracing::info!(removed_paths = n, "processed removed directory subtree");
+}
+
+fn flush_paused_view_config(state: &mut GlobalState) {
+    if !state.pending_paused_view_config || state.project_roots_paused() {
+        return;
+    }
+    state.pending_paused_view_config = false;
+    state.update_diagnostics_config();
+    state.update_features_config();
+}
+
+fn paused_work_pending(state: &GlobalState) -> bool {
+    !state.pending_paused_watch_only.is_empty()
+        || !state.pending_paused_removed_recursive.is_empty()
+        || state.pending_paused_config_reload
+        || state.pending_paused_view_config
+        || (state.scope_build_queued && state.project_roots_paused())
 }
 
 fn invalidate_diagnostics(state: &mut GlobalState, uris: &[lsp_types::Url]) {

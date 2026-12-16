@@ -316,6 +316,7 @@ impl McpCommand {
         // server launch.
         let source_dir = args.source_dir.as_deref()?.canonicalize().ok()?;
         stdx::read_gate::register(&source_dir);
+        stdx::read_gate::wait_until_open(&source_dir, &|| false);
         install_source_set(args, &source_dir).ok()?;
         let project = mcp_server::project::at(&source_dir).ok()?;
         let layout = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -864,6 +865,7 @@ fn resolve_workspace_inputs(
         )
     })?;
     stdx::read_gate::register(&canonical_source);
+    stdx::read_gate::wait_until_open(&canonical_source, &|| false);
     let project = mcp_server::project::at(&canonical_source)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -1752,6 +1754,7 @@ fn build_server(
                 Some(cache) => cache,
                 None => {
                     stdx::read_gate::register(&source_dir);
+                    stdx::read_gate::wait_until_open(&source_dir, &|| false);
                     let project = mcp_server::project::at(&source_dir)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(

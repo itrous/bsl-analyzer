@@ -254,6 +254,9 @@ pub(crate) use ide_host_core::build_source_root;
 pub(crate) struct GraphBatchSnapshot {
     source_root: SourceRoot,
     file_content: Arc<FrozenFileContentSnapshot>,
+    /// The walked spelling of each scanned canonical path, kept so a batch read honours
+    /// a pause covering the root the scan reached the link through.
+    walked: FxHashMap<PathBuf, PathBuf>,
 }
 
 impl GraphBatchSnapshot {
@@ -305,13 +308,20 @@ impl GraphBatchSnapshot {
             }
         }
 
+        let walked: FxHashMap<PathBuf, PathBuf> = universe
+            .stats
+            .iter()
+            .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
+            .collect();
         if !missing.is_empty() {
             let fetched: Vec<_> = missing
                 .par_iter()
                 .map(|(file_id, path)| {
+                    let alias = walked.get(*path).map_or(*path, PathBuf::as_path);
                     (
                         *file_id,
-                        base_db::read_disk_text(path).map(|text| base_db::content_revision(&text)),
+                        base_db::read_disk_text_aliased(path, alias)
+                            .map(|text| base_db::content_revision(&text)),
                     )
                 })
                 .collect();
@@ -332,7 +342,7 @@ impl GraphBatchSnapshot {
             )
             .with_unreadable_files(unreadable),
         );
-        Self { source_root: build_source_root(&universe.files), file_content }
+        Self { source_root: build_source_root(&universe.files), file_content, walked }
     }
 
     #[cfg(test)]
@@ -357,7 +367,7 @@ impl GraphBatchSnapshot {
             )
             .with_unreadable_files(unreadable),
         );
-        Self { source_root: build_source_root(files), file_content }
+        Self { source_root: build_source_root(files), file_content, walked: FxHashMap::default() }
     }
 
     fn install(&self, db: &mut RootDatabaseImpl) {
@@ -446,7 +456,15 @@ fn db_for_files_inner(
     // the database inputs are then set in `batch_files` order as before.
     let texts: Vec<std::io::Result<String>> = {
         use rayon::prelude::*;
-        batch_files.par_iter().map(|(_, path)| base_db::read_disk_text(path)).collect()
+        batch_files
+            .par_iter()
+            .map(|(_, path)| {
+                let alias = snapshot
+                    .and_then(|snapshot| snapshot.walked.get(path))
+                    .map_or(path.as_path(), PathBuf::as_path);
+                base_db::read_disk_text_aliased(path, alias)
+            })
+            .collect()
     };
     let mut unread = Vec::new();
     for ((file_id, path), text) in batch_files.iter().zip(texts) {

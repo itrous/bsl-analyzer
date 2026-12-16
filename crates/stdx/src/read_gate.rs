@@ -1016,26 +1016,31 @@ fn collect_imports(
             break;
         }
         for (path, alias) in leaves {
-            if path.len() >= 2 && path[0] == "std" && path[1] == "fs" {
-                match path.len() {
-                    2 => {
-                        if let Some(alias) = alias {
-                            fs_aliases.insert(alias);
-                        }
+            let rest: &[String] = if path.len() >= 2 && path[0] == "std" && path[1] == "fs" {
+                &path[2..]
+            } else if path.first().is_some_and(|first| fs_aliases.contains(first.as_str())) {
+                &path[1..]
+            } else {
+                continue;
+            };
+            if rest.is_empty() {
+                if let Some(alias) = alias {
+                    fs_aliases.insert(alias);
+                }
+                continue;
+            }
+            if rest.len() == 1 {
+                match rest[0].as_str() {
+                    "read" | "read_to_string" => {
+                        read_aliases.insert(alias.unwrap_or_else(|| rest[0].clone()));
                     }
-                    3 => match path[2].as_str() {
-                        "read" | "read_to_string" => {
-                            read_aliases.insert(alias.unwrap_or_else(|| path[2].clone()));
-                        }
-                        "File" => {
-                            file_aliases.insert(alias.unwrap_or_else(|| "File".to_owned()));
-                        }
-                        "*" => {
-                            read_aliases.insert("read".to_owned());
-                            read_aliases.insert("read_to_string".to_owned());
-                        }
-                        _ => {}
-                    },
+                    "File" => {
+                        file_aliases.insert(alias.unwrap_or_else(|| "File".to_owned()));
+                    }
+                    "*" => {
+                        read_aliases.insert("read".to_owned());
+                        read_aliases.insert("read_to_string".to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -1645,6 +1650,20 @@ mod tests {
             &mut found,
         );
         assert_eq!(found.len(), 6, "{found:?}");
+    }
+
+    #[test]
+    fn chained_fs_imports_are_found() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "use std::fs;\nuse fs::read_to_string as load;\n\
+             pub fn f(p: &str) { let _ = load(p); }\n\
+             use std::fs as disk;\nuse disk::read;\n\
+             pub fn g(p: &str) { let _ = read(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     #[test]

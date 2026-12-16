@@ -649,6 +649,10 @@ pub struct GlobalState {
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
     pub(crate) pending_paused_config_reload: bool,
+    /// A shared-view config application skipped by a source pause.
+    pub(crate) pending_paused_view_config: bool,
+    /// RemovedRecursive batches deferred by a source pause.
+    pub(crate) pending_paused_removed_recursive: Vec<paths::AbsPathBuf>,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -849,6 +853,8 @@ impl GlobalState {
             pending_closed_rekeys: Vec::new(),
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
+            pending_paused_view_config: false,
+            pending_paused_removed_recursive: Vec::new(),
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,
@@ -1292,8 +1298,14 @@ impl GlobalState {
         self.shared_view_epoch = self.shared_view_epoch.wrapping_add(1);
         self.shared_view_seeded = false;
         self.shared_seed_queued = true;
-        self.update_diagnostics_config();
-        self.update_features_config();
+        if self.project_roots_paused() {
+            // Re-applying features reads Configuration.xml; the main loop must not wait out
+            // a pause for it. The event loop applies it once the pause lifts.
+            self.pending_paused_view_config = true;
+        } else {
+            self.update_diagnostics_config();
+            self.update_features_config();
+        }
     }
 
     /// Load every configuration root into a newly seeded editor storage, off the event

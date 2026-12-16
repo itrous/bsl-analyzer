@@ -119,6 +119,25 @@ impl GlobalState {
     /// the state is left untouched: the initial load then has no workspace at
     /// all, and a live reload keeps serving the last valid project. The caller
     /// surfaces the error to the client.
+    /// Whether any root this workspace reads sources from is covered by a source pause now.
+    pub(crate) fn project_roots_paused(&self) -> bool {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+            return true;
+        }
+        if self.config_extends_paths.iter().any(|path| stdx::read_gate::is_paused(path)) {
+            return true;
+        }
+        let Some(project) = self.project.as_ref() else { return false };
+        project.source_roots().iter().any(|path| stdx::read_gate::is_paused(path))
+            || project.extension_paths().iter().any(|(_, path)| stdx::read_gate::is_paused(path))
+            || project.external_paths().iter().any(|(_, path)| stdx::read_gate::is_paused(path))
+            || project
+                .semantic_dependency_roots()
+                .iter()
+                .any(|path| stdx::read_gate::is_paused(path))
+            || project.configuration_path().is_some_and(stdx::read_gate::is_paused)
+    }
+
     pub fn set_workspace_root(&mut self, root: PathBuf) -> Result<(), project_model::ProjectError> {
         let start = Instant::now();
         tracing::info!(?root, "setting workspace root");
@@ -461,7 +480,7 @@ impl GlobalState {
         if config_file_changed {
             if suppress_metadata_bump {
                 tracing::debug!("suppressing project reload during initial sync");
-            } else if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+            } else if self.project_roots_paused() {
                 self.pending_paused_config_reload = true;
                 config_file_changed = false;
             } else if self.reload_project_config() {
@@ -1248,6 +1267,13 @@ impl GlobalState {
             match stdx::read_gate::read_unless_paused(&path) {
                 Ok(Some(bytes)) => {
                     if let Some(text) = base_db::decode_disk_bytes(&bytes) {
+                        // Keep the VFS content hash in step with the disk text, like the
+                        // ordinary didClose path does, so a later disk change equal to the
+                        // old buffer does not dedup into nothing.
+                        self.vfs.write().set_file_contents(
+                            vfs::VfsPath::new(path.clone()),
+                            Some(Arc::from(text.as_str())),
+                        );
                         self.analysis_host.request_cancellation();
                         let db = self.analysis_host.raw_database_mut();
                         ide_host_core::set_file_text_source(

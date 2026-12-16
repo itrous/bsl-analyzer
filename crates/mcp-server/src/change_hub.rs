@@ -4112,20 +4112,15 @@ impl Poller {
     ) -> Option<bool> {
         use std::io::{Read, Seek, SeekFrom};
         let cancelled = || stop.is_some_and(StopFlag::is_raised);
-        let mut file = loop {
-            if cancelled() {
-                return None;
-            }
-            if stdx::read_gate::wait_until_open(path, &cancelled)
-                == stdx::read_gate::Wait::Cancelled
-            {
-                return None;
-            }
-            match stdx::read_gate::open_unless_paused(path) {
-                Ok(Some(file)) => break file,
-                Ok(None) => continue,
-                Err(_) => return None,
-            }
+        if cancelled() {
+            return None;
+        }
+        // Never wait for a source pause under the poller lock: leave the partial slot for a
+        // later tick so retarget/rearm and status remain responsive.
+        let mut file = match stdx::read_gate::open_unless_paused(path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Some(false),
+            Err(_) => return None,
         };
         file.seek(SeekFrom::Start(reading.offset)).ok()?;
         let mut buffer = vec![0u8; VERIFY_CHUNK];

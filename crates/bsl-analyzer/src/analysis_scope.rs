@@ -95,6 +95,11 @@ impl GlobalState {
             self.scope_build_queued = false;
             return;
         };
+        // A workdir diff makes libgit2 open tracked working files; do not start it while
+        // an external tool has asked the sources to stay untouched.
+        if self.project_roots_paused() {
+            return;
+        }
         if !self.task_pool.pool.has_capacity() {
             return;
         }

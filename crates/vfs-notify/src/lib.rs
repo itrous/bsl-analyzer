@@ -564,9 +564,24 @@ impl NotifyActor {
                     watch_only_files.push(path);
                 }
                 // Deliver the removal as a deletion (`None`
-                // contents) so the consumer can tombstone it.
-                EventPathAction::Delete => changed_files.push((path, None)),
-                EventPathAction::DeleteSubtree => removed_recursive.push(path),
+                // contents) so the consumer can tombstone it. Under a source pause the
+                // consumer may rescan metadata synchronously; hold it until resume.
+                EventPathAction::Delete => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
+                    changed_files.push((path, None));
+                }
+                EventPathAction::DeleteSubtree => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
+                    removed_recursive.push(path);
+                }
                 EventPathAction::Ignore => {}
             }
             if changed_bytes >= LOADED_CHUNK_BYTES || changed_files.len() >= WATCH_ONLY_CHUNK_PATHS
@@ -3256,21 +3271,19 @@ mod tests {
         read_gate::unregister(dir.path());
     }
 
-    /// The rule that says which reads the gate covers, as a check on this file: file content is
-    /// read in exactly one function (through the gate's own `read_unless_paused`), and that
-    /// function is called from exactly the gated wrappers. A new `fs::read` or a new caller of
-    /// `read_checked` fails here.
+    /// The rule that says which reads the gate covers, shared with every other crate that
+    /// reads configuration sources: a raw content read in production code is either gated or
+    /// carries a `gate-exempt:` reason, and every exemption holds up.
     #[test]
     fn every_content_read_goes_through_the_gate() {
-        let source = include_str!("lib.rs").replace("\r\n", "\n");
-        let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-        let raw_reads = production.matches("fs::read(").count();
-        assert_eq!(raw_reads, 0, "no raw read: the content comes from `read_unless_paused`");
-        let gated = production.matches("read_gate::read_unless_paused(").count();
-        assert_eq!(gated, 1, "the one content read lives in `read_checked`");
-        let callers = production.matches("read_checked(").count();
-        // The definition, `read_or_defer`'s argument is a path (no call), and the two waits.
-        assert_eq!(callers, 3, "definition plus `read_blocking` and `read_scan`");
-        assert!(production.contains("read_through_gate(path, read_checked)"));
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = stdx::read_gate::unmarked_raw_reads(&src, &[]);
+        assert!(
+            found.is_empty(),
+            "raw content reads that neither use stdx::read_gate nor say `gate-exempt: <why>`:\n{}",
+            found.join("\n")
+        );
+        let defects = stdx::read_gate::exemption_defects(&src, &[]);
+        assert!(defects.is_empty(), "exemptions that do not hold up:\n{}", defects.join("\n"));
     }
 }

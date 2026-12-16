@@ -1006,8 +1006,7 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
             let config_input = project_model::is_project_input_file_name(name)
                 || state.is_config_extends_path(&path);
             if config_input {
-                let paused = stdx::read_gate::is_paused(&path)
-                    || state.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused);
+                let paused = stdx::read_gate::is_paused(&path) || state.project_roots_paused();
                 if paused {
                     // The main loop must not wait out a source pause; retry the reload once
                     // the pause covering the project config ends.

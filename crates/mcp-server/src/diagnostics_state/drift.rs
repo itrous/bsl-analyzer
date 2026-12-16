@@ -569,6 +569,19 @@ impl DiagnosticsState {
     /// Says whether a re-read was ATTEMPTED, so a caller pacing itself pays for a retry that
     /// happened rather than for one that was refused before it began.
     fn retry_holes_in(&self, only: Option<&str>) -> bool {
+        {
+            let inner = lock_inner(&self.inner);
+            let Some(resident) = inner.resident.as_ref() else { return false };
+            if resident.holes.is_empty() {
+                return false;
+            }
+            if resident.holes.keys().any(|key| {
+                only.is_none_or(|wanted| wanted == key)
+                    && stdx::read_gate::is_paused(Path::new(key))
+            }) {
+                return false;
+            }
+        }
         if self.freeze_if_invalid_or_frozen() {
             return false;
         }
@@ -1554,16 +1567,18 @@ impl DiagnosticsState {
 
     pub(super) fn throttled_scan(&self, root: &Path) -> Option<OwnedScan> {
         let _disk_read = self.disk_gate.try_read().ok()?;
-        let mut cache = lock_recover(&self.scan);
-        if let Some(c) = cache.as_ref() {
-            if c.at.elapsed() < self.drift_interval {
-                return Some(OwnedScan {
-                    dependency_fingerprint: c.dependency_fingerprint,
-                    stats: c.stats.clone(),
-                    config_fp: c.config_fp,
-                    baseline_epoch: c.baseline_epoch,
-                    verdict: c.verdict,
-                });
+        {
+            let cache = lock_recover(&self.scan);
+            if let Some(c) = cache.as_ref() {
+                if c.at.elapsed() < self.drift_interval {
+                    return Some(OwnedScan {
+                        dependency_fingerprint: c.dependency_fingerprint,
+                        stats: c.stats.clone(),
+                        config_fp: c.config_fp,
+                        baseline_epoch: c.baseline_epoch,
+                        verdict: c.verdict,
+                    });
+                }
             }
         }
         // Decided here, where "this call walked" is a fact rather than an inference: the scan
@@ -1577,10 +1592,8 @@ impl DiagnosticsState {
         // move claim it was taken after one.
         let baseline_epoch = lock_inner(&self.inner).baseline_epoch;
         self.scan_count.fetch_add(1, Ordering::SeqCst);
-        // One project load per scan: the stat universe and the config identity must
-        // describe the same project state, mirroring how the build derives its
-        // baseline — otherwise the comparison could pair one state's files with
-        // another's topology and mask (or fabricate) drift.
+        // The walk itself runs without the scan mutex: a paused source read may block for the
+        // whole lease, and other callers (force_rescan/request_update) must stay responsive.
         let config_files_fp = config_files_fingerprint(root);
         let project = crate::graph::input::ProjectSnapshot::load_excluding(root, &self.excluded);
         let dependency_fingerprint = (!project.semantic_dependency_roots().is_empty())
@@ -1594,7 +1607,7 @@ impl DiagnosticsState {
             // drain alone is enough.
             self.hub_armed.store(true, Ordering::SeqCst);
         }
-        *cache = Some(ScanCache {
+        *lock_recover(&self.scan) = Some(ScanCache {
             dependency_fingerprint,
             at: Instant::now(),
             stats: stats.clone(),

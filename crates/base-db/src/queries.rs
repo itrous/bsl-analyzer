@@ -17,6 +17,48 @@ pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
     stdx::read_gate::read_to_string(path)
 }
 
+/// [`read_disk_text`] that stops waiting for a source pause when `cancelled` fires.
+pub fn read_disk_text_cancellable(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let interrupted = || Error::new(ErrorKind::Interrupted, "disk read cancelled");
+    loop {
+        if cancelled() {
+            return Err(interrupted());
+        }
+        if stdx::read_gate::wait_until_open(path, cancelled) == stdx::read_gate::Wait::Cancelled {
+            return Err(interrupted());
+        }
+        match stdx::read_gate::open_unless_paused(path) {
+            Ok(Some(mut file)) => {
+                if cancelled() {
+                    return Err(interrupted());
+                }
+                let mut text = String::new();
+                file.read_to_string(&mut text).map_err(|error| {
+                    if error.kind() == ErrorKind::Interrupted || cancelled() {
+                        interrupted()
+                    } else {
+                        error
+                    }
+                })?;
+                return Ok(text);
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// [`read_disk_text`] against `canonical` while honouring a pause covering `walked` too.
+pub fn read_disk_text_aliased(canonical: &Path, walked: &Path) -> std::io::Result<String> {
+    let bytes = stdx::read_gate::read_aliased(canonical, walked)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
 /// the hash are identical to the ones used when Salsa later verifies the full text.
 pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
@@ -300,8 +342,14 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
-    let text = match read_disk_text(&path) {
+    let cancellation = db.cancellation_token();
+    let text = match read_disk_text_cancellable(&path, &|| cancellation.is_cancelled()) {
         Ok(text) => text,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::Interrupted && cancellation.is_cancelled() =>
+        {
+            std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+        }
         Err(err) => {
             tracing::error!(?file_id, ?path, %err, "file_text: disk read failed");
             if let Some(snapshot) = frozen.filter(|snapshot| snapshot.revision(file_id).is_some()) {
