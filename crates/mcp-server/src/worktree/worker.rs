@@ -65,9 +65,7 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             if control.stopped() {
                 return Err(interrupted());
             }
-            if exclusions.is_excluded_resolved(&path)
-                || !root.permits_path(&path, exclusions)?
-            {
+            if exclusions.is_excluded_resolved(&path) || !root.permits_path(&path, exclusions)? {
                 continue;
             }
             // The parent is already watched. A directory can be removed between
@@ -487,75 +485,81 @@ impl Builder<'_> {
                 // Even if the generation has already retired, release the
                 // temporary HTTP charge before waking a waiting publisher.
                 let mut retained = reservation;
-                let _ = WorktreeSearchIndex::embed_pending_with_batch(&search, batch_size, |sources| {
-                    use crate::workspace_lease::LeaseOperationOutcome;
-                    let control = control.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
-                    let current = publication.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
-                    if control.stopped() {
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    let p = lock_recover(&control.published);
-                    if !p
-                        .index
-                        .as_ref()
-                        .is_some_and(|published| Arc::ptr_eq(published, &current))
-                    {
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    let base = p.base;
-                    drop(p);
-                    if sources.iter().any(|key| !current.files.saved_input_matches(key)) {
-                        control.rescan();
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    if control.owner.disk_gate().is_frozen() {
-                        return Err(WorktreeVectorError::Busy);
-                    }
-                    if control.owner.try_ready_generation().ok_or(WorktreeVectorError::Busy)?
-                        != base
-                    {
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    control.validate_binding().map_err(|_| WorktreeVectorError::Cancelled)?;
-                    let lease = owner.workspace_lease();
-                    if !lease.is_managed()
-                        || lease.is_superseded()
-                        || lease.coordination_failed()
-                        || lease.is_released()
-                        || !lease.scope_matches_project()
-                    {
-                        return Err(WorktreeVectorError::OwnerLost);
-                    }
-                    match lease.publish_short(&mut (), |_| Ok::<_, std::convert::Infallible>(())) {
-                        LeaseOperationOutcome::Applied(()) => {}
-                        LeaseOperationOutcome::TransientRefusal => {
-                            return Err(WorktreeVectorError::Busy)
+                let _ =
+                    WorktreeSearchIndex::embed_pending_with_batch(&search, batch_size, |sources| {
+                        use crate::workspace_lease::LeaseOperationOutcome;
+                        let control = control.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
+                        let current =
+                            publication.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
+                        if control.stopped() {
+                            return Err(WorktreeVectorError::Cancelled);
                         }
-                        LeaseOperationOutcome::Superseded
-                        | LeaseOperationOutcome::Released
-                        | LeaseOperationOutcome::OperationError(_) => {
-                            return Err(WorktreeVectorError::OwnerLost)
+                        let p = lock_recover(&control.published);
+                        if !p
+                            .index
+                            .as_ref()
+                            .is_some_and(|published| Arc::ptr_eq(published, &current))
+                        {
+                            return Err(WorktreeVectorError::Cancelled);
                         }
-                    }
-                    let engines =
-                        owner.search_engine().try_snapshot().ok_or(WorktreeVectorError::Busy)?;
-                    let Some(embedder) =
-                        engines.as_ref().and_then(|engine| engine.embedder_clone())
-                    else {
-                        return Err(WorktreeVectorError::ProviderUnavailable);
-                    };
-                    if !current.search.accepts_query_profile(&embedder) {
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    if !lock_recover(&control.published)
-                        .index
-                        .as_ref()
-                        .is_some_and(|published| Arc::ptr_eq(published, &current))
-                    {
-                        return Err(WorktreeVectorError::Cancelled);
-                    }
-                    Ok(())
-                });
+                        let base = p.base;
+                        drop(p);
+                        if sources.iter().any(|key| !current.files.saved_input_matches(key)) {
+                            control.rescan();
+                            return Err(WorktreeVectorError::Cancelled);
+                        }
+                        if control.owner.disk_gate().is_frozen() {
+                            return Err(WorktreeVectorError::Busy);
+                        }
+                        if control.owner.try_ready_generation().ok_or(WorktreeVectorError::Busy)?
+                            != base
+                        {
+                            return Err(WorktreeVectorError::Cancelled);
+                        }
+                        control.validate_binding().map_err(|_| WorktreeVectorError::Cancelled)?;
+                        let lease = owner.workspace_lease();
+                        if !lease.is_managed()
+                            || lease.is_superseded()
+                            || lease.coordination_failed()
+                            || lease.is_released()
+                            || !lease.scope_matches_project()
+                        {
+                            return Err(WorktreeVectorError::OwnerLost);
+                        }
+                        match lease
+                            .publish_short(&mut (), |_| Ok::<_, std::convert::Infallible>(()))
+                        {
+                            LeaseOperationOutcome::Applied(()) => {}
+                            LeaseOperationOutcome::TransientRefusal => {
+                                return Err(WorktreeVectorError::Busy)
+                            }
+                            LeaseOperationOutcome::Superseded
+                            | LeaseOperationOutcome::Released
+                            | LeaseOperationOutcome::OperationError(_) => {
+                                return Err(WorktreeVectorError::OwnerLost)
+                            }
+                        }
+                        let engines = owner
+                            .search_engine()
+                            .try_snapshot()
+                            .ok_or(WorktreeVectorError::Busy)?;
+                        let Some(embedder) =
+                            engines.as_ref().and_then(|engine| engine.embedder_clone())
+                        else {
+                            return Err(WorktreeVectorError::ProviderUnavailable);
+                        };
+                        if !current.search.accepts_query_profile(&embedder) {
+                            return Err(WorktreeVectorError::Cancelled);
+                        }
+                        if !lock_recover(&control.published)
+                            .index
+                            .as_ref()
+                            .is_some_and(|published| Arc::ptr_eq(published, &current))
+                        {
+                            return Err(WorktreeVectorError::Cancelled);
+                        }
+                        Ok(())
+                    });
                 if let Some(index) = publication.upgrade() {
                     let _ = retained.resize(index.search.estimated_bytes().saturating_sub(before));
                     *lock_recover(&index.vectors) = Some(retained);

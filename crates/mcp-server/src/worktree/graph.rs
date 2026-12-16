@@ -1199,7 +1199,11 @@ EndProcedure";
         let p: GraphParams = serde_json::from_value(json!({"action":"neighbors","id":new_id,
             "dir":"both","max_nodes":1,"depth":2}))
         .unwrap();
-        let reply = graph.answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap().structured_content.unwrap();
+        let reply = graph
+            .answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None)
+            .unwrap()
+            .structured_content
+            .unwrap();
         let result = &reply["result"];
         assert_eq!(result["in_total"], 2);
         assert_eq!(result["out_total"], 2);
@@ -1211,7 +1215,11 @@ EndProcedure";
         let p: GraphParams = serde_json::from_value(json!({"action":"callees","id":new_id,
             "call_sites":true,"max_output_tokens":0}))
         .unwrap();
-        let reply = graph.answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap().structured_content.unwrap();
+        let reply = graph
+            .answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None)
+            .unwrap()
+            .structured_content
+            .unwrap();
         let edge = &reply["result"]["edges"][0];
         assert_eq!(edge["call_sites"], json!([]));
         assert_eq!(edge["call_sites_truncated"], true);

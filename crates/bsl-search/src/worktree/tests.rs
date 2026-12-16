@@ -146,8 +146,7 @@ fn worktree_embedding_respects_the_configured_batch_size() {
     let source = format!("{SOURCE}\n{OTHER}");
     let index = prepare(&session, &config, None, &source);
     assert_eq!(index.status().documents, 2);
-    WorktreeSearchIndex::embed_pending_with_batch(&Arc::downgrade(&index), 1, |_| Ok(()))
-        .unwrap();
+    WorktreeSearchIndex::embed_pending_with_batch(&Arc::downgrade(&index), 1, |_| Ok(())).unwrap();
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in requests {
