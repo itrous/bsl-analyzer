@@ -314,6 +314,22 @@ fn with_saved_module(
 }
 
 #[test]
+fn diagnostics_findings_use_the_session_graph_method_id() {
+    with_saved_module(None, |_, session, _, path| {
+        let index = session.worktree_index().unwrap().unwrap();
+        let key = index.files.roots.key_of_path(path).unwrap();
+        let expected = index.graph.method_id(&key, "replacement").unwrap().to_owned();
+        let mut findings = vec![serde_json::json!({
+            "graph_id": "method/file/Module.bsl::replacement",
+            "location": {"root_id": key.root_id, "path": key.path},
+        })];
+        index.graph.project_findings(&mut findings, &index.files, None);
+        assert_eq!(findings[0]["graph_id"], expected);
+        assert_ne!(findings[0]["graph_id"], "method/file/Module.bsl::replacement");
+    });
+}
+
+#[test]
 fn unreadable_request_retry_keeps_an_unchanged_publication() {
     with_saved_module(None, |_, session, _, path| {
         let view = session.diagnostics().worktree.as_ref().unwrap();

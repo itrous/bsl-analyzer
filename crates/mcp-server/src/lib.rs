@@ -3162,6 +3162,13 @@ impl McpServer {
 
         let diag = self.state.diagnostics().clone();
         let graph = self.state.graph().clone();
+        let worktree_index = match self.state.worktree_index() {
+            Ok(index) => index,
+            Err(message) if message == worktree::LOADING => {
+                return Ok(tools::diagnostics::loading(&diag.status_report()).into());
+            }
+            Err(message) => return Err(graph_refusal("worktree_unavailable", message)),
+        };
         let path = require(p.path, "path", "file")?;
         let path = std::path::PathBuf::from(path);
         let root_id = p.root_id;
@@ -3218,8 +3225,19 @@ impl McpServer {
                 });
                 use crate::diagnostics_state::ResidentOutcome;
                 match outcome {
-                    ResidentOutcome::Ready((result, completeness), mut freshness) => {
+                    ResidentOutcome::Ready((mut result, completeness), mut freshness) => {
                         freshness.stale |= response_graph.is_reloading();
+                        if let Some(index) = &worktree_index {
+                            response_graph.read_optional(|snapshot| {
+                                if let Some(findings) = result["findings"].as_array_mut() {
+                                    index.graph.project_findings(
+                                        findings,
+                                        &index.files,
+                                        snapshot.map(|s| &*s.graph),
+                                    );
+                                }
+                            });
+                        }
                         Ok(tools::diagnostics::envelope(freshness, completeness, result))
                     }
                     ResidentOutcome::Loading => {

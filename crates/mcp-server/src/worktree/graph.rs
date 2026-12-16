@@ -833,6 +833,34 @@ impl SessionGraph {
         location.is_none_or(|k| k == &mapped).then_some(id)
     }
 
+    /// Project durable method ids on diagnostics findings onto this session's
+    /// graph addresses, matching the projection that references and symbol_info use.
+    pub(crate) fn project_findings(
+        &self,
+        findings: &mut [Value],
+        files: &SessionFiles,
+        db: Option<&GraphDb>,
+    ) {
+        for finding in findings {
+            let Some(object) = finding.as_object_mut() else { continue };
+            let Some(raw) = object.get("graph_id").and_then(Value::as_str).map(str::to_owned)
+            else {
+                continue;
+            };
+            let key = object.get("location").and_then(|location| {
+                Some(FileKey::new(location["root_id"].as_str()?, location["path"].as_str()?))
+            });
+            match self.address(&raw, key.as_ref(), files, db) {
+                Some(id) => {
+                    object.insert("graph_id".into(), json!(id));
+                }
+                None => {
+                    object.remove("graph_id");
+                }
+            }
+        }
+    }
+
     pub(crate) fn project_candidates(
         &self,
         candidates: &mut [Value],
