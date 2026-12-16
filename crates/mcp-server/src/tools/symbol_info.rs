@@ -291,10 +291,11 @@ pub(crate) fn database_error(message: impl std::fmt::Display, data: serde_json::
 /// Preserve the resident loading envelope used by sibling tools while making the
 /// successful `symbol_info` variant conform to this tool's versioned output schema.
 pub(crate) fn loading(report: &crate::diagnostics_state::StatusReport) -> CallToolResult {
-    let mut result = crate::tools::metadata::loading(report);
-    result.structured_content.as_mut().expect("metadata loading is structured")["schema_version"] =
-        json!("1");
-    result
+    let mut body = crate::tools::metadata::loading(report)
+        .structured_content
+        .expect("metadata loading is structured");
+    body["schema_version"] = json!("1");
+    structured(body)
 }
 
 /// Interpret the `include` section filter. An empty filter means "all sections"; unknown
@@ -452,6 +453,26 @@ pub(crate) fn render_card(
     max_output_tokens: usize,
     stamp: &ResidentStamp<'_>,
 ) -> CallToolResult {
+    render_card_with_graph(card, graph, None, top_modules, max_output_tokens, stamp)
+}
+
+pub(crate) fn render_session_card(
+    card: &SymbolInfoCard,
+    graph: &crate::worktree::graph::SessionGraph,
+    max_output_tokens: usize,
+    stamp: &ResidentStamp<'_>,
+) -> CallToolResult {
+    render_card_with_graph(card, None, Some(graph), DEFAULT_TOP_MODULES, max_output_tokens, stamp)
+}
+
+fn render_card_with_graph(
+    card: &SymbolInfoCard,
+    graph: Option<&GraphDb>,
+    session: Option<&crate::worktree::graph::SessionGraph>,
+    top_modules: usize,
+    max_output_tokens: usize,
+    stamp: &ResidentStamp<'_>,
+) -> CallToolResult {
     let mut body = card_to_value(card);
     // Three states, not one flag: the resident lost the symbol's semantics, the graph is
     // still indexing, or the graph answered and does not know this symbol. They call for
@@ -467,7 +488,18 @@ pub(crate) fn render_card(
         body["graph_id"] = json!(graph_id);
     }
 
-    if !card.semantics_unavailable {
+    if let Some(session) = session {
+        body["coverage"] = crate::worktree::graph::coverage();
+        if let Some(id) = card.graph_id.as_deref().filter(|_| !card.semantics_unavailable) {
+            if let Some(known) = session.usages(id, top_modules) {
+                body["usages"] = known;
+            } else {
+                body["usages_unavailable"] =
+                    json!("shared calls are outside the verified session graph");
+            }
+            degraded = true;
+        }
+    } else if !card.semantics_unavailable {
         match (card.graph_id.as_deref(), graph) {
             (Some(graph_id), Some(graph)) => match usages(graph, graph_id, top_modules) {
                 Some(u) => {
@@ -1035,6 +1067,7 @@ mod tests {
             doc: Some("Складывает".to_string()),
             return_type: Some("Число".to_string()),
             definition: Some(definition.clone()),
+            definition_path: Some("/ws/src/cf/CommonModules/МойМодуль/Ext/Module.bsl".to_string()),
             definitions: vec![ide::SymbolDefinitionSite {
                 definition,
                 role: ide::DefinitionRole::Base,

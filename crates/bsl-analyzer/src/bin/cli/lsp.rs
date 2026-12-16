@@ -23,13 +23,78 @@ pub enum LspMode {
 pub struct LspArgs {
     #[arg(long, value_enum, default_value = "auto")]
     mode: LspMode,
+    #[command(flatten)]
+    worktree: super::worktree::Extensions,
+}
+
+impl LspArgs {
+    pub fn has_worktree(&self) -> bool {
+        !self.worktree.bindings.is_empty()
+            || std::env::var_os(super::worktree::EXTENSIONS_ENV).is_some()
+    }
+}
+
+#[derive(Default)]
+struct Target {
+    root: PathBuf,
+    worktree: super::worktree::Extensions,
+    bound: Option<super::worktree::Request>,
+    exclusions: project_model::ExcludedPaths,
+    withdrawn: HashSet<lsp_types::Url>,
+}
+
+impl Target {
+    // Replaying a tab after a scope change is not a new user open. Keep
+    // newly excluded tabs in the proxy's MemDocs until the rule is lifted.
+    // A user who opened an already excluded file keeps its detached view.
+    fn reclassify(&mut self, project: &project_model::Project, replay: &[lsp_types::Url]) {
+        let next = project.source_exclusions().respelled_under(&project.source_roots());
+        self.withdrawn = replay
+            .iter()
+            .filter(|uri| {
+                uri.to_file_path().is_ok_and(|path| {
+                    next.is_excluded_resolved(&path)
+                        && (self.withdrawn.contains(*uri)
+                            || !self.exclusions.is_excluded_resolved(&path))
+                })
+            })
+            .cloned()
+            .collect();
+        self.exclusions = next;
+    }
+
+    // A tab outside the replayable scope must not abort the whole LSP session:
+    // treat it like a withdrawn tab, keeping its relayed text until a later view
+    // admits the path.
+    fn withdraw_unreplayable(
+        &mut self,
+        view: &project_model::WorktreeProject,
+        replay: &[lsp_types::Url],
+    ) -> anyhow::Result<()> {
+        for uri in replay {
+            if self.withdrawn.contains(uri) {
+                continue;
+            }
+            let path = uri
+                .to_file_path()
+                .map_err(|_| anyhow::anyhow!("cannot rebind a non-file worktree URI"))?;
+            if !matches!(mcp_server::worktree::permits_buffer_replay(view, &path), Ok(true)) {
+                self.withdrawn.insert(uri.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn run_lsp_server(args: LspArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let worktree = args.worktree.for_editor(
+        std::env::var_os(super::worktree::EXTENSIONS_ENV),
+        matches!(args.mode, LspMode::Auto),
+    )?;
     let (connection, io_threads) = Connection::stdio();
     let result = match args.mode {
         LspMode::Stdio => bsl_analyzer::main_loop(connection),
-        LspMode::Auto => run_auto(connection),
+        LspMode::Auto => run_auto(connection, worktree),
     };
     match &result {
         Ok(()) => {
@@ -42,7 +107,7 @@ pub fn run_lsp_server(args: LspArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     result.map_err(Into::into)
 }
 
-fn run_auto(connection: Connection) -> Result<()> {
+fn run_auto(connection: Connection, worktree: super::worktree::Extensions) -> Result<()> {
     mcp_server::broker::SharedBackendIdentity::prefetch_build_fingerprint();
     let initial = connection.receiver.recv().context("LSP closed before initialize")?;
     let params = match &initial {
@@ -52,11 +117,20 @@ fn run_auto(connection: Connection) -> Result<()> {
     let parsed: lsp_types::InitializeParams = serde_json::from_value(params.clone())?;
     let root = bsl_analyzer::server::extract_workspace_root(&parsed);
     let Some(root) = root else {
+        anyhow::ensure!(
+            worktree.bindings.is_empty(),
+            "worktree extensions require an LSP workspace root"
+        );
         return standalone_with_initial(connection, initial);
     };
+    let mut target = Target { root, worktree, ..Target::default() };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let backend = match rt.block_on(connect_backend(&root, &LspContext::default())) {
+    let backend = match rt.block_on(connect_backend(&mut target, LspContext::default(), &[])) {
         Ok(backend) => backend,
+        Err(error) if !target.worktree.bindings.is_empty() => {
+            rt.shutdown_timeout(Duration::from_secs(2));
+            return Err(error.context("LSP worktree connection failed"));
+        }
         Err(error) => {
             tracing::warn!(%error, "LSP backend unavailable before initialize; using stdio");
             rt.shutdown_timeout(Duration::from_secs(2));
@@ -73,7 +147,7 @@ fn run_auto(connection: Connection) -> Result<()> {
         receiver,
         ClientSink(client),
         backend,
-        root,
+        target,
         initial,
         params,
         parsed,
@@ -350,18 +424,38 @@ async fn next_relay_event<B>(
     }
 }
 
-async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPipe> {
-    let root = root.canonicalize()?;
+async fn connect_backend(
+    target: &mut Target,
+    mut context: LspContext,
+    replay: &[lsp_types::Url],
+) -> Result<BackendPipe> {
+    let root = target.root.canonicalize()?;
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
+    if target.worktree.bindings.is_empty() {
+        target.reclassify(&project, replay);
+    } else {
+        let (request, view) = target.worktree.resolve_in(&project, &cache, None)?;
+        target.reclassify(&view.project, replay);
+        target.withdraw_unreplayable(&view, replay)?;
+        if let Some(previous) = &target.bound {
+            request.check_rebind(
+                previous,
+                &view,
+                replay.iter().filter(|uri| !target.withdrawn.contains(*uri)),
+            )?;
+        }
+        context.worktree = Some(request);
+    }
+    let bytes = shared::encode_context(&context)?;
     shared::prepare_platform_identity(&root)?;
     let identity = shared::identity(&root, &cache)?;
     let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
     let mut stream =
         mcp_server::broker::proxy::connect_or_launch_stream(key, backend_command(&root, &cache)?)
             .await?;
-    let bytes = serde_json::to_vec(context)?;
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;
+    target.bound = context.worktree;
     let channel = LspChannel::new(stream, || {});
     if context.initialize_params.is_some() {
         channel.send_control(LspControl::ResumeLsp(bytes)).await?;
@@ -386,6 +480,7 @@ fn backend_command(
         .arg(cache.declared_base())
         .env(mcp_server::WORKSPACE_CACHE_SCOPE_ENV, cache.scope_stamp())
         .env(shared::AUTO_DAEMON_ENV, "1")
+        .env_remove(super::worktree::EXTENSIONS_ENV)
         .env_remove("BSL_ONEC_PASSWORD")
         .env_remove("BSL_ONEC_CONNECTIONS_FILE")
         // This path deliberately does not read the external baseline patch: its
@@ -401,7 +496,7 @@ async fn relay_lsp(
     receiver: crossbeam_channel::Receiver<Message>,
     client: ClientSink,
     mut backend: BackendPipe,
-    root: PathBuf,
+    mut target: Target,
     initial: Message,
     initialize_params: serde_json::Value,
     parsed: lsp_types::InitializeParams,
@@ -460,9 +555,6 @@ async fn relay_lsp(
                                 "workspace retired again before the rebound session became ready"
                             ));
                         }
-                        // Only a replayed document can confirm the rebound session: with none
-                        // open there is nothing to confirm, and nothing a later rebind could lose.
-                        awaiting_rebind_ready = !documents.is_empty();
                         pending_rebind_refresh.clear();
                         for id in pending_server.drain() {
                             client.send(Message::Notification(
@@ -482,12 +574,13 @@ async fn relay_lsp(
                         }
                         progress_generation = progress_generation.saturating_add(1);
                         let context = LspContext {
+                            worktree: None,
                             initialize_params: Some(initialize_params.clone()),
                             announced_capabilities: announced_capabilities.clone(),
                             next_server_request_id,
                             progress_generation,
                         };
-                        backend = match connect_backend(&root, &context).await {
+                        backend = match connect_backend(&mut target, context, &documents.uris()).await {
                             Ok(backend) => backend,
                             Err(error) => break Err(error.context("LSP workspace rebind failed")),
                         };
@@ -496,6 +589,15 @@ async fn relay_lsp(
                         // by the cancellation of its pending requests above.
                         outbox.clear();
                         for uri in documents.uris() {
+                            if target.withdrawn.contains(&uri) {
+                                let clear = lsp_types::PublishDiagnosticsParams::new(uri, vec![], None);
+                                client.send(Message::Notification(lsp_server::Notification::new(
+                                    "textDocument/publishDiagnostics".into(), clear,
+                                )))?;
+                                continue;
+                            }
+                            // Only a tab actually replayed to this backend can confirm readiness.
+                            awaiting_rebind_ready = true;
                             let params = lsp_types::DidOpenTextDocumentParams {
                                 text_document: lsp_types::TextDocumentItem {
                                     uri: uri.clone(),
@@ -600,7 +702,9 @@ async fn relay_lsp(
                                     pending.insert(request.id.clone(), request.method.clone());
                                 }
                                 Message::Notification(notification) => {
-                                    mirror_document(&mut documents, notification, encoding)
+                                    if !mirror_document(&mut documents, notification, encoding, &mut target.withdrawn) {
+                                        continue;
+                                    }
                                 }
                                 Message::Response(response) => {
                                     if !pending_server.remove(&response.id) {
@@ -695,11 +799,14 @@ fn cancel_pending(client: &ClientSink, pending: &mut HashMap<RequestId, String>)
     }
 }
 
+// Mirror before forwarding. Changes to a withdrawn tab stay in the relay,
+// including their wire versions, so a later rebind sees the current text.
 fn mirror_document(
     documents: &mut bsl_analyzer::mem_docs::MemDocs,
     notification: &lsp_server::Notification,
     encoding: bsl_analyzer::lsp::PositionEncoding,
-) {
+    withdrawn: &mut HashSet<lsp_types::Url>,
+) -> bool {
     // Like the standalone dispatcher, a notification whose params do not parse is logged
     // and skipped: it must not end the session.
     fn params<P: serde::de::DeserializeOwned>(
@@ -719,17 +826,18 @@ fn mirror_document(
     match notification.method.as_str() {
         "textDocument/didOpen" => {
             let Some(params) = params::<lsp_types::DidOpenTextDocumentParams>(notification) else {
-                return;
+                return false;
             };
             let doc = params.text_document;
             if doc.uri.to_file_path().is_ok_and(|path| project_model::is_bsl_source_path(&path)) {
+                withdrawn.remove(&doc.uri);
                 documents.insert(doc.uri, doc.text, doc.version);
             }
         }
         "textDocument/didChange" => {
             let Some(params) = params::<lsp_types::DidChangeTextDocumentParams>(notification)
             else {
-                return;
+                return false;
             };
             let uri = params.text_document.uri;
             let _ = documents.update_versioned(
@@ -738,15 +846,22 @@ fn mirror_document(
                 encoding,
                 params.text_document.version,
             );
+            return !withdrawn.contains(&uri);
         }
         "textDocument/didClose" => {
             let Some(params) = params::<lsp_types::DidCloseTextDocumentParams>(notification) else {
-                return;
+                return false;
             };
             documents.remove(&params.text_document.uri);
+            return !withdrawn.remove(&params.text_document.uri);
+        }
+        "textDocument/didSave" if !withdrawn.is_empty() => {
+            return params::<lsp_types::DidSaveTextDocumentParams>(notification)
+                .is_some_and(|p| !withdrawn.contains(&p.text_document.uri));
         }
         _ => {}
     }
+    true
 }
 
 #[cfg(test)]
@@ -806,7 +921,7 @@ mod tests {
             receiver,
             ClientSink(client),
             BackendPipe::new(io, controls, send_control),
-            PathBuf::new(),
+            Target::default(),
             initialize,
             serde_json::json!({"capabilities": {}}),
             lsp_types::InitializeParams::default(),
@@ -1014,6 +1129,7 @@ mod tests {
     fn resume_buffers_keep_the_current_text_and_wire_version() {
         let root = stdx::test_temp::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(root.path().join("Модуль.bsl")).unwrap();
+        let mut withdrawn = HashSet::new();
         let mut docs = bsl_analyzer::mem_docs::MemDocs::new();
         let encoding = bsl_analyzer::lsp::PositionEncoding::negotiate(&Default::default());
         mirror_document(
@@ -1023,6 +1139,7 @@ mod tests {
                 serde_json::json!({"textDocument": {"uri": uri, "languageId":"bsl", "version":17, "text":"Диск"}}),
             ),
             encoding,
+            &mut withdrawn,
         );
         mirror_document(
             &mut docs,
@@ -1031,6 +1148,7 @@ mod tests {
                 serde_json::json!({"textDocument": {"uri": uri, "version":22}, "contentChanges":[{"text":"Несохранённый буфер"}]}),
             ),
             encoding,
+            &mut withdrawn,
         );
         assert_eq!(docs.get(&uri).as_deref(), Some("Несохранённый буфер"));
         assert_eq!(docs.get_version(&uri), Some(22));
@@ -1041,14 +1159,81 @@ mod tests {
                 serde_json::json!({"textDocument": {"uri": uri}}),
             ),
             encoding,
+            &mut withdrawn,
         );
         assert!(docs.is_empty());
+    }
+
+    #[test]
+    fn rebind_distinguishes_a_new_exclusion_from_a_client_named_tab() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        let rules = |names: &[&str]| {
+            std::fs::write(
+                root.path().join("bsl-analyzer.toml"),
+                format!("[source]\nroot='.'\nexclude = {names:?}\n"),
+            )
+            .unwrap();
+            project_model::Project::new(root.path()).unwrap()
+        };
+        let open = |folder: &str| {
+            lsp_types::Url::from_file_path(root.path().join(folder).join("Module.bsl")).unwrap()
+        };
+        let tabs = [open("private"), open("generated")];
+        let mut target = Target::default();
+        target.reclassify(&rules(&["private"]), &[]);
+        let excluded = rules(&["private", "generated"]);
+        // A subsequent rebind must not turn a withdrawn tab into a user open.
+        for _ in 0..2 {
+            target.reclassify(&excluded, &tabs);
+            assert!(!target.withdrawn.contains(&tabs[0]));
+            assert!(target.withdrawn.contains(&tabs[1]));
+        }
+        target.reclassify(&rules(&[]), &tabs);
+        assert!(target.withdrawn.is_empty());
+    }
+
+    #[test]
+    fn out_of_scope_tab_is_withdrawn_instead_of_aborting_rebind() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["main", "original", "replacement"] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::write(folder.join("Module.bsl"), "Procedure P()\nEndProcedure").unwrap();
+        }
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot='main'\nextensions=[{name='Extra',path='original'}]\n",
+        )
+        .unwrap();
+        let base = project_model::Project::new(&root).unwrap();
+        let view =
+            base.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
+        let uri = |rel: &str| lsp_types::Url::from_file_path(root.join(rel)).unwrap();
+        let dangling = root.join("replacement/dangling.bsl");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("missing.bsl", &dangling).unwrap();
+        let tabs = [
+            uri("replacement/Module.bsl"),
+            uri("original/Module.bsl"),
+            uri("outside/Module.bsl"),
+            lsp_types::Url::from_file_path(&dangling).unwrap(),
+        ];
+        let mut target = Target::default();
+        target.withdraw_unreplayable(&view, &tabs).unwrap();
+        assert!(!target.withdrawn.contains(&tabs[0]));
+        assert!(target.withdrawn.contains(&tabs[1]));
+        assert!(target.withdrawn.contains(&tabs[2]));
+        #[cfg(unix)]
+        assert!(target.withdrawn.contains(&tabs[3]));
     }
 
     #[test]
     fn unparsable_document_notifications_are_skipped() {
         let root = stdx::test_temp::tempdir().unwrap();
         let uri = lsp_types::Url::from_file_path(root.path().join("Модуль.bsl")).unwrap();
+        let mut withdrawn = HashSet::new();
         let mut docs = bsl_analyzer::mem_docs::MemDocs::new();
         let encoding = bsl_analyzer::lsp::PositionEncoding::negotiate(&Default::default());
         mirror_document(
@@ -1058,7 +1243,9 @@ mod tests {
                 serde_json::json!({"textDocument": {"uri": uri, "languageId":"bsl", "version":1, "text":"Буфер"}}),
             ),
             encoding,
+            &mut withdrawn,
         );
+        withdrawn.insert(uri.clone());
         for (method, params) in [
             ("textDocument/didOpen", serde_json::json!({"textDocument": {"uri": uri}})),
             (
@@ -1068,7 +1255,8 @@ mod tests {
             ("textDocument/didClose", serde_json::json!({})),
         ] {
             let notification = lsp_server::Notification::new(method.into(), params);
-            mirror_document(&mut docs, &notification, encoding);
+            assert!(!mirror_document(&mut docs, &notification, encoding, &mut withdrawn));
+            assert!(withdrawn.contains(&uri));
         }
         assert_eq!(docs.get(&uri).as_deref(), Some("Буфер"));
         assert_eq!(docs.get_version(&uri), Some(1));
@@ -1179,5 +1367,13 @@ mod tests {
         let expected = [std::ffi::OsStr::new("--mode"), std::ffi::OsStr::new("daemon")];
         assert!(args.windows(2).any(|pair| pair == expected));
         assert!(!args.iter().any(|arg| *arg == std::ffi::OsStr::new("--baseline-config")));
+        assert!(!args.iter().any(|arg| {
+            matches!(arg.to_str(), Some("--worktree-extension" | "--worktree-vector-budget"))
+        }));
+        for name in
+            [crate::cli::worktree::EXTENSIONS_ENV, "BSL_ONEC_PASSWORD", "BSL_ONEC_CONNECTIONS_FILE"]
+        {
+            assert!(env.iter().any(|(key, value)| *key == name && value.is_none()));
+        }
     }
 }

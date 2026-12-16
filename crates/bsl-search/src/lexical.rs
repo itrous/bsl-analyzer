@@ -43,25 +43,15 @@ pub(crate) fn lexical_hits_for_documents<'a>(
     query: &str,
     limit: usize,
 ) -> Vec<SearchHit> {
-    let mut hits: Vec<SearchHit> = documents
+    let mut scores: Vec<_> = documents
         .filter_map(|document| lexical_score(document, query).map(|score| (document, score)))
-        .map(|(document, score)| SearchHit {
-            source_span: document.source_span.clone(),
-            collection: document.collection.clone(),
-            root_id: document.root_id.clone(),
-            file_path: document.path.clone(),
-            symbol_name: document.symbol_name.clone(),
-            kind: document.kind.clone(),
-            text: document.text.clone(),
-            line_start: document.line_start,
-            line_end: document.line_end,
-            score,
-        })
         .collect();
-
-    hits.sort_by(|lhs, rhs| rhs.score.total_cmp(&lhs.score));
-    hits.truncate(limit);
-    hits
+    scores.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1));
+    scores
+        .into_iter()
+        .take(limit)
+        .map(|(document, score)| SearchHit::from_document(document, score))
+        .collect()
 }
 
 pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f32> {

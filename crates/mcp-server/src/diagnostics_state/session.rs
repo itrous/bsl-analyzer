@@ -238,7 +238,10 @@ impl ResidentSession {
         let ResidentOutcome::Ready(answer, _) = &outcome else {
             return outcome;
         };
-        if !is_stale_miss(answer) || self.is_cancelled() {
+        // A worktree has a dedicated watcher and a single publisher. Forcing
+        // another asynchronous publication on every absent name would revoke
+        // this request's own snapshot forever. Real drift still forces a scan.
+        if self.diag.worktree.is_some() || !is_stale_miss(answer) || self.is_cancelled() {
             return outcome;
         }
         #[cfg(test)]

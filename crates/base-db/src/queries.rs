@@ -20,7 +20,17 @@ pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
 /// the hash are identical to the ones used when Salsa later verifies the full text.
 pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
-    retry_racing_revision(|| read_disk_revision_once(path))
+    read_disk_revision_with(|| std::fs::File::open(path))
+}
+
+/// Hash and validate the same UTF-8 bytes as [`read_disk_revision`], opening each
+/// attempt with the authority captured by the workspace.
+pub fn read_disk_revision_with(
+    mut open: impl FnMut() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<(u64, usize)> {
+    retry_racing_revision(|| {
+        read_disk_revision_once(open().map_err(RevisionReadError::Unreadable)?)
+    })
 }
 
 /// A writer can grow or truncate the file between the size probe and the chunk
@@ -50,13 +60,12 @@ enum RevisionReadError {
     Unreadable(std::io::Error),
 }
 
-fn read_disk_revision_once(path: &Path) -> Result<(u64, usize), RevisionReadError> {
+fn read_disk_revision_once(mut file: std::fs::File) -> Result<(u64, usize), RevisionReadError> {
     use crate::input::REVISION_CHUNK_BYTES;
     use std::hash::Hasher;
     use std::io::{Error, ErrorKind, Read};
 
     let unreadable = Error::other;
-    let mut file = std::fs::File::open(path).map_err(RevisionReadError::Unreadable)?;
     let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
         .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
     if len <= REVISION_CHUNK_BYTES {
@@ -300,12 +309,19 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
-    let text = match read_disk_text(&path) {
+    let read = match db.disk_file_opener() {
+        Some(opener) => opener.open(&path).and_then(std::io::read_to_string),
+        None => read_disk_text(&path),
+    };
+    let text = match read {
         Ok(text) => text,
         Err(err) => {
             tracing::error!(?file_id, ?path, %err, "file_text: disk read failed");
-            if let Some(snapshot) = frozen.filter(|snapshot| snapshot.revision(file_id).is_some()) {
+            let frozen_input = frozen.filter(|snapshot| snapshot.revision(file_id).is_some());
+            if let Some(snapshot) = frozen_input {
                 snapshot.note_drift();
+            }
+            if frozen_input.is_some() || db.disk_file_opener().is_some() {
                 db.note_disk_drift();
                 std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
             }

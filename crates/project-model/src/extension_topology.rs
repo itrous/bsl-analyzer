@@ -527,6 +527,19 @@ impl ExtensionTopology {
         Ok(ExtensionTopology { nodes, topo_order, fingerprint })
     }
 
+    pub(crate) fn replace_roots(
+        &mut self,
+        base_path: &Path,
+        replacements: &[(NodeId, crate::WorktreeReplacement)],
+    ) {
+        for (id, replacement) in replacements {
+            let node = &mut self.nodes[id.index()];
+            node.path.clone_from(&replacement.declared);
+            node.canonical_path.clone_from(&replacement.canonical);
+        }
+        self.fingerprint = fingerprint(base_path, &self.nodes);
+    }
+
     /// Nodes in expanded declaration order.
     pub fn nodes(&self) -> &[ExtensionNode] {
         &self.nodes

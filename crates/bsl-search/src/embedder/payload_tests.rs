@@ -412,3 +412,13 @@ fn background_batch_makes_one_attempt_and_returns_a_provider_refusal_as_is() {
     assert_eq!(server.requests().len(), 1);
     assert!(embedder.embed_batch_background(&[]).unwrap().is_empty());
 }
+
+#[test]
+fn worktree_transport_caps_the_background_wait_and_cannot_replay_redirects() {
+    for bound in [Duration::from_secs(3), Duration::from_secs(180)] {
+        let provider = Embedder::new(EmbedderConfig::default()).for_worktree(bound);
+        let config = provider.agent.config();
+        assert_eq!(config.timeouts().global, Some(bound.min(Embedder::BACKGROUND_TIMEOUT)));
+        assert_eq!(config.max_redirects(), 0);
+    }
+}

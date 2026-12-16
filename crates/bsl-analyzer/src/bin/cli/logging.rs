@@ -7,6 +7,7 @@ use std::{
 
 mod bounded;
 mod journal;
+pub(crate) use journal::workspace_target as vector_journal_target;
 pub use journal::JournalGuard;
 
 pub fn activate_vector_journal(source: Option<&std::path::Path>) {

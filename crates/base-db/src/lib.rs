@@ -21,10 +21,18 @@ pub use input::{
 pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, file_text_query, file_text_unmemoized, method_regions_query, parse_query,
-    read_disk_revision, read_disk_text, resolve_vfs_path_ci_query, resolve_vfs_path_query,
-    set_parse_lru_sweep_mode,
+    read_disk_revision, read_disk_revision_with, read_disk_text, resolve_vfs_path_ci_query,
+    resolve_vfs_path_query, set_parse_lru_sweep_mode,
 };
 pub use scope::AnalysisScope;
+
+/// A storage's immutable authority for opening a saved source or metadata file.
+pub trait DiskFileOpener: Send + Sync {
+    /// Verify that the pinned source directories still back their admitted locations.
+    fn validate_binding(&self) -> std::io::Result<()>;
+    /// Open the admitted file; a changed binding must fail before reading its bytes.
+    fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File>;
+}
 
 /// Frozen file inputs used by immutable batch databases that lazily read files
 /// outside their current lowering batch.
@@ -99,6 +107,11 @@ impl FrozenFileContentSnapshot {
 
 #[salsa::db]
 pub trait SourceDatabase: salsa::Database {
+    /// An independent view may confine lazy disk reads to its admitted roots.
+    fn disk_file_opener(&self) -> Option<&Arc<dyn DiskFileOpener>> {
+        None
+    }
+
     fn file_text_input(&self, file_id: FileId) -> FileTextInput;
 
     fn try_file_text_input(&self, file_id: FileId) -> Option<FileTextInput>;

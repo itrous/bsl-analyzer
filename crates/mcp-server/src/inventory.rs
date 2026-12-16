@@ -104,6 +104,8 @@ fn fence_callers_are_exactly_classified() {
         ("state/embed.rs", 4),
         ("state/mod.rs", 2),
         ("workspace_lease.rs", 1),
+        // The vector worker rechecks ownership before sending a batch or publishing its result.
+        ("worktree/worker.rs", 1),
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for path in production_sources() {
@@ -417,6 +419,12 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("state/sync.rs", "materialize_search_drift", "acquire_for_owner(", Waiting::Owner),
     ("state/sync.rs", "prepare_search_drift", "acquire_for_owner(", Waiting::Owner),
     ("state/sync.rs", "registered_roots_and_exclusions", "acquire_for_owner(", Waiting::Owner),
+    // The owner wakes the drain explicitly. The worker and pool waiters
+    // sample cancellation at bounded intervals even if no notification arrives.
+    ("worktree/pool.rs", "owner_drain", ".recv(", Waiting::Owner),
+    ("worktree/pool.rs", "acquire", ".wait_timeout(", Waiting::Bounded),
+    ("worktree/pool.rs", "pause_vectors", ".wait_timeout(", Waiting::Bounded),
+    ("worktree/worker.rs", "run", ".recv_timeout(", Waiting::Bounded),
     // The request's own acquire, called off by the request's cancellation.
     ("tools/search/acquire.rs", "acquire_engine_within", "thread::sleep", Waiting::Request),
     ("tools/search/wait.rs", "await_reply", ".recv_timeout(", Waiting::Request),
@@ -559,6 +567,7 @@ fn the_test_only_modules_are_the_ones_the_parent_gates() {
             "tools/search/cancel_tests.rs",
             "tools/search/test_support.rs",
             "walk_probe.rs",
+            "worktree/tests.rs",
         ],
         "the set of test-only modules moved"
     );

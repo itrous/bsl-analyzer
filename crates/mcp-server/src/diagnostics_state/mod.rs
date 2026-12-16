@@ -40,6 +40,7 @@ mod snapshot;
 pub(crate) mod test_support;
 mod types;
 mod workspace_sweep;
+mod worktree;
 
 pub(crate) const DISK_RECOVERY_REQUIRED: &str =
     "workspace filesystem transaction requires recovery";

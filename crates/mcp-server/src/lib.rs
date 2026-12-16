@@ -40,6 +40,7 @@ mod tools;
 mod walk_probe;
 mod workspace_handle;
 mod workspace_lease;
+pub mod worktree;
 
 /// An allocator that counts what the thread it runs on allocates.
 ///
@@ -1369,6 +1370,9 @@ impl McpServer {
         state.ensure_workspace_services();
         let mut session = Self::with_gate(self.profile, state, &gate);
         session.shutdown_owner = false;
+        if session.state.diagnostics().worktree.is_some() {
+            worktree::schema::configure(&mut session.tool_router);
+        }
         session
     }
 
@@ -1571,6 +1575,7 @@ impl McpServer {
 
         let action = p.action.clone();
         let filter = p.filter.clone();
+        let worktree = diag.worktree.is_some();
         let object_type = p.object_type.clone();
         let object_name = p.object_name.clone();
         let predefined_code = p.predefined_code.clone();
@@ -1598,12 +1603,13 @@ impl McpServer {
                             }
                             "tree" => {
                                 let (config, extensions) = tools::metadata::configs_from_db(db);
-                                tools::metadata::get_metadata_tree(
+                                tools::metadata::tree_for_view(
                                     db,
                                     &config,
                                     &extensions,
                                     filter.clone(),
                                     max_output_tokens,
+                                    worktree,
                                 )
                             }
                             "form" => tools::metadata::form_from_db(
@@ -1768,14 +1774,19 @@ impl McpServer {
                 })
                 .await
                 .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?;
+                let index = self.state.worktree_index().ok().flatten();
                 status.map(|status| {
-                    tools::search::append_workspace_changes(
+                    let result = tools::search::append_workspace_changes(
                         status,
                         drift_watch,
                         poll_cycle,
                         &backlog,
                         slow_holds,
-                    )
+                    );
+                    match index {
+                        Some(index) => tools::search::with_worktree_status(result, &index),
+                        None => result,
+                    }
                 })
             }
             // `search_code` is the unified lexical+semantic code search (smart-fused: exact-symbol
@@ -1784,6 +1795,37 @@ impl McpServer {
                 let query = params.query;
                 let limit = params.limit.unwrap_or(10).min(50);
                 let max_output_tokens = usize::MAX;
+                if self.state.diagnostics().worktree.is_some() {
+                    let state = self.state.clone();
+                    let progress = self.state.index_progress();
+                    let retry = || {
+                        tools::search::search_not_ready(
+                            "The saved worktree view is loading; retry after publication.",
+                            progress,
+                            "search_code",
+                        )
+                    };
+                    let mut answer = match state.worktree_index() {
+                        Ok(Some(index)) => {
+                            let outcome = tools::search::search_call(ct, move |cancel| {
+                                tools::search::worktree_code(&state, &index, cancel, &query, limit)
+                            })
+                            .await;
+                            cancellable_answer(outcome, "search", started, retry)?
+                        }
+                        Err(error) if error != worktree::LOADING => {
+                            return Err(McpError::internal_error(error, None))
+                        }
+                        _ => retry(),
+                    };
+                    worktree::schema::stamp("search", &mut answer);
+                    return finish_indexed_search(
+                        answer,
+                        self.state.workspace_indexing(),
+                        budget,
+                        self.state.graph().is_reloading(),
+                    );
+                }
                 let engine = self.state.search_engine().clone();
                 let semantic_runtime = self.state.semantic_runtime();
                 let workspace_search_mode = self.state.workspace_search_mode();
@@ -2218,6 +2260,7 @@ impl McpServer {
         query: String,
         limit: usize,
         ct: tokio_util::sync::CancellationToken,
+        index: Option<std::sync::Arc<worktree::SessionIndex>>,
     ) -> Result<CallToolResult, McpError> {
         use crate::diagnostics_state::{resident_call, ResidentOutcome};
 
@@ -2241,13 +2284,13 @@ impl McpServer {
                     session.read_fanout(|resident, _| resident.warm_module_members(&warm_cancel));
             }
             graph.read_optional(|snapshot| {
-                let source = graph_name_source(&graph, snapshot);
+                let source = worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
 
                 let served =
                     |db: &ide::RootDatabaseImpl,
                      workspace: ide::ProviderState,
                      roots: Option<&bsl_search::WorkspaceRoots>| {
-                        tools::graph::resolve(db, workspace, &source, roots, &query, limit)
+                        tools::graph::resolve(db, workspace, &*source, roots, &query, limit)
                     };
 
                 let outcome = resident_ready.then(|| {
@@ -2292,10 +2335,28 @@ impl McpServer {
 
                 // Not `graph::envelope`: that one stamps the graph's revision and
                 // drift verdict, and this answer is not the graph's.
-                Ok(tools::response::structured(serde_json::json!({
+                let completeness = completeness.when(
+                    index.is_some(),
+                    tools::location::ReasonCode::ModalityDegraded,
+                    worktree::graph::PARTIAL,
+                );
+                let mut value = value;
+                let mut response = serde_json::json!({
                     "freshness": tools::name_answer::NameAnswer::freshness(completeness).to_value(),
-                    "result": value,
-                })))
+                });
+                if let Some(index) = &index {
+                    if let Some(candidates) = value["candidates"].as_array_mut() {
+                        index.graph.project_candidates(
+                            candidates,
+                            &index.files,
+                            snapshot.map(|s| &*s.graph),
+                        );
+                    }
+                    value["total_exact"] = serde_json::json!(false);
+                    response["coverage"] = worktree::graph::coverage();
+                }
+                response["result"] = value;
+                Ok(tools::response::structured(response))
             })
         })
         .await;
@@ -2340,14 +2401,52 @@ impl McpServer {
 
         // `schema` is static and needs no loaded graph.
         if p.action == "schema" {
-            return Ok(tools::graph::schema());
+            let mut result = tools::graph::schema();
+            if self.state.diagnostics().worktree.is_some() {
+                worktree::schema::stamp("graph", &mut result);
+            }
+            return Ok(result);
         }
 
+        let index = match self.state.worktree_index() {
+            Ok(index) => index,
+            Err(message) if message == worktree::LOADING => {
+                if p.action == "status" {
+                    return Ok(worktree::graph::loading_status());
+                }
+                return finish_indexed_search(
+                    tools::graph::loading(Some("preparing the session graph"), None),
+                    indexing::Indexing::single(indexing::Target::new(
+                        indexing::Kind::Graph,
+                        indexing::State::Waiting,
+                        Some(indexing::Reason::PendingWork),
+                    )),
+                    loading_budget,
+                    false,
+                );
+            }
+            Err(message) => return Err(graph_refusal("worktree_unavailable", message)),
+        };
         // `status` reports the graph lifecycle (and kicks the lazy build) so an agent can start
         // it and poll progress instead of reading a flat `loading` envelope from a data action.
         if p.action == "status" {
             graph.ensure_first_build();
             let (report, target) = graph.status_report_with_indexing();
+            if let Some(index) = index {
+                let (response, target) = worktree::graph::status(
+                    report,
+                    target,
+                    index.generation,
+                    index.files.file_count(),
+                    index.files.unread_files(),
+                );
+                return finish_indexed_search(
+                    response,
+                    indexing::Indexing::single(target),
+                    None,
+                    false,
+                );
+            }
             return finish_indexed_search(
                 tools::graph::status(&report),
                 indexing::Indexing::single(target),
@@ -2369,7 +2468,7 @@ impl McpServer {
         if p.action == "resolve" {
             let query = require(p.query, "query", "resolve")?;
             let limit = p.top.unwrap_or(tools::graph::DEFAULT_RESOLVE_LIMIT);
-            let response = self.resolve_names(query, limit, ct).await?;
+            let response = self.resolve_names(query, limit, ct, index).await?;
             return if response
                 .structured_content
                 .as_ref()
@@ -2386,6 +2485,35 @@ impl McpServer {
         if superseded {
             return Err(graph_refusal("owner_changed", crate::graph::SUPERSEDED_GRAPH_ERROR));
         }
+        if let Some(index) = index {
+            return tokio::task::spawn_blocking(move || {
+                graph.read_optional(|snapshot| {
+                    let response = index.graph.answer(
+                        &index.files,
+                        snapshot.map(|s| &*s.graph),
+                        &p,
+                        index.generation,
+                        index.topology,
+                        snapshot.map(|s| graph.cached_freshness(s)),
+                    )?;
+                    finish_indexed_search(
+                        response,
+                        indexing::Indexing::single(indexing::Target::new(
+                            indexing::Kind::Graph,
+                            indexing::State::Ready,
+                            None,
+                        )),
+                        None,
+                        false,
+                    )
+                })
+            })
+            .await
+            .map_err(|error| {
+                McpError::internal_error(format!("session graph task: {error}"), None)
+            })?;
+        }
+
         if let Some(reason) = graph.unavailable_reason() {
             return Err(graph_refusal("graph_unavailable", reason));
         }
@@ -2596,6 +2724,15 @@ impl McpServer {
         // The graph is enrichment only (usages + fuzzy candidates on a resident miss). Take a
         // best-effort snapshot: `None` when it is not `Ready`, in which case the core card is
         // still served (with `usages_unavailable`).
+        let index = match self.state.worktree_index() {
+            Ok(index) => index,
+            Err(message) if message == worktree::LOADING => {
+                return Ok(
+                    tools::symbol_info::loading(&self.state.diagnostics().status_report()).into()
+                )
+            }
+            Err(message) => return Err(graph_refusal("worktree_unavailable", message)),
+        };
         let graph = self.state.graph().clone();
         graph.ensure_first_build();
 
@@ -2684,6 +2821,28 @@ impl McpServer {
                                 member_kind,
                                 member_name.as_deref(),
                             );
+                            if let Some(index) = &index {
+                                let key = card
+                                    .definition_path
+                                    .as_deref()
+                                    .or_else(|| {
+                                        card.definition.as_ref().and_then(|d| d.path.as_deref())
+                                    })
+                                    .and_then(|path| roots.key_of_path(std::path::Path::new(path)));
+                                card.graph_id = card
+                                    .graph_id
+                                    .as_deref()
+                                    .and_then(|id| {
+                                        index.graph.address(id, key.as_ref(), &index.files, gdb)
+                                    })
+                                    .map(str::to_owned);
+                                return Ok(tools::symbol_info::render_session_card(
+                                    &card,
+                                    &index.graph,
+                                    max_output_tokens,
+                                    &stamp,
+                                ));
+                            }
                             Ok(tools::symbol_info::render_card(
                                 &card,
                                 gdb,
@@ -2698,7 +2857,8 @@ impl McpServer {
                             // reads that database's tables, and placing a candidate needs
                             // the same file set that produced it.
                             let symbol = symbol.as_deref().unwrap_or_default();
-                            let source = graph_name_source(&graph, snapshot);
+                            let source =
+                                worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
                             // The lookup folds `module_members`: warm its symbol trees
                             // in chunks first, or a cold fold holds every file's tree
                             // until it answers. The card read above found the resident
@@ -2714,7 +2874,7 @@ impl McpServer {
                                     symbol,
                                     tools::symbol_info::DEFAULT_CANDIDATE_LIMIT,
                                 );
-                                let found = ide::lookup_names(db, &query, &[&source]);
+                                let found = ide::lookup_names(db, &query, &[&*source]);
                                 tools::name_answer::NameAnswer::render(
                                     db,
                                     Some(resident.workspace_roots()),
@@ -2722,7 +2882,25 @@ impl McpServer {
                                 )
                             });
                             match answer {
-                                ResidentOutcome::Ready(answer, _) => {
+                                ResidentOutcome::Ready(mut answer, _) => {
+                                    if let Some(index) = &index {
+                                        index.graph.project_candidates(
+                                            &mut answer.candidates,
+                                            &index.files,
+                                            gdb,
+                                        );
+                                        answer.total_exact = false;
+                                        answer.completeness = answer.completeness.when(
+                                            true,
+                                            tools::location::ReasonCode::ModalityDegraded,
+                                            worktree::graph::PARTIAL,
+                                        );
+                                        return Ok(worktree::graph::annotate(
+                                            tools::symbol_info::render_not_found(
+                                                symbol, answer, &stamp,
+                                            ),
+                                        ));
+                                    }
                                     Ok(tools::symbol_info::render_not_found(symbol, answer, &stamp))
                                 }
                                 // The resident was evicted between the card read and this
@@ -2790,6 +2968,15 @@ impl McpServer {
         // The call graph anchors names of its own, and its state is what `providers`
         // reports: passing no source at all would report it as never consulted while the
         // answer quietly depended on the resident alone.
+        let index = match self.state.worktree_index() {
+            Ok(index) => index,
+            Err(message) if message == worktree::LOADING => {
+                return Ok(
+                    tools::references::loading(&self.state.diagnostics().status_report()).into()
+                )
+            }
+            Err(message) => return Err(graph_refusal("worktree_unavailable", message)),
+        };
         let graph = self.state.graph().clone();
 
         let diag = self.state.diagnostics().clone();
@@ -2815,7 +3002,8 @@ impl McpServer {
                 let cancel = std::sync::Arc::clone(session.cancel());
                 let _ = session.read_fanout(|resident, _| resident.warm_name_indexes(&cancel));
                 graph.read_optional(|snapshot| {
-                    let graph_source = graph_name_source(&graph, snapshot);
+                    let graph_source =
+                        worktree::graph::dictionary(index.as_deref(), &graph, snapshot);
 
                     // The whole answer is assembled under the resident read lock: the hits, the
                     // paths they are published under and the root table that names them all
@@ -2846,7 +3034,7 @@ impl McpServer {
                                 &cancel,
                                 &params,
                                 max_output_tokens,
-                                &[&graph_source],
+                                &[&*graph_source],
                             )
                         })
                     };
@@ -2858,12 +3046,18 @@ impl McpServer {
                 });
 
                     match outcome {
-                        ResidentOutcome::Ready(answer, freshness) => Ok(tools::references::finish(
-                            answer?,
-                            freshness.revision,
-                            freshness.topology,
-                            freshness.stale,
-                        )),
+                        ResidentOutcome::Ready(answer, freshness) => {
+                            let mut answer = answer?;
+                            if let Some(index) = &index {
+                                answer.project_graph(index, snapshot.map(|s| &*s.graph));
+                            }
+                            Ok(tools::references::finish(
+                                answer,
+                                freshness.revision,
+                                freshness.topology,
+                                freshness.stale,
+                            ))
+                        }
                         ResidentOutcome::Loading => {
                             Ok(tools::references::loading(&session.status_report()))
                         }
@@ -2971,6 +3165,13 @@ impl McpServer {
 
         let diag = self.state.diagnostics().clone();
         let graph = self.state.graph().clone();
+        let worktree_index = match self.state.worktree_index() {
+            Ok(index) => index,
+            Err(message) if message == worktree::LOADING => {
+                return Ok(tools::diagnostics::loading(&diag.status_report()).into());
+            }
+            Err(message) => return Err(graph_refusal("worktree_unavailable", message)),
+        };
         let path = require(p.path, "path", "file")?;
         let path = std::path::PathBuf::from(path);
         let root_id = p.root_id;
@@ -3027,8 +3228,19 @@ impl McpServer {
                 });
                 use crate::diagnostics_state::ResidentOutcome;
                 match outcome {
-                    ResidentOutcome::Ready((result, completeness), mut freshness) => {
+                    ResidentOutcome::Ready((mut result, completeness), mut freshness) => {
                         freshness.stale |= response_graph.is_reloading();
+                        if let Some(index) = &worktree_index {
+                            response_graph.read_optional(|snapshot| {
+                                if let Some(findings) = result["findings"].as_array_mut() {
+                                    index.graph.project_findings(
+                                        findings,
+                                        &index.files,
+                                        snapshot.map(|s| &*s.graph),
+                                    );
+                                }
+                            });
+                        }
                         Ok(tools::diagnostics::envelope(freshness, completeness, result))
                     }
                     ResidentOutcome::Loading => {
@@ -3264,7 +3476,12 @@ impl McpServer {
 
         // Off the async executor: parsing a 1 MB module takes tens of milliseconds, and the
         // whole answer is one such parse.
-        let disk_gate = self.state.diagnostics().disk_gate.clone();
+        let view = self.state.diagnostics().worktree.clone();
+        // Syntax reads a file through the pinned opener, independently of
+        // the session seed. Only a real disk transaction excludes it.
+        let disk_gate = view
+            .as_ref()
+            .map_or_else(|| self.state.diagnostics().disk_gate.clone(), |view| view.syntax_gate());
         tokio::task::spawn_blocking(move || {
             let _disk_read = disk_gate.try_read().map_err(|error| {
                 McpError::internal_error(
@@ -3274,9 +3491,12 @@ impl McpServer {
             })?;
             // Built per call, from the project alone. Milliseconds on real configurations, and
             // caching it would mean a second lifecycle to invalidate beside the resident's.
-            let project = crate::project::at(&workspace_root).map_err(|e| {
-                McpError::internal_error(format!("workspace project failed to load: {e}"), None)
-            })?;
+            let project = match &view {
+                Some(view) => view.project().clone(),
+                None => crate::project::at(&workspace_root).map_err(|e| {
+                    McpError::internal_error(format!("workspace project failed to load: {e}"), None)
+                })?,
+            };
             let (roots, _rejected) = crate::project::workspace_roots(&project, &[]);
             tools::outline::answer(
                 &roots,
@@ -3285,6 +3505,7 @@ impl McpServer {
                 &path,
                 mode,
                 max_output_tokens,
+                view.as_deref(),
             )
         })
         .await
@@ -3563,6 +3784,21 @@ fn profile_instructions(profile: McpProfile) -> &'static str {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let read = worktree::request_view(&self.state, &request)?;
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let answer = self.tool_router.call(call).await;
+        // A negative lookup is as generation-dependent as a positive one.
+        match read {
+            Some(read) => read.finish(answer),
+            None => answer,
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.instructions = Some(profile_instructions(self.profile).into());
@@ -3613,7 +3849,12 @@ impl ServerHandler for McpServer {
                 None,
             ));
         }
-        let body = serde_json::to_string_pretty(&contract::document())
+        let document = if self.state.diagnostics().worktree.is_some() {
+            contract::worktree_document()
+        } else {
+            contract::document()
+        };
+        let body = serde_json::to_string_pretty(&document)
             .map_err(|e| McpError::internal_error(format!("contract serialization: {e}"), None))?;
         Ok(ReadResourceResult::new(vec![
             ResourceContents::text(body, contract::CONTRACT_URI).with_mime_type("application/json")

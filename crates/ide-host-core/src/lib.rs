@@ -11,6 +11,9 @@ mod load;
 mod metadata;
 mod project_config;
 mod workspace;
+mod worktree;
+
+pub use worktree::WorktreeBackend;
 
 pub use disk_gate::{
     WorkspaceDiskBusy, WorkspaceDiskGate, WorkspaceDiskObservation, WorkspaceDiskRead,
@@ -27,8 +30,8 @@ pub use project_config::{
     apply_project_to_db, apply_vendor_support_to_db,
 };
 pub use workspace::{
-    CatalogFile, CatchUp, DiskFileState, EditorView, PublishedChange, SnapshotFile,
-    SnapshotSourceRoot, WorkspaceBackend, WorkspaceCatalog, WorkspaceSnapshot,
+    CatalogFile, CatchUp, DiskFileState, EditorStorageCharge, EditorView, PublishedChange,
+    SnapshotFile, SnapshotSourceRoot, WorkspaceBackend, WorkspaceCatalog, WorkspaceSnapshot,
 };
 
 use ide::{Analysis, RootDatabaseImpl};

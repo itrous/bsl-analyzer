@@ -222,7 +222,7 @@ fn worker_with(
     }
 }
 
-fn journal_directory(source: Option<&Path>) -> io::Result<PathBuf> {
+fn journal_location(source: Option<&Path>) -> io::Result<(PathBuf, String)> {
     let state = dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state directory unavailable"))?;
@@ -232,6 +232,16 @@ fn journal_directory(source: Option<&Path>) -> io::Result<PathBuf> {
         }
         None => blake3::hash(b"reference-only").to_hex().to_string(),
     };
+    Ok((state, key))
+}
+
+pub(crate) fn workspace_target(source: &Path) -> Option<PathBuf> {
+    let (state, key) = journal_location(Some(source)).ok()?;
+    Some(journal_target(&state, &key))
+}
+
+fn journal_directory(source: Option<&Path>) -> io::Result<PathBuf> {
+    let (state, key) = journal_location(source)?;
     let target = journal_target(&state, &key);
     if let Some(source) = source {
         let project = mcp_server::project::at(source)
