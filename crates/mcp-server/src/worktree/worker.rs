@@ -65,7 +65,9 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             if control.stopped() {
                 return Err(interrupted());
             }
-            if !root.permits_path(&path, exclusions)? {
+            if exclusions.is_excluded_resolved(&path)
+                || !root.permits_path(&path, exclusions)?
+            {
                 continue;
             }
             // The parent is already watched. A directory can be removed between

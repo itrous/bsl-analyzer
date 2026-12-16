@@ -65,7 +65,9 @@ pub(super) fn refresh(
             };
             let path = path?;
             checkpoint(cancelled)?;
-            if !root.permits_path(&path, view.project.source_exclusions())? {
+            if view.project.is_source_excluded(&path)
+                || !root.permits_path(&path, view.project.source_exclusions())?
+            {
                 continue;
             }
             let metadata = match fs::metadata(&path) {

@@ -64,6 +64,18 @@ exclude = ["old/private"]
     Stand { dir, owner: backend, project: view }
 }
 
+#[cfg(unix)]
+#[test]
+fn excluded_dangling_link_does_not_abort_worktree_prepare() {
+    let stand = fixture();
+    let path = stand.dir.path().join("new/private");
+    fs::remove_dir_all(&path).unwrap();
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    assert!(stand.project.project.is_source_excluded(&path));
+    let local = prepare(&stand);
+    assert!(local.file_id(&stand.dir.path().join("new/body.bsl")).is_some());
+}
+
 fn prepare(stand: &Stand) -> WorkspaceBackend {
     WorktreeBackend::prepare(
         &stand.owner.snapshot(),
