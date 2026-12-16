@@ -1,7 +1,7 @@
 //! Projection between the base index's addresses and the published saved view.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -113,6 +113,7 @@ pub(crate) struct SessionFiles {
     pub(crate) shared: WorkspaceRoots,
     pub(crate) roots: WorkspaceRoots,
     pub(crate) modules: HashMap<FileKey, Arc<str>>,
+    pub(crate) metadata: HashSet<FileKey>,
     revisions: HashMap<PathBuf, u64>,
     view: Arc<WorktreeProject>,
     opener: Arc<dyn base_db::DiskFileOpener>,
@@ -139,6 +140,7 @@ impl SessionFiles {
             opener,
             unreadable: 0,
             modules: HashMap::new(),
+            metadata: HashSet::new(),
             revisions: HashMap::new(),
         };
         let old: HashMap<_, _> = base
@@ -147,9 +149,33 @@ impl SessionFiles {
             .filter(|f| f.root_id == base_db::BSL_SOURCE_ROOT)
             .map(|f| (f.path.as_path(), f.state))
             .collect();
+        let old_metadata: HashMap<_, _> = base
+            .files
+            .iter()
+            .filter(|f| f.root_id == base_db::METADATA_SOURCE_ROOT)
+            .map(|f| (f.path.as_path(), f.state))
+            .collect();
         for file in &current.files {
             if cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "session closed"));
+            }
+            if file.root_id == base_db::METADATA_SOURCE_ROOT {
+                let Some((i, relative)) = files
+                    .view
+                    .replacements
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, root)| root.relative_path(&file.path).map(|rel| (i, rel)))
+                else {
+                    continue;
+                };
+                let original = files.view.replacements[i].original_canonical.join(relative);
+                if old_metadata.get(original.as_path()) != Some(&file.state) {
+                    if let Some(key) = files.roots.root_of(&file.path, &file.path) {
+                        files.metadata.insert(key);
+                    }
+                }
+                continue;
             }
             if file.root_id != base_db::BSL_SOURCE_ROOT {
                 continue;
@@ -267,9 +293,13 @@ impl SessionFiles {
             .revisions
             .keys()
             .fold(0usize, |n, path| n.saturating_add(96).saturating_add(path.as_os_str().len()));
-        self.modules
-            .values()
-            .fold(entries, |n, text| n.saturating_add(text.len()).saturating_add(256))
+        self.modules.values().fold(entries, |n, text| {
+            n.saturating_add(text.len()).saturating_add(256)
+        }) + self
+            .metadata
+            .iter()
+            .map(|key| 96usize.saturating_add(key.path.len()))
+            .sum::<usize>()
     }
 }
 

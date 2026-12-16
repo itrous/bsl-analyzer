@@ -875,7 +875,9 @@ impl SessionGraph {
             let id =
                 raw.and_then(|id| self.address(id, key.as_ref(), files, db)).map(str::to_owned);
             let session = id.as_ref().is_some_and(|id| self.methods.contains_key(id))
-                || key.as_ref().is_some_and(|k| files.modules.contains_key(k));
+                || key.as_ref().is_some_and(|key| {
+                    files.modules.contains_key(key) || files.metadata.contains(key)
+                });
             row["origin"] = json!(if session { "session" } else { "shared" });
             if let Some(id) = id {
                 row["id"] = json!(id);
