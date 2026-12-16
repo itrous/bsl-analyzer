@@ -122,6 +122,9 @@ impl GlobalState {
     pub fn set_workspace_root(&mut self, root: PathBuf) -> Result<(), project_model::ProjectError> {
         let start = Instant::now();
         tracing::info!(?root, "setting workspace root");
+        // The documented pause signal lives at the workspace root, whatever nested source
+        // roots the loader scans; cover it before the first project read.
+        stdx::read_gate::register(&root);
 
         let project = match project_model::Project::new(&root) {
             Ok(project) => project,

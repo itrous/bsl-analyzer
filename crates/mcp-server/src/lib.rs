@@ -3326,6 +3326,9 @@ impl McpServer {
         if answered.is_ok() {
             if let Some(wait) = tools::source_pause::settle_after(&p.action) {
                 tokio::time::sleep(wait).await;
+                // The answer reaches the client only now: report the pause state at this
+                // moment, not the state captured before the settle wait.
+                return tools::source_pause::answer(&workspace_root, "status", None);
             }
         }
         answered

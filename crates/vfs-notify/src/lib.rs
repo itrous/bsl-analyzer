@@ -271,9 +271,8 @@ impl NotifyActor {
     fn run(mut self, inbox: Receiver<Message>) {
         while let Some(event) = self.next_event(&inbox) {
             tracing::debug!(?event, "vfs-notify event");
-            self.flush_deferred();
             match event {
-                Event::Idle => {}
+                Event::Idle => self.flush_deferred(),
                 Event::Message(msg) => match msg {
                     Message::Config(config) => {
                         // The watcher SURVIVES a reconfiguration. One arrives here when
@@ -494,6 +493,7 @@ impl NotifyActor {
     /// paths are read, so a deferred path re-enters here exactly as a live one does.
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
         let mut changed_files: Vec<(AbsPathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut changed_bytes = 0usize;
         let mut watch_only_files: Vec<AbsPathBuf> = Vec::new();
         let mut removed_recursive: Vec<AbsPathBuf> = Vec::new();
         for path in paths {
@@ -521,6 +521,7 @@ impl NotifyActor {
                 }
                 EventPathAction::LoadContent => match read_or_defer(&path) {
                     Gated::Done(contents) => {
+                        changed_bytes += contents.as_ref().map_or(0, Vec::len);
                         changed_files.push((path, contents));
                     }
                     Gated::Deferred => {
@@ -533,6 +534,21 @@ impl NotifyActor {
                 EventPathAction::Delete => changed_files.push((path, None)),
                 EventPathAction::DeleteSubtree => removed_recursive.push(path),
                 EventPathAction::Ignore => {}
+            }
+            if changed_bytes >= LOADED_CHUNK_BYTES || changed_files.len() >= WATCH_ONLY_CHUNK_PATHS
+            {
+                self.send(loader::Message::Changed { files: std::mem::take(&mut changed_files) });
+                changed_bytes = 0;
+            }
+            if watch_only_files.len() >= WATCH_ONLY_CHUNK_PATHS {
+                self.send(loader::Message::WatchOnly {
+                    files: std::mem::take(&mut watch_only_files),
+                });
+            }
+            if removed_recursive.len() >= WATCH_ONLY_CHUNK_PATHS {
+                self.send(loader::Message::RemovedRecursive {
+                    paths: std::mem::take(&mut removed_recursive),
+                });
             }
         }
         if !changed_files.is_empty() {

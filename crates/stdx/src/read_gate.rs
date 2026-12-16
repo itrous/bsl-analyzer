@@ -83,6 +83,7 @@
 //! hold time, at most [`SETTLE`] (1.5 s) after the signal, a factor of seven above the worst
 //! outlier seen.
 
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -133,6 +134,7 @@ pub fn evaluate(content: &[u8], mtime: Option<SystemTime>, now: SystemTime) -> O
 #[derive(Debug)]
 pub struct PauseGate {
     root: PathBuf,
+    resolved_root: Option<PathBuf>,
     signal: PathBuf,
     ttl: Duration,
     seen: Mutex<Option<(Instant, Option<SystemTime>)>>,
@@ -145,7 +147,16 @@ impl PauseGate {
 
     /// `ttl` of zero re-reads the file on every question.
     pub fn with_ttl(root: &Path, ttl: Duration) -> Self {
-        Self { root: root.to_path_buf(), signal: signal_path(root), ttl, seen: Mutex::new(None) }
+        // Readers that canonicalize their path before reading it must meet the same gate as
+        // readers that keep the declared spelling (a symlinked or junctioned source root).
+        let resolved_root = std::fs::canonicalize(root).ok().filter(|resolved| resolved != root);
+        Self {
+            root: root.to_path_buf(),
+            resolved_root,
+            signal: signal_path(root),
+            ttl,
+            seen: Mutex::new(None),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -224,7 +235,14 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
         return Vec::new();
     }
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    gates.iter().filter(|gate| path.starts_with(&gate.root)).map(Arc::clone).collect()
+    gates
+        .iter()
+        .filter(|gate| {
+            path.starts_with(&gate.root)
+                || gate.resolved_root.as_deref().is_some_and(|root| path.starts_with(root))
+        })
+        .map(Arc::clone)
+        .collect()
 }
 
 /// The end of the latest pause covering `path`, or `None` when it may be read.
@@ -270,8 +288,15 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
 }
 
 fn forget_seen(source_dir: &Path) {
+    let source_resolved = std::fs::canonicalize(source_dir).ok();
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for gate in gates.iter().filter(|gate| gate.root == source_dir) {
+    for gate in gates.iter().filter(|gate| {
+        gate.root == source_dir
+            || gate.resolved_root.as_deref() == Some(source_dir)
+            || source_resolved.as_deref().is_some_and(|source| {
+                gate.root == source || gate.resolved_root.as_deref() == Some(source)
+            })
+    }) {
         gate.forget();
     }
 }
@@ -284,8 +309,14 @@ fn forget_seen(source_dir: &Path) {
 /// holding the file against the writer.
 pub fn open_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<std::fs::File>> {
     let path = path.as_ref();
+    let gates = gates_for(path);
+    // An already-known pause is refused without opening the file at all: the open handle itself
+    // is what collides with the writer's exclusive open, not only the bytes read from it.
+    if gates.iter().any(|gate| gate.deadline().is_some()) {
+        return Ok(None);
+    }
     let opened = std::fs::File::open(path);
-    let paused = gates_for(path).iter().any(|gate| gate.deadline_fresh().is_some());
+    let paused = gates.iter().any(|gate| gate.deadline_fresh().is_some());
     match (opened, paused) {
         // A refused open during a pause is the writer's exclusive handle (a sharing violation),
         // not a missing file: the caller waits and tries again. An open one is dropped here.
@@ -380,8 +411,7 @@ pub const MIN_REASON_WORDS: usize = 3;
 fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
     let mut found = Vec::new();
     let mut defects = Vec::new();
-    let mut test_only = Vec::new();
-    declared_test_modules(src_dir, &mut test_only);
+    let test_only = declared_test_files(src_dir);
     scan_dir_inner(src_dir, src_dir, skip_dirs, &test_only, &mut found, &mut defects);
     found.sort();
     defects.sort();
@@ -393,37 +423,108 @@ fn is_test_cfg(line: &str) -> bool {
     line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,")
 }
 
-/// Names of the modules the crate declares `#[cfg(test)] mod name;`, whose files hold nothing
-/// but test code even though their own text says nothing about it.
-fn declared_test_modules(dir: &Path, out: &mut Vec<String>) {
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            declared_test_modules(&path, out);
+            collect_rs_files(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let text = text.replace("\r\n", "\n");
-            let lines: Vec<&str> = text.lines().map(str::trim).collect();
-            for pair in lines.windows(2) {
-                if is_test_cfg(pair[0]) && pair[1].ends_with(';') {
-                    let declaration = pair[1].trim_end_matches(';');
-                    if let Some(name) = declaration.rsplit(' ').next() {
-                        if declaration.contains("mod ") {
-                            out.push(name.to_owned());
+            out.push(path);
+        }
+    }
+}
+
+fn mod_decl_name(line: &str) -> Option<String> {
+    let mut rest = line.trim_start();
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        let after_pub = after_pub.trim_start();
+        rest = if let Some(after_paren) = after_pub.strip_prefix('(') {
+            let close = after_paren.find(')')?;
+            after_paren[close + 1..].trim_start()
+        } else {
+            after_pub
+        };
+    }
+    let after_mod = rest.strip_prefix("mod")?;
+    if !after_mod.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let rest = after_mod.trim_start();
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    if name.is_empty() {
+        return None;
+    }
+    let after = rest[name.len()..].trim_start();
+    after.starts_with(';').then_some(name)
+}
+
+fn child_module_paths(file: &Path, name: &str) -> Vec<PathBuf> {
+    let Some(parent) = file.parent() else { return Vec::new() };
+    let Some(file_name) = file.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let base = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        parent.to_path_buf()
+    } else {
+        let Some(stem) = file.file_stem() else { return Vec::new() };
+        parent.join(stem)
+    };
+    vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")]
+}
+
+/// Files the crate declares under `#[cfg(test)] mod name;` (at any module path), plus the
+/// files their own non-test `mod` declarations pull in. A name alone is not enough: another
+/// module of the same name elsewhere in the crate stays production code.
+fn declared_test_files(root: &Path) -> HashSet<PathBuf> {
+    let mut all = Vec::new();
+    collect_rs_files(root, &mut all);
+    let all_set: HashSet<PathBuf> = all.iter().cloned().collect();
+    let mut test_only = HashSet::new();
+    let mut queue = VecDeque::new();
+    for path in &all {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let text = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let mut index = 0;
+        while index < lines.len() {
+            if is_test_cfg(lines[index]) {
+                let mut at = index + 1;
+                while lines.get(at).is_some_and(|next| next.starts_with("#[")) {
+                    at += 1;
+                }
+                if let Some(name) = lines.get(at).and_then(|line| mod_decl_name(line)) {
+                    for candidate in child_module_paths(path, &name) {
+                        if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
+                            queue.push_back(candidate);
                         }
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+    while let Some(path) = queue.pop_front() {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let text = text.replace("\r\n", "\n");
+        for line in text.lines() {
+            if let Some(name) = mod_decl_name(line) {
+                for candidate in child_module_paths(&path, &name) {
+                    if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
+                        queue.push_back(candidate);
                     }
                 }
             }
         }
     }
+    test_only
 }
 
 fn scan_dir_inner(
     root: &Path,
     dir: &Path,
     skip_dirs: &[&str],
-    test_only: &[String],
+    test_only: &HashSet<PathBuf>,
     found: &mut Vec<String>,
     defects: &mut Vec<String>,
 ) {
@@ -431,18 +532,17 @@ fn scan_dir_inner(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let stem = name.trim_end_matches(".rs").to_owned();
         let relative =
             path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        if name.contains("test") || test_only.contains(&stem) {
-            continue;
-        }
         if path.is_dir() {
             if skip_dirs.contains(&relative.as_str()) {
                 continue;
             }
             scan_dir_inner(root, &path, skip_dirs, test_only, found, defects);
         } else if name.ends_with(".rs") {
+            if test_only.contains(&path) {
+                continue;
+            }
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             scan_text_full(&relative, &text, found, defects);
         }
@@ -461,23 +561,191 @@ struct Marker {
     claimed: bool,
 }
 
-/// The reason after the marker on `line`, when `line` carries a comment with one.
-fn marker_reason(line: &str) -> Option<usize> {
-    let at = line.find(EXEMPT_MARKER)?;
-    if !line[..at].contains("//") {
+fn next_char_len(text: &str, index: usize) -> usize {
+    text[index..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// `(quote index, hash count)` when a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`)
+/// starts at `index`.
+fn raw_string_at(text: &str, index: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut at = index;
+    if matches!(bytes.get(at), Some(b'b' | b'c')) {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'r') {
         return None;
     }
-    Some(line[at + EXEMPT_MARKER.len()..].split_whitespace().count())
+    at += 1;
+    let mut hashes = 0;
+    while bytes.get(at) == Some(&b'#') {
+        hashes += 1;
+        at += 1;
+    }
+    (bytes.get(at) == Some(&b'"')).then_some((at, hashes))
+}
+
+fn skip_raw_string(text: &str, quote: usize, hashes: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = quote + 1;
+    while index < text.len() {
+        if bytes[index] == b'"' {
+            let mut closing = index + 1;
+            let mut seen = 0;
+            while seen < hashes && bytes.get(closing) == Some(&b'#') {
+                seen += 1;
+                closing += 1;
+            }
+            if seen == hashes {
+                return closing;
+            }
+        }
+        index += next_char_len(text, index);
+    }
+    text.len()
+}
+
+fn skip_string(text: &str, quote: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = quote + 1;
+    while index < text.len() {
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index < text.len() {
+                    index += next_char_len(text, index);
+                }
+            }
+            b'"' => return index + 1,
+            _ => index += next_char_len(text, index),
+        }
+    }
+    text.len()
+}
+
+fn skip_char_literal(text: &str, quote: usize) -> Option<usize> {
+    let mut index = quote + 1;
+    let first = text[index..].chars().next()?;
+    if first == '\\' {
+        index += 1;
+        let escape = text[index..].chars().next()?;
+        index += escape.len_utf8();
+        if escape == 'u' && text[index..].starts_with('{') {
+            let close = text[index..].find('}')?;
+            index += close + 1;
+        } else if escape == 'x' {
+            index += 2.min(text.len().saturating_sub(index));
+        }
+        return text[index..].starts_with('\'').then_some(index + 1);
+    }
+    index += first.len_utf8();
+    text[index..].starts_with('\'').then_some(index + 1)
+}
+
+/// End of the `{ ... }` block whose opening brace is at `open`, skipping strings, chars,
+/// comments and lifetimes. `None` when the block is not closed.
+fn skip_braced_block(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = open;
+    let mut depth = 0i32;
+    let mut block_comment = 0usize;
+    while index < text.len() {
+        if block_comment > 0 {
+            if text[index..].starts_with("/*") {
+                block_comment += 1;
+                index += 2;
+            } else if text[index..].starts_with("*/") {
+                block_comment -= 1;
+                index += 2;
+            } else {
+                index += next_char_len(text, index);
+            }
+            continue;
+        }
+        if text[index..].starts_with("//") {
+            index += text[index..].find('\n')? + 1;
+            continue;
+        }
+        if text[index..].starts_with("/*") {
+            block_comment = 1;
+            index += 2;
+            continue;
+        }
+        if let Some((quote, hashes)) = raw_string_at(text, index) {
+            index = skip_raw_string(text, quote, hashes);
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_string(text, index),
+            b'\'' => match skip_char_literal(text, index) {
+                Some(end) => index = end,
+                None => index += 1,
+            },
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += next_char_len(text, index),
+        }
+    }
+    None
+}
+
+/// Where a `//` comment starts on this line, outside strings and char literals.
+fn line_comment_at(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < line.len() {
+        if line[index..].starts_with("//") || line[index..].starts_with("/*") {
+            return Some(index);
+        }
+        if let Some((quote, hashes)) = raw_string_at(line, index) {
+            index = skip_raw_string(line, quote, hashes);
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_string(line, index),
+            b'\'' => match skip_char_literal(line, index) {
+                Some(end) => index = end,
+                None => index += 1,
+            },
+            _ => index += next_char_len(line, index),
+        }
+    }
+    None
+}
+
+/// The reason after the marker on `line`, when `line` carries a comment with one.
+fn marker_reason(line: &str) -> Option<usize> {
+    let comment_start = line_comment_at(line)?;
+    let comment = &line[comment_start..];
+    let at = comment.find(EXEMPT_MARKER)?;
+    Some(comment[at + EXEMPT_MARKER.len()..].split_whitespace().count())
 }
 
 fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut Vec<String>) {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
+    let mut line_offsets = Vec::with_capacity(lines.len());
+    let mut offset = 0usize;
+    for line in &lines {
+        line_offsets.push(offset);
+        offset += line.len() + 1;
+    }
     let mut markers: Vec<Marker> = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        let code = lines[index].trim_start();
-        // A `#[cfg(test)] mod name {` is skipped to its closing brace, wherever it is nested.
+        let raw_line = lines[index];
+        let code = raw_line.trim_start();
+        // A `#[cfg(test)] mod name {` is skipped to its closing brace, wherever it is nested;
+        // production code after it is still scanned.
         if is_test_cfg(code) {
             // Other attributes may sit between the cfg and the module they apply to.
             let mut at = index + 1;
@@ -486,47 +754,50 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
             }
             let opens_module = lines.get(at).is_some_and(|next| {
                 let next = next.trim_start();
-                (next.starts_with("mod ")
-                    || next.starts_with("pub mod ")
-                    || next.starts_with("pub(crate) mod "))
-                    && next.trim_end().ends_with('{')
+                let is_mod = if let Some(after_pub) = next.strip_prefix("pub(") {
+                    after_pub.find(')').is_some_and(|close| {
+                        after_pub[close + 1..].trim_start().starts_with("mod ")
+                    })
+                } else if let Some(after_pub) = next.strip_prefix("pub ") {
+                    after_pub.trim_start().starts_with("mod ")
+                } else {
+                    next.starts_with("mod ")
+                };
+                is_mod && next.trim_end().ends_with('{')
             });
             if opens_module {
-                // A module at the top level of a file runs to its end: brace counting is
-                // unreliable over a whole test module (braces inside strings and chars), and
-                // production code does not follow one. A nested module is counted out.
-                if !lines[index].starts_with(' ') {
-                    break;
-                }
-                let mut depth = 0i32;
-                index = at;
-                while index < lines.len() {
-                    depth += lines[index].matches('{').count() as i32;
-                    depth -= lines[index].matches('}').count() as i32;
-                    index += 1;
-                    if depth <= 0 {
-                        break;
+                if let Some(brace) = lines[at].rfind('{') {
+                    let brace_pos = line_offsets[at] + brace;
+                    if let Some(end) = skip_braced_block(&text, brace_pos) {
+                        index = line_offsets.partition_point(|&start| start < end);
+                        continue;
                     }
                 }
-                continue;
+                break;
             }
         }
-        if let Some(reason_words) = marker_reason(lines[index]) {
+        let comment_start = line_comment_at(raw_line);
+        let code_part = &raw_line[..comment_start.unwrap_or(raw_line.len())];
+        if let Some(reason_words) = marker_reason(raw_line) {
             markers.push(Marker { line: index, reason_words, claimed: false });
         }
-        let raw = !code.starts_with("//")
-            && ["fs::read(", "fs::read_to_string(", "File::open("]
-                .iter()
-                .any(|needle| code.contains(needle))
-            && !code.contains("read_gate::");
-        if raw {
+        let mut occurrences = Vec::new();
+        for needle in ["fs::read(", "fs::read_to_string(", "File::open("] {
+            let mut from = 0usize;
+            while let Some(relative) = code_part[from..].find(needle) {
+                occurrences.push(from + relative);
+                from += relative + needle.len();
+            }
+        }
+        occurrences.sort_unstable();
+        for _ in occurrences {
             let claimed = markers
                 .iter_mut()
                 .rev()
                 .find(|marker| !marker.claimed && marker.line + 4 >= index && marker.line <= index);
             match claimed {
                 Some(marker) => marker.claimed = true,
-                None => found.push(format!("{file}:{}: {}", index + 1, code.trim_end())),
+                None => found.push(format!("{file}:{}: {}", index + 1, code_part.trim_end())),
             }
         }
         index += 1;
@@ -801,6 +1072,83 @@ mod tests {
         write_signal(&dir, &epoch_in(1));
         assert_eq!(wait_until_open(&probe, &|| false), Wait::Open);
         unregister(&dir.0);
+    }
+
+    #[test]
+    fn a_pause_refuses_the_open_without_touching_the_file() {
+        let dir = Dir::new("gate-no-open");
+        register_gate(PauseGate::with_ttl(&dir.0, Duration::ZERO));
+        // A path that does not exist proves the open was not attempted: opening it would
+        // return `NotFound`, while the pause is refused before any file-system call.
+        let absent = dir.0.join("absent.txt");
+        write_signal(&dir, &epoch_in(60));
+        assert_eq!(open_unless_paused(&absent).unwrap().map(|_| ()), None);
+        assert_eq!(read_unless_paused(&absent).unwrap(), None);
+        unregister(&dir.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_covers_the_resolved_spelling_of_a_linked_root() {
+        let parent = Dir::new("gate-link-root");
+        let real = parent.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = parent.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = real.join("Module.bsl");
+        std::fs::write(&file, "x").unwrap();
+        register_gate(PauseGate::with_ttl(&link, Duration::ZERO));
+        pause(&link, Duration::from_secs(60)).unwrap();
+        assert!(is_paused(&file), "a canonical reader path meets the declared linked root");
+        resume(&link).unwrap();
+        unregister(&link);
+    }
+
+    #[test]
+    fn production_code_after_a_test_module_is_still_scanned() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "#[cfg(test)]\nmod tests {\n    fn t() { let _ = std::fs::read(p); }\n}\n\
+             fn prod(p: &str) { let _ = std::fs::read(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("x.rs:5:"), "{found:?}");
+    }
+
+    #[test]
+    fn every_raw_read_on_a_line_is_judged_separately() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "let a = (stdx::read_gate::read(p), std::fs::read(q));\n\
+             // gate-exempt: our cache file\n\
+             let b = (std::fs::read(c), std::fs::read(r));\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_test_module_name_elsewhere_does_not_hide_production_files() {
+        let dir = Dir::new("gate-module-paths");
+        std::fs::create_dir_all(dir.0.join("a")).unwrap();
+        std::fs::create_dir_all(dir.0.join("b")).unwrap();
+        std::fs::write(
+            dir.0.join("latest.rs"),
+            "pub fn load(p: &str) { let _ = std::fs::read(p); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("a/mod.rs"), "#[cfg(test)]\nmod helper;\n").unwrap();
+        std::fs::write(dir.0.join("a/helper.rs"), "").unwrap();
+        std::fs::write(
+            dir.0.join("b/helper.rs"),
+            "pub fn load(p: &str) { let _ = std::fs::read(p); }\n",
+        )
+        .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     #[test]

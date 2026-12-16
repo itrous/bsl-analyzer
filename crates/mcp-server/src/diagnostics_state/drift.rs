@@ -130,6 +130,12 @@ impl DiagnosticsState {
         // Read the same resolved spelling that keys `by_path`; a symlink alias supplied by
         // an editor must not redirect the point refresh after admission was checked.
         let path = PathBuf::from(&key);
+        // This runs on the LSP main loop for a save/close. A pause must not block that loop,
+        // and the project/config refresh below would wait on the same signal: defer the whole
+        // refresh to the owner's normal change path instead.
+        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
+            return WorkspaceRead::Busy;
+        }
 
         let (
             file_id,
@@ -204,8 +210,8 @@ impl DiagnosticsState {
             Deleted,
             Unreadable(Option<u64>),
         }
-        let disk = match stdx::read_gate::read(&path) {
-            Ok(bytes) => match base_db::decode_disk_bytes(&bytes) {
+        let disk = match stdx::read_gate::read_unless_paused(&path) {
+            Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
                 Some(text) => {
                     let hash = blake3::hash(&bytes);
                     let fp = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
@@ -213,6 +219,7 @@ impl DiagnosticsState {
                 }
                 None => DiskState::Unreadable(Some(fingerprint_bytes(&bytes))),
             },
+            Ok(None) => return WorkspaceRead::Busy,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
             // Keep the drift baseline aligned with the regular stat path even when the
             // bytes cannot be opened. `file_fingerprint` uses the same unreadable marker
@@ -224,6 +231,9 @@ impl DiagnosticsState {
         // published. Do not apply bytes under an identity that has already moved on disk.
         if self.freeze_if_invalid_or_frozen() {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
+        }
+        if stdx::read_gate::is_paused(&root) {
+            return WorkspaceRead::Busy;
         }
         if config_identity_now(&root) != config_fp {
             return WorkspaceRead::Failed("saved_path_scope_changed".to_owned());
