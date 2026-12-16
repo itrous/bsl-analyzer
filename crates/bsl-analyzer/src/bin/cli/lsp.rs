@@ -1211,11 +1211,8 @@ mod tests {
         let view =
             base.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
         let uri = |rel: &str| lsp_types::Url::from_file_path(root.join(rel)).unwrap();
-        let tabs = [
-            uri("replacement/Module.bsl"),
-            uri("original/Module.bsl"),
-            uri("outside/Module.bsl"),
-        ];
+        let tabs =
+            [uri("replacement/Module.bsl"), uri("original/Module.bsl"), uri("outside/Module.bsl")];
         let mut target = Target::default();
         target.withdraw_unreplayable(&view, &tabs).unwrap();
         assert!(!target.withdrawn.contains(&tabs[0]));

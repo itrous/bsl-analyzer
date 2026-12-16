@@ -335,9 +335,9 @@ fn unreadable_request_retry_keeps_an_unchanged_publication() {
         let view = session.diagnostics().worktree.as_ref().unwrap();
         fs::write(path, [0xff]).unwrap();
         view.notify(path);
-        wait(|| {
-            matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1)
-        });
+        wait(
+            || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1),
+        );
         let (sequence, index) = {
             let published = lock_recover(&view.control.published);
             (published.sequence, published.index.clone())
@@ -352,9 +352,9 @@ fn unreadable_request_retry_keeps_an_unchanged_publication() {
         drop(published);
         fs::write(path, "Procedure Fixed()\nEndProcedure\n").unwrap();
         assert!(view.retry_unread(path));
-        wait(|| {
-            matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 0)
-        });
+        wait(
+            || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 0),
+        );
     });
 }
 

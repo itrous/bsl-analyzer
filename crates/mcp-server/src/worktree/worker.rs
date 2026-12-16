@@ -527,7 +527,6 @@ struct IndexInputs<'a> {
     shared: bsl_search::WorkspaceRoots,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::relevant_event_path;
