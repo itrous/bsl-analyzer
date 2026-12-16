@@ -23,9 +23,11 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +41,8 @@ DEFAULT_DATA = "~/.pio/jobs/perf-nightly/remote"
 # give the same fingerprint, so both names are asserted against these constants.
 FLAVOR_NAME = "STD3-16-32"
 IMAGE_NAME = "perf-gate-ubuntu24-20261213"
+IMAGE_NAME_3C = "perf-gate-ubuntu24-3c-v1"
+IMAGE_ID_3C_ENV = "PERF_GATE_3C_IMAGE_ID"
 NOVA_VERSION = "2.42"
 VOLUME_TYPE = "ceph-ssd"
 VOLUME_SIZE_GB = 40
@@ -49,6 +53,12 @@ REMOTE_DATA = "/opt/perf-gate/data"
 BASELINE_NAME = "baseline-vkcloud.json"
 REMOTE_ERP = "/opt/perf-gate/erp-at-9469321"
 REMOTE_CORPORA = "/opt/perf-gate/corpora.toml"
+REMOTE_DOC3_CONFIG = "/opt/perf-gate/configs/doc3.toml"
+REMOTE_SOURCE_LAYOUT = {"erp": REMOTE_ERP, "doc3": "/opt/perf-gate/doc3.git",
+                       "crm": "/opt/perf-gate/crm.git"}
+REMOTE_CONFIG_LAYOUT = {"doc3": REMOTE_DOC3_CONFIG}
+EXTRA_CORPUS_IDS = ("erp", "doc3", "crm")
+LOCAL_CORPORA = "~/.pio/jobs/perf-nightly/data/corpora.toml"
 VM_USER = "ubuntu"
 VM_HOME = "/home/ubuntu"
 REMOTE_PATH = "/home/ubuntu/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
@@ -164,11 +174,50 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+def _dir_file_bytes(path: str) -> bytes:
+    """Bytes a delivered harness file contributes without blocking on or
+    dereferencing links and special files: regular files keep their raw bytes,
+    links hash their target and other nodes hash their type."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return b"\0missing"
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        return b"\0link:" + os.fsencode(target)
+    if not stat.S_ISREG(info.st_mode):
+        return b"\0special:" + str(stat.S_IFMT(info.st_mode)).encode()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return b"\0unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b"\0special"
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return b"\0unreadable"
+    finally:
+        os.close(fd)
+
+
 def sha256_dir(path: str) -> str:
     """One digest over the delivered harness: relative names and contents.
 
     Bytecode caches are skipped: they are produced on the VM and would make the
-    digest differ between two deliveries of the same source.
+    digest differ between two deliveries of the same source. Links and special
+    files are described by their own node instead of blocking on or following
+    them, so a broken small row reaches the VM and fails there with a reason.
     """
     if not os.path.isdir(path):
         return "absent"
@@ -181,9 +230,7 @@ def sha256_dir(path: str) -> str:
             full = os.path.join(root, name)
             digest.update(os.path.relpath(full, path).encode())
             digest.update(b"\0")
-            with open(full, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    digest.update(chunk)
+            digest.update(_dir_file_bytes(full))
     return digest.hexdigest()
 
 
@@ -247,12 +294,25 @@ class Settings:
                 value = read_clouds(self.env["OS_CLOUD"], path).get(field)
                 if value and not self.env.get(key):
                     self.env[key] = value
+        self.image_3c = IMAGE_ID_3C_ENV in self.env
+        if self.image_3c:
+            value = self.env.get(IMAGE_ID_3C_ENV)
+            self.env["PERF_GATE_IMAGE_ID"] = value if isinstance(value, str) and value.strip() else ""
+        self.image_name = IMAGE_NAME_3C if self.image_3c else IMAGE_NAME
 
     def value(self, name: str, default: str | None = None) -> str | None:
         return self.env.get(name) or default
 
     def missing(self) -> list[str]:
-        return [name for name in REQUIRED_ENV if not self.env.get(name)]
+        missing = []
+        for name in REQUIRED_ENV:
+            if name == "PERF_GATE_IMAGE_ID" and self.image_3c:
+                value = self.env.get(IMAGE_ID_3C_ENV)
+                if not (isinstance(value, str) and value.strip()):
+                    missing.append(IMAGE_ID_3C_ENV)
+            elif not self.env.get(name):
+                missing.append(name)
+        return missing
 
     def scrub(self, text: str) -> str:
         for name in SECRET_ENV:
@@ -472,13 +532,53 @@ def gate_env() -> dict:
             "TMPDIR": f"{REMOTE_DATA}/tmp"}
 
 
-def gate_command(base: str, candidate: str, label: str) -> str:
+def gate_command(base: str, candidate: str, label: str, cloud_extras: bool = False) -> str:
     """The remote command: `env -i` and exactly the allowlist."""
     tokens = ["env", "-i", *(f"{name}={value}" for name, value in gate_env().items()),
               "python3", "-B", f"{REMOTE_SRC}/scripts/perf-nightly/perf_nightly.py", "gate",
               "--data-dir", REMOTE_DATA, "--base", base, "--candidate", candidate,
               "--label", label, "--baseline", f"{REMOTE_DATA}/{BASELINE_NAME}"]
+    if cloud_extras:
+        tokens.append("--cloud-extras")
     return " ".join(tokens)
+
+
+def _read_local_file(path: str) -> bytes:
+    """Read a home input only when it is a regular file, never blocking on a
+    FIFO or device and never traversing a symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _manifest_projection(data: bytes | str) -> dict | None:
+    """Corpus entries by id, read only with tomllib: no shared manifest
+    validation and no labels or paths beyond the compared fields."""
+    try:
+        raw = tomllib.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        return None
+    if not isinstance(raw, dict) or not isinstance(raw.get("corpus"), list):
+        return None
+    found: dict[str, list[dict]] = {}
+    for entry in raw["corpus"]:
+        if not isinstance(entry, dict):
+            return None
+        ident = entry.get("id")
+        if isinstance(ident, str):
+            found.setdefault(ident, []).append(entry)
+    return found
 
 
 class Controller:
@@ -577,6 +677,91 @@ class Controller:
         argv = ["rsync", "-a", "-e", shlex.join(self.ssh_options()), *(extra or []), source, target]
         return self.shell.run(argv, timeout=UP_TIMEOUT_S)
 
+    def _corpora_diff(self, ip: str) -> list[str]:
+        """Drift between the home input manifest/config and the image projection.
+        Comparison is diagnostic: manifests, stderr and config bytes stay out of
+        stdout and state; an unreadable source is named rather than a match."""
+        diffs: list[str] = []
+        local = None
+        try:
+            local = _manifest_projection(_read_local_file(os.path.expanduser(LOCAL_CORPORA)))
+        except Exception:
+            local = None
+        if local is None:
+            diffs.append("local.unverified")
+        local_config_sha = None
+        if local is not None:
+            entries = local.get("doc3") or []
+            if len(entries) == 1:
+                config_path = entries[0].get("config")
+                if isinstance(config_path, str) and config_path:
+                    try:
+                        local_config_sha = hashlib.sha256(_read_local_file(config_path)).hexdigest()
+                    except Exception:
+                        local_config_sha = None
+                if local_config_sha is None:
+                    diffs.append("doc3.config_unverified")
+        remote = None
+        try:
+            reply = self.ssh(ip, f"cat {REMOTE_DATA}/corpora.toml", timeout=UP_TIMEOUT_S)
+            if reply.returncode == 0:
+                remote = _manifest_projection(reply.stdout)
+        except Exception:
+            remote = None
+        if remote is None:
+            diffs.append("remote.unverified")
+        remote_config_sha = None
+        if remote is not None:
+            try:
+                reply = self.ssh(ip, f"sha256sum {REMOTE_DOC3_CONFIG}", timeout=UP_TIMEOUT_S)
+                if reply.returncode == 0:
+                    parts = reply.stdout.strip().split()
+                    candidate = parts[0].lower() if parts else ""
+                    if re.fullmatch(r"[0-9a-f]{64}", candidate):
+                        remote_config_sha = candidate
+            except Exception:
+                remote_config_sha = None
+            if remote_config_sha is None:
+                diffs.append("doc3.config_unverified")
+        if local is not None and remote is not None:
+            for ident in EXTRA_CORPUS_IDS:
+                local_entries = local.get(ident) or []
+                remote_entries = remote.get(ident) or []
+                if len(local_entries) != 1 or len(remote_entries) != 1:
+                    diffs.append(f"{ident}.entries")
+                    continue
+                left, right = local_entries[0], remote_entries[0]
+                if left.get("commit") != right.get("commit"):
+                    diffs.append(f"{ident}.commit")
+                if left.get("mode") != right.get("mode"):
+                    diffs.append(f"{ident}.mode")
+                if left.get("mode") == "diff" or right.get("mode") == "diff":
+                    if left.get("diff_base_ref") != right.get("diff_base_ref"):
+                        diffs.append(f"{ident}.diff_base_ref")
+                    if left.get("diff_base_sha") != right.get("diff_base_sha"):
+                        diffs.append(f"{ident}.diff_base_sha")
+                if bool(left.get("config")) != bool(right.get("config")):
+                    diffs.append(f"{ident}.override")
+        elif local is not None or remote is not None:
+            source = local if local is not None else remote
+            for ident in EXTRA_CORPUS_IDS:
+                if len(source.get(ident) or []) != 1:
+                    diffs.append(f"{ident}.entries")
+        if remote is not None:
+            for ident in EXTRA_CORPUS_IDS:
+                entries = remote.get(ident) or []
+                if len(entries) != 1:
+                    continue
+                entry = entries[0]
+                if entry.get("source_repo") != REMOTE_SOURCE_LAYOUT[ident]:
+                    diffs.append(f"{ident}.source_repo")
+                if (entry.get("config") or None) != REMOTE_CONFIG_LAYOUT.get(ident):
+                    diffs.append(f"{ident}.config")
+        if local_config_sha is not None and remote_config_sha is not None \
+                and local_config_sha != remote_config_sha:
+            diffs.append("doc3.config_sha256")
+        return list(dict.fromkeys(diffs))
+
     def _guard(self, phase: str) -> None:
         """Past the budget the attempt is an error, never a slow success."""
         if self.deadline is not None and self.clock.monotonic() >= self.deadline:
@@ -642,6 +827,9 @@ class Controller:
 
     def up(self, label: str, run: str | None = None, attempt: str = "1") -> None:
         self._guard("up")
+        missing = self.settings.missing()
+        if missing:
+            raise Failure(f"missing {missing[0]}", f"set {', '.join(missing)}")
         self._open(label)
         if (self.state.get("server") or {}).get("id") or (self.state.get("volume") or {}).get("id"):
             raise Failure("state_exists", f"{self.state_path} already records a pair; "
@@ -656,6 +844,10 @@ class Controller:
         os.makedirs(self.out_dir, exist_ok=True)
         self.state.update({"label": label, "run": run, "attempt": attempt,
                            "started_at": iso_utc(self.clock.wall())})
+        if self.settings.image_3c:
+            self.state["cloud_extras"] = True
+        else:
+            self.state.pop("cloud_extras", None)
         self._write_state()
 
         volume = self.cloud.create_volume(vol_name)
@@ -715,6 +907,7 @@ class Controller:
         self.state["platform"] = {"flavor": {"id": flavor_id, "name": name,
                                              "vcpus": flavor.get("vcpus"), "ram": flavor.get("ram")}}
         image_id = self.settings.value("PERF_GATE_IMAGE_ID")
+        expected_name = self.settings.image_name
         # Nova proxies images, so the controller still talks only to the three
         # cloud endpoints; where the proxy is gone the image id is the only
         # evidence and it is printed as unverified rather than assumed.
@@ -722,8 +915,8 @@ class Controller:
         image = (reply.body or {}).get("image") or (reply.body if reply.status == 200 else {})
         image_name = (image or {}).get("name")
         if reply.status == 200 and image_name:
-            if image_name != IMAGE_NAME:
-                raise Failure("image_mismatch", f"{image_id}: {image_name!r}, expected {IMAGE_NAME!r}")
+            if image_name != expected_name:
+                raise Failure("image_mismatch", f"{image_id}: {image_name!r}, expected {expected_name!r}")
             self.state["platform"]["image"] = {"id": image_id, "name": image_name}
         else:
             self.state["platform"]["image"] = {"id": image_id, "name": "unverified"}
@@ -783,6 +976,11 @@ class Controller:
         if reply.returncode != 0:
             raise Failure("sync_failed", f"corpora: {reply.stderr.strip()[:400]}")
 
+        if state.get("cloud_extras") is True:
+            diffs = self._corpora_diff(ip)
+            self.state["corpora_diff"] = diffs
+            print(f"corpora_diff={json.dumps(diffs, ensure_ascii=False)}")
+
         self.state.update({"harness_sha": harness_sha, "harness_sha256": digests,
                            "clone_created": clone_created, "base": base, "candidate": candidate})
         self._write_state()
@@ -818,7 +1016,7 @@ class Controller:
         self._guard("gate")
         state = self._load(label)
         ip = state["server"]["ip"]
-        command = gate_command(base, candidate, label)
+        command = gate_command(base, candidate, label, bool(state.get("cloud_extras")))
         try:
             reply = self.ssh(ip, command, timeout=self._remaining(GATE_TIMEOUT_S))
         except subprocess.TimeoutExpired:
