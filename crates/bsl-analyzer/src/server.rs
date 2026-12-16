@@ -627,10 +627,16 @@ fn hold_shared_test_gate(variable: &str) {
 
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
+        flush_paused_watch_only(state)?;
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
         } else {
             state.task_pool.receiver.clone()
+        };
+        let idle_tick = if state.pending_paused_watch_only.is_empty() {
+            IDLE_TRIM_TICK
+        } else {
+            std::time::Duration::from_millis(250)
         };
         select! {
             recv(receiver) -> msg => {
@@ -655,7 +661,7 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
                 finish_metadata_rename(state, completion?)?;
             }
 
-            default(IDLE_TRIM_TICK) => {
+            default(idle_tick) => {
                 handle_idle_tick(state);
             }
         }
@@ -1130,86 +1136,16 @@ pub(crate) fn handle_loader_msg(
             tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
         }
         vfs::loader::Message::WatchOnly { files } => {
-            const VFS_WATCH_ONLY_BATCH: usize = 64;
-            // A batch the loader produced under the previous configuration can still
-            // arrive after a reload; the current exclusions decide.
-            let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
-            let baseline_paths = state.diagnostics_baseline.observation_paths();
-            let dependency_roots = state
-                .project
-                .as_ref()
-                .map(|project| project.semantic_dependency_roots())
-                .unwrap_or_default();
-            let files: Vec<_> = files
-                .into_iter()
-                .filter(|path| !state.is_source_excluded(path.as_ref(), &mut resolved))
-                .filter(|path| {
-                    let path: &std::path::Path = path.as_ref();
-                    project_model::is_metadata_path(path)
-                        || (project_model::is_bsl_source_path(path)
-                            && dependency_roots.iter().any(|root| path.starts_with(root)))
-                        || baseline_paths.iter().any(|baseline| baseline == path)
-                })
-                .collect();
-            let count = files.len();
-            for chunk in files.chunks(VFS_WATCH_ONLY_BATCH) {
-                let mut vfs = state.vfs.write();
-                for path in chunk {
-                    vfs.register_watch_only(vfs::VfsPath::new(path.as_path()));
-                }
+            // A WatchOnly consumer refreshes metadata by reading the XML synchronously on
+            // the LSP loop. Under a source pause hold the batch until the paths open again.
+            if files.iter().any(|path| {
+                let plain: &std::path::Path = path.as_ref();
+                stdx::read_gate::is_paused(plain)
+            }) {
+                state.pending_paused_watch_only.extend(files);
+                return Ok(());
             }
-            // Metadata XML is watch-only (content not loaded into Salsa), so its
-            // edits arrive here, NOT through `process_changes`. After the initial
-            // scan these are live changes — e.g. a `git pull` touching XML —
-            // each of which invalidates the configuration of its owning root.
-            // Refresh open documents so their diagnostics reflect the new metadata.
-            if state.vfs_done {
-                let changed: Vec<std::path::PathBuf> = files
-                    .iter()
-                    .filter(|path| {
-                        let path: &std::path::Path = path.as_ref();
-                        !baseline_paths.iter().any(|baseline| baseline == path)
-                    })
-                    .map(|path| AsRef::<std::path::Path>::as_ref(path).to_path_buf())
-                    .collect();
-                let baseline_changed =
-                    changed.len() != files.len() && state.reload_diagnostics_baseline();
-                if baseline_changed {
-                    state.reset_workspace_batch();
-                }
-                // Per-MDO substrate: re-discover the affected roots and re-read only
-                // the changed/new XML, so resolve_metadata_object reflects the edit at
-                // MDO granularity (and a disk-backed file_text never reads stale bytes).
-                if baseline_changed || !changed.is_empty() {
-                    state.analysis_host.request_cancellation();
-                }
-                if !changed.is_empty() {
-                    state.refresh_metadata_substrate(&changed);
-                    // Coarse path: load_configuration is still the authoritative consumer
-                    // until the per-MDO resolvers are migrated, so keep bumping its root.
-                    state
-                        .analysis_host
-                        .raw_database_mut()
-                        .bump_config_for_paths(changed.iter().map(|p| p.as_path()));
-                    state.supersede_call_hierarchy_index(base_db::BSL_SOURCE_ROOT);
-                }
-                if baseline_changed || !changed.is_empty() {
-                    let uris = state.opened_document_uris();
-                    if baseline_changed {
-                        invalidate_diagnostics(state, &uris);
-                    }
-                    for uri in uris {
-                        crate::handlers::notification::schedule_diagnostics(state, &uri);
-                    }
-                    // The cancellation above dropped in-flight semantic-tokens requests.
-                    state.request_semantic_tokens_refresh();
-                }
-                if baseline_changed {
-                    state.mark_workspace_batch_dirty();
-                    state.request_workspace_diagnostic_refresh();
-                }
-            }
-            tracing::debug!(count, vfs_done = state.vfs_done, "registered WatchOnly batch",);
+            process_watch_only(state, files)?;
         }
         vfs::loader::Message::RemovedRecursive { paths } => {
             // A removed directory subtree (a watch backend reported only the
@@ -1254,6 +1190,108 @@ pub(crate) fn handle_loader_msg(
         }
         crate::handlers::notification::refresh_after_shared_catch_up(state);
     }
+    Ok(())
+}
+
+fn flush_paused_watch_only(state: &mut GlobalState) -> Result<()> {
+    if state.pending_paused_watch_only.is_empty() {
+        return Ok(());
+    }
+    let pending = std::mem::take(&mut state.pending_paused_watch_only);
+    let (ready, mut retry): (Vec<_>, Vec<_>) = pending.into_iter().partition(|path| {
+        let plain: &std::path::Path = path.as_ref();
+        !stdx::read_gate::is_paused(plain)
+    });
+    if !ready.is_empty() {
+        process_watch_only(state, ready)?;
+    }
+    if !retry.is_empty() {
+        retry.extend(std::mem::take(&mut state.pending_paused_watch_only));
+        state.pending_paused_watch_only = retry;
+    }
+    Ok(())
+}
+
+fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) -> Result<()> {
+    const VFS_WATCH_ONLY_BATCH: usize = 64;
+    // A batch the loader produced under the previous configuration can still
+    // arrive after a reload; the current exclusions decide.
+    let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
+    let baseline_paths = state.diagnostics_baseline.observation_paths();
+    let dependency_roots = state
+        .project
+        .as_ref()
+        .map(|project| project.semantic_dependency_roots())
+        .unwrap_or_default();
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|path| !state.is_source_excluded(path.as_ref(), &mut resolved))
+        .filter(|path| {
+            let path: &std::path::Path = path.as_ref();
+            project_model::is_metadata_path(path)
+                || (project_model::is_bsl_source_path(path)
+                    && dependency_roots.iter().any(|root| path.starts_with(root)))
+                || baseline_paths.iter().any(|baseline| baseline == path)
+        })
+        .collect();
+    let count = files.len();
+    for chunk in files.chunks(VFS_WATCH_ONLY_BATCH) {
+        let mut vfs = state.vfs.write();
+        for path in chunk {
+            vfs.register_watch_only(vfs::VfsPath::new(path.as_path()));
+        }
+    }
+    // Metadata XML is watch-only (content not loaded into Salsa), so its
+    // edits arrive here, NOT through `process_changes`. After the initial
+    // scan these are live changes — e.g. a `git pull` touching XML —
+    // each of which invalidates the configuration of its owning root.
+    // Refresh open documents so their diagnostics reflect the new metadata.
+    if state.vfs_done {
+        let changed: Vec<std::path::PathBuf> = files
+            .iter()
+            .filter(|path| {
+                let path: &std::path::Path = path.as_ref();
+                !baseline_paths.iter().any(|baseline| baseline == path)
+            })
+            .map(|path| AsRef::<std::path::Path>::as_ref(path).to_path_buf())
+            .collect();
+        let baseline_changed = changed.len() != files.len() && state.reload_diagnostics_baseline();
+        if baseline_changed {
+            state.reset_workspace_batch();
+        }
+        // Per-MDO substrate: re-discover the affected roots and re-read only
+        // the changed/new XML, so resolve_metadata_object reflects the edit at
+        // MDO granularity (and a disk-backed file_text never reads stale bytes).
+        if baseline_changed || !changed.is_empty() {
+            state.analysis_host.request_cancellation();
+        }
+        if !changed.is_empty() {
+            state.refresh_metadata_substrate(&changed);
+            // Coarse path: load_configuration is still the authoritative consumer
+            // until the per-MDO resolvers are migrated, so keep bumping its root.
+            state
+                .analysis_host
+                .raw_database_mut()
+                .bump_config_for_paths(changed.iter().map(|p| p.as_path()));
+            state.supersede_call_hierarchy_index(base_db::BSL_SOURCE_ROOT);
+        }
+        if baseline_changed || !changed.is_empty() {
+            let uris = state.opened_document_uris();
+            if baseline_changed {
+                invalidate_diagnostics(state, &uris);
+            }
+            for uri in uris {
+                crate::handlers::notification::schedule_diagnostics(state, &uri);
+            }
+            // The cancellation above dropped in-flight semantic-tokens requests.
+            state.request_semantic_tokens_refresh();
+        }
+        if baseline_changed {
+            state.mark_workspace_batch_dirty();
+            state.request_workspace_diagnostic_refresh();
+        }
+    }
+    tracing::debug!(count, vfs_done = state.vfs_done, "registered WatchOnly batch",);
     Ok(())
 }
 

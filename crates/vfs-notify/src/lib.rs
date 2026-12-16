@@ -269,10 +269,20 @@ impl NotifyActor {
     }
 
     fn run(mut self, inbox: Receiver<Message>) {
+        let mut last_deferred_check = Instant::now();
         while let Some(event) = self.next_event(&inbox) {
             tracing::debug!(?event, "vfs-notify event");
+            // Events keep the receiver busy, so an inactivity timeout would never fire under
+            // a continuous stream. Check on elapsed time as well as on Idle.
+            if self.deferred_pending() && last_deferred_check.elapsed() >= RESUME_POLL {
+                self.flush_deferred();
+                last_deferred_check = Instant::now();
+            }
             match event {
-                Event::Idle => self.flush_deferred(),
+                Event::Idle => {
+                    self.flush_deferred();
+                    last_deferred_check = Instant::now();
+                }
                 Event::Message(msg) => match msg {
                     Message::Config(config) => {
                         // The watcher SURVIVES a reconfiguration. One arrives here when
@@ -505,6 +515,11 @@ impl NotifyActor {
             self.release_watch_if_gone(&path);
             match self.classify_event_path(&path) {
                 EventPathAction::WatchDir => {
+                    let plain: &Path = path.as_ref();
+                    if appeared && read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
                     if self.takes_dir(&path) {
                         self.watch(path.as_ref());
                     } else {
@@ -528,7 +543,14 @@ impl NotifyActor {
                         self.deferred_events.borrow_mut().insert(path);
                     }
                 },
-                EventPathAction::WatchOnly => watch_only_files.push(path),
+                EventPathAction::WatchOnly => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
+                    watch_only_files.push(path);
+                }
                 // Deliver the removal as a deletion (`None`
                 // contents) so the consumer can tombstone it.
                 EventPathAction::Delete => changed_files.push((path, None)),
@@ -1148,6 +1170,11 @@ impl NotifyActor {
                         }
                     }
                     Some(loader::LoadMode::WatchOnly) => {
+                        let plain: &Path = path.as_ref();
+                        if read_gate::is_paused(plain) {
+                            self.deferred_events.borrow_mut().insert(path);
+                            continue;
+                        }
                         watch_only.push(path);
                         if watch_only.len() >= WATCH_ONLY_CHUNK_PATHS {
                             self.send(loader::Message::WatchOnly {

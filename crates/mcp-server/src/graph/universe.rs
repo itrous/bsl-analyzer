@@ -247,7 +247,7 @@ pub(crate) fn file_stats_with_content_errors(set: &SourceSet, roots: &[PathBuf])
         super::byte_budget::SCAN_BYTES_IN_FLIGHT,
         |index| {
             let (file, _, stat) = &listed[index];
-            super::content_hash::content_of(&file.canonical, *stat)
+            super::content_hash::content_of(&file.canonical, &file.walked, *stat)
         },
     );
     let mut stats: Vec<FileStat> = Vec::with_capacity(listed.len());
@@ -663,7 +663,8 @@ mod tests {
                 continue;
             }
             let stat = super::super::content_hash::StatIdentity::of(&file.metadata);
-            let content = super::super::content_hash::content_of(&file.canonical, stat);
+            let content =
+                super::super::content_hash::content_of(&file.canonical, &file.walked, stat);
             hashed += usize::from(content.read);
             if content.hash.is_none() {
                 content_unreadable += 1;

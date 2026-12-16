@@ -55,11 +55,23 @@ impl DiagnosticsState {
     /// the owner that a path was deleted merely by naming a watched-file event type.
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
         let Ok(_disk_read) = self.disk_gate.try_read() else { return false };
+        let root = self.workspace_root.clone();
+        let path = root.as_ref().map(|root| {
+            if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                root.join(requested)
+            }
+        });
+        if root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || path.as_deref().is_some_and(stdx::read_gate::is_paused)
+        {
+            return false;
+        }
         let frozen = self.freeze_if_invalid_or_frozen();
         self.mark_in_use();
-        let Some(root) = self.workspace_root.as_deref() else { return false };
-        let path =
-            if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
+        let Some(root) = root.as_deref() else { return false };
+        let path = path.expect("a path exists whenever the root does");
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(&path);
 
         let admitted = {
@@ -117,25 +129,36 @@ impl DiagnosticsState {
 
         let Ok(_disk_read) = self.disk_gate.try_read() else { return WorkspaceRead::Busy };
 
+        let root = self.workspace_root.clone();
+        let resolved = root.as_ref().map(|root| {
+            let requested = if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                root.join(requested)
+            };
+            let key = super::resident::canonical_key(&requested);
+            let path = PathBuf::from(&key);
+            (key, path)
+        });
+        // This runs on the LSP main loop for a save/close. A pause must not block that loop,
+        // and the project/config refresh below would wait on the same signal: defer the whole
+        // refresh to the owner's normal change path instead (checked before any freeze probe
+        // or other read of the project configuration).
+        if root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || resolved.as_ref().is_some_and(|(_, path)| stdx::read_gate::is_paused(path))
+        {
+            return WorkspaceRead::Busy;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
         }
         self.mark_in_use();
-        let Some(root) = self.workspace_root.clone() else {
+        let Some(root) = root else {
             return WorkspaceRead::Disabled;
         };
-        let requested =
-            if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
-        let key = super::resident::canonical_key(&requested);
         // Read the same resolved spelling that keys `by_path`; a symlink alias supplied by
         // an editor must not redirect the point refresh after admission was checked.
-        let path = PathBuf::from(&key);
-        // This runs on the LSP main loop for a save/close. A pause must not block that loop,
-        // and the project/config refresh below would wait on the same signal: defer the whole
-        // refresh to the owner's normal change path instead.
-        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
-            return WorkspaceRead::Busy;
-        }
+        let (key, path) = resolved.expect("a path exists whenever the root does");
 
         let (
             file_id,
@@ -229,10 +252,14 @@ impl DiagnosticsState {
 
         // A source-config edit changes the meaning of membership even before its reload is
         // published. Do not apply bytes under an identity that has already moved on disk.
+        // A pause that began while the bytes were read must win before the config probe.
+        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
+            return WorkspaceRead::Busy;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
         }
-        if stdx::read_gate::is_paused(&root) {
+        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
             return WorkspaceRead::Busy;
         }
         if config_identity_now(&root) != config_fp {

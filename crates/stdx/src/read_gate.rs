@@ -86,7 +86,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -202,6 +202,8 @@ impl PauseGate {
 static GATES: RwLock<Vec<Arc<PauseGate>>> = RwLock::new(Vec::new());
 /// Lets a process that never registered a gate skip the lock on every question.
 static GATE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Distinguishes concurrent staging files written by one process.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cover `root` (a source directory) with a gate. Registering a root twice returns the first
 /// gate.
@@ -309,13 +311,33 @@ fn forget_seen(source_dir: &Path) {
 /// holding the file against the writer.
 pub fn open_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<std::fs::File>> {
     let path = path.as_ref();
-    let gates = gates_for(path);
+    open_watched(path, &[path])
+}
+
+/// Gates covering any spelling in `watched`; one gate listed twice is kept once.
+fn gates_for_paths(watched: &[&Path]) -> Vec<Arc<PauseGate>> {
+    if let [only] = watched {
+        return gates_for(only);
+    }
+    let mut out: Vec<Arc<PauseGate>> = Vec::new();
+    for path in watched {
+        for gate in gates_for(path) {
+            if !out.iter().any(|existing| Arc::ptr_eq(existing, &gate)) {
+                out.push(gate);
+            }
+        }
+    }
+    out
+}
+
+fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs::File>> {
+    let gates = gates_for_paths(watched);
     // An already-known pause is refused without opening the file at all: the open handle itself
     // is what collides with the writer's exclusive open, not only the bytes read from it.
     if gates.iter().any(|gate| gate.deadline().is_some()) {
         return Ok(None);
     }
-    let opened = std::fs::File::open(path);
+    let opened = std::fs::File::open(primary);
     let paused = gates.iter().any(|gate| gate.deadline_fresh().is_some());
     match (opened, paused) {
         // A refused open during a pause is the writer's exclusive handle (a sharing violation),
@@ -326,17 +348,36 @@ pub fn open_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<std::fs::
     }
 }
 
-/// Whole content of `path`, or `None` when a pause is in force for it (nothing is held then).
-/// For a reader that defers instead of waiting.
-pub fn read_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
+fn read_file(mut file: std::fs::File) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let Some(mut file) = open_unless_paused(path)? else { return Ok(None) };
     let mut bytes = Vec::new();
     if let Ok(metadata) = file.metadata() {
         bytes.reserve(usize::try_from(metadata.len()).unwrap_or(0));
     }
     file.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+/// Whole content of `path`, waiting for pauses covering either `path` or the walked spelling
+/// it was reached through (a symlink inside a covered root whose canonical target lies
+/// outside that root). For a background reader that can wait.
+pub fn read_aliased(path: impl AsRef<Path>, walked: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    let walked = walked.as_ref();
+    loop {
+        wait_until_open(path, &|| false);
+        wait_until_open(walked, &|| false);
+        if let Some(file) = open_watched(path, &[path, walked])? {
+            return read_file(file);
+        }
+    }
+}
+
+/// Whole content of `path`, or `None` when a pause is in force for it (nothing is held then).
+/// For a reader that defers instead of waiting.
+pub fn read_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_unless_paused(path)? else { return Ok(None) };
+    read_file(file).map(Some)
 }
 
 /// `std::fs::File::open` that waits for the pause covering `path` to end first and re-checks
@@ -642,92 +683,281 @@ fn skip_char_literal(text: &str, quote: usize) -> Option<usize> {
     text[index..].starts_with('\'').then_some(index + 1)
 }
 
-/// End of the `{ ... }` block whose opening brace is at `open`, skipping strings, chars,
-/// comments and lifetimes. `None` when the block is not closed.
-fn skip_braced_block(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = open;
-    let mut depth = 0i32;
-    let mut block_comment = 0usize;
+fn skip_block_comment(text: &str, start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut index = start + 2;
     while index < text.len() {
-        if block_comment > 0 {
-            if text[index..].starts_with("/*") {
-                block_comment += 1;
-                index += 2;
-            } else if text[index..].starts_with("*/") {
-                block_comment -= 1;
-                index += 2;
-            } else {
-                index += next_char_len(text, index);
+        if text[index..].starts_with("/*") {
+            depth += 1;
+            index += 2;
+        } else if text[index..].starts_with("*/") {
+            depth -= 1;
+            index += 2;
+            if depth == 0 {
+                return index;
             }
-            continue;
+        } else {
+            index += next_char_len(text, index);
         }
+    }
+    text.len()
+}
+
+fn blank_range(out: &mut [u8], start: usize, end: usize) {
+    for byte in &mut out[start..end] {
+        if *byte != b'\n' {
+            *byte = b' ';
+        }
+    }
+}
+
+struct MaskedSource {
+    masked: String,
+    line_comments: Vec<Option<usize>>,
+}
+
+/// A same-length copy of `text` with comments and string/char literals blanked to spaces
+/// (newlines preserved), plus where each line's `//` comment starts. All scanning of actual
+/// calls works on this view, so a mention inside a literal or comment is never a call.
+fn mask_source(text: &str, line_offsets: &[usize], line_count: usize) -> MaskedSource {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut line_comments = vec![None; line_count];
+    let mut index = 0usize;
+    while index < text.len() {
         if text[index..].starts_with("//") {
-            index += text[index..].find('\n')? + 1;
+            let end = text[index..].find('\n').map_or(text.len(), |offset| index + offset);
+            let line = line_offsets.partition_point(|&start| start <= index).saturating_sub(1);
+            if let Some(slot) = line_comments.get_mut(line) {
+                *slot = Some(index - line_offsets[line]);
+            }
+            blank_range(&mut out, index, end);
+            index = end;
             continue;
         }
         if text[index..].starts_with("/*") {
-            block_comment = 1;
-            index += 2;
+            let end = skip_block_comment(text, index);
+            blank_range(&mut out, index, end);
+            index = end;
             continue;
         }
         if let Some((quote, hashes)) = raw_string_at(text, index) {
-            index = skip_raw_string(text, quote, hashes);
+            let end = skip_raw_string(text, quote, hashes);
+            blank_range(&mut out, index, end);
+            index = end;
             continue;
         }
         match bytes[index] {
-            b'"' => index = skip_string(text, index),
+            b'"' => {
+                let end = skip_string(text, index);
+                blank_range(&mut out, index, end);
+                index = end;
+            }
             b'\'' => match skip_char_literal(text, index) {
-                Some(end) => index = end,
+                Some(end) => {
+                    blank_range(&mut out, index, end);
+                    index = end;
+                }
                 None => index += 1,
             },
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                index += 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
             _ => index += next_char_len(text, index),
         }
     }
-    None
+    let masked = String::from_utf8(out).expect("blanking kept the source UTF-8 valid");
+    MaskedSource { masked, line_comments }
 }
 
-/// Where a `//` comment starts on this line, outside strings and char literals.
-fn line_comment_at(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    while index < line.len() {
-        if line[index..].starts_with("//") || line[index..].starts_with("/*") {
-            return Some(index);
-        }
-        if let Some((quote, hashes)) = raw_string_at(line, index) {
-            index = skip_raw_string(line, quote, hashes);
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_string(line, index),
-            b'\'' => match skip_char_literal(line, index) {
-                Some(end) => index = end,
-                None => index += 1,
-            },
-            _ => index += next_char_len(line, index),
+fn line_of(line_offsets: &[usize], position: usize) -> usize {
+    line_offsets.partition_point(|&start| start <= position).saturating_sub(1)
+}
+
+fn matching_brace(masked: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (index, byte) in masked.iter().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
         }
     }
     None
 }
 
-/// The reason after the marker on `line`, when `line` carries a comment with one.
-fn marker_reason(line: &str) -> Option<usize> {
-    let comment_start = line_comment_at(line)?;
-    let comment = &line[comment_start..];
-    let at = comment.find(EXEMPT_MARKER)?;
-    Some(comment[at + EXEMPT_MARKER.len()..].split_whitespace().count())
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    text: &'a str,
+    position: usize,
+    line: usize,
+}
+
+fn tokenize<'a>(masked: &'a str, line_offsets: &[usize]) -> Vec<Token<'a>> {
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < masked.len() {
+        let byte = masked.as_bytes()[index];
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        if masked[index..].starts_with("::") {
+            tokens.push(Token { text: "::", position: index, line: line_of(line_offsets, index) });
+            index += 2;
+            continue;
+        }
+        let ch = masked[index..].chars().next().expect("index is at a character");
+        if ch.is_alphabetic() || ch == '_' {
+            let start = index;
+            index += ch.len_utf8();
+            while index < masked.len() {
+                let next = masked[index..].chars().next().expect("index is at a character");
+                if next.is_alphanumeric() || next == '_' {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token {
+                text: &masked[start..index],
+                position: start,
+                line: line_of(line_offsets, start),
+            });
+        } else {
+            let start = index;
+            index += ch.len_utf8();
+            tokens.push(Token {
+                text: &masked[start..index],
+                position: start,
+                line: line_of(line_offsets, start),
+            });
+        }
+    }
+    tokens
+}
+
+fn collect_imports(
+    tokens: &[Token<'_>],
+    fs_aliases: &mut HashSet<String>,
+    read_aliases: &mut HashSet<String>,
+    file_aliases: &mut HashSet<String>,
+) {
+    fs_aliases.insert("fs".to_owned());
+    file_aliases.insert("File".to_owned());
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if tokens[index].text != "use" {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < tokens.len() && tokens[end].text != ";" {
+            end += 1;
+        }
+        let path = &tokens[start..end];
+        for item in 0..path.len() {
+            if !(path[item].text == "std"
+                && path.get(item + 1).is_some_and(|token| token.text == "::")
+                && path.get(item + 2).is_some_and(|token| token.text == "fs"))
+            {
+                continue;
+            }
+            let after = item + 3;
+            if path.get(after).is_some_and(|token| token.text == "as") {
+                if let Some(alias) = path.get(after + 1) {
+                    fs_aliases.insert(alias.text.to_owned());
+                }
+                continue;
+            }
+            if !path.get(after).is_some_and(|token| token.text == "::") {
+                continue;
+            }
+            let mut at = after + 1;
+            if path.get(at).is_some_and(|token| token.text == "{") {
+                at += 1;
+                let mut depth = 1usize;
+                while at < path.len() && depth > 0 {
+                    let token = path[at];
+                    if token.text == "{" {
+                        depth += 1;
+                        at += 1;
+                        continue;
+                    }
+                    if token.text == "}" {
+                        depth -= 1;
+                        at += 1;
+                        continue;
+                    }
+                    if depth == 1 && matches!(token.text, "read" | "read_to_string" | "File") {
+                        let alias = (path.get(at + 1).is_some_and(|next| next.text == "as"))
+                            .then(|| path.get(at + 2))
+                            .flatten();
+                        if token.text == "File" {
+                            file_aliases
+                                .insert(alias.map_or(token.text, |alias| alias.text).to_owned());
+                        } else {
+                            read_aliases
+                                .insert(alias.map_or(token.text, |alias| alias.text).to_owned());
+                        }
+                        if alias.is_some() {
+                            at += 3;
+                            continue;
+                        }
+                    }
+                    at += 1;
+                }
+            } else if path.get(at).is_some_and(|token| token.text == "*") {
+                read_aliases.insert("read".to_owned());
+                read_aliases.insert("read_to_string".to_owned());
+            } else if let Some(token) = path.get(at) {
+                if matches!(token.text, "read" | "read_to_string" | "File") {
+                    let alias = (path.get(at + 1).is_some_and(|next| next.text == "as"))
+                        .then(|| path.get(at + 2))
+                        .flatten();
+                    let name = alias.map_or(token.text, |alias| alias.text).to_owned();
+                    if token.text == "File" {
+                        file_aliases.insert(name);
+                    } else {
+                        read_aliases.insert(name);
+                    }
+                }
+            }
+        }
+        index = end.saturating_add(1);
+    }
+}
+
+/// Every raw content read call in masked production code, as `(position, line)`: the
+/// three path forms plus calls made through names imported from `std::fs`.
+fn read_calls(masked: &str, line_offsets: &[usize]) -> Vec<(usize, usize)> {
+    let tokens = tokenize(masked, line_offsets);
+    let mut fs_aliases = HashSet::new();
+    let mut read_aliases = HashSet::new();
+    let mut file_aliases = HashSet::new();
+    collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases);
+    let mut calls = Vec::new();
+    for at in 0..tokens.len() {
+        if tokens[at].text != "(" || at == 0 {
+            continue;
+        }
+        let function = tokens[at - 1];
+        let path_match = at >= 3
+            && tokens[at - 2].text == "::"
+            && ((matches!(function.text, "read" | "read_to_string")
+                && fs_aliases.contains(tokens[at - 3].text))
+                || (function.text == "open" && file_aliases.contains(tokens[at - 3].text)));
+        let imported_match = !path_match
+            && read_aliases.contains(function.text)
+            && (at < 2 || !matches!(tokens[at - 2].text, "." | "::"));
+        if path_match || imported_match {
+            calls.push((function.position, function.line));
+        }
+    }
+    calls
 }
 
 fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut Vec<String>) {
@@ -739,13 +969,15 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
         line_offsets.push(offset);
         offset += line.len() + 1;
     }
+    let MaskedSource { masked, line_comments } = mask_source(&text, &line_offsets, lines.len());
+    let mut masked_bytes = masked.into_bytes();
     let mut markers: Vec<Marker> = Vec::new();
-    let mut index = 0;
+    let mut index = 0usize;
     while index < lines.len() {
         let raw_line = lines[index];
         let code = raw_line.trim_start();
-        // A `#[cfg(test)] mod name {` is skipped to its closing brace, wherever it is nested;
-        // production code after it is still scanned.
+        // A `#[cfg(test)] mod name {` is skipped to its closing brace (blanked from the code
+        // view); production code after it is still scanned.
         if is_test_cfg(code) {
             // Other attributes may sit between the cfg and the module they apply to.
             let mut at = index + 1;
@@ -768,7 +1000,8 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
             if opens_module {
                 if let Some(brace) = lines[at].rfind('{') {
                     let brace_pos = line_offsets[at] + brace;
-                    if let Some(end) = skip_braced_block(&text, brace_pos) {
+                    if let Some(end) = matching_brace(&masked_bytes, brace_pos) {
+                        blank_range(&mut masked_bytes, brace_pos, end);
                         index = line_offsets.partition_point(|&start| start < end);
                         continue;
                     }
@@ -776,31 +1009,26 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
                 break;
             }
         }
-        let comment_start = line_comment_at(raw_line);
-        let code_part = &raw_line[..comment_start.unwrap_or(raw_line.len())];
-        if let Some(reason_words) = marker_reason(raw_line) {
-            markers.push(Marker { line: index, reason_words, claimed: false });
-        }
-        let mut occurrences = Vec::new();
-        for needle in ["fs::read(", "fs::read_to_string(", "File::open("] {
-            let mut from = 0usize;
-            while let Some(relative) = code_part[from..].find(needle) {
-                occurrences.push(from + relative);
-                from += relative + needle.len();
-            }
-        }
-        occurrences.sort_unstable();
-        for _ in occurrences {
-            let claimed = markers
-                .iter_mut()
-                .rev()
-                .find(|marker| !marker.claimed && marker.line + 4 >= index && marker.line <= index);
-            match claimed {
-                Some(marker) => marker.claimed = true,
-                None => found.push(format!("{file}:{}: {}", index + 1, code_part.trim_end())),
+        if let Some(column) = line_comments[index] {
+            let comment = &raw_line[column..];
+            if let Some(marker) = comment.find(EXEMPT_MARKER) {
+                let reason_words =
+                    comment[marker + EXEMPT_MARKER.len()..].split_whitespace().count();
+                markers.push(Marker { line: index, reason_words, claimed: false });
             }
         }
         index += 1;
+    }
+    let masked = String::from_utf8(masked_bytes).expect("blanking kept the source UTF-8 valid");
+    for (_, line) in read_calls(&masked, &line_offsets) {
+        let claimed = markers
+            .iter_mut()
+            .rev()
+            .find(|marker| !marker.claimed && marker.line + 4 >= line && marker.line <= line);
+        match claimed {
+            Some(marker) => marker.claimed = true,
+            None => found.push(format!("{file}:{}: {}", line + 1, lines[line].trim_end())),
+        }
     }
     for marker in &markers {
         if !marker.claimed {
@@ -828,14 +1056,143 @@ pub fn assert_waits_for_pause<T: Send + 'static>(
 ) -> T {
     register_gate(PauseGate::with_ttl(root, Duration::ZERO));
     pause(root, Duration::from_secs(300)).expect("write the pause signal");
+    let watcher = AccessWatch::watch(root);
     let worker = std::thread::spawn(reader);
     std::thread::sleep(Duration::from_millis(400));
+    let touched = watcher.as_ref().is_some_and(AccessWatch::touched);
     let still_waiting = !worker.is_finished();
+    drop(watcher);
     resume(root).expect("lift the pause");
     let result = worker.join().expect("the reader does not panic");
     unregister(root);
     assert!(still_waiting, "the reader finished while a pause covered {}", root.display());
+    assert!(!touched, "the reader touched files while a pause covered {}", root.display());
     result
+}
+
+/// Watches the covered tree for file accesses while a reader is supposed to be waiting, so a
+/// pre-gated raw read cannot pass merely because a second gated read keeps the thread alive.
+#[cfg(target_os = "linux")]
+struct AccessWatch {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl AccessWatch {
+    fn watch(root: &Path) -> Option<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let watch = Self { fd };
+        if !watch.add_tree(root, root) {
+            return None;
+        }
+        // Drain events raised while the watches themselves were placed.
+        watch.drain();
+        Some(watch)
+    }
+
+    fn add_tree(&self, root: &Path, dir: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if dir != root && dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
+            return true;
+        }
+        let Some(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok() else {
+            return false;
+        };
+        let mask = libc::IN_ACCESS
+            | libc::IN_OPEN
+            | libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_CLOSE_NOWRITE;
+        if unsafe { libc::inotify_add_watch(self.fd, path.as_ptr(), mask) } < 0 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return true };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                let child = entry.path();
+                if child.file_name().is_some_and(|name| name == ".bsl-analyzer") {
+                    continue;
+                }
+                if !self.add_tree(root, &child) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn read_events(&self, mut on_event: impl FnMut(u32, &[u8])) {
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count <= 0 {
+                break;
+            }
+            let count = count as usize;
+            let mut offset = 0usize;
+            while offset + 16 <= count {
+                let mask = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
+                let len = u32::from_ne_bytes(buffer[offset + 12..offset + 16].try_into().unwrap())
+                    as usize;
+                if offset + 16 + len > count {
+                    break;
+                }
+                let name = &buffer[offset + 16..offset + 16 + len];
+                let name = name.split(|byte| *byte == 0).next().unwrap_or(&[]);
+                on_event(mask, name);
+                offset += 16 + len;
+            }
+        }
+    }
+
+    fn drain(&self) {
+        self.read_events(|_, _| {});
+    }
+
+    fn touched(&self) -> bool {
+        let mut touched = false;
+        self.read_events(|mask, name| {
+            let directory = mask & libc::IN_ISDIR != 0;
+            let reason = mask
+                & (libc::IN_ACCESS
+                    | libc::IN_OPEN
+                    | libc::IN_MODIFY
+                    | libc::IN_ATTRIB
+                    | libc::IN_CLOSE_NOWRITE)
+                != 0;
+            if !directory && name != b".bsl-analyzer" && reason {
+                touched = true;
+            }
+        });
+        touched
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AccessWatch {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct AccessWatch;
+
+#[cfg(not(target_os = "linux"))]
+impl AccessWatch {
+    fn watch(_root: &Path) -> Option<Self> {
+        None
+    }
+
+    fn touched(&self) -> bool {
+        false
+    }
 }
 
 /// The control of [`assert_waits_for_pause`]: with no pause the same reader returns at once.
@@ -863,7 +1220,8 @@ pub fn pause(source_dir: &Path, lasting: Duration) -> io::Result<SystemTime> {
     }
     // Renamed into place so a reader never sees a half-written number (which would read as an
     // empty file, a lease from mtime: harmless, but needless).
-    let staged = signal.with_extension(format!("{}.tmp", std::process::id()));
+    let stage_id = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = signal.with_extension(format!("{}.{stage_id}.tmp", std::process::id()));
     std::fs::write(&staged, secs.to_string())?;
     if let Err(error) = std::fs::rename(&staged, &signal) {
         let _ = std::fs::remove_file(&staged);
@@ -1128,6 +1486,55 @@ mod tests {
             &mut found,
         );
         assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_read_after_a_block_comment_or_through_an_import_is_found() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "fn f(p: &str) { let _ = /* payload */ std::fs::read(p); }\n\
+             use std::fs::read;\n\
+             fn g(p: &str) { let _ = read(p); }\n\
+             use std::fs::read_to_string as slurp;\n\
+             fn h(p: &str) { let _ = slurp(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn a_read_signature_inside_a_string_is_not_a_read() {
+        let (mut found, mut defects) = (Vec::new(), Vec::new());
+        scan_text_full(
+            "x.rs",
+            r#"fn f() { println!("std::fs::read(path) failed"); }"#,
+            &mut found,
+            &mut defects,
+        );
+        assert!(found.is_empty() && defects.is_empty(), "{found:?} {defects:?}");
+        let two = "// gate-exempt: our own cache file\n\
+                   fn f() { println!(\"std::fs::read(path) failed\"); }\n";
+        let (mut found, mut defects) = (Vec::new(), Vec::new());
+        scan_text_full("x.rs", two, &mut found, &mut defects);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(defects.len(), 1, "{defects:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assert_waits_for_pause_rejects_a_read_before_the_gated_operation() {
+        let dir = Dir::new("gate-raw-read");
+        let file = dir.0.join("a.txt");
+        std::fs::write(&file, "before").unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            assert_waits_for_pause(&dir.0, move || {
+                let first = std::fs::read(&file).unwrap();
+                let _ = read(&file).unwrap();
+                first
+            })
+        });
+        assert!(outcome.is_err(), "a raw read under the pause must fail the helper");
     }
 
     #[test]

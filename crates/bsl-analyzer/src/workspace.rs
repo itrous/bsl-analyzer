@@ -309,6 +309,7 @@ impl GlobalState {
 
     pub fn process_changes(&mut self, suppress_metadata_bump: bool) -> ChangeOutcome {
         let start = Instant::now();
+        self.flush_pending_closed_rekeys();
         let take_start = Instant::now();
         let changed_files = self.vfs.write().take_changes();
         let vfs_take_elapsed_ms = take_start.elapsed().as_millis() as u64;
@@ -1216,6 +1217,47 @@ impl GlobalState {
     pub fn refresh_metadata_substrate(&mut self, changed_paths: &[PathBuf]) -> bool {
         let vfs = LspVfs(&self.vfs);
         self.analysis_host.refresh_metadata_substrate(&vfs, changed_paths)
+    }
+
+    /// Re-key closed documents whose disk re-read was deferred by a source pause. Runs after
+    /// the pause covering their path ends, so an overlay equal to the disk bytes still drops
+    /// even when the reloaded copy deduplicates in the VFS.
+    fn flush_pending_closed_rekeys(&mut self) {
+        if self.pending_closed_rekeys.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_closed_rekeys);
+        let mut retry = Vec::new();
+        let mut rekeyed = 0usize;
+        for (file_id, path) in pending {
+            if stdx::read_gate::is_paused(&path) {
+                retry.push((file_id, path));
+                continue;
+            }
+            match stdx::read_gate::read_unless_paused(&path) {
+                Ok(Some(bytes)) => {
+                    if let Some(text) = base_db::decode_disk_bytes(&bytes) {
+                        self.analysis_host.request_cancellation();
+                        let db = self.analysis_host.raw_database_mut();
+                        ide_host_core::set_file_text_source(
+                            db,
+                            file_id,
+                            ide_host_core::FileTextSource::Disk(&text),
+                        );
+                        rekeyed += 1;
+                    }
+                }
+                Ok(None) => retry.push((file_id, path)),
+                Err(_) => {}
+            }
+        }
+        if !retry.is_empty() {
+            retry.extend(std::mem::take(&mut self.pending_closed_rekeys));
+            self.pending_closed_rekeys = retry;
+        }
+        if rekeyed > 0 {
+            self.mark_workspace_batch_dirty();
+        }
     }
 
     pub fn warm_metadata_cache(&mut self) {

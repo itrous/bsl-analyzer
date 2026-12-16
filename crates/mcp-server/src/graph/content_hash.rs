@@ -116,7 +116,7 @@ fn now_ns() -> u128 {
 
 /// The content hash of `canonical`, whose current stat identity is `stat`: remembered when the
 /// identity has not moved since the hash was taken, read otherwise.
-pub(crate) fn content_of(canonical: &Path, stat: StatIdentity) -> ContentRead {
+pub(crate) fn content_of(canonical: &Path, walked: &Path, stat: StatIdentity) -> ContentRead {
     let remembered = super::state::lock_recover(memory()).get(canonical).copied();
     if let Some(observation) = remembered.filter(|observation| observation.trusted_for(&stat)) {
         return ContentRead {
@@ -129,7 +129,7 @@ pub(crate) fn content_of(canonical: &Path, stat: StatIdentity) -> ContentRead {
     // Taken before the read: a write landing during the read then falls inside the racy window
     // of this observation instead of after it.
     let observed_at_ns = now_ns();
-    match stdx::read_gate::read(canonical) {
+    match stdx::read_gate::read_aliased(canonical, walked) {
         Ok(bytes) => {
             let hash = *blake3::hash(&bytes).as_bytes();
             let text_revision =

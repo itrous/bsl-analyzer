@@ -3879,6 +3879,8 @@ struct Poller {
     /// Bytes the content check read in the last poll.
     #[cfg(test)]
     last_read: u64,
+    /// Stop of the thread this poller belongs to; a wait on the source pause ends when raised.
+    stop: Option<Arc<StopFlag>>,
 }
 
 /// How far the content check has read one file, and the hash so far.
@@ -4063,7 +4065,7 @@ impl Poller {
             Some(partial) if partial.key == *key && partial.stamp == stamp => partial,
             _ => PartialRead { key: key.clone(), stamp, offset: 0, hasher: blake3::Hasher::new() },
         };
-        match Self::read_some(&raw, &mut reading, left) {
+        match Self::read_some(&raw, &mut reading, left, self.stop.as_deref()) {
             // Unreadable now: nothing to compare, and the stat walk still sees it. Nor is there
             // a baseline to take, so the reading that does succeed later is news, not one.
             None => {
@@ -4102,12 +4104,35 @@ impl Poller {
 
     /// Read on from `reading.offset`, at most `left` bytes, into its hash. `Some(true)`: the
     /// file is read to its end; `Some(false)`: the budget ran out first; `None`: unreadable.
-    fn read_some(path: &Path, reading: &mut PartialRead, left: &mut u64) -> Option<bool> {
+    fn read_some(
+        path: &Path,
+        reading: &mut PartialRead,
+        left: &mut u64,
+        stop: Option<&StopFlag>,
+    ) -> Option<bool> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = stdx::read_gate::open(path).ok()?;
+        let cancelled = || stop.is_some_and(StopFlag::is_raised);
+        let mut file = loop {
+            if cancelled() {
+                return None;
+            }
+            if stdx::read_gate::wait_until_open(path, &cancelled)
+                == stdx::read_gate::Wait::Cancelled
+            {
+                return None;
+            }
+            match stdx::read_gate::open_unless_paused(path) {
+                Ok(Some(file)) => break file,
+                Ok(None) => continue,
+                Err(_) => return None,
+            }
+        };
         file.seek(SeekFrom::Start(reading.offset)).ok()?;
         let mut buffer = vec![0u8; VERIFY_CHUNK];
         loop {
+            if cancelled() {
+                return None;
+            }
             if *left == 0 {
                 return Some(reading.offset >= reading.stamp.1 && file.read(&mut [0u8]).ok()? == 0);
             }
@@ -4512,6 +4537,10 @@ impl BlindPoll {
         stop: &Arc<StopFlag>,
         period: Duration,
     ) {
+        if let Some(inner) = inner.upgrade() {
+            let mut state = inner.blind_poll.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.poller.stop = Some(Arc::clone(stop));
+        }
         while !stop.wait(period) {
             let Some(inner) = inner.upgrade() else { return };
             let Ok(_disk_read) = inner.disk_gate.try_read() else { continue };
@@ -4615,7 +4644,7 @@ fn run_polling(
     // From here an observation is owed. Until the first walk lands, "never polled" must read
     // as overdue rather than as fresh.
     inner.expect_poll_from(Some(Instant::now()));
-    let mut poller = Poller::default();
+    let mut poller = Poller { stop: Some(Arc::clone(&inner.blind_poll.stop)), ..Poller::default() };
     let map = |poller: &mut Poller, declared: &[WatchTarget], reason: DegradeReason| {
         let Ok(_disk_read) = inner.disk_gate.try_read() else {
             inner.defer_disk_classification();
@@ -4667,7 +4696,10 @@ fn run_polling(
                 let resolved = ResolvedTargets::here(targets);
                 if !same_declaration(resolved.as_slice(), declared.as_slice()) {
                     declared = repoint_polling(inner, resolved);
-                    poller = Poller::default();
+                    poller = Poller {
+                        stop: Some(Arc::clone(&inner.blind_poll.stop)),
+                        ..Poller::default()
+                    };
                     map(&mut poller, &declared, DegradeReason::Rearmed);
                 }
                 // Never "covered": polling is what the hub does when it could not watch.
@@ -4691,7 +4723,8 @@ fn run_polling(
                 *inner.user_excluded.write().unwrap_or_else(PoisonError::into_inner) =
                     user_excluded;
                 declared = repoint_polling(inner, ResolvedTargets::here(declared));
-                poller = Poller::default();
+                poller =
+                    Poller { stop: Some(Arc::clone(&inner.blind_poll.stop)), ..Poller::default() };
                 map(&mut poller, &declared, DegradeReason::Rearmed);
                 let _ = ack.try_send(false);
             }

@@ -892,8 +892,9 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
             if matches!(disk, Ok(None)) {
                 // Closed during a source pause: the disk text cannot be read now, and this
                 // close produces no watcher event of its own. Ask the loader to re-read the
-                // path (it defers until the pause ends), so the closed file drops its editor
-                // overlay instead of keeping unsaved bytes until the next external change.
+                // path (it defers until the pause ends), and remember the closed file so its
+                // overlay is dropped on resume even when the disk bytes equal the buffer's.
+                state.pending_closed_rekeys.push((file_id, vfs_path.as_path().to_path_buf()));
                 if let Some(abs_path) =
                     paths::Utf8PathBuf::from_path_buf(vfs_path.as_path().to_path_buf())
                         .ok()
@@ -1974,6 +1975,46 @@ mod tests {
             );
             assert_eq!(&*db.file_text(file_id), "Процедура НаДиске() КонецПроцедуры");
         }
+    }
+
+    #[test]
+    fn did_close_during_pause_drops_overlay_even_when_buffer_matches_disk() {
+        use base_db::SourceDatabase;
+
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
+        let path = tmp.path().join("mod.bsl");
+        let disk = "Процедура НаДиске() КонецПроцедуры";
+        std::fs::write(&path, disk).expect("write");
+        let uri = lsp_types::Url::from_file_path(&path).unwrap();
+        let (mut state, _receiver) = create_test_state();
+        handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: disk.to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+        assert!(state.analysis_host.raw_database().try_file_text(file_id).is_some());
+
+        stdx::read_gate::register(tmp.path());
+        stdx::read_gate::pause(tmp.path(), std::time::Duration::from_secs(60)).unwrap();
+        handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri } },
+        )
+        .unwrap();
+        stdx::read_gate::resume(tmp.path()).unwrap();
+        state.process_changes(false);
+        let db = state.analysis_host.raw_database_mut();
+        assert!(db.try_file_text(file_id).is_none(), "overlay drops although bytes match disk");
+        assert_eq!(&*db.file_text(file_id), disk);
+        stdx::read_gate::unregister(tmp.path());
     }
 
     #[test]

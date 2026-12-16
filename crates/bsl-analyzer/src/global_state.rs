@@ -642,6 +642,11 @@ pub struct GlobalState {
     /// Exact shared document URI to its FileId. This binding outlives disk deletion
     /// while the document remains in MemDocs; snapshots expose it only while admitted.
     pub(crate) open_file_uri_ids: HashMap<Url, vfs::FileId>,
+    /// Closed editor documents whose disk re-key was deferred by a source pause; flushed once
+    /// the pause covering their path ends, even when the reloaded bytes match the VFS copy.
+    pub(crate) pending_closed_rekeys: Vec<(vfs::FileId, PathBuf)>,
+    /// WatchOnly events deferred because a source pause covered one of their paths.
+    pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -839,6 +844,8 @@ impl GlobalState {
             degraded_files_count: 0,
             open_files: FxHashSet::default(),
             open_file_uri_ids: HashMap::new(),
+            pending_closed_rekeys: Vec::new(),
+            pending_paused_watch_only: Vec::new(),
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,
