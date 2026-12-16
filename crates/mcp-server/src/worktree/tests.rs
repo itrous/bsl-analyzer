@@ -270,6 +270,14 @@ fn with_saved_module(
     provider: Option<&str>,
     check: impl FnOnce(&SharedState, SharedState, &Pool, &Path),
 ) {
+    with_saved_module_budget(provider, provider.map(|_| (1, 65536)), check);
+}
+
+fn with_saved_module_budget(
+    provider: Option<&str>,
+    budget: Option<(u64, u64)>,
+    check: impl FnOnce(&SharedState, SharedState, &Pool, &Path),
+) {
     let dir = stdx::test_temp::tempdir().unwrap();
     let cache_dir = stdx::test_temp::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -303,7 +311,6 @@ fn with_saved_module(
     }
     let mut config = crate::SessionConfig::default();
     let view = project.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
-    let budget = provider.map(|_| (1, 65536));
     config.set_worktree(pool.admit(view, cache, budget).unwrap());
     let session = owner.for_session(config);
     wait(|| matches!(session.worktree_index(), Ok(Some(_))));
@@ -473,6 +480,26 @@ fn worktree_close_releases_while_a_neighbor_still_holds_the_base_resident() {
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
+    });
+}
+
+#[test]
+fn empty_rescan_during_embedding_keeps_the_paid_result() {
+    let (url, latch) = crate::state::test_support::spawn_latched_embedding_server(vec![1., 0., 0.]);
+    with_saved_module_budget(Some(&url), Some((2, 65536)), |_, session, _, _| {
+        latch.wait_for_request();
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        let index = session.worktree_index().unwrap().unwrap();
+        view.rescan();
+        latch.release();
+        wait(|| {
+            matches!(session.worktree_index(), Ok(Some(ref live))
+                if Arc::ptr_eq(live, &index) && live.search.status().embedded == 1)
+        });
+        let status = index.search.status();
+        assert_eq!(status.embedded, 1);
+        assert_eq!(status.usage.requests, 1);
+        assert_eq!(latch.request_count(), 1);
     });
 }
 

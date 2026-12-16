@@ -479,12 +479,14 @@ impl Builder<'_> {
                     use crate::workspace_lease::LeaseOperationOutcome;
                     let control = control.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
                     let current = publication.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
+                    if control.stopped() {
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
                     let p = lock_recover(&control.published);
-                    if !control.matches_session(&p)
-                        || !p
-                            .index
-                            .as_ref()
-                            .is_some_and(|published| Arc::ptr_eq(published, &current))
+                    if !p
+                        .index
+                        .as_ref()
+                        .is_some_and(|published| Arc::ptr_eq(published, &current))
                     {
                         return Err(WorktreeVectorError::Cancelled);
                     }
@@ -530,8 +532,13 @@ impl Builder<'_> {
                     else {
                         return Err(WorktreeVectorError::ProviderUnavailable);
                     };
-                    if !current.search.accepts_query_profile(&embedder)
-                        || !control.matches_session(&lock_recover(&control.published))
+                    if !current.search.accepts_query_profile(&embedder) {
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
+                    if !lock_recover(&control.published)
+                        .index
+                        .as_ref()
+                        .is_some_and(|published| Arc::ptr_eq(published, &current))
                     {
                         return Err(WorktreeVectorError::Cancelled);
                     }
