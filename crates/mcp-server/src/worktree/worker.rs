@@ -65,7 +65,10 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             if control.stopped() {
                 return Err(interrupted());
             }
-            if exclusions.is_excluded_resolved(&path) || !root.permits_path(&path, exclusions)? {
+            if exclusions.is_excluded_resolved(&path)
+                || project_model::workspace_walk::path_crosses_a_link_cycle(&path)
+                || !root.permits_path(&path, exclusions)?
+            {
                 continue;
             }
             // The parent is already watched. A directory can be removed between
@@ -150,7 +153,7 @@ pub(super) fn run(
         if reconcile_due {
             // File events can be missed (a write through a hard link or another
             // host on a network volume); periodically re-verify the pinned roots.
-            control.rescan();
+            control.request_reconcile();
         }
         if last_drain.elapsed() >= Duration::from_millis(500) {
             if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = drain.try_send(()) {
@@ -167,6 +170,7 @@ pub(super) fn run(
                 };
                 if generation != base
                     || published != control.sequence.load(Ordering::Acquire)
+                    || reconcile_due
                     || worker.profile_changed(index.as_deref())
                 {
                     drop(index);
@@ -378,7 +382,7 @@ impl Builder<'_> {
         self.ticket.storage.resize(
             pool::INITIAL.saturating_add(WorktreeBackend::storage_estimate(&self.disk.catalog)),
         )?;
-        self.disk.publish_worktree(backend, &current, roots);
+        self.disk.publish_worktree(backend, &current, roots, project);
         let mut published = lock_recover(&control.published);
         if cancelled() {
             return Err(interrupted());

@@ -68,9 +68,8 @@ impl DiagnosticsState {
         db: WorkspaceBackend,
         snapshot: &WorkspaceSnapshot,
         roots: bsl_search::WorkspaceRoots,
+        project: project_model::Project,
     ) {
-        let project =
-            self.validated_project().expect("worktree composition validated at admission");
         let mut by_path = HashMap::new();
         let mut holes = HashMap::new();
         for file in &snapshot.files {
@@ -90,8 +89,7 @@ impl DiagnosticsState {
                 DiskFileState::Deleted => {}
             }
         }
-        let resident =
-            Self::resident_from_backend((*project).clone(), roots, None, db, by_path, holes);
+        let resident = Self::resident_from_backend(project, roots, None, db, by_path, holes);
         let mut inner = lock_inner(&self.inner);
         inner.generation = snapshot.generation;
         inner.topology = crate::graph::scan::topology_u64(&snapshot.configs);
