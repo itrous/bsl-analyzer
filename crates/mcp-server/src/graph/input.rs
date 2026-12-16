@@ -340,7 +340,8 @@ impl GraphBatchSnapshot {
                 Arc::new(revisions),
                 Arc::new(FxHashMap::<FileId, Arc<str>>::default()),
             )
-            .with_unreadable_files(unreadable),
+            .with_unreadable_files(unreadable)
+            .with_disk_aliases(walked.clone()),
         );
         Self { source_root: build_source_root(&universe.files), file_content, walked }
     }
@@ -502,21 +503,53 @@ fn db_for_files_inner(
 /// derives the on-disk path through it, so a lazily-read file must have it. An
 /// unreadable file falls back to an empty overlay so a later query yields `""`
 /// instead of panicking on the disk re-read.
+#[allow(
+    dead_code,
+    reason = "compatibility entry point for crate tests that load without path aliases"
+)]
 pub(crate) fn db_for_files_lazy(
     source_root: &SourceRoot,
     all_files: &[(FileId, PathBuf)],
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
+    db_for_files_lazy_with_aliases(
+        source_root,
+        all_files,
+        configs,
+        config_cache,
+        &std::collections::HashMap::new(),
+    )
+}
+
+pub(crate) fn db_for_files_lazy_with_aliases(
+    source_root: &SourceRoot,
+    all_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> BatchLoad {
     let mut db = RootDatabaseImpl::default();
     if let Some(cache) = config_cache {
         db.set_graph_config_cache(Arc::clone(cache));
     }
     db.set_source_root(GRAPH_SOURCE_ROOT, source_root.clone());
-    let unread = ide_host_core::register_files_disk_backed(&mut db, GRAPH_SOURCE_ROOT, all_files)
-        .into_iter()
-        .map(|(path, _err)| path)
-        .collect();
+    let unread = ide_host_core::register_files_disk_backed_aliased(
+        &mut db,
+        GRAPH_SOURCE_ROOT,
+        all_files,
+        aliases,
+    )
+    .into_iter()
+    .map(|(path, _err)| path)
+    .collect();
+    db.set_frozen_file_content(Arc::new(
+        FrozenFileContentSnapshot::new(
+            Arc::new(FxHashMap::default()),
+            Arc::new(FxHashMap::<FileId, Arc<str>>::default()),
+        )
+        .with_disk_aliases(aliases.clone()),
+    ));
     db.set_workspace_configs_snapshot(configs.clone());
     BatchLoad { db, unread }
 }

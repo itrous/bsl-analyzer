@@ -14,6 +14,7 @@ pub use rename::{ManagedDirectoryEntry, ManagedDirectoryEntryKind};
 pub struct ManagedBaselineDirectory {
     dir: Dir,
     project_path: PathBuf,
+    root_path: PathBuf,
 }
 
 /// What a stat says about one managed entry.
@@ -38,14 +39,14 @@ pub struct ManagedEntryReading {
 impl ManagedBaselineDirectory {
     pub fn open_project_root(project_root: &Path) -> io::Result<Self> {
         let canonical_root = std::fs::canonicalize(project_root)?;
-        let dir = Dir::open_ambient_dir(canonical_root, ambient_authority())?;
-        Ok(Self { dir, project_path: PathBuf::new() })
+        let dir = Dir::open_ambient_dir(&canonical_root, ambient_authority())?;
+        Ok(Self { dir, project_path: PathBuf::new(), root_path: canonical_root })
     }
 
     pub fn open(project_root: &Path, project_path: &str, create: bool) -> io::Result<Self> {
         let relative = validate_managed_path(project_path)?;
         let canonical_root = std::fs::canonicalize(project_root)?;
-        let mut dir = Dir::open_ambient_dir(canonical_root, ambient_authority())?;
+        let mut dir = Dir::open_ambient_dir(&canonical_root, ambient_authority())?;
         let mut resolved = PathBuf::new();
         for component in relative.components() {
             let Component::Normal(name) = component else { unreachable!() };
@@ -58,7 +59,7 @@ impl ManagedBaselineDirectory {
                 }
             })?;
         }
-        Ok(Self { dir, project_path: relative })
+        Ok(Self { dir, project_path: relative, root_path: canonical_root })
     }
 
     /// Validates a stored portable path and returns it relative to the project root.
@@ -95,6 +96,8 @@ impl ManagedBaselineDirectory {
     }
 
     pub fn open_file(&self, path: &str) -> io::Result<std::fs::File> {
+        let absolute = self.root_path.join(&self.project_path).join(path);
+        stdx::read_gate::wait_until_open(&absolute, &|| false);
         let (dir, name) = self.open_parent(path, false)?;
         open_regular_file(&dir, &name, read_options(), Path::new(path)).map(File::into_std)
     }
@@ -133,7 +136,7 @@ impl ManagedBaselineDirectory {
     /// Flushes the existing parent directory without following links or creating parents.
     pub fn sync_parent(&self, path: &str) -> io::Result<()> {
         let (dir, _) = self.open_parent(path, false)?;
-        Self { dir, project_path: PathBuf::new() }.sync_all()
+        Self { dir, project_path: PathBuf::new(), root_path: self.root_path.clone() }.sync_all()
     }
 
     /// Atomically replaces `to` with the regular file at `from`.

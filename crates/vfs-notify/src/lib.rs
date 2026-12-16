@@ -139,6 +139,10 @@ struct NotifyActor {
     /// consumer converges without a restart. Behind `RefCell` for the same reason as `watcher`:
     /// the directory scan that defers runs with the actor borrowed immutably.
     deferred_events: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Subtree removals refused while paused. Kept apart from the deduplicated event set:
+    /// a later creation of the same path re-enters as an appeared directory, and both the
+    /// removal of the old subtree and the scan of the new one must still be delivered.
+    deferred_removed_subtrees: RefCell<FxHashSet<AbsPathBuf>>,
     /// Deferred event paths that named an appeared directory (`Create`/`Rename`), whose
     /// moved-in contents must be scanned when the pause lifts.
     deferred_appeared: RefCell<FxHashSet<AbsPathBuf>>,
@@ -187,6 +191,7 @@ impl NotifyActor {
             watched_only_file_entries: FxHashSet::default(),
             watcher: None,
             deferred_events: RefCell::default(),
+            deferred_removed_subtrees: RefCell::default(),
             deferred_appeared: RefCell::default(),
             deferred_invalidations: RefCell::default(),
         }
@@ -194,6 +199,7 @@ impl NotifyActor {
 
     fn deferred_pending(&self) -> bool {
         !self.deferred_events.borrow().is_empty()
+            || !self.deferred_removed_subtrees.borrow().is_empty()
             || !self.deferred_invalidations.borrow().is_empty()
     }
 
@@ -252,11 +258,33 @@ impl NotifyActor {
             return;
         }
         let events = take_open(&self.deferred_events);
+        let removed = take_open(&self.deferred_removed_subtrees);
         let invalidations = take_open(&self.deferred_invalidations);
         let (appeared, plain): (Vec<_>, Vec<_>) = {
             let mut flags = self.deferred_appeared.borrow_mut();
             events.into_iter().partition(|path| flags.remove(path))
         };
+        if !removed.is_empty() {
+            let removed_set: FxHashSet<_> = removed.iter().cloned().collect();
+            for chunk in removed.chunks(WATCH_ONLY_CHUNK_PATHS) {
+                self.send(loader::Message::RemovedRecursive { paths: chunk.to_vec() });
+            }
+            let plain: Vec<_> =
+                plain.into_iter().filter(|path| !removed_set.contains(path)).collect();
+            if !appeared.is_empty() {
+                self.process_event_paths(
+                    appeared.into_iter().map(AbsPathBuf::into).collect(),
+                    true,
+                );
+            }
+            if !plain.is_empty() {
+                self.process_event_paths(plain.into_iter().map(AbsPathBuf::into).collect(), false);
+            }
+            for path in invalidations {
+                self.invalidate_path(path);
+            }
+            return;
+        }
         if !appeared.is_empty() {
             self.process_event_paths(appeared.into_iter().map(AbsPathBuf::into).collect(), true);
         }
@@ -577,7 +605,8 @@ impl NotifyActor {
                 EventPathAction::DeleteSubtree => {
                     let plain: &Path = path.as_ref();
                     if read_gate::is_paused(plain) {
-                        self.deferred_events.borrow_mut().insert(path);
+                        self.deferred_events.borrow_mut().insert(path.clone());
+                        self.deferred_removed_subtrees.borrow_mut().insert(path);
                         continue;
                     }
                     removed_recursive.push(path);
@@ -3188,6 +3217,53 @@ mod tests {
         let old = std::time::SystemTime::now() - Duration::from_secs(300);
         std::fs::File::options().write(true).open(&signal).unwrap().set_modified(old).unwrap();
         assert!(matches!(read_through_gate(&file, |_| ()), Gated::Done(())), "lease run out");
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_deferred_subtree_removal_survives_replacement_by_a_new_directory() {
+        let dir = gated_dir();
+        let root = abs(dir.path());
+        let subtree = root.join("D");
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("Old.bsl"), b"old").unwrap();
+        let (sender, receiver) = unbounded();
+        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(loader::Directories {
+            extensions: vec!["bsl".to_string()],
+            include: vec![root.clone()],
+            exclude: vec![],
+            hard_exclude: Default::default(),
+            rules: Vec::new(),
+        });
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        std::fs::remove_dir_all(&subtree).unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], false);
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("New.bsl"), b"new").unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], true);
+        assert!(receiver.try_recv().is_err(), "both events are deferred");
+
+        read_gate::resume(dir.path()).unwrap();
+        actor.flush_deferred();
+        let mut removed = Vec::new();
+        let mut loaded = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            match message {
+                loader::Message::RemovedRecursive { paths } => removed.extend(paths),
+                loader::Message::Changed { files } => {
+                    loaded.extend(files);
+                }
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+        assert_eq!(removed, vec![subtree.clone()]);
+        assert!(
+            loaded.iter().any(|(path, bytes)| path == &subtree.join("New.bsl")
+                && bytes.as_deref() == Some(&b"new"[..])),
+            "{loaded:?}"
+        );
         read_gate::unregister(dir.path());
     }
 

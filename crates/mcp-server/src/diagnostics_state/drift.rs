@@ -880,6 +880,14 @@ impl DiagnosticsState {
     }
 
     pub(super) fn apply_drained_entries(&self, entries: &[ChangeEntry]) {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || entries.iter().any(|entry| {
+                stdx::read_gate::is_paused(&entry.raw)
+                    || stdx::read_gate::is_paused(&entry.canonical)
+            })
+        {
+            return;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return;
         }
@@ -991,6 +999,15 @@ impl DiagnosticsState {
         removed_keys: &[String],
         new_fp: &HashMap<String, u64>,
     ) {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
+            || added_bsl
+                .iter()
+                .chain(modified_bsl)
+                .any(|path| stdx::read_gate::is_paused(Path::new(path)))
+        {
+            return;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return;
         }
@@ -1071,6 +1088,15 @@ impl DiagnosticsState {
         removed_bsl: &[String],
         scan: &OwnedScan,
     ) {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
+            || added_bsl
+                .iter()
+                .chain(modified_bsl)
+                .any(|path| stdx::read_gate::is_paused(Path::new(path)))
+        {
+            return;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return;
         }

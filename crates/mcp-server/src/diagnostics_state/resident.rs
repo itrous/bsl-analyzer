@@ -590,7 +590,9 @@ pub(crate) type ScopeBuild =
     (Option<std::sync::Arc<base_db::AnalysisScope>>, Option<(String, String)>);
 
 pub(crate) fn build_scope(root: &Path, base: &str) -> ScopeBuild {
+    stdx::read_gate::wait_until_open(root, &|| false);
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    stdx::read_gate::wait_until_open(&root, &|| false);
     let identity = vcs::scope_ref_identity(&root, base).ok();
     match vcs::generate_workdir_diff_report(&root, base, true) {
         Ok(diff) => {
@@ -1723,6 +1725,15 @@ fn batch_needs_rebuild(
     })
 }
 
+fn read_disk_text_unless_paused(path: &Path) -> std::io::Result<Option<String>> {
+    match stdx::read_gate::read_unless_paused(path)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        None => Ok(None),
+    }
+}
+
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
 /// already-held lock, shared by the scan and event-driven drift paths so both mutate
 /// the resident identically. Returns `(needs_rebuild, moved)`: a full rebuild is
@@ -1761,8 +1772,13 @@ pub(super) fn apply_resident_changes(
     if batch_needs_rebuild(resident, added_bsl, modified_bsl, removed_bsl, &fp_of, stats) {
         return (true, false, Vec::new());
     }
+    if added_bsl.iter().chain(modified_bsl).any(|path| stdx::read_gate::is_paused(Path::new(path)))
+    {
+        return (false, false, Vec::new());
+    }
 
     let mut moved = false;
+    let mut deferred_read = false;
     let mut became_holes: Vec<PathBuf> = Vec::new();
     let mut changed_membership_paths: Vec<PathBuf> = Vec::new();
     let mut read_past_scan: Vec<(String, u64)> = Vec::new();
@@ -1787,13 +1803,17 @@ pub(super) fn apply_resident_changes(
                     }
                     // Read BEFORE interning: a pending unreadable path has no FileId or
                     // FileSet entry, and its next attempt still passes the admission gate.
-                    let text = match base_db::read_disk_text(Path::new(path)) {
-                        Ok(text) => {
+                    let text = match read_disk_text_unless_paused(Path::new(path)) {
+                        Ok(Some(text)) => {
                             let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                             if fp_of(path) != Some(applied) {
                                 read_past_scan.push((path.clone(), applied));
                             }
                             text
+                        }
+                        Ok(None) => {
+                            deferred_read = true;
+                            return None;
                         }
                         Err(_) => {
                             let inserted =
@@ -1859,8 +1879,8 @@ pub(super) fn apply_resident_changes(
                         continue;
                     };
                     let vfs_path = VfsPath::new(PathBuf::from(path));
-                    match base_db::read_disk_text(Path::new(path)) {
-                        Ok(text) => {
+                    match read_disk_text_unless_paused(Path::new(path)) {
+                        Ok(Some(text)) => {
                             let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                             if applied != fp {
                                 read_past_scan.push((path.clone(), applied));
@@ -1870,6 +1890,10 @@ pub(super) fn apply_resident_changes(
                                 path: vfs_path,
                                 source: Some(BatchTextSource::DiskOwned(text)),
                             });
+                        }
+                        Ok(None) => {
+                            deferred_read = true;
+                            return None;
                         }
                         Err(_) => {
                             // Keep the FileSet registration but mark the body unreadable;
@@ -1892,6 +1916,9 @@ pub(super) fn apply_resident_changes(
     });
     let source_effects =
         apply_source_batch(db.database_mut(), crate::graph::input::GRAPH_SOURCE_ROOT, changes);
+    if deferred_read {
+        return (true, false, Vec::new());
+    }
     moved |= source_effects.bsl_source_changed;
     let changed_source_paths: FxHashSet<_> =
         source_effects.affected_paths.iter().chain(&changed_membership_paths).cloned().collect();

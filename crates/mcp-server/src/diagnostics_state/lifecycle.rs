@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use vfs::VfsPath;
 
 use crate::change_hub::{Health, SinkCursor, WorkspaceChangeHub};
-use crate::graph::input::{db_for_files_lazy, ProjectSnapshot};
+use crate::graph::input::{db_for_files_lazy_with_aliases, ProjectSnapshot};
 
 use super::drift::{
     compute_freshness, config_identity, config_identity_now, config_identity_probe,
@@ -1642,8 +1642,13 @@ impl DiagnosticsState {
         // whole-workspace resident is not pinned as salsa inputs (which OOMs on a large
         // config). `file_text_query` re-reads on demand under its LRU cap — the same
         // model the LSP server and CLI `analyze` use.
+        let walked: std::collections::HashMap<PathBuf, PathBuf> = universe
+            .stats
+            .iter()
+            .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
+            .collect();
         let crate::graph::input::BatchLoad { mut db, unread } =
-            db_for_files_lazy(&source_root, &shared_files, &configs, None);
+            db_for_files_lazy_with_aliases(&source_root, &shared_files, &configs, None, &walked);
         // The same project-level semantic inputs CLI `analyze` and the LSP apply:
         // without them `[features]` (checked environments, type narrowing), the
         // platform target/floor and the execution model derived from them silently

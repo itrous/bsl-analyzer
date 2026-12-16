@@ -1,4 +1,5 @@
 use std::hash::BuildHasherDefault;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -34,6 +35,7 @@ pub struct FrozenFileContentSnapshot {
     open_revisions: FxHashMap<FileId, u64>,
     open_texts: Arc<FxHashMap<FileId, Arc<str>>>,
     unreadable: Arc<FxHashSet<FileId>>,
+    disk_aliases: Arc<FxHashMap<PathBuf, PathBuf>>,
     drifted: Arc<AtomicBool>,
 }
 
@@ -50,8 +52,23 @@ impl FrozenFileContentSnapshot {
             open_revisions,
             open_texts,
             unreadable: Arc::default(),
+            disk_aliases: Arc::default(),
             drifted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Records the walked spelling of canonical disk paths covered by a paused root.
+    pub fn with_disk_aliases(
+        mut self,
+        aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+    ) -> Self {
+        self.disk_aliases = Arc::new(aliases.into_iter().collect());
+        self
+    }
+
+    /// The walked path a canonical disk path was reached through, when it is covered by a pause.
+    pub fn disk_alias(&self, canonical: &Path) -> Option<&Path> {
+        self.disk_aliases.get(canonical).map(PathBuf::as_path)
     }
 
     /// Marks files whose captured bytes could not be decoded as source text.

@@ -227,6 +227,14 @@ pub(crate) fn handle_request(state: &mut GlobalState, request: Request) -> Resul
         ));
         return Ok(());
     }
+    if request.method != protocol::ABORT && state.project_roots_paused() {
+        state.respond(Response::new_err(
+            id,
+            ErrorCode::RequestFailed as i32,
+            "metadata workspace sources are paused; retry after the pause".into(),
+        ));
+        return Ok(());
+    }
     let result = start_request(state, request);
     if let Err(error) = result {
         state.respond(Response::new_err(id, ErrorCode::RequestFailed as i32, error.to_string()));

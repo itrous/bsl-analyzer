@@ -274,8 +274,17 @@ fn path_starts_with(path: &Path, root: &Path) -> bool {
             let Some(path_component) = path_components.next() else { return false };
             let equal = match (path_component, root_component) {
                 (Component::Prefix(a), Component::Prefix(b)) => {
-                    a.as_os_str().to_string_lossy().to_lowercase()
-                        == b.as_os_str().to_string_lossy().to_lowercase()
+                    fn normal(prefix: &std::ffi::OsStr) -> String {
+                        let text = prefix.to_string_lossy().to_lowercase();
+                        if let Some(rest) = text.strip_prefix(r#"\\?\unc\"#) {
+                            format!(r#"\\{rest}"#)
+                        } else if let Some(rest) = text.strip_prefix(r#"\\?\"#) {
+                            rest.to_owned()
+                        } else {
+                            text
+                        }
+                    }
+                    normal(a.as_os_str()) == normal(b.as_os_str())
                 }
                 (Component::Normal(a), Component::Normal(b)) => {
                     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
@@ -391,6 +400,9 @@ fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs:
     let opened = std::fs::File::open(primary);
     let paused = gates.iter().any(|gate| gate.deadline_fresh().is_some());
     match (opened, paused) {
+        // A missing path stays missing even if a pause appeared meanwhile: turning NotFound
+        // into "pause" would make callers wait on a file that does not exist.
+        (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
         // A refused open during a pause is the writer's exclusive handle (a sharing violation),
         // not a missing file: the caller waits and tries again. An open one is dropped here.
         (_, true) => Ok(None),
@@ -455,6 +467,39 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     }
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// UTF-8 text of `canonical`, waiting for pauses covering `canonical` or `walked`, and
+/// ending with `Ok(None)` as soon as `cancelled` fires.
+pub fn read_to_string_aliased_until(
+    canonical: &Path,
+    walked: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        if wait_until_open(canonical, cancelled) == Wait::Cancelled {
+            return Ok(None);
+        }
+        if walked != canonical && wait_until_open(walked, cancelled) == Wait::Cancelled {
+            return Ok(None);
+        }
+        match open_watched(canonical, &[canonical, walked]) {
+            Ok(Some(mut file)) => {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                return Ok(Some(text));
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// `std::fs::read_to_string` behind the pause gate; see [`read`].
@@ -1107,7 +1152,11 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
             while lines.get(at).is_some_and(|next| next.trim_start().starts_with("#[")) {
                 at += 1;
             }
-            let opens_module = lines.get(at).is_some_and(|next| {
+            let masked_line = lines.get(at).and_then(|raw| {
+                let start = line_offsets[at];
+                std::str::from_utf8(&masked_bytes[start..start + raw.len()]).ok()
+            });
+            let opens_module = masked_line.is_some_and(|next| {
                 let next = next.trim_start();
                 let is_mod = if let Some(after_pub) = next.strip_prefix("pub(") {
                     after_pub.find(')').is_some_and(|close| {
@@ -1121,7 +1170,7 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
                 is_mod && next.trim_end().ends_with('{')
             });
             if opens_module {
-                if let Some(brace) = lines[at].rfind('{') {
+                if let Some(brace) = masked_line.and_then(|line| line.rfind('{')) {
                     let brace_pos = line_offsets[at] + brace;
                     if let Some(end) = matching_brace(&masked_bytes, brace_pos) {
                         blank_range(&mut masked_bytes, brace_pos, end);
@@ -1618,6 +1667,29 @@ mod tests {
             &mut found,
         );
         assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_trailing_comment_on_the_test_module_header_does_not_hide_tests() {
+        let dir = Dir::new("gate-mod-header-comment");
+        std::fs::write(
+            dir.0.join("x.rs"),
+            "fn prod() {}\n#[cfg(test)]\nmod tests { // tests {\n    fn t() { std::fs::read(p); }\n}\n",
+        )
+        .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_missing_file_stays_missing_when_a_pause_starts_after_a_stale_cache() {
+        let dir = Dir::new("gate-absent-stale");
+        register_gate(PauseGate::with_ttl(&dir.0, Duration::from_secs(3600)));
+        let missing = dir.0.join("absent.txt");
+        assert!(open_unless_paused(&missing).is_err());
+        write_signal(&dir, &epoch_in(60));
+        assert!(open_unless_paused(&missing).is_err());
+        unregister(&dir.0);
     }
 
     #[test]
