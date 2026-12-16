@@ -337,6 +337,19 @@ fn diagnostics_findings_use_the_session_graph_method_id() {
 }
 
 #[test]
+fn stable_unreadable_refresh_keeps_the_snapshot_ready() {
+    with_saved_module(None, |_, session, _, path| {
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        fs::write(path, [0xff]).unwrap();
+        view.notify(path);
+        wait(
+            || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1),
+        );
+        assert!(matches!(view.refresh(path), WorkspaceRead::Ready(_)));
+    });
+}
+
+#[test]
 fn content_free_rescan_keeps_the_published_index() {
     with_saved_module(None, |_, session, _, _| {
         let view = session.diagnostics().worktree.as_ref().unwrap();

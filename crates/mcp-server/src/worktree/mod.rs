@@ -287,9 +287,16 @@ impl View {
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(path);
         if let Some(file) = snapshot.files.iter().find(|f| f.path == canonical) {
             let current = base_db::read_disk_revision_with(|| opener.open(path));
-            if !matches!((current, file.state),
-                (Ok((actual, _)), ide_host_core::DiskFileState::Readable { revision }) if actual == revision)
-            {
+            let unchanged = match (&current, file.state) {
+                (Ok((actual, _)), ide_host_core::DiskFileState::Readable { revision }) => {
+                    *actual == revision
+                }
+                (Err(error), ide_host_core::DiskFileState::Unreadable) => {
+                    error.kind() != std::io::ErrorKind::NotFound
+                }
+                _ => false,
+            };
+            if !unchanged {
                 self.notify(path);
                 return WorkspaceRead::Busy;
             }
