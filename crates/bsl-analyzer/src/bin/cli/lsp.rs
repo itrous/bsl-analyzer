@@ -359,6 +359,8 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
         // A rebind follows a retired backend, and one that retired because its executable was
         // replaced is reached again only under the replacement's identity.
         mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint()?;
+    } else {
+        mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
     }
     let identity = shared::identity(&root, &cache)?;
     let key = mcp_server::broker::SharedBackendKey::new(identity.clone());

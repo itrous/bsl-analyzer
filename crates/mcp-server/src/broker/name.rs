@@ -200,6 +200,20 @@ impl SharedBackendIdentity {
         })
     }
 
+    /// Refresh the build identity when the launch path now names another executable than
+    /// the one hashed at start.
+    pub fn refresh_build_fingerprint_if_replaced() -> io::Result<()> {
+        let path = current_exe_path()?;
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let cached = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_build = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
+        if has_build && cached == Some(modified) {
+            return Ok(());
+        }
+        Self::refresh_build_fingerprint()?;
+        Ok(())
+    }
+
     /// Hash the executable the launcher resolves NOW and keep that as this process's build
     /// identity from here on.
     ///
@@ -698,16 +712,26 @@ static EXE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Path of the running executable as the launcher resolves it now.
 ///
-/// The first lookup happens at process start and is remembered: on Linux renaming the
-/// running file changes `/proc/self/exe` to the backup name, which is not where the
-/// launcher looks for the replacement. A replaced file that `current_exe` already names
-/// with a ` (deleted)` suffix is resolved to the file now at that location.
+/// The first lookup happens at process start and is remembered: the launch path is kept
+/// unresolved so a repointed symlink or a renamed-over file is followed when it changes,
+/// while `/proc/self/exe` of an unlinked file is resolved to the file at that location.
 pub fn current_exe_path() -> io::Result<PathBuf> {
     if let Some(path) = EXE_PATH.get() {
         return Ok(path.clone());
     }
-    let path = resolve_replacement_path(std::env::current_exe()?);
+    let path = launch_exe_path()
+        .unwrap_or_else(|| resolve_replacement_path(std::env::current_exe().unwrap_or_default()));
     Ok(EXE_PATH.get_or_init(|| path).clone())
+}
+
+fn launch_exe_path() -> Option<PathBuf> {
+    let arg0 = std::env::args_os().next()?;
+    let path = PathBuf::from(arg0);
+    if !path.is_absolute() && path.components().count() == 1 {
+        return None;
+    }
+    std::fs::metadata(&path).ok()?;
+    Some(path)
 }
 
 /// The executable this process is actually running, which is not the launcher's path after a

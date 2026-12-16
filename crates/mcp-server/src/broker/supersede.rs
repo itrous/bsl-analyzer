@@ -73,6 +73,39 @@ fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
+/// A replacement is ready only when the file at the path is a complete executable: a
+/// script with its first line, or a binary image with at least its header.
+#[cfg(unix)]
+fn complete_executable(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    // gate-exempt: the candidate replacement executable header, not a source file
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut header = [0u8; 64];
+    let read = file.read(&mut header).unwrap_or(0);
+    if read == 0 {
+        return false;
+    }
+    let bytes = &header[..read];
+    if bytes.starts_with(b"#!") {
+        return bytes.contains(&b'\n');
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        return read == header.len() && std::fs::metadata(path).is_ok_and(|meta| meta.len() >= 64);
+    }
+    const MACH_O: [&[u8]; 4] = [
+        &[0xFE, 0xED, 0xFA, 0xCE],
+        &[0xFE, 0xED, 0xFA, 0xCF],
+        &[0xCE, 0xFA, 0xED, 0xFE],
+        &[0xCF, 0xFA, 0xED, 0xFE],
+    ];
+    MACH_O.iter().any(|magic| bytes.starts_with(magic))
+}
+
+#[cfg(not(unix))]
+fn complete_executable(_path: &std::path::Path) -> bool {
+    true
+}
+
 /// The running process's executable, remembered as it was at start, against what the
 /// launcher resolves now.
 pub struct ExeWatch {
@@ -142,7 +175,8 @@ impl ExeWatch {
         let Some(stamp) = change_stamp(&metadata) else { return false };
         if stamp.len == 0
             || !exe_supersedes(self.running_mtime, stamp.modified)
-            || (self.running_executable && !is_executable(&self.path))
+            || (self.running_executable
+                && (!is_executable(&self.path) || !complete_executable(&self.path)))
         {
             return false;
         }
@@ -187,6 +221,11 @@ mod tests {
 
     fn write_at(path: &std::path::Path, content: &[u8], secs: u64) {
         std::fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
     }
@@ -195,21 +234,21 @@ mod tests {
     fn a_replaced_file_supersedes_only_when_newer_and_different() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let exe = dir.path().join("app.exe");
-        write_at(&exe, b"build one", 1_000);
+        write_at(&exe, b"#!/bin/sh\n#one\n", 1_000);
         let watch = ExeWatch::for_file(exe.clone()).unwrap();
         assert!(!watch.superseded(), "nothing replaced it");
         // Controls: an older file with other content, a newer file with the same content.
-        write_at(&exe, b"build zero", 900);
+        write_at(&exe, b"#!/bin/sh\n#zero\n", 900);
         assert!(!watch.superseded(), "an older build supersedes nothing");
-        write_at(&exe, b"build one", 2_000);
+        write_at(&exe, b"#!/bin/sh\n#one\n", 2_000);
         assert!(!watch.superseded(), "a touched, unchanged file supersedes nothing");
-        write_at(&exe, b"build two", 3_000);
+        write_at(&exe, b"#!/bin/sh\n#two\n", 3_000);
         assert!(watch.superseded(), "a newer, different build supersedes");
-        write_at(&exe, b"build two", 1_000);
+        write_at(&exe, b"#!/bin/sh\n#two\n", 1_000);
         assert!(!watch.superseded(), "the verdict follows the file, not the last answer");
-        write_at(&exe, b"build one", 2_500);
+        write_at(&exe, b"#!/bin/sh\n#one\n", 2_500);
         assert!(!watch.superseded(), "the running build at a newer mtime supersedes nothing");
-        write_at(&exe, b"build two", 2_500);
+        write_at(&exe, b"#!/bin/sh\n#two\n", 2_500);
         assert!(
             watch.superseded(),
             "a different build under the same newer mtime still supersedes"
@@ -245,11 +284,28 @@ mod tests {
         assert!(!watch.superseded(), "an executable only for others supersedes nothing");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_executable_image_does_not_supersede() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("app");
+        write_at(&exe, b"#!/bin/sh\n#old\n", 1_000);
+        let watch = ExeWatch::for_file(exe.clone()).unwrap();
+        std::fs::rename(&exe, dir.path().join("old")).unwrap();
+        let mut file = std::fs::File::create(&exe).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.write_all(b"\x7fELF").unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!watch.superseded(), "a partial ELF install supersedes nothing");
+    }
+
     #[test]
     fn an_empty_incomplete_replacement_does_not_supersede() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let exe = dir.path().join("app.exe");
-        write_at(&exe, b"running", 1_000);
+        write_at(&exe, b"#!/bin/sh\n#running\n", 1_000);
         let watch = ExeWatch::for_file(exe.clone()).unwrap();
         write_at(&exe, b"", 2_000);
         assert!(!watch.superseded(), "an empty partial install supersedes nothing");

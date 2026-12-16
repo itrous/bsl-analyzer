@@ -333,10 +333,20 @@ where
                 sessions.spawn(async move {
                     let _active_guard = active_guard;
                     let mut conn = conn;
-                    let handshake = match server_handshake(&mut conn, &key).await {
+                    let held = tokio::time::sleep(Duration::from_millis(100));
+                    tokio::pin!(held);
+                    let handshake = match tokio::select! {
+                        result = server_handshake(&mut conn, &key) => result,
+                        _ = &mut held => {
+                            // A connection held open is activity; a probe that drops at once is not.
+                            session_traffic_root.touch();
+                            server_handshake(&mut conn, &key).await
+                        }
+                    } {
                         Ok(handshake) => handshake,
                         Err(_) => return,
                     };
+                    session_traffic_root.touch();
                     let context = match read_session_context(&mut conn).await {
                         Ok(context) => context,
                         Err(_) => return,

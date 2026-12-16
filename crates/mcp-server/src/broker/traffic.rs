@@ -741,6 +741,7 @@ enum BodyContent {
 struct Scanner {
     framing: Framing,
     buf: Vec<u8>,
+    stream_oversized: bool,
     /// Raw bytes of the current line, including its newline when complete.
     line_len: usize,
     /// First bytes of the line, kept until a UTF-8 BOM can be ruled out or stripped.
@@ -761,6 +762,7 @@ impl Scanner {
         Self {
             framing,
             buf: Vec::new(),
+            stream_oversized: true,
             line_len: 0,
             line_start: Vec::new(),
             line_prefix_done: false,
@@ -769,6 +771,11 @@ impl Scanner {
             oversized_line: None,
             content_body: None,
         }
+    }
+
+    fn buffer_over_messages(mut self) -> Self {
+        self.stream_oversized = false;
+        self
     }
 
     fn reset_line(&mut self) {
@@ -786,7 +793,7 @@ impl Scanner {
         }
         if let Some(scanner) = self.oversized_line.as_mut() {
             scanner.feed(bytes);
-        } else if self.buf.len() + bytes.len() > MAX_TRACKED_MESSAGE {
+        } else if self.stream_oversized && self.buf.len() + bytes.len() > MAX_TRACKED_MESSAGE {
             let mut scanner = HeadScanner::new(self.framing);
             scanner.feed(&self.buf);
             self.buf.clear();
@@ -968,6 +975,21 @@ fn heads_of(scanned: Scanned, framing: Framing) -> Vec<ParsedHead> {
     }
 }
 
+fn key_for_string(value: &str) -> String {
+    if value.len() <= MAX_HEAD_TOKEN {
+        serde_json::to_string(value).unwrap_or_default()
+    } else {
+        format!("\0{}", blake3::hash(value.as_bytes()).to_hex())
+    }
+}
+
+fn key_for_request_id(id: &rmcp::model::RequestId) -> String {
+    match id {
+        rmcp::model::NumberOrString::Number(number) => number.to_string(),
+        rmcp::model::NumberOrString::String(text) => key_for_string(text),
+    }
+}
+
 struct SessionState {
     inbound: Scanner,
     outbound: Scanner,
@@ -992,7 +1014,14 @@ impl SessionTraffic {
             traffic,
             framing,
             state: Mutex::new(SessionState {
-                inbound: Scanner::with_line_limit(framing, inbound_limit),
+                inbound: {
+                    let scanner = Scanner::with_line_limit(framing, inbound_limit);
+                    if framing == Framing::Lines {
+                        scanner.buffer_over_messages()
+                    } else {
+                        scanner
+                    }
+                },
                 outbound: Scanner::new(framing),
                 pending: HashSet::new(),
             }),
@@ -1006,25 +1035,37 @@ impl SessionTraffic {
     pub(crate) fn inbound(&self, bytes: &[u8]) {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cancel_method = match self.framing {
-            Framing::Lines => "notifications/cancelled",
-            Framing::ContentLength => "$/cancelRequest",
-        };
         for scanned in state.inbound.feed(bytes) {
             if self.framing == Framing::Lines {
-                if let Scanned::Body(body) = &scanned {
-                    if serde_json::from_slice::<rmcp::service::RxJsonRpcMessage<rmcp::RoleServer>>(
-                        body,
-                    )
-                    .is_err()
-                    {
-                        continue;
+                let Scanned::Body(body) = scanned else { continue };
+                let Ok(message) = serde_json::from_slice::<
+                    rmcp::service::RxJsonRpcMessage<rmcp::RoleServer>,
+                >(&body) else {
+                    continue;
+                };
+                match message {
+                    rmcp::model::JsonRpcMessage::Request(request) => {
+                        let id = key_for_request_id(&request.id);
+                        if state.pending.insert(id) {
+                            self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
+                    rmcp::model::JsonRpcMessage::Notification(notification) => {
+                        if let rmcp::model::ClientNotification::CancelledNotification(cancelled) =
+                            notification.notification
+                        {
+                            if let Some(id) = cancelled.params.request_id {
+                                self.retire(&mut state, Some(key_for_request_id(&id)));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                continue;
             }
             for head in heads_of(scanned, self.framing) {
                 let Some(method) = head.method.as_deref() else { continue };
-                if method == cancel_method {
+                if method == "$/cancelRequest" {
                     self.retire(&mut state, head.cancel_id);
                 } else if let Some(id) = head.id {
                     if state.pending.insert(id) {
@@ -1389,11 +1430,54 @@ mod tests {
     #[test]
     fn cancellation_uses_the_field_of_its_own_protocol() {
         let (traffic, session) = session(Framing::Lines);
-        session.inbound(b"{\"id\":1,\"method\":\"ping\"}\n{\"id\":2,\"method\":\"ping\"}\n");
+        session.inbound(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+        );
+        assert_eq!(session.pending(), 2);
         session.inbound(
             b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"id\":2}}\n",
         );
-        session.outbound(b"{\"id\":2,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 1);
+        assert_eq!(session.pending(), 1);
+        session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_custom_cancellation_does_not_retire_a_running_request() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        session
+            .inbound(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":42}}\n");
+        assert_eq!(traffic.in_flight(), 1);
+    }
+
+    #[test]
+    fn an_oversized_invalid_mcp_line_is_not_counted() {
+        let (traffic, session) = session(Framing::Lines);
+        let line =
+            format!("{}{}\n", r#"{"id":7,"method":"ping"}"#, " ".repeat(MAX_TRACKED_MESSAGE));
+        session.inbound(line.as_bytes());
+        assert_eq!(traffic.in_flight(), 0);
+        let line = format!(
+            "{}{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "x".repeat(MAX_TRACKED_MESSAGE + 1)
+        );
+        session.inbound(line.as_bytes());
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_oversized_valid_mcp_request_is_counted() {
+        let (traffic, session) = session(Framing::Lines);
+        let mut line =
+            String::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"pad":""#);
+        line.push_str(&"x".repeat(MAX_TRACKED_MESSAGE + 10));
+        line.push_str("\"}}\n");
+        session.inbound(line.as_bytes());
+        assert_eq!(traffic.in_flight(), 1);
+        session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
         assert_eq!(traffic.in_flight(), 0);
     }
 
