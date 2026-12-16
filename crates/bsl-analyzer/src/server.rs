@@ -9677,7 +9677,9 @@ mod tests {
         };
         assert!(generation > 0, "the owner has a nonempty disk seed");
 
-        for event in ["workspace_changed", "seed_unavailable", "stale_seed_cancelled", "save", "close"] {
+        for event in
+            ["workspace_changed", "seed_unavailable", "stale_seed_cancelled", "save", "close"]
+        {
             let (sender, _receiver) = crossbeam_channel::unbounded();
             let mut state = GlobalState::new_shared(sender, owner.clone());
             apply_shared_project(&mut state, root.path().to_path_buf(), project.clone());
