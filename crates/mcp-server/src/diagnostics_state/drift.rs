@@ -422,7 +422,11 @@ impl DiagnosticsState {
 
     pub(super) fn poll_drift(&self) {
         if self.worktree.is_some() {
-            // The session has one publisher for the owner journal and replacement events.
+            // The session has one publisher for the owner journal and replacement events;
+            // git refs still move without file events and must refresh this resident's scope.
+            if let Some(root) = self.workspace_root.clone() {
+                self.check_scope_ref_drift(&root);
+            }
             return;
         }
         let Ok(_disk_read) = self.disk_gate.try_read() else { return };
