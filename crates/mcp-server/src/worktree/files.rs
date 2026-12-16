@@ -172,7 +172,11 @@ impl SessionFiles {
                 let original = files.view.replacements[i].original_canonical.join(relative);
                 if old_metadata.get(original.as_path()) != Some(&file.state) {
                     if let Some(key) = files.roots.root_of(&file.path, &file.path) {
-                        files.metadata.insert(key);
+                        if !files.metadata.insert(key) {
+                            return Err(io::Error::other(
+                                "worktree metadata paths collide in the search address space",
+                            ));
+                        }
                     }
                 }
                 continue;
@@ -217,6 +221,11 @@ impl SessionFiles {
             charge
                 .grow(charge.bytes.saturating_add(len.saturating_mul(32)).saturating_add(4096))?;
             let text = read_version(input, revision, size).map_err(raced)?;
+            if files.modules.contains_key(&key) {
+                return Err(io::Error::other(
+                    "worktree source paths collide in the search address space",
+                ));
+            }
             files.modules.insert(key, text);
         }
         Ok(files)
