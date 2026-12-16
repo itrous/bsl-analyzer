@@ -62,6 +62,28 @@ impl Target {
             .collect();
         self.exclusions = next;
     }
+
+    // A tab outside the replayable scope must not abort the whole LSP session:
+    // treat it like a withdrawn tab, keeping its relayed text until a later view
+    // admits the path.
+    fn withdraw_unreplayable(
+        &mut self,
+        view: &project_model::WorktreeProject,
+        replay: &[lsp_types::Url],
+    ) -> anyhow::Result<()> {
+        for uri in replay {
+            if self.withdrawn.contains(uri) {
+                continue;
+            }
+            let path = uri
+                .to_file_path()
+                .map_err(|_| anyhow::anyhow!("cannot rebind a non-file worktree URI"))?;
+            if !mcp_server::worktree::permits_buffer_replay(view, &path)? {
+                self.withdrawn.insert(uri.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn run_lsp_server(args: LspArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -415,6 +437,7 @@ async fn connect_backend(
     } else {
         let (request, view) = target.worktree.resolve_in(&project, &cache, None)?;
         target.reclassify(&view.project, replay);
+        target.withdraw_unreplayable(&view, replay)?;
         if let Some(previous) = &target.bound {
             request.check_rebind(
                 previous,
@@ -1167,6 +1190,37 @@ mod tests {
         }
         target.reclassify(&rules(&[]), &tabs);
         assert!(target.withdrawn.is_empty());
+    }
+
+    #[test]
+    fn out_of_scope_tab_is_withdrawn_instead_of_aborting_rebind() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["main", "original", "replacement"] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("Configuration.xml"), "<Configuration/>").unwrap();
+            std::fs::write(folder.join("Module.bsl"), "Procedure P()\nEndProcedure").unwrap();
+        }
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot='main'\nextensions=[{name='Extra',path='original'}]\n",
+        )
+        .unwrap();
+        let base = project_model::Project::new(&root).unwrap();
+        let view =
+            base.with_worktree_extensions(&[("Extra".into(), "replacement".into())]).unwrap();
+        let uri = |rel: &str| lsp_types::Url::from_file_path(root.join(rel)).unwrap();
+        let tabs = [
+            uri("replacement/Module.bsl"),
+            uri("original/Module.bsl"),
+            uri("outside/Module.bsl"),
+        ];
+        let mut target = Target::default();
+        target.withdraw_unreplayable(&view, &tabs).unwrap();
+        assert!(!target.withdrawn.contains(&tabs[0]));
+        assert!(target.withdrawn.contains(&tabs[1]));
+        assert!(target.withdrawn.contains(&tabs[2]));
     }
 
     #[test]
