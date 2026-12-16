@@ -74,8 +74,7 @@ fn is_executable(_path: &std::path::Path) -> bool {
 }
 
 /// A replacement is ready only when the file at the path is a complete executable: a
-/// script with its first line, or an image whose headers and program segments fit.
-#[cfg(unix)]
+/// script with its first line, or an image whose headers and segments fit.
 fn complete_executable(path: &std::path::Path) -> bool {
     use std::io::Read;
     // gate-exempt: the candidate replacement executable header, not a source file
@@ -94,30 +93,30 @@ fn complete_executable(path: &std::path::Path) -> bool {
     if bytes.starts_with(b"\x7fELF") {
         return elf_complete(&mut file, bytes, len);
     }
+    if bytes.starts_with(b"MZ") {
+        return pe_complete(&mut file, bytes, len);
+    }
     const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
     const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
     if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
-        if read < 32 {
-            return false;
-        }
-        let sizeofcmds = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64;
-        return len >= 32 + sizeofcmds;
+        return mach_o_complete(&mut file, bytes, len, true);
     }
     if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
-        if read < 28 {
-            return false;
-        }
-        let sizeofcmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
-        return len >= 28 + sizeofcmds;
+        return mach_o_complete(&mut file, bytes, len, false);
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (&mut file, len);
+        return true;
+    }
+    #[cfg(unix)]
     false
 }
 
-#[cfg(unix)]
 fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let le = |bytes: &[u8]| -> u64 {
-        bytes.iter().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+        bytes.iter().rev().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
     };
     let (phoff, phentsize, phnum) = if header.len() >= 64 && header[4] == 2 && header[5] == 1 {
         (le(&header[32..40]), le(&header[54..56]), le(&header[56..58]))
@@ -166,9 +165,85 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     loadable
 }
 
-#[cfg(not(unix))]
-fn complete_executable(_path: &std::path::Path) -> bool {
-    true
+fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if len < 64 || header.len() < 64 {
+        return false;
+    }
+    let lfanew =
+        u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+    let Some(pe_end) = lfanew.checked_add(24) else { return false };
+    if len < pe_end {
+        return false;
+    }
+    let mut pe = [0u8; 24];
+    if file.seek(SeekFrom::Start(lfanew)).is_err() || file.read_exact(&mut pe).is_err() {
+        return false;
+    }
+    if &pe[..4] != b"PE\0\0" {
+        return false;
+    }
+    let optional_size = u16::from_le_bytes([pe[20], pe[21]]) as u64;
+    let Some(headers_end) = pe_end.checked_add(optional_size) else { return false };
+    headers_end <= len
+}
+
+fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: bool) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let header_len = if is_64 { 32u64 } else { 28u64 };
+    if u64::from(header.len() as u32) < header_len {
+        return false;
+    }
+    let sizeofcmds_at = if is_64 { 20 } else { 16 };
+    let sizeofcmds = u32::from_le_bytes([
+        header[sizeofcmds_at],
+        header[sizeofcmds_at + 1],
+        header[sizeofcmds_at + 2],
+        header[sizeofcmds_at + 3],
+    ]) as u64;
+    let Some(commands_end) = header_len.checked_add(sizeofcmds) else { return false };
+    if len < commands_end || sizeofcmds > 1 << 20 {
+        return false;
+    }
+    let mut commands = vec![0u8; sizeofcmds as usize];
+    if file.seek(SeekFrom::Start(header_len)).is_err() || file.read_exact(&mut commands).is_err() {
+        return false;
+    }
+    let mut at = 0usize;
+    while at + 8 <= commands.len() {
+        let cmd = u32::from_le_bytes([
+            commands[at],
+            commands[at + 1],
+            commands[at + 2],
+            commands[at + 3],
+        ]);
+        let cmdsize = u32::from_le_bytes([
+            commands[at + 4],
+            commands[at + 5],
+            commands[at + 6],
+            commands[at + 7],
+        ]) as usize;
+        if cmdsize < 8 || at + cmdsize > commands.len() {
+            return false;
+        }
+        let entry = &commands[at..at + cmdsize];
+        if is_64 && cmd == 0x19 && entry.len() >= 48 {
+            let fileoff = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+            let filesize = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        if !is_64 && cmd == 0x1 && entry.len() >= 32 {
+            let fileoff = u64::from(u32::from_le_bytes(entry[24..28].try_into().unwrap()));
+            let filesize = u64::from(u32::from_le_bytes(entry[28..32].try_into().unwrap()));
+            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        at += cmdsize;
+    }
+    at == commands.len()
 }
 
 /// The running process's executable, remembered as it was at start, against what the

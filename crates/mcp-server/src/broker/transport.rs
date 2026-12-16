@@ -185,6 +185,30 @@ pub struct LspChannel {
     pub io: DuplexStream,
     incoming_controls: mpsc::Receiver<LspControl>,
     outgoing_controls: mpsc::Sender<LspControl>,
+    tasks: Option<TaskGuard>,
+}
+
+struct TaskGuard {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    session: Option<std::sync::Arc<super::traffic::SessionTraffic>>,
+}
+
+impl TaskGuard {
+    fn detach(mut self) {
+        self.tasks.clear();
+        self.session = None;
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        if let Some(session) = &self.session {
+            session.clear_pending();
+        }
+    }
 }
 
 impl LspChannel {
@@ -211,8 +235,10 @@ impl LspChannel {
         let (control_tx, control_rx) = mpsc::channel(16);
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel(16);
 
+        let managed = traffic.is_some();
+        let guard_session = traffic.clone();
         let outbound_traffic = traffic.clone();
-        tokio::spawn(async move {
+        let outbound_task = tokio::spawn(async move {
             let mut app_read = app_read;
             let mut wire_write = wire_write;
             let mut buf = vec![0; MAX_DATA_CHUNK];
@@ -241,7 +267,7 @@ impl LspChannel {
             let _ = wire_write.shutdown().await;
         });
 
-        tokio::spawn(async move {
+        let inbound_task = tokio::spawn(async move {
             let mut wire_read = wire_read;
             let mut app_write = app_write;
             let mut first_data = Some(on_first_data);
@@ -287,7 +313,15 @@ impl LspChannel {
             let _ = app_write.shutdown().await;
         });
 
-        Self { io, incoming_controls: control_rx, outgoing_controls: outgoing_tx }
+        Self {
+            io,
+            incoming_controls: control_rx,
+            outgoing_controls: outgoing_tx,
+            tasks: managed.then(|| TaskGuard {
+                tasks: vec![outbound_task, inbound_task],
+                session: guard_session,
+            }),
+        }
     }
 
     pub async fn recv_control(&mut self) -> Option<LspControl> {
@@ -302,8 +336,11 @@ impl LspChannel {
     }
 
     pub fn into_parts(
-        self,
+        mut self,
     ) -> (DuplexStream, mpsc::Receiver<LspControl>, mpsc::Sender<LspControl>) {
+        if let Some(tasks) = self.tasks.take() {
+            tasks.detach();
+        }
         (self.io, self.incoming_controls, self.outgoing_controls)
     }
 }

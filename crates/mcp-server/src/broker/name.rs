@@ -194,8 +194,8 @@ impl SharedBackendIdentity {
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
         let path = running_exe_path()?;
         remembered(&BUILD, || {
-            let (hashed, modified) = file_fingerprint_and_modified(&path)?;
-            *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(modified);
+            let (hashed, stamp) = file_fingerprint_and_modified(&path)?;
+            *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stamp);
             Ok(hashed)
         })
     }
@@ -204,13 +204,14 @@ impl SharedBackendIdentity {
     /// the one hashed at start.
     pub fn refresh_build_fingerprint_if_replaced() -> io::Result<()> {
         let path = current_exe_path()?;
-        let modified = std::fs::metadata(&path)?.modified()?;
+        let Ok(metadata) = std::fs::metadata(&path) else { return Ok(()) };
+        let current = build_stamp(&metadata)?;
         let (has_build, cached) = {
             let build = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let cached = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             (build.is_some(), cached)
         };
-        if has_build && cached == Some(modified) {
+        if has_build && cached == Some(current) {
             return Ok(());
         }
         Self::refresh_build_fingerprint()?;
@@ -225,24 +226,22 @@ impl SharedBackendIdentity {
     /// identity of the replacement, and the replacement is what `current_exe_path` names today.
     pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
         let path = current_exe_path()?;
-        let (hashed, modified) = file_fingerprint_and_modified(&path)?;
+        let (hashed, stamp) = file_fingerprint_and_modified(&path)?;
         let mut slot = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut time = BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cached = BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(hashed);
-        *time = Some(modified);
+        *cached = Some(stamp);
         Ok(hashed)
     }
 
     /// The mtime of the executable whose fingerprint `current_exe_build_fingerprint` remembered.
     pub(crate) fn current_exe_build_mtime() -> io::Result<SystemTime> {
-        if let Some(modified) = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            return Ok(modified);
+        if let Some(stamp) = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            return Ok(stamp.modified);
         }
         let _ = Self::current_exe_build_fingerprint()?;
-        if let Some(modified) = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
-            return Ok(modified);
+        if let Some(stamp) = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            return Ok(stamp.modified);
         }
         std::fs::metadata(running_exe_path()?)?.modified()
     }
@@ -709,8 +708,30 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BuildStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+fn build_stamp(metadata: &std::fs::Metadata) -> io::Result<BuildStamp> {
+    let modified = metadata.modified()?;
+    let len = metadata.len();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(BuildStamp { modified, len, ctime: (metadata.ctime(), metadata.ctime_nsec()) })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(BuildStamp { modified, len })
+    }
+}
+
 static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
-static BUILD_MTIME: std::sync::Mutex<Option<SystemTime>> = std::sync::Mutex::new(None);
+static BUILD_STAMP: std::sync::Mutex<Option<BuildStamp>> = std::sync::Mutex::new(None);
 static EXE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Path of the running executable as the launcher resolves it now.
@@ -727,6 +748,23 @@ pub fn current_exe_path() -> io::Result<PathBuf> {
     Ok(EXE_PATH.get_or_init(|| path).clone())
 }
 
+#[cfg(unix)]
+fn runnable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn runnable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn launch_exe_path() -> Option<PathBuf> {
     let arg0 = std::env::args_os().next()?;
     let path = PathBuf::from(arg0);
@@ -735,7 +773,7 @@ fn launch_exe_path() -> Option<PathBuf> {
         let paths = std::env::var_os("PATH")?;
         let candidate = std::env::split_paths(&paths)
             .map(|dir| dir.join(name))
-            .find(|candidate| std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file()))?;
+            .find(|candidate| runnable_file(candidate))?;
         if candidate.is_relative() {
             std::env::current_dir().ok()?.join(candidate)
         } else {
@@ -795,15 +833,15 @@ fn remembered(
     Ok(hashed)
 }
 
-fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], SystemTime)> {
+fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], BuildStamp)> {
     #[cfg(test)]
     tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // gate-exempt: the daemon executable hashed for its identity, not a source
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
-    let modified = metadata.modified()?;
+    let stamp = build_stamp(&metadata)?;
     let hashed = hash_open_file(&file, metadata.len())?;
-    Ok((hashed, modified))
+    Ok((hashed, stamp))
 }
 
 /// The digest of the file's fixed-size chunks, each read and hashed by one of a few

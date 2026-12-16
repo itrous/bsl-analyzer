@@ -1088,6 +1088,14 @@ impl SessionTraffic {
         }
     }
 
+    pub(crate) fn clear_pending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let left = state.pending.drain().count() as u64;
+        if left > 0 {
+            self.traffic.in_flight.fetch_sub(left, Ordering::SeqCst);
+        }
+    }
+
     fn retire(&self, state: &mut SessionState, id: Option<String>) {
         if id.is_some_and(|id| state.pending.remove(&id)) {
             self.traffic.in_flight.fetch_sub(1, Ordering::SeqCst);
