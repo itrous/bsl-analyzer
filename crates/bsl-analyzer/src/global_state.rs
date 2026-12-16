@@ -1204,7 +1204,11 @@ impl GlobalState {
     }
 
     pub(crate) fn try_disk_read(&self) -> anyhow::Result<ide_host_core::WorkspaceDiskRead> {
-        Ok(self.workspace_disk_gate().try_read()?)
+        let read = self.workspace_disk_gate().try_read()?;
+        if let Some(owner) = self.analysis_host.owner() {
+            owner.validate_worktree_read().map_err(anyhow::Error::msg)?;
+        }
+        Ok(read)
     }
 
     pub(crate) fn prepare_disk_read(&mut self) -> anyhow::Result<ide_host_core::WorkspaceDiskRead> {
@@ -1438,6 +1442,8 @@ impl GlobalState {
         }
         let Some(owner) = self.analysis_host.owner().cloned() else { return };
         let Ok(disk_read) = self.prepare_disk_read() else { return };
+        let disk_epoch = disk_read.epoch();
+        let ordinary_read = (!owner.is_worktree()).then_some(disk_read);
         let epoch = self.shared_view_epoch;
         let slot = Arc::clone(&self.shared_seed_snapshot);
         let sender = self.task_pool.pool.sender.clone();
@@ -1446,26 +1452,25 @@ impl GlobalState {
         self.shared_seed_queued = false;
         if let Err(error) =
             std::thread::Builder::new().name("bsl-shared-workspace-seed".into()).spawn(move || {
-                let prepared =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire));
+                    if let Some(read) = &ordinary_read {
                         match owner.snapshot() {
                             mcp_server::WorkspaceRead::Ready(snapshot) => {
-                                EditorView::prepare(snapshot, || {
-                                    !disk_read.is_current()
-                                        || stop
-                                            .as_ref()
-                                            .is_some_and(|stop| stop.load(Ordering::Acquire))
-                                })
+                                EditorView::prepare(snapshot, || !read.is_current() || stopped())
                             }
                             _ => None,
                         }
-                    }))
-                    .ok()
-                    .flatten();
+                    } else {
+                        owner.prepare_worktree_editor_seed(disk_epoch, stopped)
+                    }
+                }))
+                .ok()
+                .flatten();
                 *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     prepared.map(|view| (epoch, view));
                 let _ = sender.send(Task::DiskReadCompleted {
-                    epoch: disk_read.epoch(),
+                    epoch: disk_epoch,
                     task: Box::new(Task::SharedWorkspaceSeedReady { epoch }),
                     cancelled: Box::new(Task::SharedWorkspaceSeedReady { epoch }),
                 });
@@ -1624,6 +1629,16 @@ impl GlobalStateSnapshot {
 
         if let Some(catalog) = &self.workspace_catalog {
             let path = crate::workspace::canonicalize_shared_path(&path);
+            let db = self.analysis.database();
+            if base_db::SourceDatabase::disk_file_opener(db).is_some() {
+                let root = base_db::SourceDatabase::source_root_input(db, base_db::BSL_SOURCE_ROOT);
+                return root
+                    .root(db)
+                    .file_set()
+                    .file_for_path(&vfs::VfsPath::new(path))
+                    .copied()
+                    .ok_or_else(|| crate::excluded_document::excluded_from_project(url));
+            }
             return catalog.file_id(&path).ok_or_else(|| {
                 anyhow::anyhow!("File is not in the shared workspace catalog: {}", url)
             });

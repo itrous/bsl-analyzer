@@ -66,6 +66,56 @@ pub struct LoadContext {
 }
 
 impl LoadContext {
+    fn scratch_dir(&self) -> PathBuf {
+        self.cache_dir.join("work")
+    }
+
+    fn installed_dir(&self) -> PathBuf {
+        self.cache_dir.join("installed")
+    }
+
+    /// The paths this source can write, without loading archives or fetching a manifest.
+    /// Existing installed slots are considered together: choosing the exact slot would
+    /// require hashing the archives before every client attaches.
+    pub fn output_paths(
+        &self,
+        request: &bsl_platform::PlatformHelpRequest,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        use bsl_platform::PlatformHelpRequest as Request;
+        let mut paths = Vec::new();
+        match request {
+            Request::ExternalUrl(url) => {
+                Slot::new(crate::external::cache_dir_for(url, self))
+                    .extend_output_paths(&mut paths);
+            }
+            Request::Auto => {
+                paths.push(self.scratch_dir());
+                AutoSnapshot::new(self).slot.extend_output_paths(&mut paths);
+            }
+            Request::Installed { .. } => {
+                paths.push(self.scratch_dir());
+                let installed = self.installed_dir();
+                match fs::read_dir(&installed) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            let bytes = name.as_encoded_bytes();
+                            if bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit) {
+                                Slot::new(entry.path()).extend_output_paths(&mut paths);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                paths.push(installed);
+            }
+            Request::ExternalPath(_) | Request::None | Request::Bundled | Request::Unselected => {}
+        }
+        Ok(paths)
+    }
+
     pub fn from_environment() -> Self {
         let cache_dir = std::env::var_os(CACHE_DIR_ENV)
             .filter(|value| !value.is_empty())
@@ -203,7 +253,7 @@ pub fn extract_into_slot(
     context: &LoadContext,
 ) -> Result<VerifiedCorpus, String> {
     let _span = tracing::info_span!("extract_platform_help", path = %pair.dir.display()).entered();
-    let scratch = context.cache_dir.join("work");
+    let scratch = context.scratch_dir();
     let data = html_parser::extract_corpus_from_hbk(&pair.shcntx, &pair.shlang, &scratch).map_err(
         |error| format!("help extraction from {} failed: {error:#}", pair.dir.display()),
     )?;
@@ -225,7 +275,7 @@ pub fn extract_into_slot(
 /// unchanged, a fresh extraction otherwise.
 pub fn installed_corpus(pair: &HbkPair, context: &LoadContext) -> Result<VerifiedCorpus, String> {
     let identity = ArchiveIdentity::of(pair)?;
-    let slot = Slot::new(context.cache_dir.join("installed").join(identity.cache_key()));
+    let slot = Slot::new(context.installed_dir().join(identity.cache_key()));
     if let Ok(corpus) = slot.read() {
         tracing::info!(cache = %slot.dir().display(), "reusing extracted platform help");
         return Ok(corpus);

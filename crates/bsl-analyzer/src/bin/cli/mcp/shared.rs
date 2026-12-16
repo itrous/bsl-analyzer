@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::UNIX_EPOCH};
 use anyhow::{Context, Result};
 use mcp_server::broker::{
     daemon::{self, SharedSession},
-    transport::{self, AdapterKind, Handshake, LspChannel, LspControl},
+    transport::{self, AdapterKind, AdmissionFailure, Handshake, LspChannel, LspControl},
     SharedBackendIdentity, SharedBackendKey,
 };
 use serde::{Deserialize, Serialize};
@@ -409,6 +409,8 @@ impl NativeContext {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct McpContext {
+    #[serde(default)]
+    pub worktree: Option<super::super::worktree::Request>,
     pub enable_tools: Vec<String>,
     pub native: NativeContext,
     pub supervisor_preset: bool,
@@ -416,10 +418,21 @@ pub(crate) struct McpContext {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct LspContext {
+    #[serde(default)]
+    pub worktree: Option<super::super::worktree::Request>,
     pub initialize_params: Option<serde_json::Value>,
     pub announced_capabilities: Option<serde_json::Value>,
     pub next_server_request_id: i32,
     pub progress_generation: u64,
+}
+
+pub(crate) fn encode_context(context: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(context)?;
+    anyhow::ensure!(
+        bytes.len() <= transport::MAX_SESSION_CONTEXT_BYTES,
+        "session context exceeds 1 MiB"
+    );
+    Ok(bytes)
 }
 
 pub(crate) async fn attach<S>(
@@ -432,7 +445,69 @@ where
     S: tokio::io::AsyncRead + AsyncWrite + Unpin,
 {
     transport::client_handshake(stream, &Handshake { identity, adapter }).await?;
-    transport::write_session_context(stream, context).await
+    transport::exchange_session_context(stream, context).await
+}
+
+enum Admitted {
+    Mcp(Box<mcp_server::SessionConfig>),
+    Lsp(LspContext, Option<Box<mcp_server::worktree::Ticket>>),
+}
+
+/// Only the resolved project, native context and initial reservation belong in
+/// admission. Enumeration, analysis and the optional index start after the reply.
+struct Admission {
+    source: std::path::PathBuf,
+    cache: mcp_server::WorkspaceCacheLayout,
+    expected: SharedBackendIdentity,
+    preset: Option<NativeContext>,
+    slots: ExecutorSlots,
+    pool: mcp_server::worktree::Pool,
+}
+
+impl Admission {
+    fn check(&self, adapter: AdapterKind, bytes: Vec<u8>) -> Result<Admitted, AdmissionFailure> {
+        let reserve = |request: &Option<super::super::worktree::Request>| {
+            let Some(request) = request else { return Ok(None) };
+            if !identity(&self.source, &self.cache).is_ok_and(|id| id == self.expected) {
+                return Err(AdmissionFailure::Binding);
+            }
+            let view = request
+                .validate(&self.source, &self.cache, adapter == AdapterKind::Mcp)
+                .map_err(|_| AdmissionFailure::Binding)?;
+            self.pool.admit(view, self.cache.clone(), request.budget)
+        };
+        match adapter {
+            AdapterKind::Lsp => {
+                let context: LspContext =
+                    serde_json::from_slice(&bytes).map_err(|_| AdmissionFailure::InvalidContext)?;
+                let ticket = reserve(&context.worktree)?.map(Box::new);
+                Ok(Admitted::Lsp(context, ticket))
+            }
+            AdapterKind::Mcp => {
+                let context: McpContext =
+                    serde_json::from_slice(&bytes).map_err(|_| AdmissionFailure::InvalidContext)?;
+                mcp_server::contract::validate_enabled_tools(
+                    mcp_server::McpProfile::Workspace,
+                    &context.enable_tools,
+                )
+                .map_err(|_| AdmissionFailure::Credentials)?;
+                let native = if context.supervisor_preset {
+                    self.preset.as_ref().ok_or(AdmissionFailure::Credentials)?
+                } else {
+                    &context.native
+                };
+                let mut settings = mcp_server::SessionConfig::default();
+                settings.set_worktree(reserve(&context.worktree)?);
+                native
+                    .install(&mut settings, &self.slots)
+                    .map_err(|_| AdmissionFailure::Credentials)?;
+                for tool in context.enable_tools {
+                    settings.enable_tool(tool);
+                }
+                Ok(Admitted::Mcp(Box::new(settings)))
+            }
+        }
+    }
 }
 
 pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
@@ -458,7 +533,14 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
         None
     };
     let epoch = mcp_server::broker::process_epoch();
-    let executor_slots = Arc::new(ExecutorSlots::default());
+    let admission = Arc::new(Admission {
+        source: source.clone(),
+        cache: cache.clone(),
+        expected: expected.clone(),
+        preset,
+        slots: ExecutorSlots::default(),
+        pool: mcp_server::worktree::Pool::for_idle_ttl(broker_idle_ttl()),
+    });
     let owner: Arc<tokio::sync::OnceCell<mcp_server::McpServer>> =
         Arc::new(tokio::sync::OnceCell::new());
     let mcp_readiness = Arc::new(startup::OwnerStartup::default());
@@ -468,7 +550,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
     let shutdown_owner = owner.clone();
     let lease_owner = owner.clone();
     let on_session = move |hello: Handshake,
-                           bytes: Vec<u8>,
+                           admitted: Admitted,
                            session,
                            stop: CancellationToken,
                            _retired: CancellationToken| {
@@ -477,8 +559,6 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
         let source = source.clone();
         let cache = cache.clone();
         let expected = expected.clone();
-        let preset = preset.clone();
-        let executor_slots = executor_slots.clone();
         let retiring = retiring.clone();
         let help_preload = help_preload.clone();
         let epoch = epoch;
@@ -565,8 +645,8 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                     .await
                     .cloned()
             };
-            match session {
-                SharedSession::Mcp(stream) => {
+            match (session, admitted) {
+                (SharedSession::Mcp(stream), Admitted::Mcp(settings)) => {
                     let server = match startup::wait_for_mcp_owner(
                         &mcp_readiness,
                         initialized,
@@ -580,44 +660,31 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                             return mcp_server::refuse_initialization(stream, stop, failure).await;
                         }
                     };
-                    let context: McpContext = serde_json::from_slice(&bytes)?;
-                    mcp_server::contract::validate_enabled_tools(
-                        mcp_server::McpProfile::Workspace,
-                        &context.enable_tools,
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                    let native = if context.supervisor_preset {
-                        preset
-                            .as_ref()
-                            .context("daemon has no explicit supervisor native preset")?
-                    } else {
-                        &context.native
-                    };
-                    let mut settings = mcp_server::SessionConfig::default();
-                    native.install(&mut settings, &executor_slots)?;
-                    for tool in context.enable_tools {
-                        settings.enable_tool(tool);
-                    }
                     server.shared_state().ensure_workspace_services();
                     mcp_server::serve_stream_with_shutdown(
-                        server.for_session(settings),
+                        server.for_session(*settings),
                         stream,
                         stop,
                     )
                     .await
                 }
-                SharedSession::Lsp(channel) => {
-                    let context: LspContext = serde_json::from_slice(&bytes)?;
+                (SharedSession::Lsp(channel), Admitted::Lsp(context, ticket)) => {
                     // The editor's `initialize` is answered from the project settings alone,
                     // so the session takes it before the owner exists: loading the platform
                     // help and the owner state is the longest part of a daemon start, and
                     // every later request waits for the owner anyway.
                     let runtime = tokio::runtime::Handle::current();
                     let workspace = move || -> anyhow::Result<mcp_server::WorkspaceHandle> {
-                        Ok(runtime.block_on(initialized)?.shared_state().workspace_handle())
+                        let owner = runtime.block_on(initialized)?;
+                        let state = owner.shared_state();
+                        Ok(match ticket {
+                            Some(ticket) => state.worktree_handle(*ticket),
+                            None => state.workspace_handle(),
+                        })
                     };
                     serve_lsp(channel, workspace, context, stop, _retired, epoch).await
                 }
+                _ => anyhow::bail!("adapter changed after admission"),
             }
         }
     };
@@ -631,6 +698,14 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
     });
     daemon::run_shared(
         key,
+        move |adapter, bytes| {
+            let check = Arc::clone(&admission);
+            async move {
+                tokio::task::spawn_blocking(move || check.check(adapter, bytes))
+                    .await
+                    .unwrap_or(Err(AdmissionFailure::InvalidContext))
+            }
+        },
         on_session,
         retired,
         stop,
@@ -664,7 +739,8 @@ async fn serve_lsp(
             Some(LspControl::ResumeLsp(bytes)) => {
                 let resumed: LspContext = serde_json::from_slice(&bytes)?;
                 anyhow::ensure!(
-                    resumed.initialize_params == context.initialize_params
+                    resumed.worktree == context.worktree
+                        && resumed.initialize_params == context.initialize_params
                         && resumed.announced_capabilities == context.announced_capabilities
                         && resumed.next_server_request_id == context.next_server_request_id
                         && resumed.progress_generation == context.progress_generation,

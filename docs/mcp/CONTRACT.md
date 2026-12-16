@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.7",
+  "contract_version": "3.8",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -140,6 +140,15 @@ uri: bsl-analyzer://contract
   `graph` `output_schema_version`/`schema_version` `36`→`37`, `diagnostics` `20`→`21`,
   `search_code` `8`→`9` (вместе с `outputSchema` `search` в workspace `9`→`10`).
   Документационные действия `reference`-профиля конверта не несут и остались на `6`.
+
+- Контракт `3.8` добавляет `--worktree-extension` для LSP и workspace MCP,
+  а также `--worktree-vector-budget` для MCP. В [сессии с заменой](WORKTREE_EXTENSIONS.md)
+  запрашивайте `bsl-analyzer://contract` и `tools/list` по этому же соединению.
+  В нём `output_schema_version` для `search` равна `11` (поиск кода `10`,
+  статус `5`), для `graph` — `38`, `symbol_info` — `2`, `references` — `3`.
+  Проверяйте `origin` у элементов поиска и графа и `coverage` даже при пустом
+  результате. Идентификаторы методов сессии действуют до следующего поколения.
+  Обычные подключения и поиск справки сохраняют прежнюю форму ответов.
 
 - `tools` — то, что сервер отдаёт в `tools/list` при обычном запуске;
   `opt_in_tools` — то, что эта же сборка умеет, но отдаёт только по явному

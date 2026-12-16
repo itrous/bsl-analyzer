@@ -35,6 +35,10 @@ MCP анализирует сохранённые исходники. Кажды
 и собственную базу анализа; изменения в одном редакторе не меняют ответы другого.
 Права live-инструментов и `--enable-tool` относятся только к своему MCP-подключению.
 
+Чтобы проверить другую версию объявленного расширения на общем backend,
+воспользуйтесь [примером для VS Code и двух сессий MCP](WORKTREE_EXTENSIONS.md)
+или [инструкцией на английском](WORKTREE_EXTENSIONS.en.md).
+
 Практическое правило:
 
 - ставьте `reference`, если AI должен знать платформу и ИТС;
@@ -653,7 +657,7 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.7`: live metadata object использует schema `2` с полнотой и усечением;
+Текущий machine contract — `3.8`: live metadata object использует schema `2` с полнотой и усечением;
 успешные ответы поиска и graph lifecycle/loading
 несут структурированный `indexing`, ответы поиска — необязательный `semantic_failure`.
 Search hits/not-ready имеют schema `9` для `search_code` и `6` для docs-действий,

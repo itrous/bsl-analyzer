@@ -156,7 +156,10 @@ where
     // response to a request it has already seen cancelled, so the caller would never learn
     // the id, while the work it names would run on this daemon until its own deadline. The
     // synchronous branch answers such a request with its cancellation, and so does this one.
-    if enabled() && caller.0 && building && !ct.is_cancelled() {
+    // A worktree belongs to this connection only. A durable task can outlive
+    // both its permission to read and the exact generation it was waiting for.
+    // Use this tool's ordinary loading/retry envelope on a private view.
+    if diag.worktree.is_none() && enabled() && caller.0 && building && !ct.is_cancelled() {
         let ttl = ttl_ms();
         let options = TaskOptions::new()
             .with_ttl_ms(ttl)

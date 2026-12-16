@@ -213,6 +213,14 @@ pub(crate) fn request_shutdown(state: &mut GlobalState) -> bool {
 
 pub(crate) fn handle_request(state: &mut GlobalState, request: Request) -> Result<()> {
     let id = request.id.clone();
+    if state.analysis_host.is_worktree() {
+        state.respond(Response::new_err(
+            id,
+            ErrorCode::RequestFailed as i32,
+            "Metadata rename requires exclusive ownership of all affected disk files; reconnect to the main workspace".into(),
+        ));
+        return Ok(());
+    }
     if !state.metadata_rename.supported {
         state.respond(Response::new_err(
             id,

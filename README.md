@@ -214,6 +214,7 @@ bsl-analyzer mcp install \
 Подробности:
 
 - [Настройка MCP и профилей](docs/mcp/README.md)
+- Проверка другой версии расширения в VS Code и MCP с локальным примером. [Русский](docs/mcp/WORKTREE_EXTENSIONS.md) · [English](docs/mcp/WORKTREE_EXTENSIONS.en.md)
 - [Инструменты AI и расширение для 1С](docs/mcp/TOOLS_AND_EXTENSION.md)
 
 ## Куда идти дальше

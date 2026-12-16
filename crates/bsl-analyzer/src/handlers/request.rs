@@ -394,6 +394,12 @@ pub fn handle_rename(
             .push(TextEdit { range: lsp_location.range, new_text: new_name.clone() });
     }
 
+    if ctx.analysis.database().disk_file_opener().is_some()
+        && (!ctx.supports_workspace_edit_document_changes
+            || grouped.keys().any(|target| target != &uri))
+    {
+        anyhow::bail!("Worktree rename requires a versioned edit confined to the open document");
+    }
     let edit = if ctx.supports_workspace_edit_document_changes {
         // Versioned edits let the client discard a rename computed against a buffer it
         // has since changed. An unopened file carries `None` — its on-disk content is

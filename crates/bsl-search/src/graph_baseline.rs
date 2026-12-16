@@ -909,6 +909,49 @@ impl PostgresGraphBaselineAdapter {
         Ok(row.as_ref().map(row_to_node))
     }
 
+    /// Streams matching method rows with the hash from the same immutable snapshot.
+    /// The caller can discard hidden roots and stale files before applying its result cap.
+    /// A named lookup uses an exact id; a dictionary lookup matches the final query segment.
+    pub fn visit_hashed_methods(
+        &self,
+        snapshot_id: &str,
+        query: &str,
+        exact_id: bool,
+        mut visit: impl FnMut(GraphNodeRecord, [u8; 32]),
+    ) -> Result<(), SearchError> {
+        use postgres::fallible_iterator::FallibleIterator;
+
+        let mut client = self.conn()?;
+        let nodes = self.table("graph_nodes");
+        let files = self.table("graph_files");
+        let (predicate, value) = if exact_id {
+            ("n.id=$2", query.to_owned())
+        } else {
+            // The lower-level ranker also matches qualified dotted spellings.
+            // Their final name is present in the stored id of every possible match.
+            let tail = query.rsplit(['/', '.']).find(|seg| !seg.is_empty()).unwrap_or(query);
+            ("n.id ILIKE $2 ESCAPE '\\'", format!("%{}%", escape_like(tail)))
+        };
+        let sql = format!(
+            "SELECT n.id,n.kind,n.name,n.qualified,n.module,n.file_root_id,n.file_path,
+                    n.name_offset,n.sig_end,n.src_start,n.src_end,n.dispatch,n.is_export,n.addressable,f.content_hash
+             FROM {nodes} n JOIN {files} f ON f.snapshot_id=n.snapshot_id
+                 AND f.root_id=n.file_root_id AND f.path=n.file_path
+             WHERE n.snapshot_id=$1 AND {predicate} AND n.kind='method' AND n.addressable<>0"
+        );
+        let mut rows = client
+            .query_raw(&sql, [snapshot_id, value.as_str()])
+            .map_err(|error| pg_err("reading graph methods with file hashes", error))?;
+        while let Some(row) =
+            rows.next().map_err(|error| pg_err("reading a graph method", error))?
+        {
+            if let Ok(hash) = row.get::<_, Vec<u8>>(14).try_into() {
+                visit(row_to_node(&row), hash);
+            }
+        }
+        Ok(())
+    }
+
     pub fn fetch_nodes_batch(
         &self,
         snapshot_id: &str,

@@ -239,21 +239,45 @@ pub fn is_binary_fingerprint(path: &Path) -> bool {
 
 /// Capture content identity and legacy sidecar freshness once in the input owner.
 pub fn binary_fingerprint(path: &Path) -> std::io::Result<BinaryFingerprint> {
+    fingerprint(path, std::fs::File::open(path)?, &bsl_conventions::RealFs, |sidecar| {
+        std::fs::metadata(sidecar)?.modified()
+    })
+}
+
+/// Fingerprint a form using the same directory view and file-opening authority
+/// as its source inputs. Hashing streams the container without retaining it.
+pub fn binary_fingerprint_with(
+    path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+    mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<BinaryFingerprint> {
+    fingerprint(path, open(path)?, tree, |sidecar| open(sidecar)?.metadata()?.modified())
+}
+
+fn fingerprint(
+    path: &Path,
+    mut source: std::fs::File,
+    tree: &dyn bsl_conventions::DirTree,
+    mut modified: impl FnMut(&Path) -> std::io::Result<std::time::SystemTime>,
+) -> std::io::Result<BinaryFingerprint> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
-    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let mut digest = Sha256::new();
+    std::io::copy(&mut source, &mut digest)?;
+    let sha256 = format!("{:x}", digest.finalize());
     let mut stale = None;
     if path.file_name().is_some_and(|name| {
         name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
     }) {
         if let Some(parent) = path.parent() {
-            let sidecar = bsl_conventions::resolve_chain_ci(
+            let sidecar = bsl_conventions::resolve_stored_chain_ci_in(
+                tree,
                 parent,
                 &[ConventionalName::Form.canonical(), ConventionalName::FormJson.canonical()],
             );
-            let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            stale =
-                sidecar.as_deref().and_then(|sidecar| Some(modified(path)? > modified(sidecar)?));
+            stale = sidecar.and_then(|path| {
+                let binary = source.metadata().ok()?.modified().ok()?;
+                Some(binary > modified(&path).ok()?)
+            });
         }
     }
     Ok(BinaryFingerprint { sha256, legacy_sidecar_stale: stale })

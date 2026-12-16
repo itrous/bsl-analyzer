@@ -149,7 +149,7 @@ pub const DEFAULT_BODY_BUDGET_TOKENS: usize = 6000;
 /// Truncate `source` to the `remaining` char budget on a char boundary, decrementing the
 /// budget. Returns `true` if it had to truncate (or drop) the body. `None`/empty sources
 /// (the non-`bodies` details) consume nothing.
-fn clamp_to_budget(source: &mut Option<String>, remaining: &mut usize) -> bool {
+pub(crate) fn clamp_to_budget(source: &mut Option<String>, remaining: &mut usize) -> bool {
     let Some(text) = source else { return false };
     if text.len() <= *remaining {
         *remaining -= text.len();

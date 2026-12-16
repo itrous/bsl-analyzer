@@ -1,0 +1,511 @@
+//! Serialized publication of the two event streams. No backend, journal token
+//! or search index survives the end of the connection.
+
+use std::{
+    collections::HashSet,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use bsl_search::worktree::{WorktreeSearchIndex, WorktreeSearchSession, WorktreeVectorError};
+use ide_host_core::{WorkspaceBackend, WorkspaceSnapshot, WorktreeBackend};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use project_model::WorktreeRootReader;
+
+use super::{
+    graph::SessionGraph, lock_recover, pool, Control, DiagnosticsState, Publication, SessionFiles,
+    SessionIndex, Ticket,
+};
+use crate::SharedState;
+
+/// notify's recursive watcher follows links. Register only the directories
+/// actually reachable from the pinned replacement descriptors.
+fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<RecommendedWatcher> {
+    let sink = control.clone();
+    let mut watcher =
+        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+            Ok(event) if event.need_rescan() || event.paths.is_empty() => sink.rescan(),
+            Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+            Ok(event) => {
+                for path in event.paths {
+                    sink.send(path);
+                }
+            }
+            Err(_) => sink.rescan(),
+        })
+        .map_err(io::Error::other)?;
+    let mut bytes = 0usize;
+    for root in &control.view.replacements {
+        let exclusions = control.view.project.source_exclusions();
+        let reader = WorktreeRootReader::new(root, exclusions)?;
+        let mut pending = vec![root.canonical.clone()];
+        let mut seen = HashSet::new();
+        while let Some(path) = pending.pop() {
+            if control.stopped() {
+                return Err(interrupted());
+            }
+            if !root.permits_path(&path, exclusions)? {
+                continue;
+            }
+            // The parent is already watched. A directory can be removed between
+            // discovery and registration without invalidating the entire session.
+            let physical = match path.canonicalize() {
+                Ok(path) => path,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !seen.insert(physical) {
+                continue;
+            }
+            bytes = bytes.saturating_add(1024 + path.as_os_str().len() * 4);
+            charge.grow(bytes)?;
+            if let Err(error) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+                if !path.try_exists()? {
+                    continue;
+                }
+                return Err(io::Error::other(error));
+            }
+            let entries = match reader.read_dir(&path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for name in entries {
+                let child = path.join(name?);
+                if child.is_dir() {
+                    // Reserve the path while it is queued, before visiting a wide tree.
+                    bytes = bytes
+                        .saturating_add(size_of::<std::path::PathBuf>() + child.as_os_str().len());
+                    charge.grow(bytes)?;
+                    pending.push(child);
+                }
+            }
+        }
+        reader.validate_binding()?;
+    }
+    charge.resize(bytes)?;
+    Ok(watcher)
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "worktree inputs moved")
+}
+
+struct Builder<'a> {
+    control: &'a Arc<Control>,
+    disk: &'a DiagnosticsState,
+    owner: SharedState,
+    ticket: &'a mut Ticket,
+    search: Option<WorktreeSearchSession>,
+    watcher: Option<(RecommendedWatcher, pool::Reservation)>,
+}
+
+pub(super) fn run(
+    control: &Arc<Control>,
+    disk: &DiagnosticsState,
+    ticket: &mut Ticket,
+    owner: SharedState,
+    mcp: bool,
+    events: Receiver<()>,
+) -> io::Result<()> {
+    let search = mcp
+        .then(|| {
+            WorktreeSearchSession::with_request_timeout(
+                ticket.budget,
+                ticket.storage.pool.max_request_time(),
+            )
+        })
+        .transpose()
+        .map_err(io::Error::other)?;
+    let drain = ticket.storage.pool.owner_drain(&owner)?;
+    let mut worker = Builder { control, disk, owner, ticket, search, watcher: None };
+    let mut last_drain = Instant::now();
+    let mut next_retry = Instant::now();
+    let mut pause = None;
+    while !control.stopped() {
+        if last_drain.elapsed() >= Duration::from_millis(500) {
+            if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = drain.try_send(()) {
+                return Err(io::Error::other("workspace change monitoring stopped"));
+            }
+            worker.ticket.opener.validate_binding()?;
+            last_drain = Instant::now();
+        }
+        match worker.owner.diagnostics().worktree_generation()? {
+            Some(generation) if !control.owner.disk_gate().is_frozen() => {
+                let (base, published, index) = {
+                    let p = lock_recover(&control.published);
+                    (p.base, p.sequence, p.index.clone())
+                };
+                if generation != base
+                    || published != control.sequence.load(Ordering::Acquire)
+                    || worker.profile_changed(index.as_deref())
+                {
+                    drop(index);
+                    let before = control.pool.completed_vectors();
+                    // Salsa unwinds a deferred read whose revision moved.
+                    // Retry the entire publication just like a raced file read.
+                    let update =
+                        salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| worker.update()))
+                            .unwrap_or_else(|_| Err(interrupted()));
+                    match update {
+                        Ok(()) => pause = None,
+                        Err(e) if e.kind() == io::ErrorKind::OutOfMemory && pause.is_none() => {
+                            // The failed attempt has released all disk locks and
+                            // permits. Reconcile from scratch after the batch.
+                            pause = Some(
+                                control
+                                    .pool
+                                    .pause_vectors(before, || control.stopped())
+                                    .ok_or(e)?,
+                            );
+                            control.rescan();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            control.rescan();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else if let Some(index) = index {
+                    if Instant::now() >= next_retry {
+                        worker.start_vectors(index)?;
+                        next_retry = Instant::now() + Duration::from_millis(300);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = events.recv_timeout(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+impl Builder<'_> {
+    // A busy engine is distinct from an explicitly removed provider. Contention
+    // must not discard compatible paid vectors or rebuild the view.
+    fn embedder(&self) -> Result<Option<bsl_search::Embedder>, ()> {
+        if self.ticket.budget.is_none() {
+            return Ok(None);
+        }
+        let guard = self.owner.search_engine().try_snapshot().ok_or(())?;
+        Ok(guard.as_ref().and_then(|engine| engine.embedder_clone()))
+    }
+
+    fn profile_changed(&self, index: Option<&SessionIndex>) -> bool {
+        let Some(index) = index else { return false };
+        match self.embedder() {
+            Ok(Some(current)) => !index.search.accepts_query_profile(&current),
+            Ok(None) => index.search.query_embedder().is_some(),
+            Err(()) => false,
+        }
+    }
+
+    fn update(&mut self) -> io::Result<()> {
+        let control = self.control;
+        let cancelled = || control.stopped();
+        let pool = self.ticket.storage.pool.clone();
+        let _permit = pool.acquire(cancelled)?;
+        let (sequence, pending) = control.take_pending();
+        let full = pending.full;
+        let mut changed = pending.paths;
+        self.ticket.opener.validate_binding()?;
+        changed.sort();
+        changed.dedup();
+        if self.watcher.is_none() || full || changed.iter().any(|p| p.is_dir() || !p.exists()) {
+            let mut charge = pool.reserve(0)?;
+            self.watcher = Some((watch(control, &mut charge)?, charge));
+        }
+        let (previous_base, previous, prior) = {
+            let p = lock_recover(&control.published);
+            (p.base, p.generation, p.index.clone())
+        };
+        let _base_read = control.owner.disk_gate().try_read().map_err(|_| interrupted())?;
+        // Snapshot vectors contain independent path copies. Reserve their
+        // working set before cloning the catalog, including on journal replay.
+        let _snapshot =
+            pool.reserve(WorktreeBackend::storage_estimate(&control.owner.catalog()))?;
+        let publication = self
+            .owner
+            .diagnostics()
+            .try_worktree_publication(previous_base)
+            .ok_or_else(interrupted)?;
+        let base = publication.snapshot;
+        let project = publication.project;
+        self.ticket.cache.verify_project(&project)?;
+        let excluded = self.ticket.cache.exclusions(&project.root);
+        let (roots, rejected) = crate::project::workspace_roots(&control.view.project, &excluded);
+        if !rejected.is_empty() {
+            return Err(io::Error::other("ambiguous roots for worktree sources"));
+        }
+        let guard = self
+            .disk
+            .disk_gate
+            .begin_write(Duration::from_secs(5), &cancelled)
+            .map_err(|_| interrupted())?;
+        let saved = self.disk.take_worktree_backend();
+        let changes = publication.changes;
+        let view = &control.view;
+        let mut reserve =
+            |bytes: usize| self.ticket.storage.grow(pool::INITIAL.saturating_add(bytes));
+        let mut backend = match (saved, changes) {
+            (Some(mut backend), Some(changes)) => {
+                WorktreeBackend::replay(
+                    &mut backend,
+                    view,
+                    &base,
+                    &changes,
+                    &mut reserve,
+                    cancelled,
+                )?;
+                if full {
+                    changed = view.replacements.iter().map(|r| r.canonical.clone()).collect();
+                }
+                if !changed.is_empty() {
+                    WorktreeBackend::refresh(
+                        &mut backend,
+                        view,
+                        &changed,
+                        &mut reserve,
+                        cancelled,
+                    )?;
+                }
+                backend
+            }
+            (old, _) => {
+                // All session readers drained. Drop this storage before reusing its
+                // reservation, preserving only the document path interner.
+                drop(old);
+                let mut backend = WorktreeBackend::prepare(
+                    &base,
+                    view,
+                    self.disk.catalog.clone(),
+                    &mut reserve,
+                    cancelled,
+                )?;
+                if previous != 0 {
+                    backend.publish_full_rebuild_from(previous);
+                }
+                backend
+            }
+        };
+        if cancelled() || control.base_generation() != Some(base.generation) {
+            return Err(interrupted());
+        }
+        let mut current = backend.snapshot();
+        if previous == current.generation && previous_base != base.generation {
+            // Moving the masked base changes which shared hits are valid even if
+            // none of the session's semantic inputs changed.
+            backend.publish_full_rebuild_from(previous);
+            current = backend.snapshot();
+        }
+        let index = if let Some(search) = &self.search {
+            let (shared, _) = crate::project::workspace_roots(&project, &excluded);
+            let files =
+                IndexInputs { base: &base, current: &current, roots: roots.clone(), shared };
+            Some(self.index(&backend, files, search, prior.as_deref())?)
+        } else {
+            None
+        };
+        WorktreeBackend::validate_binding(&backend)?;
+        if control.base_generation() != Some(base.generation)
+            || cancelled()
+            || sequence != control.sequence.load(Ordering::Acquire)
+        {
+            return Err(interrupted());
+        }
+        self.ticket.storage.resize(
+            pool::INITIAL.saturating_add(WorktreeBackend::storage_estimate(&self.disk.catalog)),
+        )?;
+        self.disk.publish_worktree(backend, &current, roots);
+        let mut published = lock_recover(&control.published);
+        if cancelled() {
+            return Err(interrupted());
+        }
+        *published = Publication {
+            sequence,
+            generation: current.generation,
+            base: base.generation,
+            index,
+            failed: None,
+        };
+        drop(published);
+        guard.finish();
+        crate::workspace_handle::notify_generation(self.disk, current.generation);
+        tracing::debug!(
+            session = self.ticket.id,
+            base = base.generation,
+            generation = current.generation,
+            reserved_bytes = pool.used(),
+            "published worktree disk view"
+        );
+        Ok(())
+    }
+
+    fn index(
+        &self,
+        backend: &WorkspaceBackend,
+        input: IndexInputs<'_>,
+        search: &WorktreeSearchSession,
+        previous: Option<&SessionIndex>,
+    ) -> io::Result<Arc<SessionIndex>> {
+        let generation = input.current.generation;
+        let mut charge = self.ticket.storage.pool.reserve(
+            input.current.files.len().saturating_mul(384).saturating_add(search.estimated_bytes()),
+        )?;
+        let cancelled = || self.control.stopped();
+        let files = SessionFiles::build(
+            self.ticket.view.clone(),
+            input.base,
+            input.current,
+            input.shared,
+            input.roots,
+            &mut charge,
+            &cancelled,
+        )?;
+        let search = search
+            .prepare_cancellable(
+                files.modules.iter().map(|(key, text)| (key.clone(), text.as_ref())),
+                // A busy shared engine cannot invalidate paid vectors. Reuse the
+                // profile for preparation and check the live profile on every send.
+                self.embedder()
+                    .unwrap_or_else(|_| previous.and_then(|i| i.search.query_embedder())),
+                previous.map(|index| index.search.as_ref()),
+                cancelled,
+            )
+            .map_err(io::Error::other)?;
+        let graph = SessionGraph::build(self.ticket.id, generation, &files, backend, cancelled)?;
+        charge.resize(
+            files
+                .estimated_bytes()
+                .saturating_add(search.estimated_bytes())
+                .saturating_add(graph.estimated_bytes()),
+        )?;
+        Ok(Arc::new(SessionIndex {
+            session_id: self.ticket.id,
+            generation,
+            files,
+            graph,
+            search,
+            shared_search_db: Some(self.ticket.cache.search_db_path()),
+            _charge: charge,
+            vectors: Mutex::default(),
+            embedding: AtomicBool::new(false),
+        }))
+    }
+
+    fn start_vectors(&self, index: Arc<SessionIndex>) -> io::Result<()> {
+        if self.ticket.budget.is_none()
+            || index.embedding.load(Ordering::Acquire)
+            || !matches!(
+                index.search.status().reason,
+                Some(WorktreeVectorError::Pending | WorktreeVectorError::MemoryLimit)
+            )
+        {
+            return Ok(());
+        }
+        let pool = &self.ticket.storage.pool;
+        let Some(permit) = pool.try_vector() else { return Ok(()) };
+        let Ok(reservation) = pool.reserve(index.search.vector_reserve_bytes()) else {
+            index.search.defer_for_memory();
+            return Ok(());
+        };
+        let control = Arc::downgrade(self.control);
+        let live = self.control.owners.enter();
+        let owner = self.owner.clone();
+        let publication = Arc::downgrade(&index);
+        let search = Arc::downgrade(&index.search);
+        let before = index.search.estimated_bytes();
+        index.embedding.store(true, Ordering::Release);
+        let spawned =
+            std::thread::Builder::new().name("bsl-worktree-embed".into()).spawn(move || {
+                let _live = live;
+                let _permit = permit;
+                // Even if the generation has already retired, release the
+                // temporary HTTP charge before waking a waiting publisher.
+                let mut retained = reservation;
+                let _ = WorktreeSearchIndex::embed_pending(&search, |sources| {
+                    use crate::workspace_lease::LeaseOperationOutcome;
+                    let control = control.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
+                    let current = publication.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
+                    let p = lock_recover(&control.published);
+                    if !control.matches_session(&p)
+                        || !p
+                            .index
+                            .as_ref()
+                            .is_some_and(|published| Arc::ptr_eq(published, &current))
+                    {
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
+                    let base = p.base;
+                    drop(p);
+                    if sources.iter().any(|key| !current.files.saved_input_matches(key)) {
+                        control.rescan();
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
+                    if control.owner.disk_gate().is_frozen() {
+                        return Err(WorktreeVectorError::Busy);
+                    }
+                    if control.owner.try_ready_generation().ok_or(WorktreeVectorError::Busy)?
+                        != base
+                    {
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
+                    control.validate_binding().map_err(|_| WorktreeVectorError::Cancelled)?;
+                    let lease = owner.workspace_lease();
+                    if !lease.is_managed()
+                        || lease.is_superseded()
+                        || lease.coordination_failed()
+                        || lease.is_released()
+                        || !lease.scope_matches_project()
+                    {
+                        return Err(WorktreeVectorError::OwnerLost);
+                    }
+                    match lease.publish_short(&mut (), |_| Ok::<_, std::convert::Infallible>(())) {
+                        LeaseOperationOutcome::Applied(()) => {}
+                        LeaseOperationOutcome::TransientRefusal => {
+                            return Err(WorktreeVectorError::Busy)
+                        }
+                        LeaseOperationOutcome::Superseded
+                        | LeaseOperationOutcome::Released
+                        | LeaseOperationOutcome::OperationError(_) => {
+                            return Err(WorktreeVectorError::OwnerLost)
+                        }
+                    }
+                    let engines =
+                        owner.search_engine().try_snapshot().ok_or(WorktreeVectorError::Busy)?;
+                    let Some(embedder) =
+                        engines.as_ref().and_then(|engine| engine.embedder_clone())
+                    else {
+                        return Err(WorktreeVectorError::ProviderUnavailable);
+                    };
+                    if !current.search.accepts_query_profile(&embedder)
+                        || !control.matches_session(&lock_recover(&control.published))
+                    {
+                        return Err(WorktreeVectorError::Cancelled);
+                    }
+                    Ok(())
+                });
+                if let Some(index) = publication.upgrade() {
+                    let _ = retained.resize(index.search.estimated_bytes().saturating_sub(before));
+                    *lock_recover(&index.vectors) = Some(retained);
+                    index.embedding.store(false, Ordering::Release);
+                }
+            });
+        if spawned.is_err() {
+            index.search.defer_for_memory();
+            index.embedding.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+struct IndexInputs<'a> {
+    base: &'a WorkspaceSnapshot,
+    current: &'a WorkspaceSnapshot,
+    roots: bsl_search::WorkspaceRoots,
+    shared: bsl_search::WorkspaceRoots,
+}

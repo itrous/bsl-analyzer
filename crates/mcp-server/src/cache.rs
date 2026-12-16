@@ -221,6 +221,39 @@ impl WorkspaceCacheLayout {
         self.validate_source_placement(project)
     }
 
+    /// Check both spellings before the broker creates any directories. A session may
+    /// replace an extension outside the workspace but may never own a daemon output.
+    pub fn validate_worktree_outputs(
+        &self,
+        view: &project_model::WorktreeProject,
+        additional: impl IntoIterator<Item = PathBuf>,
+    ) -> std::io::Result<()> {
+        let overlaps = |first: &Path, second: &Path| {
+            stdx::path_exclusion::strip_within(first, second).is_some()
+                || stdx::path_exclusion::strip_within(second, first).is_some()
+        };
+        for output in self.placement_exclusions(&view.project.root).into_iter().chain(additional) {
+            let absolute = std::path::absolute(output)?;
+            let resolved = canonicalize_nearest_with(&absolute, |p| match p.symlink_metadata() {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            })?;
+            let declared = lexical_normalize(&absolute);
+            for replacement in &view.bindings {
+                for root in [&replacement.declared, &replacement.canonical] {
+                    if overlaps(&declared, root) || overlaps(&resolved, root) {
+                        return Err(invalid(format!(
+                            "worktree extension {} overlaps a service or output path",
+                            replacement.name,
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn overlapping_source_root(
         project: &project_model::Project,
         output: &Path,
@@ -642,9 +675,16 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn canonicalize_nearest(path: &Path) -> std::io::Result<PathBuf> {
+    canonicalize_nearest_with(path, |p| Ok(p.exists()))
+}
+
+fn canonicalize_nearest_with(
+    path: &Path,
+    present: impl Fn(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<PathBuf> {
     let mut ancestor = path;
     let mut suffix = Vec::new();
-    while !ancestor.exists() {
+    while !present(ancestor)? {
         let component = ancestor
             .components()
             .next_back()
