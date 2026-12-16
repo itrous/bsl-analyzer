@@ -39,7 +39,7 @@ pub fn answer(
             // client starts its rewrite. The signal must still be in force when that answer
             // arrives, so the deadline covers both that wait and the requested duration.
             let requested = Duration::from_secs(seconds.unwrap_or(DEFAULT_PAUSE_SECONDS).max(1))
-                .min(read_gate::MAX_PAUSE);
+                .min(Duration::from_secs(30 * 60));
             let lasting = requested.saturating_add(read_gate::SETTLE);
             read_gate::pause(workspace_root, lasting).map_err(|error| {
                 McpError::internal_error(format!("cannot write the pause signal: {error}"), None)

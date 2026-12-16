@@ -97,7 +97,8 @@ pub const SIGNAL_FILE: &str = "watch-paused";
 /// What an empty (or unreadable-as-a-number) signal file means: a lease from its mtime.
 pub const EMPTY_FILE_LEASE: Duration = Duration::from_secs(120);
 /// The longest a pause lasts past the signal file's mtime, whatever deadline it states.
-pub const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// Includes the margin a tool adds for its settle wait around a requested 30-minute pause.
+pub const MAX_PAUSE: Duration = Duration::from_secs(30 * 60 + 3);
 /// How long a gate trusts what it read before it looks at the file again.
 pub const DEFAULT_TTL: Duration = Duration::from_millis(50);
 /// Longest single sleep of [`wait_until_open`]: the bound on how late a resume is noticed.
