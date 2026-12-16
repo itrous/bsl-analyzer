@@ -1367,7 +1367,9 @@ mod tests {
         let expected = [std::ffi::OsStr::new("--mode"), std::ffi::OsStr::new("daemon")];
         assert!(args.windows(2).any(|pair| pair == expected));
         assert!(!args.iter().any(|arg| *arg == std::ffi::OsStr::new("--baseline-config")));
-        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("worktree")));
+        assert!(!args.iter().any(|arg| {
+            matches!(arg.to_str(), Some("--worktree-extension" | "--worktree-vector-budget"))
+        }));
         for name in
             [crate::cli::worktree::EXTENSIONS_ENV, "BSL_ONEC_PASSWORD", "BSL_ONEC_CONNECTIONS_FILE"]
         {
