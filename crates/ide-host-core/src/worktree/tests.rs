@@ -73,10 +73,7 @@ fn role_mismatch_symlink_metadata_is_skipped() {
     write(&root.join("descriptor.txt"), "<Catalog/>");
     symlink("../descriptor.txt", root.join("Catalogs/Phantom.xml")).unwrap();
     let local = prepare(&stand);
-    let listing = local
-        .database()
-        .metadata_listing_snapshot(&root.to_string_lossy())
-        .unwrap();
+    let listing = local.database().metadata_listing_snapshot(&root.to_string_lossy()).unwrap();
     assert!(!listing.entries.iter().any(|entry| entry.name == "Phantom"));
 }
 
