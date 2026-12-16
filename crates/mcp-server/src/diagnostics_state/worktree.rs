@@ -29,6 +29,9 @@ impl DiagnosticsState {
     }
 
     pub(crate) fn worktree_generation(&self) -> std::io::Result<Option<u64>> {
+        if self.disk_gate.recovery_required() {
+            return Err(std::io::Error::other(super::DISK_RECOVERY_REQUIRED));
+        }
         let Some(inner) = self.inner.try_lock() else { return Ok(None) };
         match &inner.status {
             DiagnosticsStatus::Ready { .. } if inner.invalid_configuration.is_none() => {
