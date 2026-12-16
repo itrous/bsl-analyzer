@@ -146,10 +146,10 @@ pub(super) fn run(
     let mut last_drain = Instant::now();
     let mut next_retry = Instant::now();
     let reconcile = disk.worktree_reconcile_interval();
-    let mut next_reconcile = Instant::now() + reconcile;
+    let mut next_reconcile = Instant::now().checked_add(reconcile);
     let mut pause = None;
     while !control.stopped() {
-        let reconcile_due = Instant::now() >= next_reconcile;
+        let reconcile_due = next_reconcile.is_some_and(|at| Instant::now() >= at);
         if reconcile_due && worker.replacement_sources_changed() {
             // File events can be missed (a write through a hard link or another
             // host on a network volume); only a real difference fences requests.
@@ -209,7 +209,7 @@ pub(super) fn run(
         if reconcile_due {
             // Pace from the completed pass so a slow full scan cannot starve the
             // vector scheduler's otherwise-reachable branch on every iteration.
-            next_reconcile = Instant::now() + reconcile;
+            next_reconcile = Instant::now().checked_add(reconcile);
         }
         let _ = events.recv_timeout(Duration::from_millis(100));
     }
@@ -228,8 +228,11 @@ impl Builder<'_> {
     }
 
     fn replacement_sources_changed(&self) -> bool {
+        use std::collections::HashMap;
         let Ok(snapshot) = self.disk.workspace_snapshot() else { return false };
         let Some(opener) = snapshot.disk_file_opener() else { return false };
+        let forms: HashMap<_, _> = snapshot.ordinary_form_fingerprints.iter().cloned().collect();
+        let mut expected = HashMap::new();
         for file in &snapshot.files {
             if file.root_id != base_db::BSL_SOURCE_ROOT
                 && file.root_id != base_db::METADATA_SOURCE_ROOT
@@ -245,9 +248,12 @@ impl Builder<'_> {
             {
                 continue;
             }
+            expected.insert(file.path.clone(), file.state);
             match file.state {
                 DiskFileState::Readable { revision: 0 } => {
-                    if !file.path.exists() {
+                    let current =
+                        bsl_metadata::inspection_sources::binary_fingerprint(&file.path).ok();
+                    if !file.path.exists() || forms.get(&file.path).cloned().flatten() != current {
                         return true;
                     }
                 }
@@ -265,6 +271,49 @@ impl Builder<'_> {
                     }
                 }
                 DiskFileState::Deleted => {}
+            }
+        }
+        let exclusions = self.ticket.view.project.source_exclusions();
+        for root in &self.ticket.view.replacements {
+            let Ok(reader) = WorktreeRootReader::new(root, exclusions) else { return true };
+            let mut stack = vec![root.canonical.clone()];
+            let mut seen = HashSet::new();
+            while let Some(dir) = stack.pop() {
+                if !seen.insert(dir.clone()) {
+                    continue;
+                }
+                let Ok(entries) = reader.read_dir(&dir) else { return true };
+                for entry in entries {
+                    let Ok(name) = entry else { return true };
+                    let path = dir.join(name);
+                    if project_model::workspace_walk::path_crosses_a_link_cycle(&path) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(&path) else { return true };
+                    if meta.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if !meta.is_file() && !meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if exclusions.is_excluded_resolved(&path) {
+                        continue;
+                    }
+                    if !matches!(root.permits_path(&path, exclusions), Ok(true)) {
+                        continue;
+                    }
+                    let canonical = path.canonicalize().ok();
+                    if expected.contains_key(&path)
+                        || canonical.as_ref().is_some_and(|path| expected.contains_key(path))
+                    {
+                        continue;
+                    }
+                    let role_path = canonical.as_deref().unwrap_or(&path);
+                    if project_model::file_role(role_path) != project_model::FileRole::Ignored {
+                        return true;
+                    }
+                }
             }
         }
         false
