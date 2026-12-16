@@ -539,12 +539,9 @@ impl WorkspaceCacheLayout {
 /// `.swept-` claim. Best effort: an orphaned registration names a directory that no longer
 /// exists and is ignored by every reader.
 pub(crate) fn forget_registration(family: &Path, name: &str) {
-    let Some(digest) = name.strip_prefix(SWEPT_DIR_PREFIX) else {
-        let _ = std::fs::remove_file(family.join(format!("{name}{SCOPE_REGISTRATION_SUFFIX}")));
-        return;
-    };
-    // Finishing an old `.swept-<digest>` cleanup must not drop a registration a fresh start
-    // has already written for a re-created `<digest>` directory.
+    let digest = name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(name);
+    // Finishing removal of `<digest>` (normal or `.swept-<digest>`) must not drop a
+    // registration a fresh start has already written for a re-created `<digest>` directory.
     if family.join(digest).exists() {
         return;
     }

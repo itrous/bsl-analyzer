@@ -264,6 +264,8 @@ pub struct CacheEntry {
     /// The moment the inventory judged this entry; removal re-applies the selection rule at
     /// the same moment against fresh registrations.
     plan_now: SystemTime,
+    /// Whether the walk that produced `modified` saw every entry and timestamp.
+    measure_complete: bool,
 }
 
 impl CacheEntry {
@@ -356,10 +358,12 @@ pub(crate) type Registrations = HashMap<String, (PathBuf, u64)>;
 pub(crate) fn read_registrations(family: &Path) -> Registrations {
     let mut found = Registrations::new();
     let Ok(read) = std::fs::read_dir(family) else { return found };
-    for entry in read.take(2 * SWEEP_ENTRY_LIMIT).flatten() {
+    for entry in read {
+        let Ok(entry) = entry else { return Registrations::new() };
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(digest) = name.strip_suffix(SCOPE_REGISTRATION_SUFFIX) else { continue };
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let Ok(kind) = entry.file_type() else { return Registrations::new() };
+        if !kind.is_file() {
             continue;
         }
         // An orphaned file naming a digest whose directory is gone proves nothing about which
@@ -368,9 +372,15 @@ pub(crate) fn read_registrations(family: &Path) -> Registrations {
             continue;
         }
         // gate-exempt: cache family bookkeeping, not a configuration source
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let Some((secs, workspace)) = text.split_once('\n') else { continue };
-        let Ok(secs) = secs.trim().parse::<u64>() else { continue };
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            return Registrations::new();
+        };
+        let Some((secs, workspace)) = text.split_once('\n') else {
+            return Registrations::new();
+        };
+        let Ok(secs) = secs.trim().parse::<u64>() else {
+            return Registrations::new();
+        };
         if workspace.is_empty() {
             continue;
         }
@@ -434,8 +444,8 @@ pub(crate) fn sweep_supersedes(dir: &Path, now: SystemTime, registrations: &Regi
     if tree != Some(TreeExistence::Present) {
         return false;
     }
-    let (_, _, modified) = measure(dir);
-    let scope = standing(&name, named_tree.as_deref(), modified, now, registrations);
+    let (_, _, modified, complete) = measure(dir);
+    let scope = standing(&name, named_tree.as_deref(), modified, now, complete, registrations);
     supersedes_by_rule(&lease, tree, scope, identity_unreadable)
 }
 
@@ -458,15 +468,17 @@ fn standing(
     workspace: Option<&Path>,
     modified: Option<SystemTime>,
     now: SystemTime,
+    measure_complete: bool,
     registrations: &Registrations,
 ) -> Standing {
     if registrations.get(name).is_some_and(|(_, secs)| registration_is_live(*secs, now)) {
         return Standing::Registered;
     }
     let Some(workspace) = workspace else { return Standing::Unknown };
-    let unwritten = modified
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age >= SCOPE_REGISTRATION_TTL);
+    let unwritten = measure_complete
+        && modified
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SCOPE_REGISTRATION_TTL);
     let another_is_current = registrations.iter().any(|(digest, (tree, secs))| {
         digest != name && tree == workspace && registration_proves_live_start(*secs, now)
     });
@@ -485,7 +497,7 @@ fn describe(
 ) -> CacheEntry {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let claimed = name.starts_with(SWEPT_DIR_PREFIX);
-    let (size_bytes, files, modified) = measure(path);
+    let (size_bytes, files, modified, measure_complete) = measure(path);
     let marker = read_marker(path);
     let lease = lease_state(path);
     let named_tree = marker.clone().or_else(|| match &lease {
@@ -508,6 +520,7 @@ fn describe(
         }),
         modified,
         now,
+        measure_complete,
         registrations,
     );
     let selection = select(claimed, &lease, tree, age, identity_unreadable, scope, &name, named);
@@ -526,6 +539,7 @@ fn describe(
         sweep_would_remove,
         selection,
         plan_now: now,
+        measure_complete,
     }
 }
 
@@ -609,6 +623,7 @@ fn select(
         };
     }
     match tree {
+        None if scope == Standing::Registered => Selection::Keep(KeepReason::RegisteredScope),
         None => Selection::Prune(PruneReason::Unidentified),
         Some(TreeExistence::Gone) => Selection::Prune(PruneReason::WorkspaceGone),
         _ if was_named => Selection::Prune(PruneReason::NamedExplicitly),
@@ -619,6 +634,9 @@ fn select(
             Standing::Superseded => Selection::Prune(PruneReason::Superseded),
             Standing::Unknown => Selection::Keep(KeepReason::WorkspacePresent),
         },
+        Some(TreeExistence::Unknown) if scope == Standing::Registered => {
+            Selection::Keep(KeepReason::RegisteredScope)
+        }
         Some(TreeExistence::Unknown) => Selection::Keep(KeepReason::WorkspaceUnknown),
     }
 }
@@ -630,26 +648,50 @@ fn read_marker(dir: &Path) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
-/// Bytes, file count and the newest modification time inside `dir`. Symlinks are counted as
-/// entries and never followed, so a link out of the family is neither measured nor removed
-/// through it.
-fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>) {
+/// Bytes, file count, the newest modification time inside `dir`, and whether every entry
+/// and timestamp could be read. Symlinks are counted as entries and never followed, so a
+/// link out of the family is neither measured nor removed through it. An incomplete walk
+/// cannot prove that nothing was written.
+fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
     let mut bytes = 0;
     let mut files = 0;
-    let mut newest = std::fs::metadata(dir).and_then(|meta| meta.modified()).ok();
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
+    let mut complete = true;
+    let mut newest = match std::fs::metadata(dir).and_then(|meta| meta.modified()) {
+        Ok(modified) => Some(modified),
+        Err(_) => {
+            complete = false;
+            None
+        }
+    };
+    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
         if !meta.is_dir() {
             bytes += meta.len();
             files += 1;
         }
-        if let Ok(modified) = meta.modified() {
-            if newest.is_none_or(|current| modified > current) {
-                newest = Some(modified);
+        match meta.modified() {
+            Ok(modified) => {
+                if newest.is_none_or(|current| modified > current) {
+                    newest = Some(modified);
+                }
             }
+            Err(_) => complete = false,
         }
     }
-    (bytes, files, newest)
+    (bytes, files, newest, complete)
 }
 
 /// Remove one selected entry, the way the automatic sweep does: claim it by a rename first, then
@@ -717,6 +759,7 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             workspace.as_deref(),
             entry.modified,
             entry.plan_now,
+            entry.measure_complete,
             &registrations,
         );
         if scope != Standing::Superseded {
@@ -732,10 +775,14 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             format!("{} now holds a live writer lease", entry.name),
         ));
     }
-    if matches!(
-        (measure(&entry.path).2, entry.modified),
-        (Some(now), Some(when_read)) if now > when_read
-    ) {
+    let (_, _, newest, complete) = measure(&entry.path);
+    if !complete {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} could not be measured for removal", entry.name),
+        ));
+    }
+    if matches!((newest, entry.modified), (Some(now), Some(when_read)) if now > when_read) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} was written to while the plan was being made", entry.name),
@@ -1398,6 +1445,34 @@ mod tests {
         assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
         sweeper(&family).sweep_family_at(now);
         assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[test]
+    fn a_live_registration_survives_without_marker_or_lease() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        family.entry("current");
+        register(&family, "current", tree.path(), now);
+        let inventory = family.read_at(now);
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+    }
+
+    #[test]
+    fn finishing_a_removal_keeps_a_recreated_digest_registration() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        let old = of_tree(&family, "old", tree.path());
+        register(&family, "old", tree.path(), now - Duration::from_secs(60));
+        std::fs::rename(&old, family.path().join(".swept-old")).unwrap();
+        of_tree(&family, "old", tree.path());
+        register(&family, "old", tree.path(), now);
+        crate::cache::forget_registration(family.path(), "old");
+        assert!(family.path().join("old.scope").is_file());
     }
 
     #[test]
