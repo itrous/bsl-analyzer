@@ -1415,13 +1415,12 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
                     state.workspace_batch_token = None;
                     return Ok(());
                 }
-                Task::SharedWorkspaceSeedReady { epoch } => {
-                    if *epoch == state.shared_view_epoch {
-                        *state.shared_seed_snapshot.lock().unwrap_or_else(|p| p.into_inner()) =
-                            None;
-                        state.shared_seed_running = false;
-                        state.shared_seed_queued = true;
-                    }
+                Task::SharedWorkspaceSeedReady { .. } => {
+                    // A cancelled seed releases the one-per-session slot even when its
+                    // epoch was already replaced: the replacement view still owes a seed.
+                    *state.shared_seed_snapshot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    state.shared_seed_running = false;
+                    state.shared_seed_queued = true;
                     return Ok(());
                 }
                 Task::AnalysisScopeReady { generation, .. } => {
@@ -9678,7 +9677,7 @@ mod tests {
         };
         assert!(generation > 0, "the owner has a nonempty disk seed");
 
-        for event in ["workspace_changed", "seed_unavailable", "save", "close"] {
+        for event in ["workspace_changed", "seed_unavailable", "stale_seed_cancelled", "save", "close"] {
             let (sender, _receiver) = crossbeam_channel::unbounded();
             let mut state = GlobalState::new_shared(sender, owner.clone());
             apply_shared_project(&mut state, root.path().to_path_buf(), project.clone());
@@ -9714,6 +9713,24 @@ mod tests {
                     state.shared_seed_queued = false;
                     let epoch = state.shared_view_epoch;
                     handle_task(&mut state, Task::SharedWorkspaceSeedReady { epoch }).unwrap();
+                }
+                "stale_seed_cancelled" => {
+                    state.shared_seed_running = true;
+                    state.shared_seed_queued = false;
+                    let stale = state.shared_view_epoch;
+                    state.shared_view_epoch = stale.wrapping_add(1);
+                    handle_task(
+                        &mut state,
+                        Task::DiskReadCompleted {
+                            epoch: u64::MAX,
+                            task: Box::new(Task::SharedWorkspaceSeedReady { epoch: stale }),
+                            cancelled: Box::new(Task::SharedWorkspaceSeedReady { epoch: stale }),
+                        },
+                    )
+                    .unwrap();
+                    assert!(!state.shared_seed_running, "a stale cancelled seed released the slot");
+                    assert!(state.shared_seed_queued, "the replacing view still owes its seed");
+                    state.shared_view_epoch = stale;
                 }
                 "save" => {
                     crate::handlers::notification::handle_did_save(
