@@ -3031,7 +3031,7 @@ mod tests {
     }
 
     fn gated_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
         read_gate::register_gate(read_gate::PauseGate::with_ttl(dir.path(), Duration::ZERO));
         dir
     }

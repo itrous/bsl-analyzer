@@ -1155,7 +1155,7 @@ mod tests {
     #[test]
     fn a_previous_digest_of_a_living_tree_is_swept_once_another_is_registered_live() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "old", tree.path());
         of_tree(&family, "current", tree.path());
@@ -1172,7 +1172,7 @@ mod tests {
     #[test]
     fn two_live_digests_of_one_tree_both_stay() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "release", tree.path());
         of_tree(&family, "dev", tree.path());
@@ -1189,7 +1189,7 @@ mod tests {
     #[test]
     fn a_digest_nobody_registered_stays_while_no_other_digest_of_its_tree_is_live() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "only", tree.path());
         // A registration that has run out proves nothing about which digest is current.
@@ -1201,8 +1201,8 @@ mod tests {
     #[test]
     fn a_live_registration_of_another_tree_does_not_supersede() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "old", tree.path());
         of_tree(&family, "other", elsewhere.path());
@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     fn a_digest_written_inside_the_window_is_not_superseded_even_beside_a_live_one() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         // Three days on: older than the young-directory refusal, younger than the window.
         let now = SystemTime::now() + Duration::from_secs(3 * 24 * 60 * 60);
         of_tree(&family, "old", tree.path());
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn a_superseded_digest_with_a_live_lease_is_refused() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         let old = of_tree(&family, "old", tree.path());
         of_tree(&family, "current", tree.path());
@@ -1241,7 +1241,7 @@ mod tests {
     #[test]
     fn naming_a_digest_still_overrides_the_registrations() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "current", tree.path());
         register(&family, "current", tree.path(), now);
@@ -1256,7 +1256,7 @@ mod tests {
     #[test]
     fn a_dry_read_with_registrations_changes_nothing_and_removal_forgets_the_registration() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         of_tree(&family, "old", tree.path());
         of_tree(&family, "current", tree.path());
@@ -1276,8 +1276,8 @@ mod tests {
 
     #[test]
     fn what_a_backend_writes_is_what_the_inventory_reads() {
-        let family = tempfile::tempdir().unwrap();
-        let tree = tempfile::tempdir().unwrap();
+        let family = stdx::test_temp::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let root = family.path().join("abc");
         std::fs::create_dir(&root).unwrap();
         let layout = crate::cache::WorkspaceCacheLayout::from_root(root.clone())
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn the_sweep_removes_a_superseded_digest_and_keeps_the_registered_one() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         superseded_pair(&family, tree.path(), now);
         let inventory = family.read_at(now);
@@ -1324,7 +1324,7 @@ mod tests {
     #[test]
     fn control_without_the_live_registration_the_sweep_keeps_both() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         superseded_pair(&family, tree.path(), now);
         std::fs::remove_file(family.path().join("current.scope")).unwrap();
@@ -1338,7 +1338,7 @@ mod tests {
     #[test]
     fn a_live_lease_wins_over_supersession_in_the_sweep() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = after_the_window();
         superseded_pair(&family, tree.path(), now);
         write_lease(&family.path().join("old"), now_secs(), Some(tree.path()));
@@ -1350,7 +1350,7 @@ mod tests {
     #[test]
     fn the_sweep_keeps_a_digest_written_inside_the_window() {
         let family = Family::new();
-        let tree = tempfile::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
         let now = SystemTime::now() + Duration::from_secs(3 * 24 * 60 * 60);
         superseded_pair(&family, tree.path(), now);
         sweeper(&family).sweep_family_at(now);
