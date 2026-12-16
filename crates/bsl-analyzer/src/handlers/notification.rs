@@ -785,10 +785,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
         state.mem_docs.remove(&uri);
         state.client_named_excluded.remove(&uri);
         state.scope_dirty_docs.remove(&uri);
-        if let Some(token) = state.diagnostics_tokens.remove(&uri) {
-            token.cancel();
-        }
-        *state.diagnostics_generation.entry(uri.clone()).or_default() += 1;
+        withdraw_document_diagnostics(state, &uri);
         let file_id = state.open_file_uri_ids.get(&uri).copied().or_else(|| {
             uri.to_file_path()
                 .ok()
