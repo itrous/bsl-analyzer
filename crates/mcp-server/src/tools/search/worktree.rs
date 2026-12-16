@@ -486,16 +486,16 @@ fn render(
             object.insert("graph_id".into(), json!(id));
         }
     }
-    let degraded = failure.as_ref().map(|f| f.code.as_str()).or_else(|| {
-        if candidates.reasons.contains("semantic_search_unavailable") {
-            Some("semantic search unavailable")
+    let reason = candidates.reasons.into_iter().collect::<Vec<_>>().join(", ");
+    let degraded = failure.as_ref().map(|f| f.code.as_str()).or({
+        if !reason.is_empty() {
+            Some(reason.as_str())
         } else if status.embedded < status.documents {
             Some("worktree semantic index incomplete")
         } else {
             None
         }
     });
-    let reason = candidates.reasons.into_iter().collect::<Vec<_>>().join(", ");
     let mut answer =
         hits_response(String::new(), rendered, degraded, Envelope::Yes, "search_code", Some(facts));
     let body = answer.structured_content.as_mut().expect("search hit envelope");
