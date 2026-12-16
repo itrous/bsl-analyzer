@@ -1316,7 +1316,7 @@ impl GlobalState {
 
         if let Some(owner) = self.analysis_host.owner().cloned() {
             let catalog = owner.catalog();
-            let path = if owner.permits_worktree_document(&path).map_err(anyhow::Error::msg)? {
+            let path = if owner.permits_worktree_document(&path).unwrap_or(false) {
                 canonicalize_shared_path(&path)
             } else if self.mem_docs.contains(url) && self.client_named_excluded.contains(url) {
                 // A detached tab holds only supplied text. Resolving its disk alias
