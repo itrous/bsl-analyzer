@@ -598,13 +598,17 @@ impl SessionGraph {
         Ok(result)
     }
 
+    fn may_be_shared_id(&self, id: &str) -> bool {
+        !self.methods.contains_key(id) && !id.starts_with("worktree/")
+    }
+
     fn requires_shared_graph(&self, p: &GraphParams) -> bool {
         match p.action.as_str() {
             "node" | "neighbors" | "callers" | "callees" => {
-                p.id.as_deref().is_some_and(|id| !self.methods.contains_key(id))
+                p.id.as_deref().is_some_and(|id| self.may_be_shared_id(id))
             }
             "source" if p.max_output_tokens != Some(0) => {
-                p.ids.iter().any(|id| !self.methods.contains_key(id))
+                p.ids.iter().any(|id| self.may_be_shared_id(id))
             }
             _ => false,
         }
