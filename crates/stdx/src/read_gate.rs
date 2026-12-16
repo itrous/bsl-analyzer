@@ -119,6 +119,11 @@ pub fn signal_path(source_dir: &Path) -> PathBuf {
 /// modification time; without it a lease cannot be counted and the file means no pause.
 pub fn evaluate(content: &[u8], mtime: Option<SystemTime>, now: SystemTime) -> Option<SystemTime> {
     let mtime = mtime?;
+    // A timestamp ahead of this clock (restored archive mtime, skewed writer) cannot anchor
+    // a lease: counting from it would keep the pause alive far past its bounded life.
+    if mtime > now {
+        return None;
+    }
     let lease_end = mtime.checked_add(EMPTY_FILE_LEASE).unwrap_or(mtime);
     let cap = mtime.checked_add(MAX_PAUSE).unwrap_or(mtime);
     let deadline = std::str::from_utf8(content)
@@ -1291,6 +1296,15 @@ mod tests {
             "past the cap it is open"
         );
         assert_eq!(evaluate(u64::MAX.to_string().as_bytes(), Some(at(1000)), at(1010)), Some(cap));
+    }
+
+    #[test]
+    fn a_future_mtime_cannot_extend_a_lease_or_the_cap_past_now() {
+        let now = at(1000);
+        let future = at(1000 + 365 * 24 * 3600);
+        assert_eq!(evaluate(b"", Some(future), now), None);
+        let stated = format!("{}", 1000 + 24 * 3600);
+        assert_eq!(evaluate(stated.as_bytes(), Some(future), now), None);
     }
 
     #[test]
