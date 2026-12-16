@@ -314,6 +314,35 @@ fn with_saved_module(
 }
 
 #[test]
+fn unreadable_request_retry_keeps_an_unchanged_publication() {
+    with_saved_module(None, |_, session, _, path| {
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        fs::write(path, [0xff]).unwrap();
+        view.notify(path);
+        wait(|| {
+            matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1)
+        });
+        let (sequence, index) = {
+            let published = lock_recover(&view.control.published);
+            (published.sequence, published.index.clone())
+        };
+        assert!(!view.retry_unread(path));
+        let published = lock_recover(&view.control.published);
+        assert_eq!(published.sequence, sequence);
+        assert!(published
+            .index
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, index.as_ref().unwrap())));
+        drop(published);
+        fs::write(path, "Procedure Fixed()\nEndProcedure\n").unwrap();
+        assert!(view.retry_unread(path));
+        wait(|| {
+            matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 0)
+        });
+    });
+}
+
+#[test]
 fn worktree_reconciles_a_saved_module_changed_between_snapshot_and_index() {
     with_saved_module(None, |owner, session, pool, path| {
         let base = owner.diagnostics().workspace_snapshot().unwrap();

@@ -489,7 +489,7 @@ impl DiagnosticsState {
     /// window that the bytes cannot be read would answer about a state that has ended.
     pub(super) fn retry_hole_named(&self, key: &str) {
         if let Some(view) = &self.worktree {
-            view.notify(Path::new(key));
+            view.retry_unread(Path::new(key));
             return;
         }
         {

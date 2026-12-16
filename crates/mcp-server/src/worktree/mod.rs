@@ -299,6 +299,26 @@ impl View {
         WorkspaceRead::Ready(snapshot)
     }
 
+    /// Re-read a hole only when its disk classification changed. An unchanged
+    /// unreadable file must not invalidate the answer this request is about to render.
+    pub(crate) fn retry_unread(&self, path: &Path) -> bool {
+        let Ok(snapshot) = self.disk.workspace_snapshot() else { return false };
+        let Some(opener) = snapshot.disk_file_opener() else { return false };
+        let path = self.client_path(path);
+        let canonical = crate::change_hub::resolve_as_far_as_it_goes(&path);
+        let Some(file) = snapshot.files.iter().find(|file| file.path == canonical) else {
+            return false;
+        };
+        if file.state != ide_host_core::DiskFileState::Unreadable {
+            return false;
+        }
+        match base_db::read_disk_revision_with(|| opener.open(&path)) {
+            Ok(_) => self.notify(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.notify(&path),
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn notify(&self, path: &Path) -> bool {
         let path = self.client_path(path);
         for root in &self.control.view.replacements {
