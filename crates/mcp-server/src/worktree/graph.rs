@@ -86,13 +86,13 @@ impl SessionGraph {
         let mut changed_modules = Vec::new();
         for (key, text) in modules {
             checkpoint()?;
-            let path = roots
-                .resolve_walked(key)
-                .ok_or_else(|| io::Error::other("unregistered session graph root"))?;
-            let file = backend
+            let Some(path) = roots.resolve_walked(key) else { continue };
+            let Some(file) = backend
                 .file_id(&path)
                 .or_else(|| roots.resolve(key).and_then(|path| backend.file_id(&path)))
-                .ok_or_else(|| io::Error::other("session graph module missing from workspace"))?;
+            else {
+                continue;
+            };
             if analysis.file_text_arc(file).as_ref() != text.as_ref() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
