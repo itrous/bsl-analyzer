@@ -362,9 +362,11 @@ pub(crate) fn read_registrations(family: &Path) -> Registrations {
         let Ok(entry) = entry else { return Registrations::new() };
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(digest) = name.strip_suffix(SCOPE_REGISTRATION_SUFFIX) else { continue };
+        let digest_is_directory =
+            family.join(digest).symlink_metadata().is_ok_and(|metadata| metadata.is_dir());
         let Ok(kind) = entry.file_type() else {
             // A broken registration still protects its own digest from supersession.
-            if family.join(digest).is_dir() {
+            if digest_is_directory {
                 found.insert(digest.to_owned(), (PathBuf::new(), u64::MAX));
             }
             continue;
@@ -373,8 +375,9 @@ pub(crate) fn read_registrations(family: &Path) -> Registrations {
             continue;
         }
         // An orphaned file naming a digest whose directory is gone proves nothing about which
-        // digest of the tree is current: never let it justify removing a neighbour.
-        if !family.join(digest).is_dir() {
+        // digest of the tree is current: never let it justify removing a neighbour. A symlink
+        // standing where the directory used to be is not a directory either.
+        if !digest_is_directory {
             continue;
         }
         // A broken registration protects its own digest but cannot prove another one current:
@@ -554,6 +557,14 @@ fn describe(
         plan_now: now,
         measure_complete,
     }
+}
+
+/// Whether a digest has a live writer or a live scope registration at `now`.
+pub(crate) fn digest_is_live(family: &Path, name: &str, now: SystemTime) -> bool {
+    lease_state(&family.join(name)) == LeaseState::Live
+        || read_registrations(family)
+            .get(name)
+            .is_some_and(|(_, secs)| registration_is_live(*secs, now))
 }
 
 fn lease_state(path: &Path) -> LeaseState {
@@ -1474,6 +1485,22 @@ mod tests {
         superseded_pair(&family, tree.path(), now);
         write_lease(&family.path().join("old"), now_secs(), Some(tree.path()));
         assert!(!family.read_at(now).entries.iter().any(|entry| entry.sweep_would_remove));
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_digest_does_not_supersede_a_live_neighbour() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        std::os::unix::fs::symlink(elsewhere.path(), family.path().join("current")).unwrap();
+        register(&family, "current", tree.path(), now - Duration::from_secs(60));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
         sweeper(&family).sweep_family_at(now);
         assert!(family.names().contains(&"old".to_owned()));
     }

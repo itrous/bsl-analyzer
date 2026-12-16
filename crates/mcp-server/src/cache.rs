@@ -451,13 +451,42 @@ impl WorkspaceCacheLayout {
                         &crate::cache_inventory::read_registrations(&self.family),
                     ))
             {
+                // The registration is read under the final check as well: a fresh start between
+                // the outer condition and the rename can claim this digest, and must not lose it.
+                let still_removable = is_abandoned(&path)
+                    || crate::cache_inventory::sweep_supersedes(
+                        &path,
+                        now,
+                        &crate::cache_inventory::read_registrations(&self.family),
+                    );
+                if !still_removable {
+                    continue;
+                }
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
                 // half-removed directory may no longer hold what named its tree, so it would stay
                 // forever. A claimed name is finished by whichever sweep sees it next.
                 let mut claimed = OsString::from(SWEPT_DIR_PREFIX);
                 claimed.push(&name);
                 let claimed = self.family.join(claimed);
-                if std::fs::rename(&path, &claimed).is_ok() {
+                let renamed = {
+                    // Take the digest's own writer lock before the final check and rename, so a
+                    // claim that passed its scope registration cannot start between them.
+                    let lock_path = path.join(LEASE_LOCK_FILE);
+                    let Ok(Some(_claim_lock)) =
+                        crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+                    else {
+                        continue;
+                    };
+                    if crate::cache_inventory::digest_is_live(
+                        &self.family,
+                        &name.to_string_lossy(),
+                        now,
+                    ) {
+                        continue;
+                    }
+                    std::fs::rename(&path, &claimed).is_ok()
+                };
+                if renamed {
                     let _ = std::fs::remove_dir_all(&claimed);
                     forget_registration(&self.family, &name.to_string_lossy());
                 }
@@ -542,10 +571,18 @@ pub(crate) fn forget_registration(family: &Path, name: &str) {
     let digest = name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(name);
     // Finishing removal of `<digest>` (normal or `.swept-<digest>`) must not drop a
     // registration a fresh start has already written for a re-created `<digest>` directory.
-    if family.join(digest).exists() {
+    let registration = family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}"));
+    // gate-exempt: cache family bookkeeping, not a configuration source
+    let before = std::fs::read(&registration).ok();
+    if family.join(digest).symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
         return;
     }
-    let _ = std::fs::remove_file(family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}")));
+    // A registration written while the digest is gone must not be erased by the tail of an
+    // older removal: only remove the exact registration observed before the directory check.
+    // gate-exempt: cache family bookkeeping, not a configuration source
+    if std::fs::read(&registration).ok() == before {
+        let _ = std::fs::remove_file(&registration);
+    }
 }
 
 pub(crate) fn is_abandoned(dir: &Path) -> bool {
