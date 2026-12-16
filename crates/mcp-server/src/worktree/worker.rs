@@ -204,7 +204,7 @@ pub(super) fn run(
                     }
                 }
             }
-            _ if worker.owner.diagnostics().invalid_configuration().is_some() => {
+            _ if worker.owner.diagnostics().try_invalid_configuration().is_some() => {
                 // The owner freezes publications on an invalid config: keep the last-good
                 // publication addressable instead of leaving queued events unmatched.
                 let (sequence, _) = control.take_pending();

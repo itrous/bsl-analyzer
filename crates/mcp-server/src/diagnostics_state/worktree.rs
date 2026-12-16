@@ -28,6 +28,11 @@ impl DiagnosticsState {
         self.reconcile_interval
     }
 
+    pub(crate) fn try_invalid_configuration(&self) -> Option<(u64, String)> {
+        let inner = self.inner.try_lock()?;
+        inner.invalid_configuration.clone()
+    }
+
     pub(crate) fn worktree_generation(&self) -> std::io::Result<Option<u64>> {
         if self.disk_gate.recovery_required() {
             return Err(std::io::Error::other(super::DISK_RECOVERY_REQUIRED));
