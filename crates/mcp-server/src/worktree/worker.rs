@@ -204,6 +204,12 @@ pub(super) fn run(
                     }
                 }
             }
+            _ if worker.owner.diagnostics().invalid_configuration().is_some() => {
+                // The owner freezes publications on an invalid config: keep the last-good
+                // publication addressable instead of leaving queued events unmatched.
+                let (sequence, _) = control.take_pending();
+                lock_recover(&control.published).sequence = sequence;
+            }
             _ => {}
         }
         if reconcile_due {
@@ -273,6 +279,17 @@ impl Builder<'_> {
                 DiskFileState::Deleted => {}
             }
         }
+        for (path, stored) in &forms {
+            if !self.ticket.view.replacements.iter().any(|root| root.relative_path(path).is_some())
+            {
+                continue;
+            }
+            let current = bsl_metadata::inspection_sources::binary_fingerprint(path).ok();
+            if !path.exists() || current != *stored {
+                return true;
+            }
+            expected.insert(path.clone(), DiskFileState::Readable { revision: 0 });
+        }
         let exclusions = self.ticket.view.project.source_exclusions();
         for root in &self.ticket.view.replacements {
             let Ok(reader) = WorktreeRootReader::new(root, exclusions) else { return true };
@@ -289,15 +306,15 @@ impl Builder<'_> {
                     if project_model::workspace_walk::path_crosses_a_link_cycle(&path) {
                         continue;
                     }
+                    if exclusions.is_excluded_resolved(&path) {
+                        continue;
+                    }
                     let Ok(meta) = std::fs::symlink_metadata(&path) else { return true };
                     if meta.is_dir() {
                         stack.push(path);
                         continue;
                     }
                     if !meta.is_file() && !meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    if exclusions.is_excluded_resolved(&path) {
                         continue;
                     }
                     if !matches!(root.permits_path(&path, exclusions), Ok(true)) {
