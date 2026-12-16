@@ -65,7 +65,9 @@ pub(super) fn refresh(
             };
             let path = path?;
             checkpoint(cancelled)?;
-            if view.project.is_source_excluded(&path) {
+            if view.project.is_source_excluded(&path)
+                || project_model::workspace_walk::path_crosses_a_link_cycle(&path)
+            {
                 continue;
             }
             match root.permits_path(&path, view.project.source_exclusions()) {
@@ -134,7 +136,10 @@ pub(super) fn refresh(
                 }
                 continue;
             }
-            if !metadata.is_file() || file_role(&path) == FileRole::Ignored {
+            if !metadata.is_file()
+                || file_role(&path) == FileRole::Ignored
+                || file_role(&canonical) != file_role(&path)
+            {
                 continue;
             }
             let path = if project_model::is_bsl_source_path(&path) && path != canonical {

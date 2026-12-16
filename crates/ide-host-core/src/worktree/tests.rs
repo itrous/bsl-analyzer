@@ -64,6 +64,32 @@ exclude = ["old/private"]
     Stand { dir, owner: backend, project: view }
 }
 
+#[cfg(unix)]
+#[test]
+fn role_mismatch_symlink_metadata_is_skipped() {
+    use std::os::unix::fs::symlink;
+    let stand = fixture();
+    let root = stand.dir.path().join("new");
+    write(&root.join("descriptor.txt"), "<Catalog/>");
+    symlink("../descriptor.txt", root.join("Catalogs/Phantom.xml")).unwrap();
+    let local = prepare(&stand);
+    let listing = local
+        .database()
+        .metadata_listing_snapshot(&root.to_string_lossy())
+        .unwrap();
+    assert!(!listing.entries.iter().any(|entry| entry.name == "Phantom"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cyclic_symlink_does_not_abort_worktree_prepare() {
+    let stand = fixture();
+    let root = stand.dir.path().join("new");
+    std::os::unix::fs::symlink("Loop.bsl", root.join("Loop.bsl")).unwrap();
+    let local = prepare(&stand);
+    assert!(local.file_id(&root.join("body.bsl")).is_some());
+}
+
 #[test]
 fn refresh_child_under_a_file_replacement_does_not_fail() {
     let stand = fixture();
