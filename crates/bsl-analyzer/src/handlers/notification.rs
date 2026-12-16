@@ -830,7 +830,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                     .open_file_uri_ids
                     .iter()
                     .filter(|(other, id)| {
-                        **id == file_id && *other != uri && state.mem_docs.contains(other)
+                        **id == file_id && **other != uri && state.mem_docs.contains(other)
                     })
                     .map(|(other, _)| other)
                     .min()
