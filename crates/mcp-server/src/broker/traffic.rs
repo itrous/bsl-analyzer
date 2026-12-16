@@ -47,7 +47,9 @@ impl Traffic {
     }
 
     pub(crate) fn touch(&self) {
-        self.last_ms.store(self.now_ms(), Ordering::SeqCst);
+        // A concurrent touch can compute an earlier millisecond than one already stored;
+        // monotonically keeping the newest keeps quiet_for from jumping ahead of real traffic.
+        self.last_ms.fetch_max(self.now_ms(), Ordering::SeqCst);
     }
 
     pub(crate) fn quiet_for(&self) -> Duration {

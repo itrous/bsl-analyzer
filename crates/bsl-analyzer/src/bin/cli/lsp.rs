@@ -383,7 +383,8 @@ fn backend_command(
     root: &Path,
     cache: &mcp_server::WorkspaceCacheLayout,
 ) -> Result<mcp_server::broker::proxy::BrokerCommand> {
-    let mut command = mcp_server::broker::proxy::BrokerCommand::new(std::env::current_exe()?);
+    let mut command =
+        mcp_server::broker::proxy::BrokerCommand::new(mcp_server::broker::current_exe_path()?);
     command
         .args(["mcp", "serve", "--profile", "workspace", "--mode", "daemon", "--source-dir"])
         .arg(root)

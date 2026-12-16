@@ -200,9 +200,9 @@ impl SharedBackendIdentity {
     ///
     /// For a long-lived client that must follow its backend to a newer build: a backend that
     /// retires itself because its executable was replaced is reached again only under the
-    /// identity of the replacement, and the replacement is what `current_exe` names today.
+    /// identity of the replacement, and the replacement is what `current_exe_path` names today.
     pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
-        let hashed = file_fingerprint(&std::env::current_exe()?)?;
+        let hashed = file_fingerprint(&current_exe_path()?)?;
         *BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hashed);
         Ok(hashed)
     }
@@ -669,6 +669,33 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
 
 static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
 
+/// Path of the running executable as the launcher resolves it now.
+///
+/// On Linux `/proc/self/exe` of a process whose executable file was replaced (renamed
+/// over) names the old, unlinked inode with a ` (deleted)` suffix. The path without the
+/// suffix is where the replacement now lives, and what relaunching or refreshing the
+/// build identity has to use.
+pub fn current_exe_path() -> io::Result<PathBuf> {
+    Ok(resolve_replacement_path(std::env::current_exe()?))
+}
+
+fn resolve_replacement_path(path: PathBuf) -> PathBuf {
+    if std::fs::metadata(&path).is_ok() {
+        return path;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(prefix) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            let candidate = PathBuf::from(std::ffi::OsStr::from_bytes(prefix));
+            if std::fs::metadata(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    path
+}
+
 /// The hash in `slot`, or the one `hash` computes, kept in `slot` if it succeeds.
 fn remembered(
     slot: &std::sync::Mutex<Option<[u8; 32]>>,
@@ -825,6 +852,21 @@ mod tests {
             "a launch derives its identity several times before its first answer; \
              each derivation must not read the whole executable again",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_executable_path_names_the_file_now_at_its_location() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("bsl-analyzer");
+        std::fs::write(&exe, b"build").unwrap();
+        let mut deleted_name = exe.as_os_str().to_os_string();
+        deleted_name.push(" (deleted)");
+        assert_eq!(resolve_replacement_path(PathBuf::from(deleted_name)), exe);
+        // A file whose own name ends this way still names itself.
+        let literal = dir.path().join("literal (deleted)");
+        std::fs::write(&literal, b"build").unwrap();
+        assert_eq!(resolve_replacement_path(literal.clone()), literal);
     }
 
     /// A failed read is not the build's identity: the next caller hashes again, and only

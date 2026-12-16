@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use super::name::{hash_file, SharedBackendIdentity};
+use super::name::{current_exe_path, hash_file, SharedBackendIdentity};
 
 /// What a backend needs to leave when superseded: how long its clients must be quiet, and
 /// the verdict. The verdict is a seam: production reads the executable, a test feeds it.
@@ -43,7 +43,7 @@ pub struct ExeWatch {
 
 impl ExeWatch {
     pub fn for_current_exe() -> io::Result<Self> {
-        let path = std::env::current_exe()?;
+        let path = current_exe_path()?;
         let running_mtime = std::fs::metadata(&path)?.modified()?;
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
         Ok(Self { path, running_mtime, running_build, judged: Mutex::new(None) })
