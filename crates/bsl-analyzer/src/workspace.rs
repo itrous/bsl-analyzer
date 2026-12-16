@@ -1021,12 +1021,22 @@ impl GlobalState {
     /// given in the client's spelling and in the canonical one a shared session keys
     /// the VFS by, so a symlink or case alias still matches the admitted file.
     fn client_named_excluded_paths(&self) -> HashSet<PathBuf> {
+        let owner = self.analysis_host.owner().cloned();
         self.client_named_excluded
             .iter()
             .filter_map(|u| u.to_file_path().ok())
             .flat_map(|path| {
                 let canonical = canonicalize_shared_path(&path);
-                [path, canonical]
+                // A worktree alias outside the view must stay detached by its own
+                // spelling; its canonical target may be an admitted project module.
+                if owner.as_ref().is_some_and(|owner| {
+                    owner.is_worktree()
+                        && owner.permits_worktree_document(&canonical).unwrap_or(false)
+                }) {
+                    vec![path]
+                } else {
+                    vec![path, canonical]
+                }
             })
             .collect()
     }
