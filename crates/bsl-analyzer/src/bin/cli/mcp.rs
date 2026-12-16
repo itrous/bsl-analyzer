@@ -1111,7 +1111,7 @@ fn run_mcp_broker(
     let pool_max =
         super::baseline_config::pool_max().map_err(|error| anyhow::anyhow!("{error}"))?;
     let command = daemon_command(
-        &env::current_exe()?,
+        &mcp_server::broker::current_exe_path()?,
         &source,
         &cache,
         args,

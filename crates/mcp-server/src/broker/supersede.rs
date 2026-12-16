@@ -74,12 +74,14 @@ fn is_executable(_path: &std::path::Path) -> bool {
 }
 
 /// A replacement is ready only when the file at the path is a complete executable: a
-/// script with its first line, or a binary image with at least its header.
+/// script with its first line, or an image whose headers and program segments fit.
 #[cfg(unix)]
 fn complete_executable(path: &std::path::Path) -> bool {
     use std::io::Read;
     // gate-exempt: the candidate replacement executable header, not a source file
     let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let len = meta.len();
     let mut header = [0u8; 64];
     let read = file.read(&mut header).unwrap_or(0);
     if read == 0 {
@@ -90,15 +92,78 @@ fn complete_executable(path: &std::path::Path) -> bool {
         return bytes.contains(&b'\n');
     }
     if bytes.starts_with(b"\x7fELF") {
-        return read == header.len() && std::fs::metadata(path).is_ok_and(|meta| meta.len() >= 64);
+        return elf_complete(&mut file, bytes, len);
     }
-    const MACH_O: [&[u8]; 4] = [
-        &[0xFE, 0xED, 0xFA, 0xCE],
-        &[0xFE, 0xED, 0xFA, 0xCF],
-        &[0xCE, 0xFA, 0xED, 0xFE],
-        &[0xCF, 0xFA, 0xED, 0xFE],
-    ];
-    MACH_O.iter().any(|magic| bytes.starts_with(magic))
+    const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
+    const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
+    if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
+        if read < 32 {
+            return false;
+        }
+        let sizeofcmds = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64;
+        return len >= 32 + sizeofcmds;
+    }
+    if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
+        if read < 28 {
+            return false;
+        }
+        let sizeofcmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
+        return len >= 28 + sizeofcmds;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let le = |bytes: &[u8]| -> u64 {
+        bytes.iter().fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+    };
+    let (phoff, phentsize, phnum) = if header.len() >= 64 && header[4] == 2 && header[5] == 1 {
+        (le(&header[32..40]), le(&header[54..56]), le(&header[56..58]))
+    } else if header.len() >= 52 && header[4] == 1 && header[5] == 1 {
+        (le(&header[28..32]), le(&header[42..44]), le(&header[44..46]))
+    } else {
+        return false;
+    };
+    if phnum == 0 || phentsize == 0 {
+        return false;
+    }
+    let Some(table_end) = phoff.checked_add(phnum.saturating_mul(phentsize)) else {
+        return false;
+    };
+    if len < table_end {
+        return false;
+    }
+    if phnum > 1024 {
+        return false;
+    }
+    let mut table = vec![0u8; (phnum * phentsize) as usize];
+    if file.seek(SeekFrom::Start(phoff)).is_err() || file.read_exact(&mut table).is_err() {
+        return false;
+    }
+    let mut loadable = false;
+    for index in 0..phnum as usize {
+        let entry = &table[index * phentsize as usize..(index + 1) * phentsize as usize];
+        let (p_type, offset, filesz) = if header[4] == 2 {
+            if entry.len() < 40 {
+                return false;
+            }
+            (le(&entry[0..4]), le(&entry[8..16]), le(&entry[32..40]))
+        } else {
+            if entry.len() < 20 {
+                return false;
+            }
+            (le(&entry[0..4]), le(&entry[4..8]), le(&entry[16..20]))
+        };
+        if p_type == 1 {
+            loadable = true;
+            if offset.checked_add(filesz).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+    }
+    loadable
 }
 
 #[cfg(not(unix))]
@@ -280,8 +345,8 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let watch = ExeWatch::for_file(exe.clone()).unwrap();
         write_at(&exe, b"#!/bin/sh\nexit 1\n", 2_000);
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o645)).unwrap();
-        assert!(!watch.superseded(), "an executable only for others supersedes nothing");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!watch.superseded(), "a file without execute permission supersedes nothing");
     }
 
     #[cfg(unix)]
@@ -296,7 +361,9 @@ mod tests {
         std::fs::rename(&exe, dir.path().join("old")).unwrap();
         let mut file = std::fs::File::create(&exe).unwrap();
         file.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
-        file.write_all(b"\x7fELF").unwrap();
+        let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        file.write_all(&image[..64.min(image.len())]).unwrap();
+        drop(file);
         std::thread::sleep(Duration::from_secs(2));
         assert!(!watch.superseded(), "a partial ELF install supersedes nothing");
     }

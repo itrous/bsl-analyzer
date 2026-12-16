@@ -333,16 +333,30 @@ where
                 sessions.spawn(async move {
                     let _active_guard = active_guard;
                     let mut conn = conn;
-                    let held = tokio::time::sleep(Duration::from_millis(100));
-                    tokio::pin!(held);
-                    let handshake = match tokio::select! {
-                        result = server_handshake(&mut conn, &key) => result,
-                        _ = &mut held => {
-                            // A connection held open is activity; a probe that drops at once is not.
-                            session_traffic_root.touch();
-                            server_handshake(&mut conn, &key).await
+                    let handshake = {
+                        let handshake = server_handshake(&mut conn, &key);
+                        tokio::pin!(handshake);
+                        let mut held =
+                            Some(Box::pin(tokio::time::sleep(Duration::from_millis(100))));
+                        loop {
+                            let result = match held.as_mut() {
+                                Some(timer) => tokio::select! {
+                                    result = &mut handshake => Some(result),
+                                    _ = timer.as_mut() => {
+                                        // A connection held open is activity; a probe that drops at once is not.
+                                        session_traffic_root.touch();
+                                        held = None;
+                                        None
+                                    }
+                                },
+                                None => Some(handshake.as_mut().await),
+                            };
+                            if let Some(result) = result {
+                                break result;
+                            }
                         }
-                    } {
+                    };
+                    let handshake = match handshake {
                         Ok(handshake) => handshake,
                         Err(_) => return,
                     };

@@ -228,10 +228,11 @@ impl LspChannel {
                     read = app_read.read(&mut buf) => match read {
                         Ok(0) => { let _ = write_frame(&mut wire_write, 6, &[]).await; break; },
                         Ok(len) => {
-                            if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
+                            if write_frame_unflushed(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
                             if let Some(traffic) = &outbound_traffic {
                                 traffic.outbound(&buf[..len]);
                             }
+                            if wire_write.flush().await.is_err() { break; }
                         },
                         Err(_) => break,
                     },
@@ -359,10 +360,19 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     kind: u8,
     payload: &[u8],
 ) -> anyhow::Result<()> {
+    write_frame_unflushed(wire, kind, payload).await?;
+    wire.flush().await?;
+    Ok(())
+}
+
+async fn write_frame_unflushed<W: AsyncWrite + Unpin>(
+    wire: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> anyhow::Result<()> {
     wire.write_u32((payload.len() + 1) as u32).await?;
     wire.write_u8(kind).await?;
     wire.write_all(payload).await?;
-    wire.flush().await?;
     Ok(())
 }
 

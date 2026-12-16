@@ -205,8 +205,11 @@ impl SharedBackendIdentity {
     pub fn refresh_build_fingerprint_if_replaced() -> io::Result<()> {
         let path = current_exe_path()?;
         let modified = std::fs::metadata(&path)?.modified()?;
-        let cached = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let has_build = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
+        let (has_build, cached) = {
+            let build = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            (build.is_some(), cached)
+        };
         if has_build && cached == Some(modified) {
             return Ok(());
         }
@@ -727,11 +730,24 @@ pub fn current_exe_path() -> io::Result<PathBuf> {
 fn launch_exe_path() -> Option<PathBuf> {
     let arg0 = std::env::args_os().next()?;
     let path = PathBuf::from(arg0);
-    if !path.is_absolute() && path.components().count() == 1 {
-        return None;
-    }
-    std::fs::metadata(&path).ok()?;
-    Some(path)
+    let found = if !path.is_absolute() && path.components().count() == 1 {
+        let name = path.file_name()?;
+        let paths = std::env::var_os("PATH")?;
+        let candidate = std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file()))?;
+        if candidate.is_relative() {
+            std::env::current_dir().ok()?.join(candidate)
+        } else {
+            candidate
+        }
+    } else if path.is_relative() {
+        std::env::current_dir().ok()?.join(path)
+    } else {
+        path
+    };
+    std::fs::metadata(&found).ok()?;
+    Some(found)
 }
 
 /// The executable this process is actually running, which is not the launcher's path after a
