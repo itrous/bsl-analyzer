@@ -1256,9 +1256,8 @@ EndProcedure";
         let params: GraphParams = serde_json::from_value(json!({"action":"source",
             "ids":[new_id, prior], "max_output_tokens":1}))
         .unwrap();
-        let reply = graph
-            .answer(&files, Some(&db), &params, 1, 0x0a1b_2c3d_4e5f_6071, None)
-            .unwrap();
+        let reply =
+            graph.answer(&files, Some(&db), &params, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap();
         let payload = reply.structured_content.as_ref().unwrap();
         assert_eq!(payload["result"]["items"][0]["origin"], "session");
         assert_eq!(payload["result"]["items"][0]["truncated"], true);
