@@ -115,6 +115,10 @@ impl Candidates {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per external baseline input: index, source, query, cancellation, vector, chunk profile and cap"
+    )]
     fn external(
         &mut self,
         index: &SessionIndex,
