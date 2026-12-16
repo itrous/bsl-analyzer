@@ -339,6 +339,14 @@ fn the_curated_overlays_reach_the_built_in_facts() {
             "{name} is attested for its methods and not for its properties"
         );
     }
+    // An ordinary-form table box is widened by its per-owner table box extensions,
+    // so only its own method surface is attested.
+    for name in ["ТабличноеПоле", "TableBox"] {
+        assert!(
+            surfaces_of(&data, name) == METHODS_ONLY,
+            "{name} is attested for its methods and not for its properties"
+        );
+    }
     assert_eq!(data.get_type_methods("TypeDescription").len(), 3);
     assert_eq!(data.get_type_properties("TypeDescription").len(), 4);
     assert!(data.get_type_methods("CallbackDescription").is_empty());

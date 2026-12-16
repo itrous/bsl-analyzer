@@ -40,6 +40,8 @@ pub const FORM_EXTENSION_TARGETS: &[(&str, &str)] = &[
     // `Form extension for a HTML document field` (12 properties) widens this field type.
     // The PDF counterpart has no field type of its own in the corpus to list.
     ("HTMLDocumentField", "form extension for a HTML document field"),
+    // `<owner> table box extension` types of the ordinary form widen one table box.
+    ("TableBox", "<owner> table box extensions of the ordinary form"),
 ];
 
 impl PlatformType {
