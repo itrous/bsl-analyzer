@@ -122,6 +122,7 @@ impl Candidates {
         cancel: &CancellationToken,
         query: &str,
         vector: Option<(&Embedder, &[f32])>,
+        profile: Option<&Embedder>,
         cap: usize,
     ) -> Result<(), SearchFailure> {
         let Some((_, snapshot)) = self.actor(source.resolve_snapshot(cancel))?.flatten() else {
@@ -184,7 +185,7 @@ impl Candidates {
         self.qualify_external(
             files,
             &published,
-            vector.map(|(embedder, _)| embedder),
+            profile.or_else(|| vector.map(|(embedder, _)| embedder)),
             cancel,
             |key| {
                 let (mapped, text) = index.files.shared_source(key)?;
@@ -421,7 +422,15 @@ pub(crate) fn worktree_code(
         }
     } else if shared {
         if let Some(source) = baseline.external {
-            candidates.external(index, &source, cancel, query, shared_vector, cap)?;
+            candidates.external(
+                index,
+                &source,
+                cancel,
+                query,
+                shared_vector,
+                embedder.as_ref(),
+                cap,
+            )?;
         } else {
             candidates.partial("external_baseline_unavailable");
         }

@@ -27,6 +27,34 @@ fn prepare(
 }
 
 #[test]
+fn worktree_baseline_verification_uses_the_profile_without_a_query_vector() {
+    use sha2::{Digest, Sha256};
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    let artifact = br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
+    std::fs::write(&path, artifact).unwrap();
+    let hash =
+        Sha256::digest(artifact).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let policy = crate::TokenPolicy::load(&path, &hash, 16).unwrap();
+    let embedder =
+        Embedder::new(EmbedderConfig { token_policy: Some(policy), ..Default::default() });
+    let key = FileKey::configuration("Module.bsl");
+    let source = format!("{SOURCE}\n{}", "Сообщить(\"x\");\n".repeat(30));
+    let (documents, _) =
+        crate::document::prepare_indexed_documents(&key, &source, None, Some(&embedder)).unwrap();
+    let fingerprint =
+        crate::workspace_overlay::fingerprint_overlay_documents(&documents, &key.path);
+    assert!(
+        WorktreeBaselineFile::verify(&key, &source, &fingerprint, Some(&embedder)).is_some(),
+        "the tokenized profile reproduces the published fingerprint"
+    );
+    assert!(
+        WorktreeBaselineFile::verify(&key, &source, &fingerprint, None).is_none(),
+        "plain chunking must not verify a tokenized baseline"
+    );
+}
+
+#[test]
 fn worktree_one_unpreparable_file_does_not_block_other_vectors() {
     use sha2::{Digest, Sha256};
     let dir = stdx::test_temp::tempdir().unwrap();
