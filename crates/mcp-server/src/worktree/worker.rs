@@ -28,13 +28,12 @@ use crate::SharedState;
 /// delivering its event would publish a new generation and cancel paid work.
 fn relevant_event_path(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => true,
-        Ok(_) => project_model::file_role(path) != project_model::FileRole::Ignored,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            path.extension().is_none()
-                || project_model::file_role(path) != project_model::FileRole::Ignored
+        Ok(meta) if meta.is_file() => {
+            project_model::file_role(path) != project_model::FileRole::Ignored
         }
-        Err(_) => true,
+        // Directories and vanished paths may have carried source files away; only
+        // an existing ignored regular file is known to be outside session inputs.
+        _ => true,
     }
 }
 
@@ -544,6 +543,6 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         assert!(relevant_event_path(&sub));
         std::fs::remove_file(&log).unwrap();
-        assert!(!relevant_event_path(&log));
+        assert!(relevant_event_path(&log), "a vanished path may be a moved directory");
     }
 }
