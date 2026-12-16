@@ -2822,10 +2822,14 @@ impl McpServer {
                             );
                             if let Some(index) = &index {
                                 let key = card
-                                    .definition
-                                    .as_ref()
-                                    .and_then(|d| d.path.as_deref())
-                                    .and_then(|path| roots.key_of_path(std::path::Path::new(path)));
+                                    .definition_path
+                                    .as_deref()
+                                    .or_else(|| {
+                                        card.definition.as_ref().and_then(|d| d.path.as_deref())
+                                    })
+                                    .and_then(|path| {
+                                        roots.key_of_path(std::path::Path::new(path))
+                                    });
                                 card.graph_id = card
                                     .graph_id
                                     .as_deref()

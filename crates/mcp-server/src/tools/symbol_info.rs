@@ -1067,6 +1067,7 @@ mod tests {
             doc: Some("Складывает".to_string()),
             return_type: Some("Число".to_string()),
             definition: Some(definition.clone()),
+            definition_path: Some("/ws/src/cf/CommonModules/МойМодуль/Ext/Module.bsl".to_string()),
             definitions: vec![ide::SymbolDefinitionSite {
                 definition,
                 role: ide::DefinitionRole::Base,

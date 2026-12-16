@@ -554,6 +554,26 @@ fn common_module_method_by_qualified_name() {
 }
 
 #[test]
+fn definition_path_survives_a_narrowed_section_filter() {
+    let (db, _) = setup_bsl(COMMON_MODULE);
+    let card = symbol_info(
+        &db,
+        &SymbolInfoRequest {
+            symbol: Some("МойМодуль.Сложить".to_string()),
+            position: None,
+            locale: ide::Locale::default(),
+            sections: SymbolInfoSections { definition: false, type_: true, doc: false },
+            workspace_root: None,
+        },
+    )
+    .expect("resident resolves the method");
+    assert!(card.definition.is_none());
+    assert!(card.definitions.is_empty());
+    assert!(card.definition_path.is_some());
+    assert!(card.graph_id.is_some());
+}
+
+#[test]
 fn declaration_renders_by_value_marker_and_default_values() {
     let (db, _) = setup_bsl(COMMON_MODULE);
     let card = by_name(&db, "МойМодуль.СУмолчаниями").expect("resident resolves the method");
