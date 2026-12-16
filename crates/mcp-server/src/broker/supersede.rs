@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn a_replaced_file_supersedes_only_when_newer_and_different() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = stdx::test_temp::tempdir().unwrap();
         let exe = dir.path().join("app.exe");
         write_at(&exe, b"build one", 1_000);
         let watch = ExeWatch::for_file(exe.clone()).unwrap();
