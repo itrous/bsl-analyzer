@@ -228,10 +228,10 @@ impl LspChannel {
                     read = app_read.read(&mut buf) => match read {
                         Ok(0) => { let _ = write_frame(&mut wire_write, 6, &[]).await; break; },
                         Ok(len) => {
+                            if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
                             if let Some(traffic) = &outbound_traffic {
                                 traffic.outbound(&buf[..len]);
                             }
-                            if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
                         },
                         Err(_) => break,
                     },

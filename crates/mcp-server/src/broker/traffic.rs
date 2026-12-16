@@ -29,8 +29,9 @@ use std::future::Future;
 /// without bound.
 const MAX_TRACKED_MESSAGE: usize = 8 << 20;
 const MAX_HEADER_BYTES: usize = 8192;
-/// Bound on token bytes kept while streaming a message head (keys, method, id).
-const MAX_HEAD_TOKEN: usize = 64 * 1024;
+/// Bound on token bytes kept while streaming a message head (keys, method, id). It matches
+/// the buffered threshold so an id that fits in a buffered message also fits when streamed.
+const MAX_HEAD_TOKEN: usize = MAX_TRACKED_MESSAGE;
 /// Matches the nesting limit of the buffered parser, so a hostile head cannot grow frames.
 const MAX_JSON_DEPTH: usize = 128;
 
@@ -83,6 +84,7 @@ struct ParsedHead {
     id: Option<String>,
     method: Option<String>,
     has_method: bool,
+    cancel_id: Option<String>,
 }
 
 fn id_key(value: &serde_json::Value) -> Option<String> {
@@ -114,10 +116,18 @@ enum Capture {
     None,
     Id,
     Method,
+    Params,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectKind {
+    Tracked,
+    Params,
+    Other,
 }
 
 enum JsonFrame {
-    Object { tracked: bool, head: ParsedHead },
+    Object { kind: ObjectKind, head: ParsedHead },
     Array { top_level: bool },
 }
 
@@ -198,16 +208,16 @@ impl HeadScanner {
     }
 
     fn finish_scalar(&mut self, capture: Capture, scalar: Scalar) {
-        if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.last_mut() {
+        if let Some(JsonFrame::Object { kind, head }) = self.frames.last_mut() {
             match capture {
                 Capture::Id => head.id = scalar.id_key(),
-                Capture::Method => {
+                Capture::Method if *kind == ObjectKind::Tracked => {
                     if !scalar.is_null() {
                         head.has_method = true;
                         head.method = scalar.method();
                     }
                 }
-                Capture::None => {}
+                Capture::Method | Capture::Params | Capture::None => {}
             }
         }
         self.after_scalar();
@@ -215,7 +225,9 @@ impl HeadScanner {
 
     fn mark_container_method(&mut self, capture: Capture) {
         if capture == Capture::Method {
-            if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.last_mut() {
+            if let Some(JsonFrame::Object { kind: ObjectKind::Tracked, head }) =
+                self.frames.last_mut()
+            {
                 head.has_method = true;
             }
         }
@@ -230,13 +242,22 @@ impl HeadScanner {
                     self.state = ParseState::Done;
                     return;
                 }
-                let tracked = self.frames.is_empty()
+                let kind = if self.frames.is_empty()
                     || (from_array
-                        && matches!(
-                            self.frames.last(),
-                            Some(JsonFrame::Array { top_level: true })
-                        ));
-                self.frames.push(JsonFrame::Object { tracked, head: ParsedHead::default() });
+                        && matches!(self.frames.last(), Some(JsonFrame::Array { top_level: true })))
+                {
+                    ObjectKind::Tracked
+                } else if capture == Capture::Params
+                    && matches!(
+                        self.frames.last(),
+                        Some(JsonFrame::Object { kind: ObjectKind::Tracked, .. })
+                    )
+                {
+                    ObjectKind::Params
+                } else {
+                    ObjectKind::Other
+                };
+                self.frames.push(JsonFrame::Object { kind, head: ParsedHead::default() });
                 self.state = ParseState::ObjectKeyOrEnd;
             }
             b'[' => {
@@ -295,24 +316,37 @@ impl HeadScanner {
     }
 
     fn finish_key(&mut self, key: Option<String>) {
-        let tracked = matches!(self.frames.last(), Some(JsonFrame::Object { tracked: true, .. }));
-        self.capture = if tracked {
-            match key.as_deref() {
+        self.capture = match self.frames.last() {
+            Some(JsonFrame::Object { kind: ObjectKind::Tracked, .. }) => match key.as_deref() {
                 Some("id") => Capture::Id,
                 Some("method") => Capture::Method,
+                Some("params") => Capture::Params,
                 _ => Capture::None,
-            }
-        } else {
-            Capture::None
+            },
+            Some(JsonFrame::Object { kind: ObjectKind::Params, .. }) => match key.as_deref() {
+                Some("requestId") | Some("id") => Capture::Id,
+                _ => Capture::None,
+            },
+            _ => Capture::None,
         };
         self.state = ParseState::Colon;
     }
 
     fn close_container(&mut self) {
-        if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.pop() {
-            if head.id.is_some() || head.has_method {
-                self.heads.push(head);
+        match self.frames.pop() {
+            Some(JsonFrame::Object { kind: ObjectKind::Tracked, head }) => {
+                if head.id.is_some() || head.has_method {
+                    self.heads.push(head);
+                }
             }
+            Some(JsonFrame::Object { kind: ObjectKind::Params, head }) => {
+                if let Some(JsonFrame::Object { kind: ObjectKind::Tracked, head: parent }) =
+                    self.frames.last_mut()
+                {
+                    parent.cancel_id = head.id;
+                }
+            }
+            _ => {}
         }
         self.capture = Capture::None;
         if self.frames.is_empty() {
@@ -362,11 +396,14 @@ impl HeadScanner {
                             self.state = ParseState::Done;
                         }
                     } else if b == b'"' {
-                        let tracked = matches!(
+                        let decode = matches!(
                             self.frames.last(),
-                            Some(JsonFrame::Object { tracked: true, .. })
+                            Some(JsonFrame::Object {
+                                kind: ObjectKind::Tracked | ObjectKind::Params,
+                                ..
+                            })
                         );
-                        self.start_key(tracked);
+                        self.start_key(decode);
                     } else {
                         self.state = ParseState::Done;
                     }
@@ -404,7 +441,8 @@ impl HeadScanner {
                 ParseState::String { is_key, capture, mut token, mut escaped, mut overflow } => {
                     i += 1;
                     if !overflow {
-                        if token.len() < MAX_HEAD_TOKEN {
+                        // The token includes its two quote bytes.
+                        if token.len() < MAX_HEAD_TOKEN + 2 {
                             token.push(b);
                         } else {
                             overflow = true;
@@ -742,11 +780,12 @@ impl SessionTraffic {
                 }
                 Scanned::Heads(heads) => {
                     for head in heads {
-                        if head.method.is_some() {
-                            if let Some(id) = head.id {
-                                if state.pending.insert(id) {
-                                    self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
-                                }
+                        let Some(method) = head.method.as_deref() else { continue };
+                        if method == "notifications/cancelled" || method == "$/cancelRequest" {
+                            self.retire(&mut state, head.cancel_id);
+                        } else if let Some(id) = head.id {
+                            if state.pending.insert(id) {
+                                self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                     }
@@ -1028,6 +1067,36 @@ mod tests {
         }
         assert_eq!(traffic.in_flight(), 1);
         session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn an_oversized_cancel_notification_retires_its_request() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(b"{\"id\":1,\"method\":\"tools/call\"}\n");
+        assert_eq!(traffic.in_flight(), 1);
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": "x".repeat(MAX_TRACKED_MESSAGE)}
+        });
+        session.inbound(format!("{cancel}\n").as_bytes());
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_long_request_id_is_matched_across_the_streaming_threshold() {
+        let (traffic, session) = session(Framing::Lines);
+        let id = "a".repeat(MAX_HEAD_TOKEN);
+        session.inbound(
+            format!("{}\n", serde_json::json!({"id": id, "method": "tools/call"})).as_bytes(),
+        );
+        assert_eq!(traffic.in_flight(), 1);
+        let response = serde_json::json!({
+            "id": id,
+            "result": "x".repeat(MAX_TRACKED_MESSAGE)
+        });
+        session.outbound(format!("{response}\n").as_bytes());
         assert_eq!(traffic.in_flight(), 0);
     }
 

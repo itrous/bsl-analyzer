@@ -25,6 +25,11 @@ pub struct SupersedePolicy {
     pub superseded: Box<dyn Fn() -> bool + Send>,
 }
 
+/// How long a newer executable must stay unchanged before it is read: a non-atomic deploy
+/// (truncating write over the running path) moves the mtime from the first bytes and would
+/// otherwise make the backend leave with a half-written file.
+const REPLACEMENT_SETTLE: Duration = Duration::from_secs(1);
+
 /// The ordering rule, on its own so that it can be fed both sides.
 pub fn exe_supersedes(running: SystemTime, resolved: SystemTime) -> bool {
     resolved > running
@@ -36,6 +41,7 @@ pub fn exe_supersedes(running: SystemTime, resolved: SystemTime) -> bool {
 struct ChangeStamp {
     modified: SystemTime,
     len: u64,
+    #[cfg(unix)]
     ctime: (i64, i64),
 }
 
@@ -49,7 +55,7 @@ fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
     }
     #[cfg(not(unix))]
     {
-        Some(ChangeStamp { modified, len, ctime: (0, 0) })
+        Some(ChangeStamp { modified, len })
     }
 }
 
@@ -67,8 +73,8 @@ pub struct ExeWatch {
 impl ExeWatch {
     pub fn for_current_exe() -> io::Result<Self> {
         let path = current_exe_path()?;
-        let running_mtime = std::fs::metadata(&path)?.modified()?;
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
+        let running_mtime = SharedBackendIdentity::current_exe_build_mtime()?;
         Ok(Self { path, running_mtime, running_build, judged: Mutex::new(None) })
     }
 
@@ -85,17 +91,30 @@ impl ExeWatch {
         if !exe_supersedes(self.running_mtime, stamp.modified) {
             return false;
         }
+        if SystemTime::now()
+            .duration_since(stamp.modified)
+            .is_ok_and(|age| age < REPLACEMENT_SETTLE)
+        {
+            return false;
+        }
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((seen, verdict)) = *judged {
-            if seen == stamp {
-                return verdict;
+        // Without Unix ctime a same-size rewrite can keep the whole stamp, so only a
+        // platform that stamps writes may reuse an earlier verdict.
+        let cacheable = cfg!(unix);
+        if cacheable {
+            if let Some((seen, verdict)) = *judged {
+                if seen == stamp {
+                    return verdict;
+                }
             }
         }
         // A file still being written hashes differently on the next tick; only a read that
         // succeeds is judged.
         let Ok(build) = hash_file(&self.path) else { return false };
         let verdict = build != self.running_build;
-        *judged = Some((stamp, verdict));
+        if cacheable {
+            *judged = Some((stamp, verdict));
+        }
         verdict
     }
 }

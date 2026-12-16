@@ -192,7 +192,13 @@ impl SharedBackendIdentity {
     /// Callers that ask while the hash is being computed wait for it rather than hash
     /// again. Only a hash is kept: a failed read is tried again by the next caller.
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
-        remembered(&BUILD, || file_fingerprint(&current_exe_path()?))
+        let path = current_exe_path()?;
+        remembered(&BUILD, || {
+            let modified = std::fs::metadata(&path)?.modified()?;
+            let hashed = file_fingerprint(&path)?;
+            *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(modified);
+            Ok(hashed)
+        })
     }
 
     /// Hash the executable the launcher resolves NOW and keep that as this process's build
@@ -202,9 +208,23 @@ impl SharedBackendIdentity {
     /// retires itself because its executable was replaced is reached again only under the
     /// identity of the replacement, and the replacement is what `current_exe_path` names today.
     pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
-        let hashed = file_fingerprint(&current_exe_path()?)?;
-        *BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hashed);
+        let path = current_exe_path()?;
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let hashed = file_fingerprint(&path)?;
+        let mut slot = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut time = BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(hashed);
+        *time = Some(modified);
         Ok(hashed)
+    }
+
+    /// The mtime of the executable whose fingerprint `current_exe_build_fingerprint` remembered.
+    pub(crate) fn current_exe_build_mtime() -> io::Result<SystemTime> {
+        if let Some(modified) = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(modified);
+        }
+        std::fs::metadata(current_exe_path()?)?.modified()
     }
 
     /// Start hashing the running executable on a thread of its own, so the hash is ready,
@@ -670,6 +690,7 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
 }
 
 static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+static BUILD_MTIME: std::sync::Mutex<Option<SystemTime>> = std::sync::Mutex::new(None);
 static EXE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Path of the running executable as the launcher resolves it now.
