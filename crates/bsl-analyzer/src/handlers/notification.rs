@@ -668,6 +668,13 @@ pub fn handle_did_change(
         reservation,
     ) {
         tracing::error!(%uri, error = %err, encoding = ?state.position_encoding, "didChange edit rejected");
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
+        {
+            state.show_error_message(err.to_string());
+            state.shutdown_requested = true;
+        }
         return Ok(());
     }
 
