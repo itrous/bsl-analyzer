@@ -220,9 +220,7 @@ impl Builder<'_> {
     }
 
     fn embedding_batch_size(&self) -> Option<usize> {
-        if self.ticket.budget.is_none() {
-            return None;
-        }
+        self.ticket.budget?;
         let engine = self.owner.search_engine().try_snapshot()?;
         engine.as_ref().map(|engine| engine.embedding_batch_size())
     }
