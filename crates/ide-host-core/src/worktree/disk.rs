@@ -71,7 +71,12 @@ pub(super) fn refresh(
             match root.permits_path(&path, view.project.source_exclusions()) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     continue;
                 }
                 Err(err) => return Err(err),

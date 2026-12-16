@@ -293,13 +293,10 @@ impl SessionFiles {
             .revisions
             .keys()
             .fold(0usize, |n, path| n.saturating_add(96).saturating_add(path.as_os_str().len()));
-        self.modules.values().fold(entries, |n, text| {
-            n.saturating_add(text.len()).saturating_add(256)
-        }) + self
-            .metadata
-            .iter()
-            .map(|key| 96usize.saturating_add(key.path.len()))
-            .sum::<usize>()
+        self.modules
+            .values()
+            .fold(entries, |n, text| n.saturating_add(text.len()).saturating_add(256))
+            + self.metadata.iter().map(|key| 96usize.saturating_add(key.path.len())).sum::<usize>()
     }
 }
 
