@@ -64,6 +64,25 @@ exclude = ["old/private"]
     Stand { dir, owner: backend, project: view }
 }
 
+#[test]
+fn refresh_child_under_a_file_replacement_does_not_fail() {
+    let stand = fixture();
+    let sub = stand.dir.path().join("new/sub");
+    write(&sub.join("A.bsl"), "Procedure A()\nEndProcedure");
+    let mut backend = prepare(&stand);
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "not a directory").unwrap();
+    WorktreeBackend::refresh(
+        &mut backend,
+        &stand.project,
+        &[sub.clone(), sub.join("A.bsl")],
+        |_| Ok(()),
+        || false,
+    )
+    .unwrap();
+    assert!(backend.file_id(&stand.dir.path().join("new/body.bsl")).is_some());
+}
+
 #[cfg(unix)]
 #[test]
 fn excluded_dangling_link_does_not_abort_worktree_prepare() {

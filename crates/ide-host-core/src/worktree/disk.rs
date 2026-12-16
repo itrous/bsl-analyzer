@@ -65,19 +65,39 @@ pub(super) fn refresh(
             };
             let path = path?;
             checkpoint(cancelled)?;
-            if view.project.is_source_excluded(&path)
-                || !root.permits_path(&path, view.project.source_exclusions())?
-            {
+            if view.project.is_source_excluded(&path) {
                 continue;
+            }
+            match root.permits_path(&path, view.project.source_exclusions()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
             let metadata = match fs::metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             let canonical = match path.canonicalize() {
                 Ok(path) => path,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             if canonical != path {
@@ -91,7 +111,12 @@ pub(super) fn refresh(
                 if ancestors.insert(canonical.clone()) {
                     let entries = match reader.read_dir(&path) {
                         Ok(entries) => entries,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
                             ancestors.remove(&canonical);
                             continue;
                         }
