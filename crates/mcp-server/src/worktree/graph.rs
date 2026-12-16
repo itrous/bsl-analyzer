@@ -598,6 +598,18 @@ impl SessionGraph {
         Ok(result)
     }
 
+    fn requires_shared_graph(&self, p: &GraphParams) -> bool {
+        match p.action.as_str() {
+            "node" | "neighbors" | "callers" | "callees" => {
+                p.id.as_deref().is_some_and(|id| !self.methods.contains_key(id))
+            }
+            "source" if p.max_output_tokens != Some(0) => {
+                p.ids.iter().any(|id| !self.methods.contains_key(id))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn answer(
         &self,
         files: &SessionFiles,
@@ -607,6 +619,12 @@ impl SessionGraph {
         topology: u64,
         owner: Option<crate::graph::Freshness>,
     ) -> Result<CallToolResult, McpError> {
+        if db.is_none() && self.requires_shared_graph(p) {
+            return Err(McpError::internal_error(
+                "the shared graph snapshot is busy; retry shortly",
+                Some(json!({"reason": "graph_busy", "retry": true})),
+            ));
+        }
         let mut budget = Budget::new(p.max_output_tokens.unwrap_or(if p.action == "source" {
             4000
         } else {
@@ -1194,6 +1212,12 @@ EndProcedure";
         let body = response.structured_content.unwrap();
         assert_eq!(body["freshness"]["topology_fingerprint"], "0a1b2c3d4e5f6071");
         assert_eq!(body["coverage"]["status"], "partial");
+        let p: GraphParams = serde_json::from_value(json!({
+            "action": "node", "id": "method/common/Shared/SharedHit"
+        }))
+        .unwrap();
+        let busy = graph.answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap_err();
+        assert_eq!(busy.data.unwrap()["reason"], "graph_busy");
         assert_eq!(body["result"]["nodes"][0]["name"], "Helper");
         assert_eq!(body["result"]["edges"][0]["call_sites"][0]["root_id"], work_key.root_id);
         assert_eq!(body["result"]["edges"][0]["origin"], "session");
@@ -1232,7 +1256,9 @@ EndProcedure";
         let params: GraphParams = serde_json::from_value(json!({"action":"source",
             "ids":[new_id, prior], "max_output_tokens":1}))
         .unwrap();
-        let reply = graph.answer(&files, None, &params, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap();
+        let reply = graph
+            .answer(&files, Some(&db), &params, 1, 0x0a1b_2c3d_4e5f_6071, None)
+            .unwrap();
         let payload = reply.structured_content.as_ref().unwrap();
         assert_eq!(payload["result"]["items"][0]["origin"], "session");
         assert_eq!(payload["result"]["items"][0]["truncated"], true);
