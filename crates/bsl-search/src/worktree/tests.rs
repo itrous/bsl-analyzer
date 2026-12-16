@@ -88,6 +88,28 @@ fn worktree_one_unpreparable_file_does_not_block_other_vectors() {
 }
 
 #[test]
+fn worktree_oversized_input_without_tokenizer_does_not_block_other_vectors() {
+    let server = PayloadServer::new(success);
+    let session = WorktreeSearchSession::new(Some((10, 65536))).unwrap();
+    let long_name = "A".repeat(600);
+    let bad = format!("Procedure {long_name}()\nEndProcedure");
+    let index = session.prepare(
+        [
+            (FileKey::new("extension", "Bad.bsl"), bad.as_str()),
+            (FileKey::new("extension", "Good.bsl"), "Procedure P()\nEndProcedure"),
+        ],
+        Some(Embedder::new(server.config(512))),
+        None,
+    );
+    assert_eq!(index.status().reason, Some(WorktreeVectorError::Pending));
+    embed(&index, |_| Ok(())).unwrap();
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(index.status().embedded, 1);
+    assert!(matches!(index.status().reason, Some(WorktreeVectorError::Embedding(_))));
+    assert_eq!(index.lexical_hits("P", 1).len(), 1);
+}
+
+#[test]
 fn worktree_lexical_and_vector_permissions_are_connection_local() {
     let server = PayloadServer::new(success);
     let config = server.config(4096);

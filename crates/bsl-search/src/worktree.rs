@@ -181,16 +181,25 @@ impl WorktreeSearchSession {
                 if cancelled() {
                     return Err(WorktreeVectorError::Cancelled);
                 }
-                let input = eligible.then(|| {
-                    let text = semantic_text_for_indexed_document(&document);
-                    if let Some((existing, _)) = inputs.get_key_value(text.as_str()) {
-                        return existing.clone();
-                    }
-                    let input: Arc<str> = text.into();
-                    bytes = bytes.saturating_add(input.len() + 128);
-                    inputs.insert(input.clone(), None);
-                    input
-                });
+                let input = eligible
+                    .then(|| semantic_text_for_indexed_document(&document))
+                    .and_then(|text| {
+                        if let Some((existing, _)) = inputs.get_key_value(text.as_str()) {
+                            return Some(existing.clone());
+                        }
+                        if let Some(embedder) = &embedder {
+                            if embedder.token_policy().is_none() {
+                                if let Err(error) = embedder.prepare_request(&[text.as_str()]) {
+                                    document_error.get_or_insert_with(|| error.into());
+                                    return None;
+                                }
+                            }
+                        }
+                        let input: Arc<str> = text.into();
+                        bytes = bytes.saturating_add(input.len() + 128);
+                        inputs.insert(input.clone(), None);
+                        Some(input)
+                    });
                 bytes = bytes
                     .saturating_add(size_of::<(IndexedDocument, Option<Arc<str>>)>() * 2)
                     .saturating_add(document.text.capacity())
