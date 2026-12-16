@@ -1532,13 +1532,16 @@
         "fields"
       ],
       "evidence_source": "the pinned 8.3.27 corpus records both properties of ОписаниеИсточникаДанных and no method; the type has no page in the 8.3.17 archive at all, so the evidence is the 8.3.27 corpus alone - the release the attestation names",
-      "rationale": "the descriptor only names the data source and its connection string, so a property missing from the extract is a defect; it declares no methods"
+      "rationale": "the descriptor names the data source and the columns selected from it, so a property missing from the extract is a defect; it declares no methods"
     },
     {
       "type": "TableBox",
       "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "the pinned 8.3.27 corpus records 12 methods and 46 properties of ТабличноеПоле, and a second independent extraction of the same help archive lists exactly those names (13 method rows: ОбновитьСтроки is documented twice, with and without an argument) and the same 46 properties. The one extra name a by-name lookup of the 8.3.17 archive returns, ОповеститьОЗаписиНовогоОбъекта, is a method of the ordinary form, which is where the corpus records it",
-      "rationale": "the ordinary-form table box has a closed surface at that release, so a member missing from the extract is a defect"
+      "rationale": "the ordinary-form table box's own methods are complete at that release, so a method missing from the extract is a defect; its properties stay open because the per-owner table box extension types widen the control with binding-dependent properties"
     },
     {
       "type": "TransferableFileDescription",
@@ -1586,7 +1589,7 @@
         "fields"
       ],
       "evidence_source": "the pinned 8.3.27 corpus records all 3 properties of ЗащищенноеСоединениеOpenSSL and no method; the 8.3.17 assistant returns two of those properties and nothing beyond them",
-      "rationale": "the connection descriptor only carries its certificates and protocol, so a property missing from the extract is a defect; it declares no methods"
+      "rationale": "the connection descriptor carries its certificates and the server certificate revocation check mode, so a property missing from the extract is a defect; it declares no methods"
     },
     {
       "type": "ReportBuilder",

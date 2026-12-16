@@ -10656,5 +10656,16 @@ mod tests {
                 "standalone PlatformObject({name}) must not be treated as a closed method receiver"
             );
         }
+
+        // An ordinary form's table box gains properties and methods from the
+        // per-owner table box extension types (`Catalog list table box extension`,
+        // `Accounting register recordset table box extension`), so it stays open
+        // for both surfaces even though its own method surface is attested.
+        for surface in [MemberSurface::Methods, MemberSurface::Fields] {
+            assert!(
+                !platform_object_surface_is_closed(&platform, "ТабличноеПоле", surface),
+                "standalone PlatformObject(ТабличноеПоле) must not be closed for {surface:?}"
+            );
+        }
     }
 }
