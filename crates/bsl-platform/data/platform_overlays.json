@@ -1494,6 +1494,10 @@
     {
       "type": "QueryBuilder",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["GetQuery", "FillSettings", "Execute", "InitDetails"],
+        "properties": ["AvailableFields", "DataSource", "Dimensions", "Filter", "Order", "Parameters", "PresentationAdding", "Result", "SelectedFields", "Text"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods and 10 properties of ПостроительЗапроса; a by-name lookup of the locally indexed 8.3.17 syntax assistant returns the same 4 and 10 names and nothing beyond them, so neither surface hides a member the extract dropped",
       "rationale": "the builder's surface is closed at that release, so a member missing from the extract is a defect"
     },
@@ -1501,18 +1505,30 @@
       "type": "DataCompositionSettings",
       "verified_against_version": "8.3.27",
       "verified_surface": ["methods"],
+      "members": {
+        "methods": ["GetIDByObject", "ClearItemConditionalAppearance", "ClearItemOrder", "ClearItemOutputParameters", "ClearItemSelection", "ItemSettings", "HasItemConditionalAppearance", "HasItemOutputParameters", "GetObjectByID", "HasItemSelection", "HasItemOrder", "ClearItemFilter", "HasItemFilter"],
+        "properties": ["AdditionalFilterAvailableFields", "AdditionalProperties", "AvailableObjects", "ConditionalAppearance", "DataParameters", "DataParametersAvailableFields", "Filter", "FilterAvailableFields", "GroupAvailableFields", "Order", "OrderAvailableFields", "OutputParameters", "Parent", "Selection", "SelectionAvailableFields", "Structure", "StructureItemsFilterAvailableFields", "UserFields"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 13 methods and 18 properties of НастройкиКомпоновкиДанных. The 8.3.17 assistant appears to add two methods (Выполнить, ЗагрузитьНастройки) and one property (Настройки), but the corpus owns all three elsewhere - on КомпоновщикНастроекКомпоновкиДанных and its neighbours - so the by-name lookup matched the composer pages through the shared name rather than finding a member of this type",
       "rationale": "the data composition type is extended by a configuration, so its properties stay open and only the methods are complete at that release, so a method missing from the extract is a defect; the field surface is left out of the attestation"
     },
     {
       "type": "PointInTime",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["Compare"],
+        "properties": ["Date", "Ref"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records the one method Сравнить and the properties Дата and Ссылка of МоментВремени. The 8.3.17 assistant appears to add ПолучитьГраницу and a row named after the type; the row is the constructor, and a live run on 8.3.27.2214 answers «Метод объекта не обнаружен (ПолучитьГраницу)» on a point in time taken from a document reference, with Сравнить returning 0 as the positive control and an invented method name failing the same way as the negative one",
       "rationale": "the type carries only a date and a reference plus the comparison method, so a member missing from the extract is a defect"
     },
     {
       "type": "HTTPConnection",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["DeleteAsync", "Delete", "HeadAsync", "Head", "Post", "Get", "PatchAsync", "PostAsync", "Patch", "GetAsync", "Put", "CallHTTPMethodAsync", "PutAsync", "CallHTTPMethod"],
+        "properties": ["Host", "IsSecure", "Password", "Port", "Proxy", "SecureConnection", "Timeout", "UseOSAuthentication", "User"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 14 methods and 9 properties of HTTPСоединение and the 8.3.17 assistant returns nothing beyond them (it predates the asynchronous counterparts). The DOCS_GAP overlay this type carries restores the client contexts of its synchronous methods and patches no member list, which is the distinction docs_gap_synthesized_member_types draws",
       "rationale": "the connection's surface is closed at that release, so a member missing from the extract is a defect"
     },
@@ -1522,6 +1538,10 @@
       "verified_surface": [
         "fields"
       ],
+      "members": {
+        "methods": [],
+        "properties": ["Begin", "End"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of Диапазон (Начало, Конец) and no method. The 8.3.17 assistant appears to add HighBound and LowBound, but the corpus owns that pair on Диапазон портов (IPortRangeInfo): the by-name lookup matched a type whose name contains this one",
       "rationale": "the type only names the bounds of a range, so a property missing from the extract is a defect; it declares no methods"
     },
@@ -1531,6 +1551,10 @@
       "verified_surface": [
         "fields"
       ],
+      "members": {
+        "methods": [],
+        "properties": ["Columns", "DataSource"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of ОписаниеИсточникаДанных and no method; the type has no page in the 8.3.17 archive at all, so the evidence is the 8.3.27 corpus alone - the release the attestation names",
       "rationale": "the descriptor names the data source and the columns selected from it, so a property missing from the extract is a defect; it declares no methods"
     },
@@ -1540,6 +1564,10 @@
       "verified_surface": [
         "methods"
       ],
+      "members": {
+        "methods": ["CreateColumns", "CopyRow", "Collapse", "Expand", "Expanded", "RowAppearance", "RefreshRows", "EndEditRow", "CheckRow", "AddRow", "RowData", "ChangeRow"],
+        "properties": ["AlternationRowBackColor", "AutoInsertNewRow", "Border", "BorderColor", "ChangePositionOfColumns", "ChangeRowSet", "ChangeSettingOfColumns", "ChoiceMode", "Columns", "CurrentColumn", "CurrentData", "CurrentParent", "CurrentRow", "EnableDrag", "EnableStartDrag", "Enabled", "FieldBackColor", "FixedLeft", "FixedRight", "Font", "Footer", "FooterBackColor", "FooterFont", "FooterHeight", "FooterTextColor", "Header", "HeaderBackColor", "HeaderFont", "HeaderHeight", "HeaderTextColor", "HorizontalLines", "HorizontalScrollBar", "InitialListView", "InitialTreeView", "Output", "ReadOnly", "RowInputMode", "RowSelectionMode", "SelectedRows", "SelectionBackColor", "SelectionMode", "SelectionTextColor", "ToolTip", "UseAlternationRowColor", "VerticalLines", "VerticalScrollBar"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 12 methods and 46 properties of ТабличноеПоле, and a second independent extraction of the same help archive lists exactly those names (13 method rows: ОбновитьСтроки is documented twice, with and without an argument) and the same 46 properties. The one extra name a by-name lookup of the 8.3.17 archive returns, ОповеститьОЗаписиНовогоОбъекта, is a method of the ordinary form, which is where the corpus records it",
       "rationale": "the ordinary-form table box's own methods are complete at that release, so a method missing from the extract is a defect; its properties stay open because the per-owner table box extension types widen the control with binding-dependent properties"
     },
@@ -1549,6 +1577,10 @@
       "verified_surface": [
         "fields"
       ],
+      "members": {
+        "methods": [],
+        "properties": ["Location", "Name"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of ОписаниеПередаваемогоФайла and no method; the type has no page in the 8.3.17 archive at all, so the evidence is the 8.3.27 corpus alone - the release the attestation names",
       "rationale": "the descriptor only names the file and its storage address, so a property missing from the extract is a defect; it declares no methods"
     },
@@ -1558,6 +1590,10 @@
       "verified_surface": [
         "methods"
       ],
+      "members": {
+        "methods": ["WriteLine", "Write", "Close", "Open"],
+        "properties": []
+      },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods of ЗаписьТекста and no property, and the 8.3.17 assistant returns the same 4 names and no property, so the method surface hides nothing",
       "rationale": "the writer exposes only its four methods, so a method missing from the extract is a defect; it declares no properties, so the field surface is left out of the attestation"
     },
@@ -1567,18 +1603,30 @@
       "verified_surface": [
         "methods"
       ],
+      "members": {
+        "methods": ["Open", "Read", "Close", "ReadLine"],
+        "properties": []
+      },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods of ЧтениеТекста and no property, and the 8.3.17 assistant returns the same 4 names and no property, so the method surface hides nothing",
       "rationale": "the reader exposes only its four methods, so a method missing from the extract is a defect; it declares no properties"
     },
     {
       "type": "HTTPRequest",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["SetBodyFromString", "SetBodyFromBinaryData", "SetBodyFileName", "GetBodyAsString", "GetBodyAsBinaryData", "GetBodyFileName", "AddAccessToken", "GetBodyAsStream"],
+        "properties": ["Headers", "ResourceAddress"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 8 methods and 2 properties of HTTPЗапрос; the 8.3.17 assistant returns 7 of those methods, both properties and nothing beyond them",
       "rationale": "the request object's surface is closed at that release, so a member missing from the extract is a defect"
     },
     {
       "type": "HTTPServiceResponse",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["SetBodyFromString", "SetBodyFromBinaryData", "SetBodyFileName", "GetBodyAsString", "GetBodyAsBinaryData", "GetBodyAsStream", "GetBodyFileName"],
+        "properties": ["Headers", "Reason", "StatusCode"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 7 methods and 3 properties of HTTPСервисОтвет and the 8.3.17 assistant returns the same 7 and 3 names",
       "rationale": "the service response's surface is closed at that release, so a member missing from the extract is a defect"
     },
@@ -1588,18 +1636,30 @@
       "verified_surface": [
         "fields"
       ],
+      "members": {
+        "methods": [],
+        "properties": ["CertificationAuthorityCertificates", "ClientCertificate", "ServerTLSCertificateRevocationCheckMode"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records all 3 properties of ЗащищенноеСоединениеOpenSSL and no method; the 8.3.17 assistant returns two of those properties and nothing beyond them",
       "rationale": "the connection descriptor carries its certificates and the server certificate revocation check mode, so a property missing from the extract is a defect; it declares no methods"
     },
     {
       "type": "ReportBuilder",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["GetQuery", "InitDetails", "GetSettings", "ApplyAppearanceTemplate", "FillSettings", "SetSettings", "Execute", "Put"],
+        "properties": ["AppearanceTemplate", "AutoDetailRecords", "AvailableFields", "ColumnDimensions", "ConditionalAppearance", "DataSource", "DetailFillType", "DetailRecordsTemplate", "DimensionAttributePlacementInColumns", "DimensionAttributePlacementInRows", "DimensionsPlacementOnColumns", "DimensionsPlacementOnRows", "Filter", "HeaderText", "Order", "OverallsTemplate", "Parameters", "PresentationAdding", "ProcessUserInterruption", "PutDetailRecords", "PutOveralls", "PutReportFooter", "PutReportHeader", "PutTableFooter", "PutTableHeader", "ReportFooterTemplate", "ReportHeaderTemplate", "Result", "RowDimensions", "SelectedFields", "ShowStatus", "TableFooterTemplate", "TableHeaderTemplate", "Template", "Text", "TotalsPlacementOnColumns", "TotalsPlacementOnRows"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 8 methods and 37 properties of ПостроительОтчета and the 8.3.17 assistant returns the same 8 and 37 names",
       "rationale": "the report builder's surface is closed at that release, so a member missing from the extract is a defect"
     },
     {
       "type": "BinaryDataBuffer",
       "verified_against_version": "8.3.27",
+      "members": {
+        "methods": ["Set", "Concat", "Split", "ReadInt64", "ReadInt16", "Read", "Get", "Reverse", "ReadInt32", "Invert", "WriteInt64", "WriteInt32", "WriteInt16", "WriteBitwiseXor", "GetSlice", "SetReadOnly", "WriteBitwiseAndNot", "WriteBitwiseOr", "WriteBitwiseAnd", "Copy", "Write"],
+        "properties": ["ByteOrder", "ReadOnly", "Size"]
+      },
       "evidence_source": "the pinned 8.3.27 corpus records 21 methods and 3 properties of БуферДвоичныхДанных. A by-name lookup of the 8.3.17 archive returns eleven further names, and the corpus owns every one of them elsewhere - global-context functions (ПолучитьБуферДвоичныхДанныхИзСтроки, СоединитьБуферыДвоичныхДанных and their kin) or methods of ЧтениеДанных and РезультатЧтенияДанных - so what the lookup widened is the page group, not the type",
       "rationale": "the buffer's surface is closed at that release, so a member missing from the extract is a defect"
     }
