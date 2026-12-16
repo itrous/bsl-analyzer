@@ -377,16 +377,10 @@ impl WorkspaceCacheLayout {
     }
 
     /// Name the workspace as a tree whose sources an external tool may ask this process to stop
-    /// reading (`stdx::read_gate`): both spellings, because paths reach the readers declared or
-    /// resolved. Registering twice is harmless.
+    /// reading (`stdx::read_gate`). The gate also resolves the root's canonical spelling.
     fn cover_sources_with_pause_gate(&self) {
         let Some(workspace) = self.workspace.as_deref() else { return };
         stdx::read_gate::register(workspace);
-        if let Ok(resolved) = workspace.canonicalize() {
-            if resolved != workspace {
-                stdx::read_gate::register(&resolved);
-            }
-        }
     }
 
     /// `ensure` can run more than once per process and a scan of thousands of entries is not
@@ -450,7 +444,12 @@ impl WorkspaceCacheLayout {
                 let _ = std::fs::remove_dir_all(&path);
                 forget_registration(&self.family, &name.to_string_lossy());
             } else if is_abandoned(&path)
-                || crate::cache_inventory::sweep_supersedes(&path, now, &registrations)
+                || (crate::cache_inventory::sweep_supersedes(&path, now, &registrations)
+                    && crate::cache_inventory::sweep_supersedes(
+                        &path,
+                        now,
+                        &crate::cache_inventory::read_registrations(&self.family),
+                    ))
             {
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
                 // half-removed directory may no longer hold what named its tree, so it would stay
@@ -540,7 +539,15 @@ impl WorkspaceCacheLayout {
 /// `.swept-` claim. Best effort: an orphaned registration names a directory that no longer
 /// exists and is ignored by every reader.
 pub(crate) fn forget_registration(family: &Path, name: &str) {
-    let digest = name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(name);
+    let Some(digest) = name.strip_prefix(SWEPT_DIR_PREFIX) else {
+        let _ = std::fs::remove_file(family.join(format!("{name}{SCOPE_REGISTRATION_SUFFIX}")));
+        return;
+    };
+    // Finishing an old `.swept-<digest>` cleanup must not drop a registration a fresh start
+    // has already written for a re-created `<digest>` directory.
+    if family.join(digest).exists() {
+        return;
+    }
     let _ = std::fs::remove_file(family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}")));
 }
 

@@ -1,11 +1,12 @@
 //! `cache list` and `cache prune`: the manual counterpart of the automatic abandoned-cache
 //! sweep.
 //!
-//! The sweep removes only what it can prove dead, and a superseded scope digest of a tree that
-//! still exists is not provable - so it accumulates with nothing to evict it. These commands
-//! show the whole family with what is actually knowable about each directory, and remove from it
-//! on an explicit request. Removal is a dry run unless `--execute` is given, which is the
-//! spelling `search baseline admin gc` and `prune` already use.
+//! The sweep removes what it can prove dead, and now also a scope digest a live backend has
+//! superseded when another digest of the same living tree was registered more recently. These
+//! commands show the whole family with what is actually knowable about each directory, and
+//! remove from it on an explicit request or by the same rules. Removal is a dry run unless
+//! `--execute` is given, which is the spelling `search baseline admin gc` and `prune` already
+//! use.
 
 use std::{
     error::Error,
@@ -41,9 +42,10 @@ pub struct CachePruneArgs {
     #[command(flatten)]
     pub common: CacheCommonArgs,
 
-    /// Remove exactly these directories, by the name shown by `cache list`. The only thing that
-    /// selects a directory whose workspace still exists; a live lease is refused even so.
-    /// Repeat, or separate with commas.
+    /// Remove exactly these directories, by the name shown by `cache list`. Selects a directory
+    /// whose workspace still exists even when a keep verdict (including a registered scope)
+    /// would leave it; only a live lease refuses it even when named. Repeat, or separate with
+    /// commas.
     #[arg(long = "dir", value_delimiter = ',')]
     pub dirs: Vec<String>,
 
