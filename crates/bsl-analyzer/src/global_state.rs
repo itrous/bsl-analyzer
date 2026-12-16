@@ -647,6 +647,8 @@ pub struct GlobalState {
     pub(crate) pending_closed_rekeys: Vec<(vfs::FileId, PathBuf)>,
     /// WatchOnly events deferred because a source pause covered one of their paths.
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
+    /// A project-config reload (didSave, config-file change) deferred by a source pause.
+    pub(crate) pending_paused_config_reload: bool,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -846,6 +848,7 @@ impl GlobalState {
             open_file_uri_ids: HashMap::new(),
             pending_closed_rekeys: Vec::new(),
             pending_paused_watch_only: Vec::new(),
+            pending_paused_config_reload: false,
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,

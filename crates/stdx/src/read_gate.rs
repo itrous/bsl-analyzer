@@ -139,7 +139,7 @@ pub fn evaluate(content: &[u8], mtime: Option<SystemTime>, now: SystemTime) -> O
 #[derive(Debug)]
 pub struct PauseGate {
     root: PathBuf,
-    resolved_root: Option<PathBuf>,
+    resolved_root: RwLock<Option<PathBuf>>,
     signal: PathBuf,
     ttl: Duration,
     seen: Mutex<Option<(Instant, Option<SystemTime>)>>,
@@ -157,11 +157,21 @@ impl PauseGate {
         let resolved_root = std::fs::canonicalize(root).ok().filter(|resolved| resolved != root);
         Self {
             root: root.to_path_buf(),
-            resolved_root,
+            resolved_root: RwLock::new(resolved_root),
             signal: signal_path(root),
             ttl,
             seen: Mutex::new(None),
         }
+    }
+
+    fn resolved(&self) -> Option<PathBuf> {
+        self.resolved_root.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    fn refresh_resolved(&self) {
+        let resolved =
+            std::fs::canonicalize(&self.root).ok().filter(|resolved| resolved != &self.root);
+        *self.resolved_root.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = resolved;
     }
 
     pub fn root(&self) -> &Path {
@@ -220,6 +230,8 @@ pub fn register(root: &Path) -> Arc<PauseGate> {
 pub fn register_gate(gate: PauseGate) -> Arc<PauseGate> {
     let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(existing) = gates.iter().find(|existing| existing.root == gate.root) {
+        // A symlink root may have been retargeted since the first registration.
+        existing.refresh_resolved();
         return Arc::clone(existing);
     }
     let gate = Arc::new(gate);
@@ -245,11 +257,43 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
     gates
         .iter()
         .filter(|gate| {
-            path.starts_with(&gate.root)
-                || gate.resolved_root.as_deref().is_some_and(|root| path.starts_with(root))
+            path_starts_with(path, &gate.root)
+                || gate.resolved().is_some_and(|root| path_starts_with(path, &root))
         })
         .map(Arc::clone)
         .collect()
+}
+
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut path_components = path.components();
+        for root_component in root.components() {
+            let Some(path_component) = path_components.next() else { return false };
+            let equal = match (path_component, root_component) {
+                (Component::Prefix(a), Component::Prefix(b)) => {
+                    a.as_os_str().to_string_lossy().to_lowercase()
+                        == b.as_os_str().to_string_lossy().to_lowercase()
+                }
+                (Component::Normal(a), Component::Normal(b)) => {
+                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+                }
+                (Component::RootDir, Component::RootDir)
+                | (Component::CurDir, Component::CurDir)
+                | (Component::ParentDir, Component::ParentDir) => true,
+                _ => false,
+            };
+            if !equal {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
 }
 
 /// The end of the latest pause covering `path`, or `None` when it may be read.
@@ -298,11 +342,12 @@ fn forget_seen(source_dir: &Path) {
     let source_resolved = std::fs::canonicalize(source_dir).ok();
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     for gate in gates.iter().filter(|gate| {
+        let resolved = gate.resolved();
         gate.root == source_dir
-            || gate.resolved_root.as_deref() == Some(source_dir)
-            || source_resolved.as_deref().is_some_and(|source| {
-                gate.root == source || gate.resolved_root.as_deref() == Some(source)
-            })
+            || resolved.as_deref() == Some(source_dir)
+            || source_resolved
+                .as_deref()
+                .is_some_and(|source| gate.root == source || resolved.as_deref() == Some(source))
     }) {
         gate.forget();
     }
@@ -844,122 +889,189 @@ fn tokenize<'a>(masked: &'a str, line_offsets: &[usize]) -> Vec<Token<'a>> {
     tokens
 }
 
+fn parse_use_tree(
+    tokens: &[Token<'_>],
+    at: &mut usize,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, Option<String>)>,
+) {
+    let initial_len = prefix.len();
+    loop {
+        if *at >= tokens.len() {
+            prefix.truncate(initial_len);
+            return;
+        }
+        match tokens[*at].text {
+            ";" | "," | "}" => {
+                prefix.truncate(initial_len);
+                return;
+            }
+            "{" => {
+                *at += 1;
+                while *at < tokens.len() && tokens[*at].text != "}" {
+                    if tokens[*at].text == "," {
+                        *at += 1;
+                        continue;
+                    }
+                    parse_use_tree(tokens, at, prefix, out);
+                }
+                if *at < tokens.len() && tokens[*at].text == "}" {
+                    *at += 1;
+                }
+                prefix.truncate(initial_len);
+                return;
+            }
+            "::" => {
+                *at += 1;
+                continue;
+            }
+            "*" => {
+                let mut path = prefix.clone();
+                path.push("*".to_owned());
+                out.push((path, None));
+                *at += 1;
+                prefix.truncate(initial_len);
+                return;
+            }
+            "as" => {
+                let alias = tokens.get(*at + 1).map(|token| token.text.to_owned());
+                out.push((prefix.clone(), alias));
+                *at += 2;
+                prefix.truncate(initial_len);
+                return;
+            }
+            "self" => {
+                *at += 1;
+                let alias = if tokens.get(*at).is_some_and(|token| token.text == "as") {
+                    let alias = tokens.get(*at + 1).map(|token| token.text.to_owned());
+                    *at += 2;
+                    alias
+                } else {
+                    None
+                };
+                out.push((prefix.clone(), alias));
+                prefix.truncate(initial_len);
+                return;
+            }
+            name => {
+                if !name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+                    *at += 1;
+                    prefix.truncate(initial_len);
+                    return;
+                }
+                prefix.push(name.to_owned());
+                *at += 1;
+                if *at < tokens.len() && tokens[*at].text == "::" {
+                    *at += 1;
+                    continue;
+                }
+                if *at < tokens.len() && tokens[*at].text == "as" {
+                    let alias = tokens.get(*at + 1).map(|token| token.text.to_owned());
+                    out.push((prefix.clone(), alias));
+                    *at += 2;
+                    prefix.truncate(initial_len);
+                    return;
+                }
+                out.push((prefix.clone(), None));
+                prefix.truncate(initial_len);
+                return;
+            }
+        }
+    }
+}
+
 fn collect_imports(
     tokens: &[Token<'_>],
     fs_aliases: &mut HashSet<String>,
     read_aliases: &mut HashSet<String>,
     file_aliases: &mut HashSet<String>,
-) {
+) -> Vec<bool> {
     fs_aliases.insert("fs".to_owned());
     file_aliases.insert("File".to_owned());
+    let mut in_use = vec![false; tokens.len()];
     let mut index = 0usize;
     while index < tokens.len() {
         if tokens[index].text != "use" {
             index += 1;
             continue;
         }
-        let start = index + 1;
-        let mut end = start;
+        let start = index;
+        let mut end = index + 1;
         while end < tokens.len() && tokens[end].text != ";" {
             end += 1;
         }
-        let path = &tokens[start..end];
-        for item in 0..path.len() {
-            if !(path[item].text == "std"
-                && path.get(item + 1).is_some_and(|token| token.text == "::")
-                && path.get(item + 2).is_some_and(|token| token.text == "fs"))
-            {
-                continue;
-            }
-            let after = item + 3;
-            if path.get(after).is_some_and(|token| token.text == "as") {
-                if let Some(alias) = path.get(after + 1) {
-                    fs_aliases.insert(alias.text.to_owned());
-                }
-                continue;
-            }
-            if !path.get(after).is_some_and(|token| token.text == "::") {
-                continue;
-            }
-            let mut at = after + 1;
-            if path.get(at).is_some_and(|token| token.text == "{") {
+        for flag in &mut in_use[start..=end.min(tokens.len().saturating_sub(1))] {
+            *flag = true;
+        }
+        let mut leaves = Vec::new();
+        let mut at = index + 1;
+        loop {
+            let before = at;
+            let mut prefix = Vec::new();
+            parse_use_tree(tokens, &mut at, &mut prefix, &mut leaves);
+            if tokens.get(at).is_some_and(|token| token.text == ",") && at > before {
                 at += 1;
-                let mut depth = 1usize;
-                while at < path.len() && depth > 0 {
-                    let token = path[at];
-                    if token.text == "{" {
-                        depth += 1;
-                        at += 1;
-                        continue;
-                    }
-                    if token.text == "}" {
-                        depth -= 1;
-                        at += 1;
-                        continue;
-                    }
-                    if depth == 1 && matches!(token.text, "read" | "read_to_string" | "File") {
-                        let alias = (path.get(at + 1).is_some_and(|next| next.text == "as"))
-                            .then(|| path.get(at + 2))
-                            .flatten();
-                        if token.text == "File" {
-                            file_aliases
-                                .insert(alias.map_or(token.text, |alias| alias.text).to_owned());
-                        } else {
-                            read_aliases
-                                .insert(alias.map_or(token.text, |alias| alias.text).to_owned());
-                        }
-                        if alias.is_some() {
-                            at += 3;
-                            continue;
+                continue;
+            }
+            break;
+        }
+        for (path, alias) in leaves {
+            if path.len() >= 2 && path[0] == "std" && path[1] == "fs" {
+                match path.len() {
+                    2 => {
+                        if let Some(alias) = alias {
+                            fs_aliases.insert(alias);
                         }
                     }
-                    at += 1;
-                }
-            } else if path.get(at).is_some_and(|token| token.text == "*") {
-                read_aliases.insert("read".to_owned());
-                read_aliases.insert("read_to_string".to_owned());
-            } else if let Some(token) = path.get(at) {
-                if matches!(token.text, "read" | "read_to_string" | "File") {
-                    let alias = (path.get(at + 1).is_some_and(|next| next.text == "as"))
-                        .then(|| path.get(at + 2))
-                        .flatten();
-                    let name = alias.map_or(token.text, |alias| alias.text).to_owned();
-                    if token.text == "File" {
-                        file_aliases.insert(name);
-                    } else {
-                        read_aliases.insert(name);
-                    }
+                    3 => match path[2].as_str() {
+                        "read" | "read_to_string" => {
+                            read_aliases.insert(alias.unwrap_or_else(|| path[2].clone()));
+                        }
+                        "File" => {
+                            file_aliases.insert(alias.unwrap_or_else(|| "File".to_owned()));
+                        }
+                        "*" => {
+                            read_aliases.insert("read".to_owned());
+                            read_aliases.insert("read_to_string".to_owned());
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
         }
         index = end.saturating_add(1);
     }
+    in_use
 }
 
-/// Every raw content read call in masked production code, as `(position, line)`: the
-/// three path forms plus calls made through names imported from `std::fs`.
+/// Every raw content read call or function reference in masked production code, as
+/// `(position, line)`: the path forms, calls and values through names imported from
+/// `std::fs`, including grouped/nested `use` trees and turbofish calls.
 fn read_calls(masked: &str, line_offsets: &[usize]) -> Vec<(usize, usize)> {
     let tokens = tokenize(masked, line_offsets);
     let mut fs_aliases = HashSet::new();
     let mut read_aliases = HashSet::new();
     let mut file_aliases = HashSet::new();
-    collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases);
+    let in_use = collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases);
     let mut calls = Vec::new();
     for at in 0..tokens.len() {
-        if tokens[at].text != "(" || at == 0 {
+        if in_use[at] {
             continue;
         }
-        let function = tokens[at - 1];
-        let path_match = at >= 3
-            && tokens[at - 2].text == "::"
-            && ((matches!(function.text, "read" | "read_to_string")
-                && fs_aliases.contains(tokens[at - 3].text))
-                || (function.text == "open" && file_aliases.contains(tokens[at - 3].text)));
+        let token = tokens[at];
+        let path_match = at >= 2
+            && tokens[at - 1].text == "::"
+            && ((matches!(token.text, "read" | "read_to_string")
+                && fs_aliases.contains(tokens[at - 2].text))
+                || (token.text == "open" && file_aliases.contains(tokens[at - 2].text)));
         let imported_match = !path_match
-            && read_aliases.contains(function.text)
-            && (at < 2 || !matches!(tokens[at - 2].text, "." | "::"));
+            && read_aliases.contains(token.text)
+            && tokens
+                .get(at.wrapping_sub(1))
+                .is_none_or(|previous| !matches!(previous.text, "." | "::" | "fn"));
         if path_match || imported_match {
-            calls.push((function.position, function.line));
+            calls.push((token.position, token.line));
         }
     }
     calls
@@ -1515,6 +1627,24 @@ mod tests {
             &mut found,
         );
         assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn grouped_imports_turbofish_and_function_values_are_found() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "use std::{fs::read, path::Path};\n\
+             pub fn load(p: &Path) { let _ = read(p); }\n\
+             use std::fs::{read_to_string as slurp, File as F};\n\
+             fn other(p: &str) { let _ = std::fs::read::<&str>(p); }\n\
+             fn value(p: Option<&str>) { let _ = p.map(std::fs::read); }\n\
+             fn alias(p: &str) { let _ = slurp(p); }\n\
+             use std::{fs::{read_to_string as load, File as F}, path::Path};\n\
+             fn nested(p: &str) { let _ = F::open(p); let _ = load(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 6, "{found:?}");
     }
 
     #[test]

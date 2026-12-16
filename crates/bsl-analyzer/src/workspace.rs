@@ -123,8 +123,11 @@ impl GlobalState {
         let start = Instant::now();
         tracing::info!(?root, "setting workspace root");
         // The documented pause signal lives at the workspace root, whatever nested source
-        // roots the loader scans; cover it before the first project read.
+        // roots the loader scans; cover it before the first project read, and wait for a
+        // pause already in force before snapshotting project topology (existence checks
+        // during discovery do not go through a gated file read themselves).
         stdx::read_gate::register(&root);
+        stdx::read_gate::wait_until_open(&root, &|| false);
 
         let project = match project_model::Project::new(&root) {
             Ok(project) => project,
@@ -309,10 +312,12 @@ impl GlobalState {
 
     pub fn process_changes(&mut self, suppress_metadata_bump: bool) -> ChangeOutcome {
         let start = Instant::now();
-        self.flush_pending_closed_rekeys();
         let take_start = Instant::now();
         let changed_files = self.vfs.write().take_changes();
         let vfs_take_elapsed_ms = take_start.elapsed().as_millis() as u64;
+        let touched: rustc_hash::FxHashSet<vfs::FileId> =
+            changed_files.iter().map(|file| file.file_id).collect();
+        self.flush_pending_closed_rekeys(&touched);
         if changed_files.is_empty() {
             tracing::debug!(vfs_take_elapsed_ms, "process_changes: no VFS changes");
             return ChangeOutcome::default();
@@ -456,6 +461,9 @@ impl GlobalState {
         if config_file_changed {
             if suppress_metadata_bump {
                 tracing::debug!("suppressing project reload during initial sync");
+            } else if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+                self.pending_paused_config_reload = true;
+                config_file_changed = false;
             } else if self.reload_project_config() {
                 call_hierarchy_structural_change = true;
             } else {
@@ -1222,7 +1230,7 @@ impl GlobalState {
     /// Re-key closed documents whose disk re-read was deferred by a source pause. Runs after
     /// the pause covering their path ends, so an overlay equal to the disk bytes still drops
     /// even when the reloaded copy deduplicates in the VFS.
-    fn flush_pending_closed_rekeys(&mut self) {
+    fn flush_pending_closed_rekeys(&mut self, touched: &rustc_hash::FxHashSet<vfs::FileId>) {
         if self.pending_closed_rekeys.is_empty() {
             return;
         }
@@ -1230,6 +1238,9 @@ impl GlobalState {
         let mut retry = Vec::new();
         let mut rekeyed = 0usize;
         for (file_id, path) in pending {
+            if touched.contains(&file_id) || self.open_files.contains(&file_id) {
+                continue;
+            }
             if stdx::read_gate::is_paused(&path) {
                 retry.push((file_id, path));
                 continue;

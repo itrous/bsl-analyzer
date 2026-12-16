@@ -139,6 +139,9 @@ struct NotifyActor {
     /// consumer converges without a restart. Behind `RefCell` for the same reason as `watcher`:
     /// the directory scan that defers runs with the actor borrowed immutably.
     deferred_events: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Deferred event paths that named an appeared directory (`Create`/`Rename`), whose
+    /// moved-in contents must be scanned when the pause lifts.
+    deferred_appeared: RefCell<FxHashSet<AbsPathBuf>>,
     /// Paths of explicit `invalidate` requests refused the same way; read as asked, with no
     /// classification, once open.
     deferred_invalidations: RefCell<FxHashSet<AbsPathBuf>>,
@@ -184,6 +187,7 @@ impl NotifyActor {
             watched_only_file_entries: FxHashSet::default(),
             watcher: None,
             deferred_events: RefCell::default(),
+            deferred_appeared: RefCell::default(),
             deferred_invalidations: RefCell::default(),
         }
     }
@@ -249,8 +253,15 @@ impl NotifyActor {
         }
         let events = take_open(&self.deferred_events);
         let invalidations = take_open(&self.deferred_invalidations);
-        if !events.is_empty() {
-            self.process_event_paths(events.into_iter().map(AbsPathBuf::into).collect(), false);
+        let (appeared, plain): (Vec<_>, Vec<_>) = {
+            let mut flags = self.deferred_appeared.borrow_mut();
+            events.into_iter().partition(|path| flags.remove(path))
+        };
+        if !appeared.is_empty() {
+            self.process_event_paths(appeared.into_iter().map(AbsPathBuf::into).collect(), true);
+        }
+        if !plain.is_empty() {
+            self.process_event_paths(plain.into_iter().map(AbsPathBuf::into).collect(), false);
         }
         for path in invalidations {
             self.invalidate_path(path);
@@ -517,7 +528,8 @@ impl NotifyActor {
                 EventPathAction::WatchDir => {
                     let plain: &Path = path.as_ref();
                     if appeared && read_gate::is_paused(plain) {
-                        self.deferred_events.borrow_mut().insert(path);
+                        self.deferred_events.borrow_mut().insert(path.clone());
+                        self.deferred_appeared.borrow_mut().insert(path);
                         continue;
                     }
                     if self.takes_dir(&path) {

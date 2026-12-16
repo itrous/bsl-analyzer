@@ -62,6 +62,10 @@ pub fn main_loop(connection: Connection) -> Result<()> {
     // config load) starts. Read it directly from the workspace root; `Off` leaves the
     // server on push-only diagnostics with no provider advertised.
     let workspace_root = extract_workspace_root(&initialize_params);
+    if let Some(root) = workspace_root.as_deref() {
+        stdx::read_gate::register(root);
+        stdx::read_gate::wait_until_open(root, &|| false);
+    }
     let early_config = workspace_root.as_ref().and_then(|root| {
         match project_model::ProjectConfig::load(root) {
             Ok(config) => config,
@@ -240,6 +244,10 @@ fn run_shared_initialized(
         serde_json::from_value(initialize_value).context("Failed to parse InitializeParams")?;
     let position_encoding = PositionEncoding::negotiate(&initialize_params.capabilities);
     let workspace_root = extract_workspace_root(&initialize_params);
+    if let Some(root) = workspace_root.as_deref() {
+        stdx::read_gate::register(root);
+        stdx::read_gate::wait_until_open(root, &|| false);
+    }
     let early_config =
         workspace_root.as_ref().and_then(|root| match project_model::ProjectConfig::load(root) {
             Ok(config) => config,
@@ -628,16 +636,18 @@ fn hold_shared_test_gate(variable: &str) {
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
         flush_paused_watch_only(state)?;
+        flush_paused_config_reload(state)?;
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
         } else {
             state.task_pool.receiver.clone()
         };
-        let idle_tick = if state.pending_paused_watch_only.is_empty() {
-            IDLE_TRIM_TICK
-        } else {
-            std::time::Duration::from_millis(250)
-        };
+        let idle_tick =
+            if state.pending_paused_watch_only.is_empty() && !state.pending_paused_config_reload {
+                IDLE_TRIM_TICK
+            } else {
+                std::time::Duration::from_millis(250)
+            };
         select! {
             recv(receiver) -> msg => {
                 state.note_loop_activity();
@@ -1189,6 +1199,23 @@ pub(crate) fn handle_loader_msg(
             state.respond(response);
         }
         crate::handlers::notification::refresh_after_shared_catch_up(state);
+    }
+    Ok(())
+}
+
+fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
+    if !state.pending_paused_config_reload {
+        return Ok(());
+    }
+    if state.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+        return Ok(());
+    }
+    state.pending_paused_config_reload = false;
+    if state.reload_project_config() {
+        state.reset_workspace_batch();
+        for uri in state.opened_document_uris() {
+            crate::handlers::notification::schedule_diagnostics(state, &uri);
+        }
     }
     Ok(())
 }
