@@ -14,7 +14,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::name::{current_exe_path, hash_file, SharedBackendIdentity};
 
@@ -68,6 +68,8 @@ pub struct ExeWatch {
     /// The last change stamp that was hashed and what the hash decided, so a newer file
     /// is read once, not on every tick.
     judged: Mutex<Option<(ChangeStamp, bool)>>,
+    /// A recent stamp first seen at this instant: it is judged only after it stayed put.
+    observed: Mutex<Option<(ChangeStamp, Instant)>>,
 }
 
 impl ExeWatch {
@@ -75,26 +77,57 @@ impl ExeWatch {
         let path = current_exe_path()?;
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
         let running_mtime = SharedBackendIdentity::current_exe_build_mtime()?;
-        Ok(Self { path, running_mtime, running_build, judged: Mutex::new(None) })
+        Ok(Self {
+            path,
+            running_mtime,
+            running_build,
+            judged: Mutex::new(None),
+            observed: Mutex::new(None),
+        })
     }
 
     #[cfg(test)]
     fn for_file(path: PathBuf) -> io::Result<Self> {
         let running_mtime = std::fs::metadata(&path)?.modified()?;
         let running_build = hash_file(&path)?;
-        Ok(Self { path, running_mtime, running_build, judged: Mutex::new(None) })
+        Ok(Self {
+            path,
+            running_mtime,
+            running_build,
+            judged: Mutex::new(None),
+            observed: Mutex::new(None),
+        })
+    }
+
+    fn settled(&self, stamp: ChangeStamp) -> bool {
+        if SystemTime::now()
+            .duration_since(stamp.modified)
+            .is_ok_and(|age| age >= REPLACEMENT_SETTLE)
+        {
+            return true;
+        }
+        let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        match *observed {
+            Some((seen, since))
+                if seen == stamp && now.duration_since(since) >= REPLACEMENT_SETTLE =>
+            {
+                true
+            }
+            _ => {
+                *observed = Some((stamp, now));
+                false
+            }
+        }
     }
 
     pub fn superseded(&self) -> bool {
         let Ok(metadata) = std::fs::metadata(&self.path) else { return false };
         let Some(stamp) = change_stamp(&metadata) else { return false };
-        if !exe_supersedes(self.running_mtime, stamp.modified) {
+        if stamp.len == 0 || !exe_supersedes(self.running_mtime, stamp.modified) {
             return false;
         }
-        if SystemTime::now()
-            .duration_since(stamp.modified)
-            .is_ok_and(|age| age < REPLACEMENT_SETTLE)
-        {
+        if !self.settled(stamp) {
             return false;
         }
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
@@ -162,5 +195,15 @@ mod tests {
             watch.superseded(),
             "a different build under the same newer mtime still supersedes"
         );
+    }
+
+    #[test]
+    fn an_empty_incomplete_replacement_does_not_supersede() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        write_at(&exe, b"running", 1_000);
+        let watch = ExeWatch::for_file(exe.clone()).unwrap();
+        write_at(&exe, b"", 2_000);
+        assert!(!watch.superseded(), "an empty partial install supersedes nothing");
     }
 }

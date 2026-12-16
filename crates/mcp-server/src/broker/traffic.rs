@@ -29,11 +29,9 @@ use std::future::Future;
 /// without bound.
 const MAX_TRACKED_MESSAGE: usize = 8 << 20;
 const MAX_HEADER_BYTES: usize = 8192;
-/// Bound on token bytes kept while streaming a message head (keys, method, id). It matches
-/// the buffered threshold so an id that fits in a buffered message also fits when streamed.
-const MAX_HEAD_TOKEN: usize = MAX_TRACKED_MESSAGE;
-/// Matches the nesting limit of the buffered parser, so a hostile head cannot grow frames.
-const MAX_JSON_DEPTH: usize = 128;
+/// Bound on token bytes kept directly for a message head (keys, method, id); longer tokens
+/// are folded into a digest so ids on both sides of the threshold still agree.
+const MAX_HEAD_TOKEN: usize = 64 * 1024;
 
 /// Backend-wide view over every session's traffic.
 pub(crate) struct Traffic {
@@ -87,30 +85,6 @@ struct ParsedHead {
     cancel_id: Option<String>,
 }
 
-fn id_key(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Null => None,
-        other => Some(other.to_string()),
-    }
-}
-
-fn for_each_object(
-    value: &serde_json::Value,
-    mut visit: impl FnMut(&serde_json::Map<String, serde_json::Value>),
-) {
-    match value {
-        serde_json::Value::Array(items) => {
-            for item in items {
-                if let Some(object) = item.as_object() {
-                    visit(object);
-                }
-            }
-        }
-        serde_json::Value::Object(object) => visit(object),
-        _ => {}
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Capture {
     None,
@@ -123,7 +97,6 @@ enum Capture {
 enum ObjectKind {
     Tracked,
     Params,
-    Other,
 }
 
 enum JsonFrame {
@@ -137,11 +110,33 @@ enum ParseState {
     ObjectKeyOrEnd,
     Colon,
     AfterValue,
-    String { is_key: bool, capture: Capture, token: Vec<u8>, escaped: bool, overflow: bool },
-    SkipString { is_key: bool, escaped: bool },
-    Number { capture: Capture, raw: Vec<u8>, overflow: bool },
+    String {
+        is_key: bool,
+        capture: Capture,
+        token: Vec<u8>,
+        escaped: bool,
+        hasher: Option<Box<blake3::Hasher>>,
+    },
+    SkipString {
+        is_key: bool,
+        escaped: bool,
+    },
+    SkipContainer {
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+    },
+    Number {
+        capture: Capture,
+        raw: Vec<u8>,
+        overflow: bool,
+    },
     SkipNumber,
-    Literal { capture: Capture, raw: Vec<u8>, overflow: bool },
+    Literal {
+        capture: Capture,
+        raw: Vec<u8>,
+        overflow: bool,
+    },
     SkipLiteral,
     Done,
 }
@@ -238,37 +233,38 @@ impl HeadScanner {
         match b {
             b'{' => {
                 self.mark_container_method(capture);
-                if self.frames.len() >= MAX_JSON_DEPTH {
-                    self.state = ParseState::Done;
-                    return;
-                }
                 let kind = if self.frames.is_empty()
                     || (from_array
                         && matches!(self.frames.last(), Some(JsonFrame::Array { top_level: true })))
                 {
-                    ObjectKind::Tracked
+                    Some(ObjectKind::Tracked)
                 } else if capture == Capture::Params
                     && matches!(
                         self.frames.last(),
                         Some(JsonFrame::Object { kind: ObjectKind::Tracked, .. })
                     )
                 {
-                    ObjectKind::Params
+                    Some(ObjectKind::Params)
                 } else {
-                    ObjectKind::Other
+                    None
                 };
-                self.frames.push(JsonFrame::Object { kind, head: ParsedHead::default() });
-                self.state = ParseState::ObjectKeyOrEnd;
+                if let Some(kind) = kind {
+                    self.frames.push(JsonFrame::Object { kind, head: ParsedHead::default() });
+                    self.state = ParseState::ObjectKeyOrEnd;
+                } else {
+                    self.state =
+                        ParseState::SkipContainer { depth: 1, in_string: false, escaped: false };
+                }
             }
             b'[' => {
                 self.mark_container_method(capture);
-                if self.frames.len() >= MAX_JSON_DEPTH {
-                    self.state = ParseState::Done;
-                    return;
+                if self.frames.is_empty() {
+                    self.frames.push(JsonFrame::Array { top_level: true });
+                    self.state = ParseState::ValueOrArrayEnd;
+                } else {
+                    self.state =
+                        ParseState::SkipContainer { depth: 1, in_string: false, escaped: false };
                 }
-                let top_level = self.frames.is_empty();
-                self.frames.push(JsonFrame::Array { top_level });
-                self.state = ParseState::ValueOrArrayEnd;
             }
             b'"' => {
                 if capture == Capture::None {
@@ -279,7 +275,7 @@ impl HeadScanner {
                         capture,
                         token: vec![b'"'],
                         escaped: false,
-                        overflow: false,
+                        hasher: None,
                     };
                 }
             }
@@ -308,7 +304,7 @@ impl HeadScanner {
                 capture: Capture::None,
                 token: vec![b'"'],
                 escaped: false,
-                overflow: false,
+                hasher: None,
             }
         } else {
             ParseState::SkipString { is_key: true, escaped: false }
@@ -438,16 +434,18 @@ impl HeadScanner {
                         self.state = ParseState::Done;
                     }
                 }
-                ParseState::String { is_key, capture, mut token, mut escaped, mut overflow } => {
+                ParseState::String { is_key, capture, mut token, mut escaped, mut hasher } => {
                     i += 1;
-                    if !overflow {
-                        // The token includes its two quote bytes.
-                        if token.len() < MAX_HEAD_TOKEN + 2 {
-                            token.push(b);
-                        } else {
-                            overflow = true;
-                            token.clear();
-                        }
+                    if let Some(hasher) = hasher.as_mut() {
+                        hasher.update(&[b]);
+                    } else if token.len() < MAX_HEAD_TOKEN + 2 {
+                        token.push(b);
+                    } else {
+                        let mut long = blake3::Hasher::new();
+                        long.update(&token);
+                        long.update(&[b]);
+                        token.clear();
+                        hasher = Some(Box::new(long));
                     }
                     let mut closed = false;
                     if escaped {
@@ -458,11 +456,10 @@ impl HeadScanner {
                         closed = true;
                     }
                     if !closed {
-                        self.state =
-                            ParseState::String { is_key, capture, token, escaped, overflow };
+                        self.state = ParseState::String { is_key, capture, token, escaped, hasher };
                     } else {
-                        let decoded = if overflow {
-                            None
+                        let decoded = if let Some(hasher) = hasher {
+                            Some(format!("long:{}", hasher.finalize().to_hex()))
                         } else {
                             serde_json::from_slice::<String>(&token).ok()
                         };
@@ -470,6 +467,45 @@ impl HeadScanner {
                             self.finish_key(decoded);
                         } else {
                             self.finish_scalar(capture, Scalar::String(decoded));
+                        }
+                    }
+                }
+                ParseState::SkipContainer { mut depth, mut in_string, mut escaped } => {
+                    i += 1;
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_string = false;
+                        }
+                        self.state = ParseState::SkipContainer { depth, in_string, escaped };
+                    } else {
+                        match b {
+                            b'"' => {
+                                in_string = true;
+                                self.state =
+                                    ParseState::SkipContainer { depth, in_string, escaped };
+                            }
+                            b'{' | b'[' => {
+                                depth += 1;
+                                self.state =
+                                    ParseState::SkipContainer { depth, in_string, escaped };
+                            }
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    self.after_scalar();
+                                } else {
+                                    self.state =
+                                        ParseState::SkipContainer { depth, in_string, escaped };
+                                }
+                            }
+                            _ => {
+                                self.state =
+                                    ParseState::SkipContainer { depth, in_string, escaped };
+                            }
                         }
                     }
                 }
@@ -561,7 +597,7 @@ struct OpenBody {
 
 enum BodyContent {
     Buffer(Vec<u8>),
-    Scan(HeadScanner),
+    Scan(Box<HeadScanner>),
 }
 
 struct Scanner {
@@ -687,8 +723,10 @@ impl Scanner {
                             }
                             continue;
                         }
-                        self.content_body =
-                            Some(OpenBody { remaining, content: BodyContent::Scan(scanner) });
+                        self.content_body = Some(OpenBody {
+                            remaining,
+                            content: BodyContent::Scan(Box::new(scanner)),
+                        });
                         break;
                     }
                     if self.buf.len() >= length {
@@ -710,6 +748,17 @@ impl Scanner {
             },
         }
         out
+    }
+}
+
+fn heads_of(scanned: Scanned) -> Vec<ParsedHead> {
+    match scanned {
+        Scanned::Heads(heads) => heads,
+        Scanned::Body(body) => {
+            let mut scanner = HeadScanner::new();
+            scanner.feed(&body);
+            scanner.finish()
+        }
     }
 }
 
@@ -746,48 +795,13 @@ impl SessionTraffic {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for scanned in state.inbound.feed(bytes) {
-            match scanned {
-                Scanned::Body(body) => {
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                        continue;
-                    };
-                    for_each_object(&value, |object| {
-                        let method_field = object.get("method");
-                        let method = method_field.and_then(serde_json::Value::as_str);
-                        let id = object.get("id").and_then(id_key);
-                        match (method, id) {
-                            (Some(_), Some(id)) => {
-                                if state.pending.insert(id) {
-                                    self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
-                                }
-                            }
-                            (Some(method), None)
-                                if method == "notifications/cancelled"
-                                    || method == "$/cancelRequest" =>
-                            {
-                                let named = object.get("params").and_then(|params| {
-                                    if method == "$/cancelRequest" {
-                                        params.get("id")
-                                    } else {
-                                        params.get("requestId")
-                                    }
-                                });
-                                self.retire(&mut state, named.and_then(id_key));
-                            }
-                            _ => {}
-                        }
-                    });
-                }
-                Scanned::Heads(heads) => {
-                    for head in heads {
-                        let Some(method) = head.method.as_deref() else { continue };
-                        if method == "notifications/cancelled" || method == "$/cancelRequest" {
-                            self.retire(&mut state, head.cancel_id);
-                        } else if let Some(id) = head.id {
-                            if state.pending.insert(id) {
-                                self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
-                            }
-                        }
+            for head in heads_of(scanned) {
+                let Some(method) = head.method.as_deref() else { continue };
+                if method == "notifications/cancelled" || method == "$/cancelRequest" {
+                    self.retire(&mut state, head.cancel_id);
+                } else if let Some(id) = head.id {
+                    if state.pending.insert(id) {
+                        self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }
@@ -798,27 +812,9 @@ impl SessionTraffic {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for scanned in state.outbound.feed(bytes) {
-            match scanned {
-                Scanned::Body(body) => {
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                        continue;
-                    };
-                    for_each_object(&value, |object| {
-                        let has_method =
-                            !matches!(object.get("method"), None | Some(serde_json::Value::Null));
-                        if !has_method {
-                            if let Some(id) = object.get("id").and_then(id_key) {
-                                self.retire(&mut state, Some(id));
-                            }
-                        }
-                    });
-                }
-                Scanned::Heads(heads) => {
-                    for head in heads {
-                        if !head.has_method {
-                            self.retire(&mut state, head.id);
-                        }
-                    }
+            for head in heads_of(scanned) {
+                if !head.has_method {
+                    self.retire(&mut state, head.id);
                 }
             }
         }
@@ -1087,7 +1083,7 @@ mod tests {
     #[test]
     fn a_long_request_id_is_matched_across_the_streaming_threshold() {
         let (traffic, session) = session(Framing::Lines);
-        let id = "a".repeat(MAX_HEAD_TOKEN);
+        let id = "a".repeat(MAX_HEAD_TOKEN + 1);
         session.inbound(
             format!("{}\n", serde_json::json!({"id": id, "method": "tools/call"})).as_bytes(),
         );
@@ -1097,6 +1093,25 @@ mod tests {
             "result": "x".repeat(MAX_TRACKED_MESSAGE)
         });
         session.outbound(format!("{response}\n").as_bytes());
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_deeply_nested_response_retires_its_request() {
+        let (traffic, session) = session(Framing::ContentLength);
+        let frame = |body: String| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        session.inbound(
+            frame(r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/selectionRange"}"#.into())
+                .as_bytes(),
+        );
+        let mut item = String::from("null");
+        for _ in 0..130 {
+            item = format!(
+                r#"{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":1}}}},"parent":{item}}}"#
+            );
+        }
+        session
+            .outbound(frame(format!(r#"{{"jsonrpc":"2.0","id":1,"result":[{item}]}}"#)).as_bytes());
         assert_eq!(traffic.in_flight(), 0);
     }
 

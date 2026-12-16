@@ -323,7 +323,6 @@ where
                 };
                 let active_guard = ActiveGuard::new(Arc::clone(&active));
                 idle_since = None;
-                traffic.touch();
                 let session_traffic_root = Arc::clone(&traffic);
                 let quiet_exit = quiet_exit.clone();
                 let callback = Arc::clone(&on_session);
@@ -343,6 +342,7 @@ where
                         Err(_) => return,
                     };
                     drop(handshake_slot);
+                    session_traffic_root.touch();
                     let session = match handshake.adapter {
                         AdapterKind::Mcp => {
                             let warmed = Arc::clone(&warmed);

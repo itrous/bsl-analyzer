@@ -192,10 +192,9 @@ impl SharedBackendIdentity {
     /// Callers that ask while the hash is being computed wait for it rather than hash
     /// again. Only a hash is kept: a failed read is tried again by the next caller.
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
-        let path = current_exe_path()?;
+        let path = running_exe_path()?;
         remembered(&BUILD, || {
-            let modified = std::fs::metadata(&path)?.modified()?;
-            let hashed = file_fingerprint(&path)?;
+            let (hashed, modified) = file_fingerprint_and_modified(&path)?;
             *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(modified);
             Ok(hashed)
         })
@@ -209,8 +208,7 @@ impl SharedBackendIdentity {
     /// identity of the replacement, and the replacement is what `current_exe_path` names today.
     pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
         let path = current_exe_path()?;
-        let modified = std::fs::metadata(&path)?.modified()?;
-        let hashed = file_fingerprint(&path)?;
+        let (hashed, modified) = file_fingerprint_and_modified(&path)?;
         let mut slot = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut time = BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(hashed);
@@ -224,7 +222,12 @@ impl SharedBackendIdentity {
         {
             return Ok(modified);
         }
-        std::fs::metadata(current_exe_path()?)?.modified()
+        let _ = Self::current_exe_build_fingerprint()?;
+        if let Some(modified) = *BUILD_MTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Ok(modified);
+        }
+        std::fs::metadata(running_exe_path()?)?.modified()
     }
 
     /// Start hashing the running executable on a thread of its own, so the hash is ready,
@@ -707,6 +710,20 @@ pub fn current_exe_path() -> io::Result<PathBuf> {
     Ok(EXE_PATH.get_or_init(|| path).clone())
 }
 
+/// The executable this process is actually running, which is not the launcher's path after a
+/// replacement: on Linux `/proc/self/exe` still opens the running inode even when the installed
+/// path now names a newer build.
+fn running_exe_path() -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe()
+    }
+}
+
 fn resolve_replacement_path(path: PathBuf) -> PathBuf {
     if std::fs::metadata(&path).is_ok() {
         return path;
@@ -738,38 +755,51 @@ fn remembered(
     Ok(hashed)
 }
 
+fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], SystemTime)> {
+    #[cfg(test)]
+    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let modified = metadata.modified()?;
+    let hashed = hash_open_file(&file, metadata.len())?;
+    Ok((hashed, modified))
+}
+
 /// The digest of the file's fixed-size chunks, each read and hashed by one of a few
 /// threads, then of their digests in order. The chunk size is fixed, so the value
 /// depends on the content alone and not on how many threads hashed it: a proxy and the
-/// daemon it launched agree.
-fn file_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
-    #[cfg(test)]
-    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    hash_file(path)
+/// daemon it launched agree. Without the test counter of the launch's own reads: a caller
+/// that hashes a file of its own must not count against the "read the executable once"
+/// contract.
+pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    hash_open_file(&file, len)
 }
 
-/// [`file_fingerprint`] without the test counter of the launch's own reads: a caller that
-/// hashes a file of its own must not count against the "read the executable once" contract.
-pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
-    use std::io::{Read, Seek, SeekFrom};
-
+fn hash_open_file(file: &std::fs::File, len: u64) -> io::Result<[u8; 32]> {
     const CHUNK: u64 = 4 << 20;
-    let len = std::fs::metadata(path)?.len();
     let chunks = len.div_ceil(CHUNK).max(1) as usize;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(chunks);
+    let handles: Vec<std::fs::File> =
+        (0..workers).map(|_| file.try_clone()).collect::<io::Result<_>>()?;
     let mut digests = vec![None; chunks];
     std::thread::scope(|scope| -> io::Result<()> {
-        let hashed: Vec<_> = (0..workers)
-            .map(|worker| {
+        let hashed: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(worker, file)| {
                 scope.spawn(move || -> io::Result<Vec<(usize, blake3::Hash)>> {
-                    // gate-exempt: the daemon executable hashed for its identity, not a source
-                    let mut file = std::fs::File::open(path)?;
-                    let mut buf = Vec::with_capacity(CHUNK as usize);
                     let mut out = Vec::new();
                     for index in (worker..chunks).step_by(workers) {
-                        file.seek(SeekFrom::Start(index as u64 * CHUNK))?;
-                        buf.clear();
-                        (&mut file).take(CHUNK).read_to_end(&mut buf)?;
+                        let start = index as u64 * CHUNK;
+                        let size = if index + 1 == chunks {
+                            (len - start) as usize
+                        } else {
+                            CHUNK as usize
+                        };
+                        let mut buf = vec![0u8; size];
+                        read_exact_at(&file, &mut buf, start)?;
                         out.push((index, blake3::hash(&buf)));
                     }
                     Ok(out)
@@ -789,6 +819,48 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
         hasher.update(digest.as_bytes());
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short executable read"));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.seek_read(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short executable read"));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
 }
 
 /// Stable 64-bit identity of the project's extension topology at `source_dir`, for
