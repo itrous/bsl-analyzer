@@ -2493,6 +2493,7 @@ impl McpServer {
                         snapshot.map(|s| &*s.graph),
                         &p,
                         index.generation,
+                        index.topology,
                         snapshot.map(|s| graph.cached_freshness(s)),
                     )?;
                     finish_indexed_search(

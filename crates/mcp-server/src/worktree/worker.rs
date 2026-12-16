@@ -410,6 +410,7 @@ impl Builder<'_> {
         previous: Option<&SessionIndex>,
     ) -> io::Result<Arc<SessionIndex>> {
         let generation = input.current.generation;
+        let topology = crate::graph::scan::topology_u64(&input.current.configs);
         let mut charge = self.ticket.storage.pool.reserve(
             input.current.files.len().saturating_mul(384).saturating_add(search.estimated_bytes()),
         )?;
@@ -444,6 +445,7 @@ impl Builder<'_> {
         Ok(Arc::new(SessionIndex {
             session_id: self.ticket.id,
             generation,
+            topology,
             files,
             graph,
             search,

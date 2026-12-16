@@ -604,6 +604,7 @@ impl SessionGraph {
         db: Option<&GraphDb>,
         p: &GraphParams,
         generation: u64,
+        topology: u64,
         owner: Option<crate::graph::Freshness>,
     ) -> Result<CallToolResult, McpError> {
         let mut budget = Budget::new(p.max_output_tokens.unwrap_or(if p.action == "source" {
@@ -711,6 +712,7 @@ impl SessionGraph {
         let reload = owner.as_ref().map_or("none", |s| s.reload);
         let freshness = loc::Freshness::new(loc::FreshnessSource::Graph, completeness)
             .with_revision(generation)
+            .with_topology(topology)
             .with_stale(stale)
             .with_drift_watch(owner.map_or(loc::DriftWatch::Unobserved, |s| s.drift_watch));
         Ok(structured(json!({"revision":generation,"stale":stale,"reload":reload,
@@ -1186,8 +1188,9 @@ EndProcedure";
         let p: GraphParams =
             serde_json::from_value(json!({"action":"callees","id":new_id,"call_sites":true}))
                 .unwrap();
-        let response = graph.answer(&files, Some(&db), &p, 1, None).unwrap();
+        let response = graph.answer(&files, Some(&db), &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap();
         let body = response.structured_content.unwrap();
+        assert_eq!(body["freshness"]["topology_fingerprint"], "0a1b2c3d4e5f6071");
         assert_eq!(body["coverage"]["status"], "partial");
         assert_eq!(body["result"]["nodes"][0]["name"], "Helper");
         assert_eq!(body["result"]["edges"][0]["call_sites"][0]["root_id"], work_key.root_id);
@@ -1196,7 +1199,7 @@ EndProcedure";
         let p: GraphParams = serde_json::from_value(json!({"action":"neighbors","id":new_id,
             "dir":"both","max_nodes":1,"depth":2}))
         .unwrap();
-        let reply = graph.answer(&files, None, &p, 1, None).unwrap().structured_content.unwrap();
+        let reply = graph.answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap().structured_content.unwrap();
         let result = &reply["result"];
         assert_eq!(result["in_total"], 2);
         assert_eq!(result["out_total"], 2);
@@ -1208,7 +1211,7 @@ EndProcedure";
         let p: GraphParams = serde_json::from_value(json!({"action":"callees","id":new_id,
             "call_sites":true,"max_output_tokens":0}))
         .unwrap();
-        let reply = graph.answer(&files, None, &p, 1, None).unwrap().structured_content.unwrap();
+        let reply = graph.answer(&files, None, &p, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap().structured_content.unwrap();
         let edge = &reply["result"]["edges"][0];
         assert_eq!(edge["call_sites"], json!([]));
         assert_eq!(edge["call_sites_truncated"], true);
@@ -1219,7 +1222,7 @@ EndProcedure";
         let params: GraphParams = serde_json::from_value(json!({"action":"source",
             "ids":[new_id, prior], "max_output_tokens":1}))
         .unwrap();
-        let reply = graph.answer(&files, None, &params, 1, None).unwrap();
+        let reply = graph.answer(&files, None, &params, 1, 0x0a1b_2c3d_4e5f_6071, None).unwrap();
         let payload = reply.structured_content.as_ref().unwrap();
         assert_eq!(payload["result"]["items"][0]["origin"], "session");
         assert_eq!(payload["result"]["items"][0]["truncated"], true);

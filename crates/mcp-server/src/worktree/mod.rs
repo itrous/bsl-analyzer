@@ -38,6 +38,7 @@ pub const LOADING: &str = "worktree_loading";
 pub(crate) struct SessionIndex {
     pub(crate) session_id: u64,
     pub(crate) generation: u64,
+    pub(crate) topology: u64,
     pub(crate) files: SessionFiles,
     pub(crate) graph: graph::SessionGraph,
     pub(crate) search: Arc<WorktreeSearchIndex>,
