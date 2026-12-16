@@ -192,7 +192,7 @@ impl SharedBackendIdentity {
     /// Callers that ask while the hash is being computed wait for it rather than hash
     /// again. Only a hash is kept: a failed read is tried again by the next caller.
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
-        remembered(&BUILD, || file_fingerprint(&std::env::current_exe()?))
+        remembered(&BUILD, || file_fingerprint(&current_exe_path()?))
     }
 
     /// Hash the executable the launcher resolves NOW and keep that as this process's build
@@ -211,6 +211,8 @@ impl SharedBackendIdentity {
     /// or under way, by the time the launch derives its identity: until then the launch
     /// loads its project and parses the client's request.
     pub fn prefetch_build_fingerprint() {
+        // Remember the launch path before a replacement can rename the running file.
+        let _ = current_exe_path();
         std::thread::spawn(|| {
             let _ = Self::current_exe_build_fingerprint();
         });
@@ -668,15 +670,20 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
 }
 
 static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+static EXE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Path of the running executable as the launcher resolves it now.
 ///
-/// On Linux `/proc/self/exe` of a process whose executable file was replaced (renamed
-/// over) names the old, unlinked inode with a ` (deleted)` suffix. The path without the
-/// suffix is where the replacement now lives, and what relaunching or refreshing the
-/// build identity has to use.
+/// The first lookup happens at process start and is remembered: on Linux renaming the
+/// running file changes `/proc/self/exe` to the backup name, which is not where the
+/// launcher looks for the replacement. A replaced file that `current_exe` already names
+/// with a ` (deleted)` suffix is resolved to the file now at that location.
 pub fn current_exe_path() -> io::Result<PathBuf> {
-    Ok(resolve_replacement_path(std::env::current_exe()?))
+    if let Some(path) = EXE_PATH.get() {
+        return Ok(path.clone());
+    }
+    let path = resolve_replacement_path(std::env::current_exe()?);
+    Ok(EXE_PATH.get_or_init(|| path).clone())
 }
 
 fn resolve_replacement_path(path: PathBuf) -> PathBuf {

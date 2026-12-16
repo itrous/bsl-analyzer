@@ -30,15 +30,38 @@ pub fn exe_supersedes(running: SystemTime, resolved: SystemTime) -> bool {
     resolved > running
 }
 
+/// Everything the filesystem reports that can change when the file at the path is replaced
+/// or rewritten, so a same-mtime replacement is not mistaken for the cached verdict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChangeStamp {
+    modified: SystemTime,
+    len: u64,
+    ctime: (i64, i64),
+}
+
+fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
+    let modified = metadata.modified().ok()?;
+    let len = metadata.len();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(ChangeStamp { modified, len, ctime: (metadata.ctime(), metadata.ctime_nsec()) })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(ChangeStamp { modified, len, ctime: (0, 0) })
+    }
+}
+
 /// The running process's executable, remembered as it was at start, against what the
 /// launcher resolves now.
 pub struct ExeWatch {
     path: PathBuf,
     running_mtime: SystemTime,
     running_build: [u8; 32],
-    /// The last resolved mtime that was hashed and what the hash decided, so a newer file
+    /// The last change stamp that was hashed and what the hash decided, so a newer file
     /// is read once, not on every tick.
-    judged: Mutex<Option<(SystemTime, bool)>>,
+    judged: Mutex<Option<(ChangeStamp, bool)>>,
 }
 
 impl ExeWatch {
@@ -57,15 +80,14 @@ impl ExeWatch {
     }
 
     pub fn superseded(&self) -> bool {
-        let Ok(resolved) = std::fs::metadata(&self.path).and_then(|m| m.modified()) else {
-            return false;
-        };
-        if !exe_supersedes(self.running_mtime, resolved) {
+        let Ok(metadata) = std::fs::metadata(&self.path) else { return false };
+        let Some(stamp) = change_stamp(&metadata) else { return false };
+        if !exe_supersedes(self.running_mtime, stamp.modified) {
             return false;
         }
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((seen, verdict)) = *judged {
-            if seen == resolved {
+            if seen == stamp {
                 return verdict;
             }
         }
@@ -73,7 +95,7 @@ impl ExeWatch {
         // succeeds is judged.
         let Ok(build) = hash_file(&self.path) else { return false };
         let verdict = build != self.running_build;
-        *judged = Some((resolved, verdict));
+        *judged = Some((stamp, verdict));
         verdict
     }
 }
@@ -114,5 +136,12 @@ mod tests {
         assert!(watch.superseded(), "a newer, different build supersedes");
         write_at(&exe, b"build two", 1_000);
         assert!(!watch.superseded(), "the verdict follows the file, not the last answer");
+        write_at(&exe, b"build one", 2_500);
+        assert!(!watch.superseded(), "the running build at a newer mtime supersedes nothing");
+        write_at(&exe, b"build two", 2_500);
+        assert!(
+            watch.superseded(),
+            "a different build under the same newer mtime still supersedes"
+        );
     }
 }

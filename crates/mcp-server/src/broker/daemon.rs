@@ -390,9 +390,14 @@ where
                     // connection-less timers below, byte for byte. Cheap facts first; the
                     // executable is read last.
                     if let Some(policy) = &supersede {
-                        if traffic.in_flight() == 0
-                            && traffic.quiet_for() >= policy.quiet
+                        let quiet_before_check = traffic.in_flight() == 0
+                            && traffic.quiet_for() >= policy.quiet;
+                        // Hashing a replacement takes time: traffic can arrive while it runs,
+                        // so the quiet condition is checked again after the verdict.
+                        if quiet_before_check
                             && (policy.superseded)()
+                            && traffic.in_flight() == 0
+                            && traffic.quiet_for() >= policy.quiet
                         {
                             tracing::info!(
                                 quiet_secs = traffic.quiet_for().as_secs(),
@@ -421,8 +426,10 @@ where
     drop(listener);
     drop(reservation);
     if quiet_left {
-        // A request that began after the decision is answered first: leaving never cuts one.
-        while traffic.in_flight() != 0 && !stop.is_cancelled() {
+        // A request that began after the decision is answered first, and any traffic that
+        // arrived in the meantime restarts the quiet period: leaving never cuts one.
+        let quiet = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
+        while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet) && !stop.is_cancelled() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // LSP clients rebind to the current build and replay their documents; MCP sessions are

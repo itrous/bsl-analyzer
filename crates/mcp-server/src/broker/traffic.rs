@@ -18,17 +18,21 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use std::future::Future;
 
-/// A message larger than this is passed over unread: its request cannot be tracked, and
-/// buffering it would let one client grow the backend without bound.
+/// A message larger than this is streamed for its JSON-RPC head instead of buffered: its
+/// request or answer still counts as traffic, while one client cannot grow the backend
+/// without bound.
 const MAX_TRACKED_MESSAGE: usize = 8 << 20;
 const MAX_HEADER_BYTES: usize = 8192;
+/// Bound on token bytes kept while streaming a message head (keys, method, id).
+const MAX_HEAD_TOKEN: usize = 64 * 1024;
+/// Matches the nesting limit of the buffered parser, so a hostile head cannot grow frames.
+const MAX_JSON_DEPTH: usize = 128;
 
 /// Backend-wide view over every session's traffic.
 pub(crate) struct Traffic {
@@ -69,60 +73,556 @@ pub(crate) enum Framing {
     ContentLength,
 }
 
+enum Scanned {
+    Body(Vec<u8>),
+    Heads(Vec<ParsedHead>),
+}
+
+#[derive(Default)]
+struct ParsedHead {
+    id: Option<String>,
+    method: Option<String>,
+    has_method: bool,
+}
+
+fn id_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+fn for_each_object(
+    value: &serde_json::Value,
+    mut visit: impl FnMut(&serde_json::Map<String, serde_json::Value>),
+) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(object) = item.as_object() {
+                    visit(object);
+                }
+            }
+        }
+        serde_json::Value::Object(object) => visit(object),
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    None,
+    Id,
+    Method,
+}
+
+enum JsonFrame {
+    Object { tracked: bool, head: ParsedHead },
+    Array { top_level: bool },
+}
+
+enum ParseState {
+    Value,
+    ValueOrArrayEnd,
+    ObjectKeyOrEnd,
+    Colon,
+    AfterValue,
+    String { is_key: bool, capture: Capture, token: Vec<u8>, escaped: bool, overflow: bool },
+    SkipString { is_key: bool, escaped: bool },
+    Number { capture: Capture, raw: Vec<u8>, overflow: bool },
+    SkipNumber,
+    Literal { capture: Capture, raw: Vec<u8>, overflow: bool },
+    SkipLiteral,
+    Done,
+}
+
+enum Scalar {
+    String(Option<String>),
+    Number(Option<String>),
+    Literal(Option<String>),
+}
+
+impl Scalar {
+    fn id_key(self) -> Option<String> {
+        match self {
+            Scalar::String(Some(text)) => serde_json::to_string(&text).ok(),
+            Scalar::Number(Some(raw)) => {
+                serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|value| match value {
+                    serde_json::Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+            }
+            Scalar::Literal(Some(raw)) if raw != "null" => Some(raw),
+            _ => None,
+        }
+    }
+
+    fn method(self) -> Option<String> {
+        match self {
+            Scalar::String(Some(method)) => Some(method),
+            _ => None,
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Scalar::Literal(Some(raw)) if raw == "null")
+    }
+}
+
+/// Incrementally extracts the JSON-RPC heads of a message too large to buffer, including
+/// each object of a batch array, while holding at most the bounded tokens of keys and values.
+struct HeadScanner {
+    state: ParseState,
+    frames: Vec<JsonFrame>,
+    capture: Capture,
+    heads: Vec<ParsedHead>,
+}
+
+impl HeadScanner {
+    fn new() -> Self {
+        Self {
+            state: ParseState::Value,
+            frames: Vec::new(),
+            capture: Capture::None,
+            heads: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> Vec<ParsedHead> {
+        // A complete frame has already closed its root object; anything still open is malformed.
+        self.heads
+    }
+
+    fn after_scalar(&mut self) {
+        self.state = if self.frames.is_empty() { ParseState::Done } else { ParseState::AfterValue };
+    }
+
+    fn finish_scalar(&mut self, capture: Capture, scalar: Scalar) {
+        if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.last_mut() {
+            match capture {
+                Capture::Id => head.id = scalar.id_key(),
+                Capture::Method => {
+                    if !scalar.is_null() {
+                        head.has_method = true;
+                        head.method = scalar.method();
+                    }
+                }
+                Capture::None => {}
+            }
+        }
+        self.after_scalar();
+    }
+
+    fn mark_container_method(&mut self, capture: Capture) {
+        if capture == Capture::Method {
+            if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.last_mut() {
+                head.has_method = true;
+            }
+        }
+    }
+
+    fn begin_value(&mut self, b: u8, from_array: bool) {
+        let capture = std::mem::replace(&mut self.capture, Capture::None);
+        match b {
+            b'{' => {
+                self.mark_container_method(capture);
+                if self.frames.len() >= MAX_JSON_DEPTH {
+                    self.state = ParseState::Done;
+                    return;
+                }
+                let tracked = self.frames.is_empty()
+                    || (from_array
+                        && matches!(
+                            self.frames.last(),
+                            Some(JsonFrame::Array { top_level: true })
+                        ));
+                self.frames.push(JsonFrame::Object { tracked, head: ParsedHead::default() });
+                self.state = ParseState::ObjectKeyOrEnd;
+            }
+            b'[' => {
+                self.mark_container_method(capture);
+                if self.frames.len() >= MAX_JSON_DEPTH {
+                    self.state = ParseState::Done;
+                    return;
+                }
+                let top_level = self.frames.is_empty();
+                self.frames.push(JsonFrame::Array { top_level });
+                self.state = ParseState::ValueOrArrayEnd;
+            }
+            b'"' => {
+                if capture == Capture::None {
+                    self.state = ParseState::SkipString { is_key: false, escaped: false };
+                } else {
+                    self.state = ParseState::String {
+                        is_key: false,
+                        capture,
+                        token: vec![b'"'],
+                        escaped: false,
+                        overflow: false,
+                    };
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if capture == Capture::None {
+                    self.state = ParseState::SkipNumber;
+                } else {
+                    self.state = ParseState::Number { capture, raw: vec![b], overflow: false };
+                }
+            }
+            b't' | b'f' | b'n' => {
+                if capture == Capture::None {
+                    self.state = ParseState::SkipLiteral;
+                } else {
+                    self.state = ParseState::Literal { capture, raw: vec![b], overflow: false };
+                }
+            }
+            _ => self.state = ParseState::Done,
+        }
+    }
+
+    fn start_key(&mut self, tracked: bool) {
+        self.state = if tracked {
+            ParseState::String {
+                is_key: true,
+                capture: Capture::None,
+                token: vec![b'"'],
+                escaped: false,
+                overflow: false,
+            }
+        } else {
+            ParseState::SkipString { is_key: true, escaped: false }
+        };
+    }
+
+    fn finish_key(&mut self, key: Option<String>) {
+        let tracked = matches!(self.frames.last(), Some(JsonFrame::Object { tracked: true, .. }));
+        self.capture = if tracked {
+            match key.as_deref() {
+                Some("id") => Capture::Id,
+                Some("method") => Capture::Method,
+                _ => Capture::None,
+            }
+        } else {
+            Capture::None
+        };
+        self.state = ParseState::Colon;
+    }
+
+    fn close_container(&mut self) {
+        if let Some(JsonFrame::Object { tracked: true, head }) = self.frames.pop() {
+            if head.id.is_some() || head.has_method {
+                self.heads.push(head);
+            }
+        }
+        self.capture = Capture::None;
+        if self.frames.is_empty() {
+            self.state = ParseState::Done;
+        } else {
+            self.state = ParseState::AfterValue;
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            let state = std::mem::replace(&mut self.state, ParseState::Done);
+            let b = bytes[i];
+            match state {
+                ParseState::Done => break,
+                ParseState::Value => {
+                    i += 1;
+                    if b.is_ascii_whitespace() {
+                        self.state = ParseState::Value;
+                    } else {
+                        self.begin_value(b, false);
+                    }
+                }
+                ParseState::ValueOrArrayEnd => {
+                    i += 1;
+                    if b.is_ascii_whitespace() {
+                        self.state = ParseState::ValueOrArrayEnd;
+                    } else if b == b']' {
+                        if matches!(self.frames.last(), Some(JsonFrame::Array { .. })) {
+                            self.close_container();
+                        } else {
+                            self.state = ParseState::Done;
+                        }
+                    } else {
+                        self.begin_value(b, true);
+                    }
+                }
+                ParseState::ObjectKeyOrEnd => {
+                    i += 1;
+                    if b.is_ascii_whitespace() {
+                        self.state = ParseState::ObjectKeyOrEnd;
+                    } else if b == b'}' {
+                        if matches!(self.frames.last(), Some(JsonFrame::Object { .. })) {
+                            self.close_container();
+                        } else {
+                            self.state = ParseState::Done;
+                        }
+                    } else if b == b'"' {
+                        let tracked = matches!(
+                            self.frames.last(),
+                            Some(JsonFrame::Object { tracked: true, .. })
+                        );
+                        self.start_key(tracked);
+                    } else {
+                        self.state = ParseState::Done;
+                    }
+                }
+                ParseState::Colon => {
+                    i += 1;
+                    if b.is_ascii_whitespace() {
+                        self.state = ParseState::Colon;
+                    } else if b == b':' {
+                        self.state = ParseState::Value;
+                    } else {
+                        self.state = ParseState::Done;
+                    }
+                }
+                ParseState::AfterValue => {
+                    i += 1;
+                    if b.is_ascii_whitespace() {
+                        self.state = ParseState::AfterValue;
+                    } else if b == b',' {
+                        self.state = match self.frames.last() {
+                            Some(JsonFrame::Object { .. }) => ParseState::ObjectKeyOrEnd,
+                            Some(JsonFrame::Array { .. }) => ParseState::ValueOrArrayEnd,
+                            None => ParseState::Done,
+                        };
+                    } else if matches!(
+                        (b, self.frames.last()),
+                        (b'}', Some(JsonFrame::Object { .. }))
+                            | (b']', Some(JsonFrame::Array { .. }))
+                    ) {
+                        self.close_container();
+                    } else {
+                        self.state = ParseState::Done;
+                    }
+                }
+                ParseState::String { is_key, capture, mut token, mut escaped, mut overflow } => {
+                    i += 1;
+                    if !overflow {
+                        if token.len() < MAX_HEAD_TOKEN {
+                            token.push(b);
+                        } else {
+                            overflow = true;
+                            token.clear();
+                        }
+                    }
+                    let mut closed = false;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = true;
+                    }
+                    if !closed {
+                        self.state =
+                            ParseState::String { is_key, capture, token, escaped, overflow };
+                    } else {
+                        let decoded = if overflow {
+                            None
+                        } else {
+                            serde_json::from_slice::<String>(&token).ok()
+                        };
+                        if is_key {
+                            self.finish_key(decoded);
+                        } else {
+                            self.finish_scalar(capture, Scalar::String(decoded));
+                        }
+                    }
+                }
+                ParseState::SkipString { is_key, mut escaped } => {
+                    i += 1;
+                    let mut closed = false;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        closed = true;
+                    }
+                    if !closed {
+                        self.state = ParseState::SkipString { is_key, escaped };
+                    } else if is_key {
+                        self.finish_key(None);
+                    } else {
+                        self.after_scalar();
+                    }
+                }
+                ParseState::Number { capture, mut raw, mut overflow } => {
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+                        let value = if overflow {
+                            Scalar::Number(None)
+                        } else {
+                            Scalar::Number(String::from_utf8(raw).ok())
+                        };
+                        self.finish_scalar(capture, value);
+                        continue;
+                    }
+                    i += 1;
+                    if !overflow {
+                        if raw.len() < MAX_HEAD_TOKEN && b.is_ascii_graphic() {
+                            raw.push(b);
+                        } else {
+                            overflow = true;
+                            raw.clear();
+                        }
+                    }
+                    self.state = ParseState::Number { capture, raw, overflow };
+                }
+                ParseState::SkipNumber => {
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+                        self.after_scalar();
+                        continue;
+                    }
+                    i += 1;
+                    self.state = ParseState::SkipNumber;
+                }
+                ParseState::Literal { capture, mut raw, mut overflow } => {
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+                        let value = if overflow {
+                            Scalar::Literal(None)
+                        } else {
+                            Scalar::Literal(String::from_utf8(raw).ok())
+                        };
+                        self.finish_scalar(capture, value);
+                        continue;
+                    }
+                    i += 1;
+                    if !overflow {
+                        if raw.len() < 5 && b.is_ascii_alphabetic() {
+                            raw.push(b);
+                        } else {
+                            overflow = true;
+                            raw.clear();
+                        }
+                    }
+                    self.state = ParseState::Literal { capture, raw, overflow };
+                }
+                ParseState::SkipLiteral => {
+                    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+                        self.after_scalar();
+                        continue;
+                    }
+                    i += 1;
+                    self.state = ParseState::SkipLiteral;
+                }
+            }
+        }
+    }
+}
+
+struct OpenBody {
+    remaining: usize,
+    content: BodyContent,
+}
+
+enum BodyContent {
+    Buffer(Vec<u8>),
+    Scan(HeadScanner),
+}
+
 struct Scanner {
     framing: Framing,
     buf: Vec<u8>,
-    /// Bytes of an oversized body (or the rest of an oversized line) still to pass over.
-    skip: usize,
-    skipping_line: bool,
+    oversized_line: Option<HeadScanner>,
+    content_body: Option<OpenBody>,
 }
 
 impl Scanner {
     fn new(framing: Framing) -> Self {
-        Self { framing, buf: Vec::new(), skip: 0, skipping_line: false }
+        Self { framing, buf: Vec::new(), oversized_line: None, content_body: None }
     }
 
-    fn feed(&mut self, mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    fn feed(&mut self, mut bytes: &[u8]) -> Vec<Scanned> {
         let mut out = Vec::new();
         match self.framing {
             Framing::Lines => {
                 while let Some(at) = bytes.iter().position(|b| *b == b'\n') {
                     let (head, rest) = bytes.split_at(at);
                     bytes = &rest[1..];
-                    if self.skipping_line {
-                        self.skipping_line = false;
-                        continue;
-                    }
-                    self.buf.extend_from_slice(head);
-                    let line = std::mem::take(&mut self.buf);
-                    if !line.iter().all(u8::is_ascii_whitespace) {
-                        out.push(line);
+                    if let Some(mut scanner) = self.oversized_line.take() {
+                        scanner.feed(head);
+                        let heads = scanner.finish();
+                        if !heads.is_empty() {
+                            out.push(Scanned::Heads(heads));
+                        }
+                    } else if self.buf.len() + head.len() > MAX_TRACKED_MESSAGE {
+                        let mut scanner = HeadScanner::new();
+                        scanner.feed(&self.buf);
+                        self.buf.clear();
+                        scanner.feed(head);
+                        let heads = scanner.finish();
+                        if !heads.is_empty() {
+                            out.push(Scanned::Heads(heads));
+                        }
+                    } else {
+                        self.buf.extend_from_slice(head);
+                        let line = std::mem::take(&mut self.buf);
+                        if !line.iter().all(u8::is_ascii_whitespace) {
+                            out.push(Scanned::Body(line));
+                        }
                     }
                 }
-                if !self.skipping_line {
-                    self.buf.extend_from_slice(bytes);
-                    if self.buf.len() > MAX_TRACKED_MESSAGE {
-                        self.buf = Vec::new();
-                        self.skipping_line = true;
+                if !bytes.is_empty() {
+                    if let Some(mut scanner) = self.oversized_line.take() {
+                        scanner.feed(bytes);
+                        self.oversized_line = Some(scanner);
+                    } else if self.buf.len() + bytes.len() > MAX_TRACKED_MESSAGE {
+                        let mut scanner = HeadScanner::new();
+                        scanner.feed(&self.buf);
+                        self.buf.clear();
+                        scanner.feed(bytes);
+                        self.oversized_line = Some(scanner);
+                    } else {
+                        self.buf.extend_from_slice(bytes);
                     }
                 }
             }
-            Framing::ContentLength => {
-                if self.skip > 0 {
-                    let n = self.skip.min(bytes.len());
-                    self.skip -= n;
-                    bytes = &bytes[n..];
+            Framing::ContentLength => loop {
+                if let Some(mut open) = self.content_body.take() {
+                    let take = open.remaining.min(bytes.len());
+                    let chunk = &bytes[..take];
+                    bytes = &bytes[take..];
+                    open.remaining -= take;
+                    match &mut open.content {
+                        BodyContent::Buffer(buf) => buf.extend_from_slice(chunk),
+                        BodyContent::Scan(scanner) => scanner.feed(chunk),
+                    }
+                    if open.remaining == 0 {
+                        match open.content {
+                            BodyContent::Buffer(body) => {
+                                if !body.is_empty() {
+                                    out.push(Scanned::Body(body));
+                                }
+                            }
+                            BodyContent::Scan(scanner) => {
+                                let heads = scanner.finish();
+                                if !heads.is_empty() {
+                                    out.push(Scanned::Heads(heads));
+                                }
+                            }
+                        }
+                    } else {
+                        self.content_body = Some(open);
+                    }
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    if self.content_body.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if bytes.is_empty() {
+                    break;
                 }
                 self.buf.extend_from_slice(bytes);
                 loop {
-                    if self.skip > 0 {
-                        let n = self.skip.min(self.buf.len());
-                        self.skip -= n;
-                        self.buf.drain(..n);
-                        if self.skip > 0 {
-                            break;
-                        }
-                    }
                     let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
                         if self.buf.len() > MAX_HEADER_BYTES {
                             self.buf.clear();
@@ -134,37 +634,45 @@ impl Scanner {
                         .lines()
                         .find_map(|line| line.strip_prefix("content-length:"))
                         .and_then(|value| value.trim().parse::<usize>().ok());
-                    let body_at = end + 4;
-                    match length {
-                        None => {
-                            self.buf.drain(..body_at);
-                        }
-                        Some(length) if length > MAX_TRACKED_MESSAGE => {
-                            self.buf.drain(..body_at);
-                            self.skip = length;
-                        }
-                        Some(length) => {
-                            if self.buf.len() < body_at + length {
-                                break;
+                    self.buf.drain(..end + 4);
+                    let Some(length) = length else { continue };
+                    if length > MAX_TRACKED_MESSAGE {
+                        let mut scanner = HeadScanner::new();
+                        let take = length.min(self.buf.len());
+                        scanner.feed(&self.buf[..take]);
+                        self.buf.drain(..take);
+                        let remaining = length - take;
+                        if remaining == 0 {
+                            let heads = scanner.finish();
+                            if !heads.is_empty() {
+                                out.push(Scanned::Heads(heads));
                             }
-                            let body = self.buf[body_at..body_at + length].to_vec();
-                            self.buf.drain(..body_at + length);
-                            out.push(body);
+                            continue;
                         }
+                        self.content_body =
+                            Some(OpenBody { remaining, content: BodyContent::Scan(scanner) });
+                        break;
                     }
+                    if self.buf.len() >= length {
+                        let body: Vec<u8> = self.buf.drain(..length).collect();
+                        if !body.is_empty() {
+                            out.push(Scanned::Body(body));
+                        }
+                        continue;
+                    }
+                    let buffered = std::mem::take(&mut self.buf);
+                    let take = buffered.len();
+                    self.content_body = Some(OpenBody {
+                        remaining: length - take,
+                        content: BodyContent::Buffer(buffered),
+                    });
+                    break;
                 }
-            }
+                break;
+            },
         }
         out
     }
-}
-
-#[derive(Deserialize)]
-struct Head {
-    #[serde(default)]
-    id: Option<serde_json::Value>,
-    #[serde(default)]
-    method: Option<String>,
 }
 
 struct SessionState {
@@ -199,29 +707,50 @@ impl SessionTraffic {
     pub(crate) fn inbound(&self, bytes: &[u8]) {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        for body in state.inbound.feed(bytes) {
-            let Ok(head) = serde_json::from_slice::<Head>(&body) else { continue };
-            match (&head.method, &head.id) {
-                (Some(_), Some(id)) => {
-                    if state.pending.insert(id.to_string()) {
-                        self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+        for scanned in state.inbound.feed(bytes) {
+            match scanned {
+                Scanned::Body(body) => {
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        continue;
+                    };
+                    for_each_object(&value, |object| {
+                        let method_field = object.get("method");
+                        let method = method_field.and_then(serde_json::Value::as_str);
+                        let id = object.get("id").and_then(id_key);
+                        match (method, id) {
+                            (Some(_), Some(id)) => {
+                                if state.pending.insert(id) {
+                                    self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            (Some(method), None)
+                                if method == "notifications/cancelled"
+                                    || method == "$/cancelRequest" =>
+                            {
+                                let named = object.get("params").and_then(|params| {
+                                    if method == "$/cancelRequest" {
+                                        params.get("id")
+                                    } else {
+                                        params.get("requestId")
+                                    }
+                                });
+                                self.retire(&mut state, named.and_then(id_key));
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                Scanned::Heads(heads) => {
+                    for head in heads {
+                        if head.method.is_some() {
+                            if let Some(id) = head.id {
+                                if state.pending.insert(id) {
+                                    self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                        }
                     }
                 }
-                (Some(method), None)
-                    if method == "notifications/cancelled" || method == "$/cancelRequest" =>
-                {
-                    let id =
-                        serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| {
-                            let named = if method == "$/cancelRequest" {
-                                &v["params"]["id"]
-                            } else {
-                                &v["params"]["requestId"]
-                            };
-                            (!named.is_null()).then(|| named.to_string())
-                        });
-                    self.retire(&mut state, id);
-                }
-                _ => {}
             }
         }
     }
@@ -229,10 +758,29 @@ impl SessionTraffic {
     pub(crate) fn outbound(&self, bytes: &[u8]) {
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        for body in state.outbound.feed(bytes) {
-            let Ok(head) = serde_json::from_slice::<Head>(&body) else { continue };
-            if let (None, Some(id)) = (&head.method, &head.id) {
-                self.retire(&mut state, Some(id.to_string()));
+        for scanned in state.outbound.feed(bytes) {
+            match scanned {
+                Scanned::Body(body) => {
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        continue;
+                    };
+                    for_each_object(&value, |object| {
+                        let has_method =
+                            !matches!(object.get("method"), None | Some(serde_json::Value::Null));
+                        if !has_method {
+                            if let Some(id) = object.get("id").and_then(id_key) {
+                                self.retire(&mut state, Some(id));
+                            }
+                        }
+                    });
+                }
+                Scanned::Heads(heads) => {
+                    for head in heads {
+                        if !head.has_method {
+                            self.retire(&mut state, head.id);
+                        }
+                    }
+                }
             }
         }
     }
@@ -441,6 +989,58 @@ mod tests {
         let body = "{\"id\":9,\"method\":\"m\"}";
         session.inbound(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
         assert_eq!(traffic.in_flight(), 1);
+    }
+
+    #[test]
+    fn an_oversized_request_and_answer_are_still_counted() {
+        let (traffic, session) = session(Framing::ContentLength);
+        let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut request = String::from(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"pad\":\"",
+        );
+        request.push_str(&"x".repeat(MAX_TRACKED_MESSAGE + 10));
+        request.push_str("\"}}");
+        for chunk in frame(&request).as_bytes().chunks(64 * 1024) {
+            session.inbound(chunk);
+        }
+        assert_eq!(traffic.in_flight(), 1);
+        let mut response = String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[\"");
+        response.push_str(&"x".repeat(MAX_TRACKED_MESSAGE + 10));
+        response.push_str("\"]}");
+        for chunk in frame(&response).as_bytes().chunks(64 * 1024) {
+            session.outbound(chunk);
+        }
+        assert_eq!(traffic.in_flight(), 0);
+        assert_eq!(session.pending(), 0);
+    }
+
+    #[test]
+    fn an_oversized_mcp_line_is_counted_until_its_answer() {
+        let (traffic, session) = session(Framing::Lines);
+        let mut line = Vec::new();
+        line.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"pad\":\"",
+        );
+        line.extend(std::iter::repeat_n(b'x', MAX_TRACKED_MESSAGE + 10));
+        line.extend_from_slice(b"\"}}\n");
+        for chunk in line.chunks(64 * 1024) {
+            session.inbound(chunk);
+        }
+        assert_eq!(traffic.in_flight(), 1);
+        session.outbound(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+        assert_eq!(traffic.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_batch_request_and_its_answers_are_counted() {
+        let (traffic, session) = session(Framing::Lines);
+        session.inbound(
+            b"[{\"id\":1,\"method\":\"a\"},{\"id\":2,\"method\":\"b\"},{\"method\":\"notifications/ping\"}]\n",
+        );
+        assert_eq!(traffic.in_flight(), 2);
+        session.outbound(b"[{\"id\":1,\"result\":{}},{\"id\":2,\"result\":{}}]\n");
+        assert_eq!(traffic.in_flight(), 0);
+        assert_eq!(session.pending(), 0);
     }
 
     #[tokio::test]
