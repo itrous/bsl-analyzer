@@ -19,7 +19,8 @@ impl DiagnosticsState {
     /// Checking a cached result on an async request must never queue behind
     /// a base file analysis. Contention is a reason to retry that request.
     pub(crate) fn try_ready_generation(&self) -> Option<u64> {
-        self.worktree_generation().ok().flatten()
+        let inner = self.inner.try_lock()?;
+        matches!(inner.status, DiagnosticsStatus::Ready { .. }).then_some(inner.generation)
     }
 
     pub(crate) fn worktree_reconcile_interval(&self) -> std::time::Duration {
