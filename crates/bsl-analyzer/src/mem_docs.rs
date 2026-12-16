@@ -167,7 +167,7 @@ impl MemDocs {
                 line_index = LineIndex::new(&text);
             }
             if let Some(charge) = &mut charge {
-                charge.resize(document_bytes(uri, text.len()))?;
+                charge.resize(document_bytes(uri, text.capacity()))?;
             }
             let version = version.unwrap_or_else(|| data.revision.0.version + 1);
             data.revision = FrozenDocument(Arc::new(DocumentRevision {

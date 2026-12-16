@@ -458,7 +458,7 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
 
     let reservation = match state.analysis_host.owner().filter(|o| o.is_worktree()) {
         Some(owner) => {
-            match owner.reserve_editor(crate::mem_docs::document_bytes(&uri, text.len())) {
+            match owner.reserve_editor(crate::mem_docs::document_bytes(&uri, text.capacity())) {
                 Ok(charge) => charge,
                 Err(error) => {
                     state.show_error_message(error.to_string());
