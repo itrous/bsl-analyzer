@@ -355,11 +355,11 @@ pub fn read_family(
 /// digest -> (workspace, epoch seconds of the latest start).
 pub(crate) type Registrations = HashMap<String, (PathBuf, u64)>;
 
-pub(crate) fn read_registrations(family: &Path) -> Registrations {
+pub(crate) fn try_read_registrations(family: &Path) -> io::Result<Registrations> {
     let mut found = Registrations::new();
-    let Ok(read) = std::fs::read_dir(family) else { return found };
+    let read = std::fs::read_dir(family)?;
     for entry in read {
-        let Ok(entry) = entry else { return Registrations::new() };
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(digest) = name.strip_suffix(SCOPE_REGISTRATION_SUFFIX) else { continue };
         let digest_is_directory =
@@ -402,7 +402,14 @@ pub(crate) fn read_registrations(family: &Path) -> Registrations {
         }
         found.insert(digest.to_owned(), (PathBuf::from(workspace), secs));
     }
-    found
+    Ok(found)
+}
+
+/// Best-effort view of the registrations for reports and selection rules where a missing
+/// entry only means a directory is kept. Safety checks that remove on an empty map use
+/// [`try_read_registrations`] and treat a read error as protecting the directory.
+pub(crate) fn read_registrations(family: &Path) -> Registrations {
+    try_read_registrations(family).unwrap_or_default()
 }
 
 /// Where a directory stands against the registrations.
@@ -559,12 +566,13 @@ fn describe(
     }
 }
 
-/// Whether a digest has a live writer or a live scope registration at `now`.
-pub(crate) fn digest_is_live(family: &Path, name: &str, now: SystemTime) -> bool {
-    lease_state(&family.join(name)) == LeaseState::Live
-        || read_registrations(family)
-            .get(name)
-            .is_some_and(|(_, secs)| registration_is_live(*secs, now))
+/// Whether a digest has a live scope registration at `now` among `registrations`.
+pub(crate) fn digest_is_live_in(
+    registrations: &Registrations,
+    name: &str,
+    now: SystemTime,
+) -> bool {
+    registrations.get(name).is_some_and(|(_, secs)| registration_is_live(*secs, now))
 }
 
 fn lease_state(path: &Path) -> LeaseState {
@@ -683,13 +691,7 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
     let mut bytes = 0;
     let mut files = 0;
     let mut complete = true;
-    let mut newest = match std::fs::metadata(dir).and_then(|meta| meta.modified()) {
-        Ok(modified) => Some(modified),
-        Err(_) => {
-            complete = false;
-            None
-        }
-    };
+    let mut newest: Option<SystemTime> = None;
     for entry in walkdir::WalkDir::new(dir).follow_links(false) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -698,6 +700,11 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
                 continue;
             }
         };
+        // Our own writer lock is bookkeeping, not cache content: creating or taking it must
+        // not make the directory look freshly written or change its measured age.
+        if entry.file_name() == crate::cache::LEASE_LOCK_FILE {
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(_) => {
@@ -705,9 +712,14 @@ fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
                 continue;
             }
         };
+        let depth = entry.depth();
         if !meta.is_dir() {
             bytes += meta.len();
             files += 1;
+        } else if depth == 0 {
+            // The root's own mtime also moves when the lock file is created; files and nested
+            // directories carry the writes that matter for age and removal checks.
+            continue;
         }
         match meta.modified() {
             Ok(modified) => {
@@ -755,6 +767,21 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
     let claimed = if entry.name.starts_with(SWEPT_DIR_PREFIX) {
         entry.path.clone()
     } else {
+        let lock_path = entry.path.join(crate::cache::LEASE_LOCK_FILE);
+        let Some(_lock) = crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+            .map_err(|error| {
+                io::Error::other(format!("cannot lock {} for removal: {error}", entry.name))
+            })?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} now holds a live writer lock", entry.name),
+            ));
+        };
+        // Re-check under the digest lock: a backend that registered after the first check
+        // either finished before this lock was taken (and is seen now) or cannot write its
+        // registration until this removal is over.
+        refuse_if_in_use(family, entry)?;
         let claimed = family.join(format!("{SWEPT_DIR_PREFIX}{}", entry.name));
         // A previously interrupted removal of the same name can have left its claim behind;
         // the claim is that same directory by construction, so finishing it is the way through
@@ -783,7 +810,9 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
         Selection::Prune(PruneReason::Superseded) | Selection::Prune(PruneReason::Unidentified)
     );
     if recheck_registration {
-        let registrations = read_registrations(family);
+        let registrations = try_read_registrations(family).map_err(|error| {
+            io::Error::other(format!("cannot read scope registrations for {}: {error}", entry.name))
+        })?;
         if entry.selection == Selection::Prune(PruneReason::Unidentified)
             && registrations
                 .get(&entry.name)
@@ -1557,6 +1586,18 @@ mod tests {
         let entry = only(&named);
         assert_eq!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone));
         remove_entry(family.path(), entry).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_removes_a_gone_workspace_even_with_a_live_registration() {
+        let family = Family::new();
+        let gone = family.path().join("missing");
+        let now = later();
+        let dir = of_tree(&family, "a", &gone);
+        register(&family, "a", &gone, now);
+        assert!(only(&family.read_at(now)).sweep_would_remove);
+        sweeper(&family).sweep_family_at(now);
+        assert!(!dir.exists());
     }
 
     #[test]

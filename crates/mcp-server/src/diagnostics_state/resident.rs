@@ -1734,28 +1734,48 @@ fn read_disk_text_unless_paused(path: &Path) -> std::io::Result<Option<String>> 
     }
 }
 
+/// Outcome of reconciling one drift batch into the resident.
+#[derive(Debug, PartialEq)]
+pub(super) enum ApplyResidentOutcome {
+    /// A full rebuild is needed; the resident was left untouched.
+    Rebuild,
+    /// A pause covered a body before any mutation; the caller must not move the baseline.
+    Deferred,
+    /// The batch was applied.
+    Applied { moved: bool, read_past_scan: Vec<(String, u64)> },
+}
+
+enum PreparedFile {
+    Add { path: String, revision: u64 },
+    AddHole { path: String },
+    Remove { path: String },
+    Modify { path: String, file_id: FileId, revision: u64 },
+    ModifyUnreadable { path: String, file_id: FileId },
+}
+
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
 /// already-held lock, shared by the scan and event-driven drift paths so both mutate
-/// the resident identically. Returns `(needs_rebuild, moved)`: a full rebuild is
-/// needed when an XML path resolves outside every config root (a symlink the
-/// point-refresh cannot express) or [`batch_needs_rebuild`] finds a path the delta
-/// cannot express. A `needs_rebuild` answer leaves the resident untouched; `moved` is
-/// whether any Salsa input actually changed. `fp_of` yields the on-disk fingerprint of a
-/// `modified_bsl` path so an already-current body is skipped. The caller owns the
-/// drift-baseline update (full rebase vs incremental), and lays the third answer over it:
-/// the bodies whose bytes, read here, differ from what the scan saw, each with the
-/// fingerprint of the bytes actually applied. A baseline that kept the scan's fingerprint
-/// for such a body would read a later return to the scanned bytes as "no drift", and the
-/// body's revision would describe bytes no longer on disk for good.
+/// the resident identically. All disk reads happen BEFORE the first mutation, so a pause
+/// that begins mid-batch leaves the resident untouched and returns [`Deferred`]; callers
+/// then leave the drift baseline where it was so the next poll retries. `fp_of` yields the
+/// on-disk fingerprint of a `modified_bsl` path so an already-current body is skipped. The
+/// caller owns the drift-baseline update (full rebase vs incremental), and lays the
+/// `read_past_scan` answer over it: the bodies whose bytes, read here, differ from what the
+/// scan saw, each with the fingerprint of the bytes actually applied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the drift batch fields are already the shared caller interface; bundling hides which list is which"
+)]
 pub(super) fn apply_resident_changes(
     resident: &mut DiagnosticsResident,
     xml_paths: &[PathBuf],
     added_bsl: &[String],
     modified_bsl: &[String],
     removed_bsl: &[String],
+    aliases: &HashMap<String, PathBuf>,
     fp_of: impl Fn(&str) -> Option<u64>,
     stats: &HashMap<String, u64>,
-) -> (bool, bool, Vec<(String, u64)>) {
+) -> ApplyResidentOutcome {
     use ide_host_core::{apply_source_batch, BatchTextSource, SourceBatchChange, VfsWrite};
     use rustc_hash::FxHashSet;
 
@@ -1767,80 +1787,118 @@ pub(super) fn apply_resident_changes(
     let xml_outside_roots =
         xml_paths.iter().any(|p| !config_roots.iter().any(|(_, root)| p.starts_with(root)));
     if xml_outside_roots {
-        return (true, false, Vec::new());
+        return ApplyResidentOutcome::Rebuild;
     }
     if batch_needs_rebuild(resident, added_bsl, modified_bsl, removed_bsl, &fp_of, stats) {
-        return (true, false, Vec::new());
+        return ApplyResidentOutcome::Rebuild;
     }
-    if added_bsl.iter().chain(modified_bsl).any(|path| stdx::read_gate::is_paused(Path::new(path)))
+    if stdx::read_gate::is_paused(resident.workspace_root())
+        || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
+        || added_bsl
+            .iter()
+            .chain(modified_bsl)
+            .any(|path| stdx::read_gate::is_paused(Path::new(path)))
     {
-        return (false, false, Vec::new());
+        return ApplyResidentOutcome::Deferred;
+    }
+
+    // Read pass: only paths and computed revisions enter the plan; no source text stays
+    // cached here and no resident state is touched, so a pause or read failure cannot leave a
+    // half-applied generation behind.
+    let mut prepared: Vec<PreparedFile> = Vec::new();
+    let mut read_past_scan: Vec<(String, u64)> = Vec::new();
+    for path in added_bsl {
+        if fp_of(path).is_none() && !Path::new(path).is_file() {
+            continue;
+        }
+        // Read BEFORE interning: a pending unreadable path has no FileId or FileSet entry, and
+        // its next attempt still passes the admission gate.
+        match read_disk_text_unless_paused(Path::new(path)) {
+            Ok(Some(text)) => {
+                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                if fp_of(path) != Some(applied) {
+                    read_past_scan.push((path.clone(), applied));
+                }
+                prepared.push(PreparedFile::Add {
+                    path: path.clone(),
+                    revision: base_db::content_revision(&text),
+                });
+            }
+            Ok(None) => return ApplyResidentOutcome::Deferred,
+            Err(_) => prepared.push(PreparedFile::AddHole { path: path.clone() }),
+        }
+    }
+    for path in removed_bsl {
+        prepared.push(PreparedFile::Remove { path: path.clone() });
+    }
+    for path in modified_bsl {
+        let Some(fp) = fp_of(path) else { continue };
+        if stats.get(path).copied() == Some(fp) {
+            continue;
+        }
+        let Some(&file_id) = resident.by_path.get(path) else {
+            // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
+            // a body missing from `by_path` is a hole.
+            assert!(resident.holes.contains_key(path), "batch preflight admitted an unknown path");
+            continue;
+        };
+        match read_disk_text_unless_paused(Path::new(path)) {
+            Ok(Some(text)) => {
+                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                if applied != fp {
+                    read_past_scan.push((path.clone(), applied));
+                }
+                prepared.push(PreparedFile::Modify {
+                    path: path.clone(),
+                    file_id,
+                    revision: base_db::content_revision(&text),
+                });
+            }
+            Ok(None) => return ApplyResidentOutcome::Deferred,
+            Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
+        }
+    }
+    for (canonical, walked) in aliases {
+        resident.db.record_disk_alias(Path::new(canonical), walked);
+    }
+    for path in added_bsl.iter().chain(modified_bsl).filter(|path| !aliases.contains_key(*path)) {
+        if let Some(walked) = resident.db.derived_disk_alias(Path::new(path)) {
+            resident.db.record_disk_alias(Path::new(path), &walked);
+        }
     }
 
     let mut moved = false;
-    let mut deferred_read = false;
     let mut became_holes: Vec<PathBuf> = Vec::new();
     let mut changed_membership_paths: Vec<PathBuf> = Vec::new();
-    let mut read_past_scan: Vec<(String, u64)> = Vec::new();
-    let mut phase = 0;
-    let (mut added, mut removed, mut modified) = (0, 0, 0);
-
-    // Keep the operation plan path-only. This iterator performs each disk read just
-    // before the shared batch applies it, so at most one MCP source text is resident
-    // in the reconciliation path at a time.
-    let db = &mut resident.db;
-    let vfs = &resident.vfs;
-    let by_path = &mut resident.by_path;
-    let holes = &mut resident.holes;
-    let changes = std::iter::from_fn(|| {
-        loop {
-            match phase {
-                0 if added < added_bsl.len() => {
-                    let path = &added_bsl[added];
-                    added += 1;
-                    if fp_of(path).is_none() && !Path::new(path).is_file() {
-                        continue;
-                    }
-                    // Read BEFORE interning: a pending unreadable path has no FileId or
-                    // FileSet entry, and its next attempt still passes the admission gate.
-                    let text = match read_disk_text_unless_paused(Path::new(path)) {
-                        Ok(Some(text)) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                            if fp_of(path) != Some(applied) {
-                                read_past_scan.push((path.clone(), applied));
-                            }
-                            text
-                        }
-                        Ok(None) => {
-                            deferred_read = true;
-                            return None;
-                        }
-                        Err(_) => {
-                            let inserted =
-                                holes.insert(path.clone(), HoleOrigin::Pending).is_none();
-                            moved |= inserted;
-                            if inserted {
-                                changed_membership_paths.push(PathBuf::from(path));
-                            }
-                            continue;
-                        }
-                    };
+    let source_effects = {
+        let db = &mut resident.db;
+        let vfs = &resident.vfs;
+        let by_path = &mut resident.by_path;
+        let holes = &mut resident.holes;
+        let mut source_changes = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            match item {
+                PreparedFile::Add { path, revision } => {
                     let vfs_path = VfsPath::new(path.clone());
                     // `batch_needs_rebuild` has ruled out an alias, so this registration
                     // cannot displace another id.
                     let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
                     by_path.insert(path.clone(), file_id);
                     holes.remove(path.as_str());
-                    return Some(SourceBatchChange::Upsert {
+                    source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: vfs_path,
-                        source: Some(BatchTextSource::DiskOwned(text)),
+                        source: Some(BatchTextSource::DiskRevision(revision)),
                     });
                 }
-                0 => phase = 1,
-                1 if removed < removed_bsl.len() => {
-                    let path = &removed_bsl[removed];
-                    removed += 1;
+                PreparedFile::AddHole { path } => {
+                    let inserted = holes.insert(path.clone(), HoleOrigin::Pending).is_none();
+                    moved |= inserted;
+                    if inserted {
+                        changed_membership_paths.push(PathBuf::from(path));
+                    }
+                }
+                PreparedFile::Remove { path } => {
                     let was_hole = holes.remove(path.as_str());
                     let registered = was_hole == Some(HoleOrigin::Admitted);
                     let moved_here = was_hole.is_some() || by_path.contains_key(path.as_str());
@@ -1848,7 +1906,7 @@ pub(super) fn apply_resident_changes(
                         registered
                             .then(|| {
                                 vfs.with_write(|vfs| {
-                                    vfs.file_id(&VfsPath::new(PathBuf::from(path)))
+                                    vfs.file_id(&VfsPath::new(PathBuf::from(&path)))
                                 })
                             })
                             .flatten()
@@ -1858,67 +1916,36 @@ pub(super) fn apply_resident_changes(
                         changed_membership_paths.push(PathBuf::from(path));
                     }
                     if let Some(file_id) = file_id {
-                        return Some(SourceBatchChange::Remove { file_id });
+                        source_changes.push(SourceBatchChange::Remove { file_id });
                     }
                 }
-                1 => phase = 2,
-                2 if modified < modified_bsl.len() => {
-                    let path = &modified_bsl[modified];
-                    modified += 1;
-                    let Some(fp) = fp_of(path) else { continue };
-                    if stats.get(path).copied() == Some(fp) {
-                        continue;
-                    }
-                    let Some(&file_id) = by_path.get(path) else {
-                        // `batch_needs_rebuild` admitted only bodies this batch or the
-                        // resident holds, so a body missing from `by_path` is a hole.
-                        assert!(
-                            holes.contains_key(path),
-                            "batch preflight admitted an unknown path"
-                        );
-                        continue;
-                    };
-                    let vfs_path = VfsPath::new(PathBuf::from(path));
-                    match read_disk_text_unless_paused(Path::new(path)) {
-                        Ok(Some(text)) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                            if applied != fp {
-                                read_past_scan.push((path.clone(), applied));
-                            }
-                            return Some(SourceBatchChange::Upsert {
-                                file_id,
-                                path: vfs_path,
-                                source: Some(BatchTextSource::DiskOwned(text)),
-                            });
-                        }
-                        Ok(None) => {
-                            deferred_read = true;
-                            return None;
-                        }
-                        Err(_) => {
-                            // Keep the FileSet registration but mark the body unreadable;
-                            // this preserves the admitted module identity during retries.
-                            by_path.remove(path);
-                            holes.insert(path.clone(), HoleOrigin::Admitted);
-                            became_holes.push(PathBuf::from(path));
-                            return Some(SourceBatchChange::Upsert {
-                                file_id,
-                                path: vfs_path,
-                                source: Some(BatchTextSource::Unreadable),
-                            });
-                        }
-                    }
+                PreparedFile::Modify { path, file_id, revision } => {
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: VfsPath::new(PathBuf::from(path)),
+                        source: Some(BatchTextSource::DiskRevision(revision)),
+                    });
                 }
-                2 => phase = 3,
-                _ => return None,
+                PreparedFile::ModifyUnreadable { path, file_id } => {
+                    // Keep the FileSet registration but mark the body unreadable; this
+                    // preserves the admitted module identity during retries.
+                    by_path.remove(&path);
+                    holes.insert(path.clone(), HoleOrigin::Admitted);
+                    became_holes.push(PathBuf::from(&path));
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: VfsPath::new(PathBuf::from(path)),
+                        source: Some(BatchTextSource::Unreadable),
+                    });
+                }
             }
         }
-    });
-    let source_effects =
-        apply_source_batch(db.database_mut(), crate::graph::input::GRAPH_SOURCE_ROOT, changes);
-    if deferred_read {
-        return (true, false, Vec::new());
-    }
+        apply_source_batch(
+            db.database_mut(),
+            crate::graph::input::GRAPH_SOURCE_ROOT,
+            source_changes,
+        )
+    };
     moved |= source_effects.bsl_source_changed;
     let changed_source_paths: FxHashSet<_> =
         source_effects.affected_paths.iter().chain(&changed_membership_paths).cloned().collect();
@@ -1991,7 +2018,7 @@ pub(super) fn apply_resident_changes(
     paths.extend(metadata_paths);
     resident.db.publish_change(source_effects.changed_file_ids, paths, metadata_changed);
 
-    (false, moved, read_past_scan)
+    ApplyResidentOutcome::Applied { moved, read_past_scan }
 }
 
 #[cfg(test)]
@@ -2618,12 +2645,20 @@ mod tests {
             let added = [key.clone()];
             let stats = HashMap::new();
 
-            let result =
-                apply_resident_changes(resident, &[], &added, &[], &[], |_| Some(1), &stats);
+            let result = apply_resident_changes(
+                resident,
+                &[],
+                &added,
+                &[],
+                &[],
+                &HashMap::new(),
+                |_| Some(1),
+                &stats,
+            );
 
             assert_eq!(
                 result,
-                (true, false, Vec::new()),
+                ApplyResidentOutcome::Rebuild,
                 "an existing path/id collision requests rebuild"
             );
             assert_eq!(resident.by_path.get(&key).copied(), by_path_before);
@@ -2650,7 +2685,7 @@ mod tests {
         });
 
         assert!(
-            matches!(outcome, ResidentOutcome::Ready((true, false, _), _)),
+            matches!(outcome, ResidentOutcome::Ready(ApplyResidentOutcome::Rebuild, _)),
             "the resident reports rebuild required without a partial source mutation"
         );
     }
@@ -2684,15 +2719,17 @@ mod tests {
         let (rebuild, applied, before, after) = {
             let resident = &mut resident;
             let before = resident.db.snapshot().generation;
-            let (rebuild, _, _) = apply_resident_changes(
+            let outcome = apply_resident_changes(
                 resident,
                 &[],
                 std::slice::from_ref(&added),
                 &[],
                 &[],
+                &HashMap::new(),
                 |_| None,
                 &HashMap::new(),
             );
+            let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             let applied = file_set_serves(resident, &added);
             (rebuild, applied, before, resident.db.snapshot().generation)
         };
@@ -2726,15 +2763,17 @@ mod tests {
         assert_eq!(setting(&resident), Some(false));
 
         write(root, "Configuration.xml", &xml("true"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert_eq!(setting(&resident), Some(true));
     }
@@ -2760,15 +2799,17 @@ mod tests {
         assert!(resident.db.env_options().managed_run_mode);
 
         write(root, "Configuration.xml", &xml("OrdinaryApplication"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert!(!resident.db.env_options().managed_run_mode);
     }
@@ -2794,15 +2835,17 @@ mod tests {
         assert!(!resident.config().ordinary_app_support);
 
         write(root, "Configuration.xml", &xml("OrdinaryApplication"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert!(resident.config().ordinary_app_support);
         assert!(
@@ -2863,15 +2906,17 @@ mod tests {
         let (rebuild, before, after) = {
             let resident = &mut resident;
             let before = resident_view(resident, &added);
-            let (rebuild, _, _) = apply_resident_changes(
+            let outcome = apply_resident_changes(
                 resident,
                 &[],
                 std::slice::from_ref(&added),
                 std::slice::from_ref(&unknown),
                 &[],
+                &HashMap::new(),
                 |path| (path == unknown.as_str()).then_some(2),
                 &stats,
             );
+            let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             (rebuild, before, resident_view(resident, &added))
         };
 
@@ -3581,1015 +3626,93 @@ mod tests {
             _ => panic!("expected Ready outcome from a loaded db"),
         }
     }
-}
 
-#[cfg(test)]
-mod trim_tests {
-    use std::path::Path;
-
-    use super::super::test_support::{
-        join_load, module_path, staged_designer_fixture, wait_ready, write, write_common_module,
-    };
-    use super::super::{DiagnosticsState, ResidentOutcome, SweepOptions};
-    use super::{Analysis, DiagnosticsResident, FileId};
-    use crate::cancel::RequestCancel;
-
-    /// More modules than the sweep window of syntax trees (`parse_query`'s sweep cap is
-    /// 64), so a sweep that does not trim leaves a count the assertion can see.
-    const MODULES: usize = 100;
-
-    fn workspace_with_modules(root: &Path) {
-        workspace_with_n_modules(root, MODULES);
-    }
-
-    fn workspace_with_n_modules(root: &Path, n: usize) {
-        for i in 0..n {
-            write_common_module(
-                root,
-                &format!("Модуль{i}"),
-                true,
-                "&НаСервере\nФункция Считать() Экспорт Возврат 1; КонецФункции",
-            );
-        }
-    }
-
-    fn module_ids(resident: &DiagnosticsResident, root: &Path, n: usize) -> Vec<vfs::FileId> {
-        (0..n)
-            .map(|i| {
-                resident
-                    .file_id_for(&module_path(root, &format!("Модуль{i}")))
-                    .expect("every written module is a resident file")
-            })
-            .collect()
-    }
-
-    /// The candidates `resolve` answers for the method every module exports.
-    fn resolve_candidates(resident: &DiagnosticsResident) -> serde_json::Value {
-        let source = crate::graph_query::GraphNameSource::absent(ide::ProviderState::NotReady);
-        let (mut body, _) = crate::tools::graph::resolve(
-            resident.db(),
-            ide::ProviderState::Answered,
-            &source,
-            None,
-            "Считать",
-            2 * MODULES,
+    /// A pause reached mid-batch must defer the whole batch before the first mutation: the
+    /// already-read first file must not land in the resident without a publication.
+    #[test]
+    fn a_pause_mid_preflight_leaves_the_resident_untouched() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        sample_workspace(&root);
+        let paused = root.join("Paused");
+        std::fs::create_dir_all(&paused).unwrap();
+        let first = root.join("First.bsl");
+        let second = paused.join("Second.bsl");
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        let before = resident.db.snapshot().generation;
+        std::fs::write(&first, "Функция П() Экспорт КонецФункции\n").unwrap();
+        std::fs::write(&second, "Функция В() Экспорт КонецФункции\n").unwrap();
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            &paused,
+            std::time::Duration::ZERO,
+        ));
+        stdx::read_gate::pause(&paused, std::time::Duration::from_secs(60)).unwrap();
+        let added = vec![canonical_key(&first), canonical_key(&second)];
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            &added,
+            &[],
+            &[],
+            &HashMap::new(),
+            |_| None,
+            &HashMap::new(),
         );
-        body["candidates"].take()
+        stdx::read_gate::resume(&paused).unwrap();
+        stdx::read_gate::unregister(&paused);
+        assert!(matches!(outcome, ApplyResidentOutcome::Deferred), "{outcome:?}");
+        assert!(!resident.by_path.contains_key(&added[0]), "the first add must not land");
+        assert!(!file_set_serves(&resident, &added[0]));
+        assert_eq!(resident.db.snapshot().generation, before, "no generation moved");
     }
 
-    fn ready_state(root: &Path) -> DiagnosticsState {
-        let state = DiagnosticsState::for_workspace(root.to_path_buf());
+    /// A file added after the load under a symlinked directory must inherit the walked
+    /// spelling, or a pause on the workspace root would not cover its lazy disk read.
+    #[cfg(unix)]
+    #[test]
+    fn an_added_file_through_a_symlinked_dir_inherits_the_walked_alias() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let real = base.join("real");
+        super::super::test_support::write_common_module(
+            &real,
+            "Сервер",
+            true,
+            "&НаСервере\nФункция Ч() Экспорт КонецФункции",
+        );
+        std::os::unix::fs::symlink(real.join("CommonModules"), root.join("CommonModules")).unwrap();
+        let new_module = real.join("CommonModules/Новый/Ext/Module.bsl");
+        std::fs::create_dir_all(new_module.parent().unwrap()).unwrap();
+        std::fs::write(&new_module, "Процедура Н() КонецПроцедуры\n").unwrap();
+
+        let state = DiagnosticsState::for_workspace(root.clone());
         state.ensure_loading();
         wait_ready(&state);
-        state
-    }
-
-    /// A resident that is ready because its loader was joined, not because a poll saw it
-    /// ready: no wall-clock deadline decides when the stand is up.
-    fn joined_state(root: &Path) -> DiagnosticsState {
-        let state = DiagnosticsState::for_workspace(root.to_path_buf());
-        join_load(&state);
-        state
-    }
-
-    /// Live memos of the ingredient whose output type name contains `output`: salsa
-    /// names an ingredient's row by its output type, not by the query.
-    fn memos(resident: &DiagnosticsResident, output: &str) -> usize {
-        resident
-            .db()
-            .memory_report()
-            .into_iter()
-            .filter(|(name, ..)| name.contains(output))
-            .map(|(_, count, ..)| count)
-            .sum()
-    }
-
-    /// Heap bytes the resident's syntax trees hold. Eviction drops a memo's value and
-    /// keeps its slot, so the live count never moves; the trees' heap does.
-    fn syntax_tree_bytes(resident: &DiagnosticsResident) -> usize {
-        heap_bytes(resident.db(), "syntax::Parse<")
-    }
-
-    /// Heap bytes the memos of the ingredient named by `output` hold, read through any
-    /// handle: a clone shares the storage the report walks.
-    fn heap_bytes(db: &ide::RootDatabaseImpl, output: &str) -> usize {
-        db.memory_report()
-            .into_iter()
-            .filter(|(name, ..)| name.contains(output))
-            .map(|(.., heap)| heap.unwrap_or(0))
-            .sum()
-    }
-
-    fn ready<T>(outcome: ResidentOutcome<T>) -> T {
-        match outcome {
-            ResidentOutcome::Ready(value, _) => value,
-            _ => panic!("the resident is ready"),
-        }
-    }
-
-    fn sweep_all() -> SweepOptions {
-        SweepOptions { min_severity: ide::SeverityBucket::Hint, codes: Vec::new(), max_files: 1000 }
-    }
-
-    /// A workspace sweep leaves at most the sweep window of syntax trees resident:
-    /// every swept module was parsed, and without the final deep trim all of them
-    /// would still be memoised (the count would equal the module count).
-    #[test]
-    fn a_sweep_trims_the_swept_syntax_trees_down_to_the_sweep_window() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = ready_state(dir.path());
-
-        // The positive control: served one by one, every module's tree stays within
-        // the interactive window, so all of them are resident before the sweep.
-        for i in 0..MODULES {
-            let config = ready(state.read(|resident, _| resident.config().clone()));
-            let _ = state.read(|resident, _| {
-                let file_id = resident.file_id_for(&module_path(dir.path(), &format!("Модуль{i}")));
-                let analysis = resident.analysis();
-                file_id.map(|file_id| analysis.diagnostics(file_id, &config).len())
-            });
-        }
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
-            }));
-        assert_eq!(before.0, MODULES, "the control: every module was parsed");
-        assert!(before.1 > 0, "the control: the trees hold heap");
-
-        let (swept, after) = ready(state.read_mut(|resident, _| {
-            let config = resident.config().clone();
-            let sweep =
-                resident.workspace_aggregates(&config, &sweep_all(), &RequestCancel::default());
-            (sweep.files_swept, syntax_tree_bytes(resident))
-        }));
-        assert_eq!(swept, MODULES, "every module was swept");
-        // The modules are identical, so the trees weigh the same: at most the sweep
-        // window of 64 out of 100 trees is still held, within one tree of slack.
-        assert!(
-            after > 0 && after <= before.1 * 65 / 100,
-            "a sweep keeps at most the sweep window of syntax trees: {after} of {} bytes",
-            before.1
-        );
-    }
-
-    /// The warm-up memoises both halves of the name indexes for every resident file,
-    /// from a resident that held none of them, without materialising `ModuleInterface`
-    /// or `SymbolTree` across the whole workspace.
-    #[test]
-    fn warm_name_indexes_memoises_both_halves_for_every_file() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = ready_state(dir.path());
-
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
-        assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
-
-        let after = ready(state.read_mut(|resident, _| {
-            resident.warm_name_indexes(&RequestCancel::default());
-            (
-                memos(resident, "ItemTree>"),
-                memos(resident, "FileNameUsage>"),
-                memos(resident, "SymbolTree>"),
-                memos(resident, "ModuleInterface>"),
-            )
-        }));
-        assert_eq!(
-            after,
-            (MODULES, MODULES, 0, 0),
-            "every file's item tree and name set, without symbol trees or module interfaces"
-        );
-    }
-
-    /// The `module_members` warm-up memoises the item tree of every resident file and
-    /// nothing of the name sets, symbol trees, or module interfaces: the name sets are
-    /// `references`' alone, and skipping `SymbolTree`/`ModuleInterface` avoids parsing
-    /// doc comments and pinning per-method metadata across the whole workspace.
-    #[test]
-    fn warm_module_members_memoises_symbol_trees_and_no_name_sets() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = joined_state(dir.path());
-
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
-        assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
-
-        let after = ready(state.read_mut(|resident, _| {
-            resident.warm_module_members(&RequestCancel::default());
-            (
-                memos(resident, "ItemTree>"),
-                memos(resident, "FileNameUsage>"),
-                memos(resident, "SymbolTree>"),
-                memos(resident, "ModuleInterface>"),
-            )
-        }));
-        assert_eq!(
-            after,
-            (MODULES, 0, 0, 0),
-            "every file's item tree, no name set, no symbol tree or module interface"
-        );
-    }
-
-    /// The chunked warm-up never holds more than the interactive window of syntax
-    /// trees, even over a workspace wider than the window and than one chunk. Measured
-    /// inside the `read_mut` closure, before the read's own trim would hide a warm-up
-    /// that did not trim between its chunks.
-    #[test]
-    fn warm_module_members_keeps_at_most_the_interactive_window_of_syntax_trees() {
-        // Wider than `parse_query`'s interactive cap (512) and than one sweep chunk
-        // (500 files), so the warm-up runs three chunks and an untrimmed one shows.
-        const WIDE: usize = 1100;
-        const PARSE_WINDOW: usize = 512;
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_modules(dir.path(), WIDE);
-
-        // The control: one unchunked warm-up inside one read holds every tree.
-        let state = joined_state(dir.path());
-        let (all, bytes_all) = ready(state.read(|resident, _| {
-            let all = module_ids(resident, dir.path(), WIDE);
-            resident.analysis().warm_module_members(&all);
-            (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
-        }));
-        assert_eq!(all, WIDE, "the control: every module was parsed");
-        assert!(bytes_all > 0, "the control: the trees hold heap");
-
-        // A fresh resident, or the item trees would already be memoised and the
-        // chunked warm-up would parse nothing.
-        let state = joined_state(dir.path());
-        let (item_trees, bytes_chunked) = ready(state.read_mut(|resident, _| {
-            resident.warm_module_members(&RequestCancel::default());
-            (memos(resident, "ItemTree>"), syntax_tree_bytes(resident))
-        }));
-        assert_eq!(item_trees, WIDE, "every file's item tree is memoised");
-        // The modules are identical, so the trees weigh the same: at most the window
-        // of them is still held, within one tree of slack.
-        assert!(
-            bytes_chunked <= bytes_all * (PARSE_WINDOW + 1) / WIDE,
-            "the warm-up keeps at most the interactive window of syntax trees: \
-             {bytes_chunked} of {bytes_all} bytes"
-        );
-    }
-
-    /// `resolve` answers the same candidates, in the same order with the same fields,
-    /// whether the item trees were warmed first or the fold parsed them itself.
-    #[test]
-    fn resolve_candidates_do_not_depend_on_the_warm_up() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = joined_state(dir.path());
-
-        let cold = ready(state.read(|resident, _| resolve_candidates(resident)));
-        let methods = cold
-            .as_array()
-            .expect("candidates is an array")
-            .iter()
-            .filter(|candidate| candidate["category"] == "module_method")
-            .count();
-        assert_eq!(methods, MODULES, "the control: every module's method is a candidate");
-
-        let warm = ready(state.read_mut(|resident, _| {
-            resident.warm_module_members(&RequestCancel::default());
-            resolve_candidates(resident)
-        }));
-        assert_eq!(serde_json::to_string(&warm).unwrap(), serde_json::to_string(&cold).unwrap());
-    }
-
-    /// A warm-up whose cancellation was requested before it started memoises nothing
-    /// and leaves the resident usable: a follow-up with a fresh token registry warms
-    /// every file — cancellation touches only per-worker clone tokens, never the
-    /// master db.
-    #[test]
-    fn a_pre_cancelled_warm_module_members_warms_nothing_and_leaves_the_resident_usable() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = joined_state(dir.path());
-
-        let cancelled = RequestCancel::default();
-        cancelled.cancel_all();
-        let warmed = ready(state.read_mut(|resident, _| {
-            resident.warm_module_members(&cancelled);
-            memos(resident, "ItemTree>")
-        }));
-        assert_eq!(warmed, 0, "a pre-cancelled warm-up memoises no item tree");
-
-        let warmed = ready(state.read_mut(|resident, _| {
-            resident.warm_module_members(&RequestCancel::default());
-            memos(resident, "ItemTree>")
-        }));
-        assert_eq!(warmed, MODULES, "a fresh warm-up over the same resident completes");
-    }
-
-    /// One exported procedure and `n` modules calling it, each a module of its own: a
-    /// stand the `references` walk enters file by file. `workspace_with_n_modules` will
-    /// not do — its bodies call nothing, so a walk over it finds nothing to resolve.
-    fn workspace_with_n_callers(root: &Path, n: usize) {
-        write_common_module(
-            root,
-            "Объявление",
-            true,
-            "&НаСервере\nПроцедура ПриИзмененииПоля() Экспорт\nКонецПроцедуры\n",
-        );
-        for i in 0..n {
-            write_common_module(
-                root,
-                &format!("Вызов{i:04}"),
-                true,
-                "&НаСервере\nПроцедура Тело() Экспорт\n    \
-                 Объявление.ПриИзмененииПоля();\nКонецПроцедуры\n",
-            );
-        }
-    }
-
-    const DECLARED: &str = "Объявление.ПриИзмененииПоля";
-
-    /// Callers of the declared procedure: with the declaration, 1101 candidate files —
-    /// wider than two sweep chunks (500 files each) and than the interactive windows of
-    /// syntax trees (512) and lowered bodies (128), so one trim short shows.
-    const CALLERS: usize = 1100;
-    const CANDIDATES: usize = CALLERS + 1;
-    const CHUNK: usize = 500;
-
-    /// The walk's request, as `ide` reads it: every candidate, the declaration included,
-    /// and a cap above the tool's default so the stand is not cut at 2000.
-    fn callers_request() -> ide::ReferencesRequest {
-        ide::ReferencesRequest {
-            anchor: ide::ReferenceAnchor::Name(DECLARED.to_owned()),
-            anchor_files: None,
-            area: ide::ReferenceArea::default(),
-            kinds: None,
-            include_declaration: true,
-            max_files: 10_000,
-        }
-    }
-
-    fn callers_params() -> crate::tools::references::Params<'static> {
-        crate::tools::references::Params {
-            symbol: Some(DECLARED),
-            anchor_root_id: None,
-            root_id: None,
-            path: None,
-            line: None,
-            column: None,
-            line_content: None,
-            area_root_id: None,
-            area_path_prefix: None,
-            kinds: &[],
-            include_declaration: Some(true),
-            limit: None,
-            max_files: Some(10_000),
-            include_preview: None,
-        }
-    }
-
-    /// The serial walk, inside one read: the control every chunked walk is measured against.
-    fn serial_walk(
-        state: &DiagnosticsState,
-        request: &ide::ReferencesRequest,
-    ) -> ide::ReferencesResult {
-        ready(state.read(|resident, _| {
-            resident.analysis().attached(|analysis| {
-                ide::find_references_by_name(analysis.database(), request, &[])
-            })
-        }))
-    }
-
-    /// The chunked walk's three steps on one resident, with `sample` taken on the walk's
-    /// own handle after every file.
-    fn chunked_walk<T>(
-        resident: &mut DiagnosticsResident,
-        cancel: &RequestCancel,
-        request: &ide::ReferencesRequest,
-        sample: impl Fn(&ide::RootDatabaseImpl) -> T,
-    ) -> (ide::ReferencesResult, Vec<T>) {
-        let ide::Anchored::Walk(walk) = resident.with_request_handle(cancel, |_, analysis| {
-            ide::anchor_references(analysis.database(), request, &[])
-        }) else {
-            panic!("the declared name anchors a walk");
-        };
-        let scanned = walk.scanned().to_vec();
-        let walked = resident.walk_files_in_chunks(cancel, &scanned, |analysis, file_id| {
-            let db = analysis.database();
-            (ide::walk_reference_file(db, file_id, walk.symbol(), request), sample(db))
-        });
-        let (per_file, samples): (Vec<_>, Vec<T>) = walked.into_iter().unzip();
-        let result = resident.with_request_handle(cancel, |_, analysis| {
-            ide::finish_references(
-                analysis.database(),
-                walk,
-                per_file.into_iter().flatten().collect(),
-            )
-        });
-        (result, samples)
-    }
-
-    /// Inside the chunked walk, never more than the interactive window plus one chunk of
-    /// syntax trees is held, and the trim comes once per chunk, not oftener. Sampled
-    /// INSIDE the walk, after every file: the walk trims after its last chunk too, and a
-    /// reading taken after it could not tell a trim between chunks from one trim at the
-    /// end — or from one chunk.
-    #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "waits on file-change events without a bound of its own, and a run under load on Windows outlasted any limit"
-    )]
-    fn references_walk_keeps_at_most_the_interactive_window_of_syntax_trees() {
-        const PARSE_WINDOW: usize = 512;
-        // Walking references moves the process-global span counter the cancellation
-        // gates measure with; taking their gate keeps this test out of their numbers.
-        let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), CALLERS);
-        let request = callers_request();
-
-        // The control: the serial walk inside one read holds every tree until the read
-        // ends.
-        let state = joined_state(dir.path());
-        let (scanned, parse_all) = ready(state.read(|resident, _| {
-            let result = resident.analysis().attached(|analysis| {
-                ide::find_references_by_name(analysis.database(), &request, &[])
-            });
-            (result.files_scanned, heap_bytes(resident.db(), "syntax::Parse<"))
-        }));
-        assert_eq!(scanned, CANDIDATES, "the control: every caller and the declaration");
-        assert!(parse_all > 0, "the control: the trees hold heap");
-
-        // A fresh resident, or the serial walk's memos would make the chunked one parse
-        // nothing. Its name indexes are warmed first, as the handler warms them before
-        // the read: cold, the anchor alone would fold them over every file's syntax tree
-        // and the first chunk would start with the whole workspace live.
-        let state = joined_state(dir.path());
-        let cancel = RequestCancel::default();
-        let (result, samples) = ready(state.read_mut(|resident, _| {
-            resident.warm_name_indexes(&cancel);
-            chunked_walk(resident, &cancel, &request, |db| heap_bytes(db, "syntax::Parse<"))
-        }));
-        assert_eq!(result.files_scanned, CANDIDATES);
-        assert_eq!(samples.len(), CANDIDATES, "one sample per file entered");
-        let parse_peak = samples.iter().copied().max().unwrap();
-        // The modules are alike, so the memos weigh alike: the peak stands at the end
-        // of a chunk, when the window kept by the previous trim and the whole chunk are
-        // live — within one memo of slack.
-        assert!(
-            parse_peak <= parse_all * (PARSE_WINDOW + CHUNK + 1) / CANDIDATES,
-            "the walk keeps at most the window plus one chunk of syntax trees: \
-             {parse_peak} of {parse_all} bytes"
-        );
-        // And not less: a trim after fewer files than a sweep chunk, or one that goes
-        // down to the sweep caps, drops the memos a repeated request answers from, and
-        // the request pays for them again. The peak alone cannot tell them apart — it
-        // stands at the end of the first chunk, before any trim — but the end of the
-        // second chunk holds the window the first trim kept plus that whole chunk.
-        let after_two_chunks = samples[2 * CHUNK - 1];
-        assert!(
-            after_two_chunks >= parse_all * (PARSE_WINDOW + CHUNK - CHUNK / 10) / CANDIDATES,
-            "the walk trims once per sweep chunk, on the interactive caps: \
-             {after_two_chunks} of {parse_all} bytes at the end of the second chunk"
-        );
-    }
-
-    /// The chunked walk answers what the serial walk answers, field by field, on a stand
-    /// of three chunks: a chunk lost, or hits lost between chunks, changes the length.
-    #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "waits on file-change events without a bound of its own, and a run under load on Windows outlasted any limit"
-    )]
-    fn references_walk_answers_the_same_as_the_serial_walk() {
-        // Walking references moves the process-global span counter the cancellation
-        // gates measure with; taking their gate keeps this test out of their numbers.
-        let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), CALLERS);
-        let request = callers_request();
-        let state = joined_state(dir.path());
-
-        let serial = serial_walk(&state, &request);
-        assert_eq!(serial.outcome, ide::ReferencesOutcome::Resolved);
-        assert_eq!(serial.hits.len(), CANDIDATES, "the control: every call and the declaration");
-        assert!(serial.files_scanned > 2 * CHUNK, "the control: the walk spans three chunks");
-
-        let cancel = RequestCancel::default();
-        let (chunked, _) =
-            ready(state.read_mut(|resident, _| chunked_walk(resident, &cancel, &request, |_| ())));
-        assert_eq!(chunked.hits, serial.hits);
-        assert_eq!(chunked.per_file, serial.per_file);
-        assert_eq!(chunked.files_scanned, serial.files_scanned);
-        assert_eq!(chunked.files_capped, serial.files_capped);
-        assert_eq!(chunked.declarations, serial.declarations);
-        assert_eq!(chunked.outcome, serial.outcome);
-    }
-
-    /// The chunked walk answers what the serial walk answers for a method reached through
-    /// a typed receiver: each caller's hit rests on inferring `Объект`, half of them from
-    /// the catalog manager and half from the return type of a function in another module,
-    /// which the walk does not enter. The callers span three chunks, so a hit lost to a
-    /// trim between chunks changes the length.
-    #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "waits on file-change events without a bound of its own, and a run under load on Windows outlasted any limit"
-    )]
-    fn references_walk_through_typed_receivers_answers_the_same_as_the_serial_walk() {
-        const TYPED_CALLERS: usize = CALLERS;
-        let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = staged_designer_fixture();
-        write(
-            dir.path(),
-            "Catalogs/Справочник1/Ext/ObjectModule.bsl",
-            "Процедура ПодготовитьОбъект() Экспорт\nКонецПроцедуры\n",
-        );
-        write_common_module(
-            dir.path(),
-            "Фабрика",
-            true,
-            "&НаСервере\nФункция Создать() Экспорт\n    \
-             Возврат Справочники.Справочник1.СоздатьЭлемент();\nКонецФункции\n",
-        );
-        for i in 0..TYPED_CALLERS {
-            let receiver = if i % 2 == 0 {
-                "Справочники.Справочник1.СоздатьЭлемент()"
-            } else {
-                "Фабрика.Создать()"
-            };
-            write_common_module(
-                dir.path(),
-                &format!("Типизированный{i:04}"),
-                true,
-                &format!(
-                    "&НаСервере\nПроцедура Тело() Экспорт\n    Объект = {receiver};\n    \
-                     Объект.ПодготовитьОбъект();\nКонецПроцедуры\n"
-                ),
-            );
-        }
-        let request = ide::ReferencesRequest {
-            anchor: ide::ReferenceAnchor::Name(
-                "Справочник.Справочник1.ПодготовитьОбъект".to_owned(),
-            ),
-            ..callers_request()
-        };
-        let state = joined_state(dir.path());
-
-        let serial = serial_walk(&state, &request);
-        assert_eq!(serial.outcome, ide::ReferencesOutcome::Resolved);
-        assert_eq!(
-            serial.hits.len(),
-            TYPED_CALLERS + 1,
-            "the control: every typed call, both routes, and the declaration"
-        );
-        assert!(serial.files_scanned > 2 * CHUNK, "the control: the walk spans three chunks");
-
-        let cancel = RequestCancel::default();
-        let (chunked, _) =
-            ready(state.read_mut(|resident, _| chunked_walk(resident, &cancel, &request, |_| ())));
-        assert_eq!(chunked.hits, serial.hits);
-        assert_eq!(chunked.per_file, serial.per_file);
-        assert_eq!(chunked.files_scanned, serial.files_scanned);
-        assert_eq!(chunked.files_capped, serial.files_capped);
-        assert_eq!(chunked.declarations, serial.declarations);
-        assert_eq!(chunked.outcome, serial.outcome);
-    }
-
-    /// A sweep's final trim holds per-method inference to its sweep cap, and the
-    /// interactive cap is back for what comes next. The stand infers more methods than
-    /// the sweep cap and than half the interactive one, and fewer than the interactive
-    /// one, so the control — the same inference trimmed on the interactive caps — keeps
-    /// every method, and a final trim that kept the interactive window, a cap left shrunk
-    /// after it, or a smaller interactive cap all show.
-    #[test]
-    fn a_sweeps_final_trim_holds_inference_to_the_sweep_cap_and_restores_the_interactive_one() {
-        const FILES: usize = 1100;
-        const METHODS_PER_FILE: usize = 4;
-        const METHODS: usize = FILES * METHODS_PER_FILE;
-        const INFER_SWEEP: usize = 2048;
-        const INFER_INTERACTIVE: usize = 8192;
-        const _: () = assert!(INFER_SWEEP < METHODS && METHODS < INFER_INTERACTIVE);
-        const _: () = assert!(METHODS > INFER_INTERACTIVE / 2);
-        const INFERENCE: &str = "BodyInferenceResult";
-
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let body: String = (0..METHODS_PER_FILE)
-            .map(|i| {
-                format!(
-                    "Функция Метод{i}(Параметр) Экспорт\n    Значение = Параметр + 1;\n    \
-                     Возврат Значение;\nКонецФункции\n"
-                )
-            })
-            .collect();
-        for i in 0..FILES {
-            write_common_module(dir.path(), &format!("Модуль{i:04}"), true, &body);
-        }
-        let infer_all = |resident: &DiagnosticsResident| {
-            let mut files: Vec<FileId> = resident.by_path.values().copied().collect();
-            files.sort_by_key(|id| id.0);
-            let analysis: Analysis = resident.analysis();
-            files.iter().map(|&id| analysis.database().prime_module_inference(id, 0)).sum::<usize>()
-        };
-
-        let state = joined_state(dir.path());
-        let (inferred, inference_all, inference_kept) = ready(state.read_mut(|resident, _| {
-            let inferred = infer_all(resident);
-            let inference_all = heap_bytes(resident.db(), INFERENCE);
-            resident.trim_between_chunks();
-            (inferred, inference_all, heap_bytes(resident.db(), INFERENCE))
-        }));
-        assert_eq!(inferred, METHODS, "the control: every method of the stand is inferred");
-        assert!(inference_all > 0, "the control: the inference holds heap");
-        assert_eq!(
-            inference_kept, inference_all,
-            "the control: the interactive cap keeps every method of the stand"
-        );
-
-        let state = joined_state(dir.path());
-        let (inference_swept, inference_again) = ready(state.read_mut(|resident, _| {
-            infer_all(resident);
-            resident.trim_swept();
-            let inference_swept = heap_bytes(resident.db(), INFERENCE);
-
-            infer_all(resident);
-            resident.trim_between_chunks();
-            (inference_swept, heap_bytes(resident.db(), INFERENCE))
-        }));
-        // The methods are alike, so their inference weighs alike — within one of slack.
-        assert!(
-            inference_swept <= inference_all * (INFER_SWEEP + 1) / METHODS,
-            "the sweep's final trim leaves at most the sweep cap of inference: \
-             {inference_swept} of {inference_all} bytes"
-        );
-        assert_eq!(
-            inference_again, inference_all,
-            "after the sweep the interactive cap keeps every method again"
-        );
-    }
-
-    /// A sweep's trim clears the parser's node cache on the thread that runs it and on
-    /// every worker of its pool.
-    ///
-    /// The cache keeps a strong reference to every token and small node it has handed
-    /// out and never evicts, so a thread that parsed a chunk's files pins their green
-    /// storage until the cache is cleared; the workers parse the chunk, the calling
-    /// thread parses the rest, and the trim is where the sweep lets go of both. The probe
-    /// parses one text and keeps hold of the first token it got: while the cache stands a
-    /// second parse of the text hands out that very token, and once the cache is cleared
-    /// it builds a new one. The control is the same two parses with no trim between them.
-    #[test]
-    fn a_sweeps_trim_clears_the_node_caches_of_its_thread_and_of_its_pool() {
-        const TEXT: &str = "Процедура Проба() КонецПроцедуры";
-        let first_token = || {
-            parser::parse_with_shared_cache(TEXT)
-                .syntax_node()
-                .first_token()
-                .expect("the text has a token")
-                .green()
-                .to_owned()
-        };
-        fn same<T: std::ops::Deref>(a: &T, b: &T) -> bool {
-            std::ptr::eq(&**a, &**b)
-        }
-
-        let dir = stdx::test_temp::tempdir().unwrap();
-        write_common_module(
-            dir.path(),
-            "Модуль",
-            true,
-            "Процедура Выполнить() Экспорт\nКонецПроцедуры",
-        );
-        let state = joined_state(dir.path());
-        ready(state.read_mut(|resident, _| {
-            let pool = resident.sweep_pool.get_or_init(super::build_sweep_pool);
-            let thread_held = first_token();
-            let pool_held = pool.broadcast(|_| first_token());
-            let thread_again = first_token();
-            let pool_again = pool.broadcast(|_| first_token());
-            assert!(same(&thread_held, &thread_again), "the control: the thread's cache stands");
-            assert!(
-                pool_held.iter().zip(&pool_again).all(|(held, again)| same(held, again)),
-                "the control: the cache of every worker stands",
-            );
-
-            resident.trim_swept();
-
-            let pool = resident.sweep_pool.get().expect("the pool was raised above");
-            assert!(
-                !same(&thread_held, &first_token()),
-                "the trim left the node cache of the thread that ran it",
-            );
-            let pool_after = pool.broadcast(|_| first_token());
-            assert_eq!(pool_after.len(), pool_held.len());
-            let kept =
-                pool_held.iter().zip(&pool_after).filter(|(held, after)| same(*held, *after));
-            assert_eq!(kept.count(), 0, "the trim left the node cache of a worker of the pool",);
-        }));
-    }
-
-    /// A `references` call whose cancellation was requested before it started unwinds
-    /// with the request's own cancellation, memoises no syntax tree, and leaves the
-    /// resident usable: the same resident answers the next call in full.
-    #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "waits on file-change events without a bound of its own, and a run under load on Windows outlasted any limit"
-    )]
-    fn a_pre_cancelled_references_walk_unwinds_and_leaves_the_resident_usable() {
-        use std::panic::AssertUnwindSafe;
-        // Walking references moves the process-global span counter the cancellation
-        // gates measure with; taking their gate keeps this test out of their numbers.
-        let _serialised = crate::walk_probe::WALK_GATE.blocking_lock();
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), CALLERS);
-        let state = joined_state(dir.path());
-        let params = callers_params();
-
-        let before = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
-        let cancelled = RequestCancel::default();
-        cancelled.cancel_all();
-        let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
-            state.read_mut(|resident, _| {
-                crate::tools::references::answer(resident, &cancelled, &params, 6000, &[])
-                    .map(|_| ())
-            })
-        }));
-        assert!(
-            matches!(unwound, Err(salsa::Cancelled::Local)),
-            "a pre-cancelled call unwinds with the request's own cancellation"
-        );
-        let after = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
-        assert_eq!(after, before, "a pre-cancelled walk memoises no syntax tree");
-
-        let answer = ready(state.read_mut(|resident, _| {
-            crate::tools::references::answer(
-                resident,
-                &RequestCancel::default(),
-                &params,
-                6000,
-                &[],
-            )
-        }))
-        .expect("the same resident answers a fresh request");
-        let body = crate::tools::references::finish(answer, 0, 0, false)
-            .structured_content
-            .expect("the answer is structured content");
-        assert_eq!(body["outcome"], "resolved");
-        assert_eq!(body["total"], CANDIDATES);
-    }
-
-    /// A cancellation raised while a file's job runs stops the walk at the next file
-    /// boundary even though the job asks salsa nothing, so it never meets a query
-    /// checkpoint of its own: the walk's checkpoint is all that keeps the rest of the
-    /// chunk from running past the cancel. The control walks the same files uncancelled
-    /// and enters every one, so a count of one is the cancel's doing. The jobs open no
-    /// reference-walk span, which is why this test needs no gate on the span counter.
-    #[test]
-    fn a_cancel_raised_inside_a_job_stops_the_walk_at_the_next_file() {
-        use std::panic::AssertUnwindSafe;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), 2);
-        let state = joined_state(dir.path());
-
-        let walk = |cancels: bool| {
-            let cancel = RequestCancel::default();
-            let entered = AtomicUsize::new(0);
-            let total = AtomicUsize::new(0);
-            let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
-                state.read_mut(|resident, _| {
-                    let mut files: Vec<_> = resident.by_path.values().copied().collect();
-                    files.sort_by_key(|id| id.0);
-                    total.store(files.len(), Ordering::SeqCst);
-                    resident.walk_files_in_chunks(&cancel, &files, |_, _| {
-                        entered.fetch_add(1, Ordering::SeqCst);
-                        if cancels {
-                            cancel.cancel_all();
-                        }
-                    })
-                })
-            }));
-            (unwound.map(|_| ()), entered.into_inner(), total.into_inner())
-        };
-
-        let (uncancelled, entered, total) = walk(false);
-        assert!(uncancelled.is_ok(), "the control walk completes");
-        assert!(total >= 3, "the control: more than one file, so a boundary lies ahead");
-        assert_eq!(entered, total, "the control: an uncancelled walk enters every file");
-
-        let (cancelled, entered, _) = walk(true);
-        assert!(
-            matches!(cancelled, Err(salsa::Cancelled::Local)),
-            "a cancel raised inside a job unwinds the walk with the request's cancellation"
-        );
-        assert_eq!(entered, 1, "the walk entered no file after the one that cancelled it");
-
-        let (repeated, entered, total) = walk(false);
-        assert!(repeated.is_ok(), "the same resident walks again after the cancel");
-        assert_eq!(entered, total, "the repeated walk enters every file");
-    }
-
-    /// A request cancelled before it takes its handle runs nothing on it: the closure
-    /// is not called and the call unwinds with the request's own cancellation. The
-    /// control is the same call on a live request, which does run the closure — a closure
-    /// skipped for another reason would not pass for the cancel's doing.
-    #[test]
-    fn a_request_cancelled_before_its_handle_is_taken_runs_nothing_on_it() {
-        use std::cell::Cell;
-        use std::panic::AssertUnwindSafe;
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), 1);
-        let state = joined_state(dir.path());
-
-        let ran = Cell::new(false);
-        let take_handle = |cancel: &RequestCancel| {
-            ran.set(false);
-            let outcome = salsa::Cancelled::catch(AssertUnwindSafe(|| {
-                state.read(|resident, _| resident.with_request_handle(cancel, |_, _| ran.set(true)))
-            }));
-            (outcome.map(|_| ()), ran.get())
-        };
-
-        let (live, ran_live) = take_handle(&RequestCancel::default());
-        assert!(live.is_ok(), "the control call completes");
-        assert!(ran_live, "the control: a live request runs its closure on the handle");
-
-        let cancelled = RequestCancel::default();
-        cancelled.cancel_all();
-        let (dead, ran_dead) = take_handle(&cancelled);
-        assert!(
-            matches!(dead, Err(salsa::Cancelled::Local)),
-            "a request cancelled beforehand unwinds with its own cancellation"
-        );
-        assert!(!ran_dead, "nothing ran on a handle of a request that was already cancelled");
-    }
-
-    /// Every served read trims: the syntax trees of files read earlier fall out once
-    /// more than the interactive window of them has been read.
-    #[test]
-    fn every_read_trims_the_caches() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = ready_state(dir.path());
-
-        // The probe is a read of its own: it sees the trims of the reads BEFORE it,
-        // and its own trim runs only after it returned.
-        let trims = ready(state.read(|resident, _| resident.read_trims));
-        assert_eq!(trims, 0, "a fresh resident has trimmed nothing before its first read");
-        for _ in 0..3 {
-            let _ = state.read(|_, _| ());
-        }
-        let trims = ready(state.read(|resident, _| resident.read_trims));
-        assert_eq!(trims, 4, "one trim per read, after the read: the first probe and three more");
-    }
-
-    /// A sweep with nothing to sweep still returns: the author pass makes its db
-    /// clone only where the pool consumes it, so the deep trim at the end finds no
-    /// live handle. Run on its own thread so a regression fails the test instead of
-    /// hanging the suite.
-    #[test]
-    fn an_empty_sweep_returns_through_its_final_trim() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_modules(dir.path());
-        let state = std::sync::Arc::new(ready_state(dir.path()));
-
-        let (done, finished) = std::sync::mpsc::channel();
-        let sweeping = std::sync::Arc::clone(&state);
-        std::thread::spawn(move || {
-            let empty = SweepOptions {
-                min_severity: ide::SeverityBucket::Hint,
-                codes: Vec::new(),
-                max_files: 0,
-            };
-            let out = sweeping.read_mut(|resident, _| {
-                let config = resident.config().clone();
-                resident
-                    .workspace_aggregates(&config, &empty, &RequestCancel::default())
-                    .files_swept
-            });
-            let _ = done.send(matches!(out, ResidentOutcome::Ready(0, _)));
-        });
-        match finished
-            .recv_timeout(test_utils::wait::hang_guard(std::time::Duration::from_secs(120)))
-        {
-            Ok(returned) => assert!(returned, "the empty sweep reports zero files swept"),
-            Err(_) => {
-                panic!("the empty sweep did not return: its final trim waits on a live db handle")
-            }
-        }
-    }
-
-    #[test]
-    fn parallel_walk_matches_serial_walk_and_honors_cancel() {
-        use std::panic::AssertUnwindSafe;
-
-        let dir = stdx::test_temp::tempdir().unwrap();
-        workspace_with_n_callers(dir.path(), 20);
-        let state = joined_state(dir.path());
-        let request = callers_request();
-
-        let serial = serial_walk(&state, &request);
-        let parallel = ready(state.read_mut(|resident, _| {
-            let cancel = RequestCancel::default();
-            resident.warm_name_indexes(&cancel);
-            let ide::Anchored::Walk(walk) = resident.with_request_handle(&cancel, |_, analysis| {
-                ide::anchor_references(analysis.database(), &request, &[])
-            }) else {
-                panic!("the declared name anchors a walk");
-            };
-            let per_file =
-                resident.walk_files_in_chunks_parallel(&cancel, walk.scanned(), |analysis, id| {
-                    ide::walk_reference_file(analysis.database(), id, walk.symbol(), &request)
-                });
-            resident.with_request_handle(&cancel, |_, analysis| {
-                ide::finish_references(
-                    analysis.database(),
-                    walk,
-                    per_file.into_iter().flatten().collect(),
-                )
-            })
-        }));
-        assert_eq!(parallel.outcome, serial.outcome);
-        assert_eq!(parallel.hits, serial.hits);
-        assert_eq!(parallel.per_file, serial.per_file);
-
-        let cancelled = RequestCancel::default();
-        cancelled.cancel_all();
-        let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
-            state.read_mut(|resident, _| {
-                let mut files: Vec<_> = resident.by_path.values().copied().collect();
-                files.sort_by_key(|id| id.0);
-                resident.walk_files_in_chunks_parallel(&cancelled, &files, |_, _| 1usize)
-            })
-        }));
-        assert!(matches!(unwound, Err(salsa::Cancelled::Local)));
-    }
-}
-
-#[cfg(test)]
-mod finality_tests {
-    use super::super::test_support::{
-        finality_add_phantom, finality_ready_state, finality_unscope, finality_workspace,
-        FinalityForm,
-    };
-    use super::super::{ResidentOutcome, SweepOptions, WorkspaceSweep};
-
-    fn sweep(root: &std::path::Path) -> WorkspaceSweep {
-        let state = finality_ready_state(root);
+        let key = canonical_key(&new_module);
         let outcome = state.read_mut(|resident, _| {
-            resident.workspace_aggregates(
-                &resident.config().clone(),
-                &SweepOptions {
-                    min_severity: ide::SeverityBucket::Hint,
-                    codes: Vec::new(),
-                    max_files: 100,
-                },
-                &crate::cancel::RequestCancel::default(),
-            )
+            let outcome = apply_resident_changes(
+                resident,
+                &[],
+                std::slice::from_ref(&key),
+                &[],
+                &[],
+                &HashMap::new(),
+                |_| None,
+                &HashMap::new(),
+            );
+            assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
+            resident.by_path[&key]
         });
-        state.shutdown();
-        match outcome {
-            ResidentOutcome::Ready(sweep, _) => sweep,
-            _ => panic!("expected a ready sweep"),
-        }
-    }
-
-    fn self_assigns(sweep: &WorkspaceSweep) -> usize {
-        sweep.aggregates.iter().find(|a| a.code == "SelfAssign").map_or(0, |a| a.count)
-    }
-
-    /// The counterexample on the workspace sweep and its statistics: with a and b recorded
-    /// and the diff scope on b and c, the aggregate counts c alone; an `Unsuppressed`
-    /// partition and a project without a baseline count b and c.
-    #[test]
-    fn finality_scoped_baseline() {
-        let count =
-            |form, recorded| self_assigns(&sweep(finality_workspace(form, recorded).path()));
-        assert_eq!(count(FinalityForm::Off, 0), 2, "control: b and c are in the scope");
-        assert_eq!(count(FinalityForm::V1, 0), 2, "control: nothing recorded");
-        assert_eq!(count(FinalityForm::V1, 2), 1, "v1");
-        assert_eq!(count(FinalityForm::Set, 2), 1, "partition set");
-        assert_eq!(count(FinalityForm::Unsuppressed, 2), 2, "Unsuppressed");
-    }
-
-    /// The sweep's summary counts the whole classified set of the swept files — a and b
-    /// known, c new — under a scope that shows c alone, and resolves nothing; unscoped,
-    /// the same workspace is fully covered and resolves the recorded occurrence the text
-    /// no longer produces.
-    #[test]
-    fn finality_scoped_coverage() {
-        let dir = finality_workspace(FinalityForm::V1, 2);
-        finality_add_phantom(dir.path());
-        let scoped = sweep(dir.path());
-        assert_eq!(self_assigns(&scoped), 1);
-        assert_eq!(scoped.baseline.known, Some(2), "{:?}", scoped.baseline);
-        assert!(!scoped.baseline.complete);
-        assert_eq!(scoped.baseline.resolved, Some(0));
-
-        finality_unscope(dir.path());
-        let whole = sweep(dir.path());
-        assert!(whole.baseline.complete, "control: {:?}", whole.baseline);
-        assert_eq!(whole.baseline.resolved, Some(1), "control: {:?}", whole.baseline);
-        assert_eq!(scoped.baseline.new, whole.baseline.new, "the summary counts the whole set");
+        let ResidentOutcome::Ready(id, _) = outcome else {
+            panic!("expected Ready");
+        };
+        let analysis = state.workspace_analysis().expect("resident is ready");
+        let held = stdx::read_gate::assert_waits_for_pause(&root, move || {
+            analysis.file_text(id).to_string()
+        });
+        assert!(held.contains("Процедура Н"), "{held}");
     }
 }

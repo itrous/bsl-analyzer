@@ -323,8 +323,11 @@ impl RootDatabaseImpl {
                     }
                 }
             }
+            let aliases =
+                frozen.map(base_db::FrozenFileContentSnapshot::disk_aliases).unwrap_or_default();
             base_db::FrozenFileContentSnapshot::new(Arc::new(revisions), Arc::new(texts))
                 .with_unreadable_files(unreadable)
+                .with_disk_aliases(aliases)
         };
         ReferenceSnapshot { source: self, roots, content: Arc::new(content), cache: Arc::default() }
     }
@@ -345,6 +348,30 @@ impl RootDatabaseImpl {
     /// shared workspace owner. Call only after seeding a complete editor view.
     pub fn use_prepared_metadata_inputs(&mut self) {
         self.prepared_metadata_inputs = true;
+    }
+
+    /// Record the walked spelling of one canonical disk path on the frozen source view.
+    pub fn record_disk_alias(&self, canonical: &Path, walked: &Path) {
+        if let Some(snapshot) = self.frozen_file_content.get() {
+            snapshot.record_disk_alias(canonical.to_path_buf(), walked.to_path_buf());
+        }
+    }
+
+    /// A copy of the walked-spelling table held by the frozen source view.
+    pub fn disk_aliases(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.frozen_file_content.get().map(|snapshot| snapshot.disk_aliases()).unwrap_or_default()
+    }
+
+    /// Replace the walked-spelling table of the frozen source view.
+    pub fn replace_disk_aliases(&self, aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>) {
+        if let Some(snapshot) = self.frozen_file_content.get() {
+            snapshot.replace_disk_aliases(aliases);
+        }
+    }
+
+    /// Derive a walked spelling for a newly added canonical path from known aliases.
+    pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        self.frozen_file_content.get().and_then(|snapshot| snapshot.derived_disk_alias(canonical))
     }
 
     /// Attach immutable file revisions and overlays for lazy batch reads.

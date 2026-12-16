@@ -253,7 +253,7 @@ impl NotifyActor {
     }
 
     /// Re-read what the gate held back, for every root that is open again.
-    fn flush_deferred(&mut self) {
+    fn flush_deferred(&self) {
         if !self.deferred_pending() {
             return;
         }
@@ -313,7 +313,13 @@ impl NotifyActor {
             tracing::debug!(?event, "vfs-notify event");
             // Events keep the receiver busy, so an inactivity timeout would never fire under
             // a continuous stream. Check on elapsed time as well as on Idle.
-            if self.deferred_pending() && last_deferred_check.elapsed() >= RESUME_POLL {
+            if self.deferred_pending()
+                && (!matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
+            {
+                // An open deferred queue is replayed BEFORE a newer event is applied: a
+                // removal held during a pause and a fresh creation under that same path
+                // would otherwise reach the consumer in the opposite order, and the stale
+                // removal would delete the directory that now exists.
                 self.flush_deferred();
                 last_deferred_check = Instant::now();
             }
@@ -541,6 +547,10 @@ impl NotifyActor {
     /// Turn the paths of one file-system event into loader messages. The single place event
     /// paths are read, so a deferred path re-enters here exactly as a live one does.
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
+        if self.deferred_pending() && paths.iter().any(|path| !read_gate::is_paused(path.as_path()))
+        {
+            self.flush_deferred();
+        }
         let mut changed_files: Vec<(AbsPathBuf, Option<Vec<u8>>)> = Vec::new();
         let mut changed_bytes = 0usize;
         let mut watch_only_files: Vec<AbsPathBuf> = Vec::new();
@@ -3311,7 +3321,7 @@ mod tests {
         let file = abs(&dir.path().join("b.bsl"));
         std::fs::write(&file, b"v1").unwrap();
         let (sender, receiver) = unbounded();
-        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        let actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
         read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
         actor.invalidate_path(file.clone());
         assert!(receiver.try_recv().is_err());

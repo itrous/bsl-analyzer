@@ -358,10 +358,18 @@ impl WorkspaceCacheLayout {
     /// that is not UTF-8 is not registered, which only means its directories are never judged
     /// superseded.
     ///
-    /// Best effort and replaced by a rename, like the marker.
+    /// Best effort and replaced by a rename, like the marker. Serialized with cache removal
+    /// through the digest's writer lock: a sweep or `cache prune` holding that lock has already
+    /// re-checked the registrations and is about to rename the directory away, so a late
+    /// registration must not be written into the gap and then forgotten with it.
     pub(crate) fn register_live_scope(&self) {
         let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
         let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
+        let lock_path = self.root.join(LEASE_LOCK_FILE);
+        let Ok(Some(_lock)) = crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+        else {
+            return;
+        };
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -429,7 +437,7 @@ impl WorkspaceCacheLayout {
         if self.origin != CacheOrigin::Default {
             return;
         }
-        let registrations = crate::cache_inventory::read_registrations(&self.family);
+        let registrations = crate::cache_inventory::try_read_registrations(&self.family).ok();
         let Ok(entries) = std::fs::read_dir(&self.family) else { return };
         for entry in entries.take(SWEEP_ENTRY_LIMIT).flatten() {
             let path = entry.path();
@@ -443,23 +451,13 @@ impl WorkspaceCacheLayout {
                 // An earlier sweep claimed it and was stopped mid-removal.
                 let _ = std::fs::remove_dir_all(&path);
                 forget_registration(&self.family, &name.to_string_lossy());
-            } else if is_abandoned(&path)
-                || (crate::cache_inventory::sweep_supersedes(&path, now, &registrations)
-                    && crate::cache_inventory::sweep_supersedes(
-                        &path,
-                        now,
-                        &crate::cache_inventory::read_registrations(&self.family),
-                    ))
-            {
-                // The registration is read under the final check as well: a fresh start between
-                // the outer condition and the rename can claim this digest, and must not lose it.
-                let still_removable = is_abandoned(&path)
-                    || crate::cache_inventory::sweep_supersedes(
-                        &path,
-                        now,
-                        &crate::cache_inventory::read_registrations(&self.family),
-                    );
-                if !still_removable {
+            } else {
+                let abandoned = is_abandoned(&path);
+                let superseded = |registrations: &crate::cache_inventory::Registrations| {
+                    crate::cache_inventory::sweep_supersedes(&path, now, registrations)
+                };
+                let listed = abandoned || registrations.as_ref().is_some_and(superseded);
+                if !listed {
                     continue;
                 }
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
@@ -477,11 +475,25 @@ impl WorkspaceCacheLayout {
                     else {
                         continue;
                     };
-                    if crate::cache_inventory::digest_is_live(
-                        &self.family,
-                        &name.to_string_lossy(),
-                        now,
-                    ) {
+                    let abandoned_now = is_abandoned(&path);
+                    let removable_now = if abandoned_now {
+                        // A workspace whose tree is provably gone is swept whether or not a
+                        // recent registration still names this digest: registration only
+                        // decides between two digests of a tree that still exists.
+                        true
+                    } else {
+                        match crate::cache_inventory::try_read_registrations(&self.family) {
+                            Ok(found) => {
+                                !crate::cache_inventory::digest_is_live_in(
+                                    &found,
+                                    &name.to_string_lossy(),
+                                    now,
+                                ) && superseded(&found)
+                            }
+                            Err(_) => false,
+                        }
+                    };
+                    if !removable_now {
                         continue;
                     }
                     std::fs::rename(&path, &claimed).is_ok()
@@ -639,8 +651,10 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 /// directories measured held only a 51 MB `.prev`). Anything else inside, even beside the log,
 /// makes the directory unidentifiable, so it stays.
 fn is_lone_stale_log(dir: &Path) -> bool {
-    let Ok(mut entries) = std::fs::read_dir(dir) else { return false };
-    let (Some(Ok(only)), None) = (entries.next(), entries.next()) else { return false };
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let entries: Vec<_> =
+        entries.flatten().filter(|entry| entry.file_name() != LEASE_LOCK_FILE).collect();
+    let [only] = entries.as_slice() else { return false };
     if rotated_log_path(&daemon_log_in(dir)).is_none_or(|trail| only.path() != trail) {
         return false;
     }

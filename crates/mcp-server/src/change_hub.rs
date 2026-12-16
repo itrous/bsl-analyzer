@@ -4068,16 +4068,23 @@ impl Poller {
         match Self::read_some(&raw, &mut reading, left, self.stop.as_deref()) {
             // Unreadable now: nothing to compare, and the stat walk still sees it. Nor is there
             // a baseline to take, so the reading that does succeed later is news, not one.
-            None => {
+            ReadStep::Unreadable => {
                 self.unpictured.remove(key);
                 true
             }
-            Some(false) => {
+            // A pause on this path stops only this path, not the verification of every other
+            // root: keep its partial slot and let the caller move on to the next key.
+            ReadStep::Paused => {
+                *(if baseline { &mut self.baseline_partial } else { &mut self.partial }) =
+                    Some(reading);
+                true
+            }
+            ReadStep::Partial => {
                 *(if baseline { &mut self.baseline_partial } else { &mut self.partial }) =
                     Some(reading);
                 false
             }
-            Some(true) => {
+            ReadStep::Done => {
                 let hash = reading.hasher.finalize();
                 let already = records.iter().any(|(recorded, _, _)| recorded == key);
                 let changed = match self.hashes.insert(key.clone(), hash) {
@@ -4102,39 +4109,46 @@ impl Poller {
         !self.files.keys().any(|key| self.unpictured.contains(key))
     }
 
-    /// Read on from `reading.offset`, at most `left` bytes, into its hash. `Some(true)`: the
-    /// file is read to its end; `Some(false)`: the budget ran out first; `None`: unreadable.
+    /// Read on from `reading.offset`, at most `left` bytes, into its hash.
     fn read_some(
         path: &Path,
         reading: &mut PartialRead,
         left: &mut u64,
         stop: Option<&StopFlag>,
-    ) -> Option<bool> {
+    ) -> ReadStep {
         use std::io::{Read, Seek, SeekFrom};
         let cancelled = || stop.is_some_and(StopFlag::is_raised);
         if cancelled() {
-            return None;
+            return ReadStep::Unreadable;
         }
-        // Never wait for a source pause under the poller lock: leave the partial slot for a
-        // later tick so retarget/rearm and status remain responsive.
+        // Never wait for a source pause under the poller lock: the caller skips this key for
+        // now so the other roots keep being verified.
         let mut file = match stdx::read_gate::open_unless_paused(path) {
             Ok(Some(file)) => file,
-            Ok(None) => return Some(false),
-            Err(_) => return None,
+            Ok(None) => return ReadStep::Paused,
+            Err(_) => return ReadStep::Unreadable,
         };
-        file.seek(SeekFrom::Start(reading.offset)).ok()?;
+        let Ok(mut seek) = file.seek(SeekFrom::Start(reading.offset)) else {
+            return ReadStep::Unreadable;
+        };
+        let _ = &mut seek;
         let mut buffer = vec![0u8; VERIFY_CHUNK];
         loop {
             if cancelled() {
-                return None;
+                return ReadStep::Unreadable;
             }
             if *left == 0 {
-                return Some(reading.offset >= reading.stamp.1 && file.read(&mut [0u8]).ok()? == 0);
+                let at_end = reading.offset >= reading.stamp.1
+                    && file.read(&mut [0u8]).is_ok_and(|read| read == 0);
+                return if at_end { ReadStep::Done } else { ReadStep::Partial };
             }
             let want = buffer.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-            let read = file.read(&mut buffer[..want]).ok()?;
+            let read = match file.read(&mut buffer[..want]) {
+                Ok(read) => read,
+                Err(_) => return ReadStep::Unreadable,
+            };
             if read == 0 {
-                return Some(true);
+                return ReadStep::Done;
             }
             reading.hasher.update(&buffer[..read]);
             reading.offset += read as u64;
@@ -4145,6 +4159,13 @@ impl Poller {
     fn bytes(&self) -> u64 {
         self.files.values().map(|file| file.stamp.1).sum()
     }
+}
+
+enum ReadStep {
+    Done,
+    Partial,
+    Paused,
+    Unreadable,
 }
 
 /// A raised-once stop with a wait on it, shared by a thread and whoever stops it.

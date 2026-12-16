@@ -321,7 +321,7 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
-    let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path)).map(PathBuf::from);
+    let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
     let walked = alias.as_deref().unwrap_or(&path);
     let cancelled = || {
         db.unwind_if_revision_cancelled();

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -174,6 +174,14 @@ struct PublishTail {
 }
 
 impl DiagnosticsState {
+    /// Drop the cached scan and invalidate any walk still in flight, so it cannot restore
+    /// an older snapshot over the newer baseline or a forced rescan.
+    pub(super) fn invalidate_scan_cache(&self) {
+        let mut cache = lock_recover(&self.scan);
+        self.scan_epoch.fetch_add(1, Ordering::SeqCst);
+        *cache = None;
+    }
+
     /// Publish a built resident on `inner`: the swap-in EVERY successful (re)build performs,
     /// in one place so a first build and a reload cannot publish different states. A reload
     /// that forgot to clear the failure bookkeeping, say, would leave a `Ready` resident still
@@ -308,6 +316,9 @@ pub(crate) struct DiagnosticsState {
     pub(crate) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<ide::FairMutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
+    /// Bumped whenever a scan cache entry is invalidated, so a walk that started before the
+    /// invalidation cannot publish its older snapshot afterwards.
+    pub(super) scan_epoch: Arc<AtomicU64>,
     pub(super) last_access: Arc<Mutex<Instant>>,
     pub(super) shutdown: Arc<AtomicBool>,
     /// Released together with the flag above: the sweeper parks between ticks, and a flag it
@@ -633,7 +644,7 @@ impl DiagnosticsState {
             inner.invalid_configuration = None;
             self.publish_build_success(&mut inner, built);
         }
-        *lock_recover(&self.scan) = None;
+        self.invalidate_scan_cache();
         if let Some(hub) = &self.change_hub {
             hub.reconcile_after_disk_transaction();
         }
@@ -797,6 +808,7 @@ impl DiagnosticsState {
                 stale_build_publications: Arc::new(AtomicUsize::new(0)),
             })),
             scan: Arc::new(Mutex::new(None)),
+            scan_epoch: Arc::new(AtomicU64::new(0)),
             last_access: Arc::new(Mutex::new(Instant::now())),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -1297,7 +1309,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 // The build read the tree whole, so the reconcile its fresh cursor carried
                 // is answered. Settled BEFORE the hub re-arm below: that re-arm can raise a
                 // window of its own, and that one is nobody's to pay here.
@@ -1461,7 +1473,7 @@ impl DiagnosticsState {
                     // instead of leaving them to the watchdog a minute and a half later.
                     // What that scan may then apply is its own question — body text yes,
                     // structure not until the tree reads whole.
-                    *lock_recover(&self.scan) = None;
+                    self.invalidate_scan_cache();
                     self.force_scan.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -1472,7 +1484,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 // The swap states this build read the tree whole, so the reconcile its
                 // fresh cursor carried is answered here — before the hub re-arm below,
                 // whose window would be a new debt and nobody's to settle.
@@ -1530,7 +1542,7 @@ impl DiagnosticsState {
                 // still arming, and the window between arming and its baseline is carried by
                 // no event at all. A scan re-derives it from disk — the same repair the
                 // declined-swap branch above makes, for the same reason.
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 self.hub_armed.store(false, Ordering::SeqCst);
                 self.force_scan.store(true, Ordering::SeqCst);
             }
@@ -1900,7 +1912,7 @@ impl DiagnosticsState {
         // own `inner` read and which therefore stays outside.
         self.drop_cursor();
         drop(inner);
-        *lock_recover(&self.scan) = None;
+        self.invalidate_scan_cache();
         intern::trim_raw_cache();
         profile::purge_allocator();
         tracing::info!("diagnostics resident db evicted after idle period");

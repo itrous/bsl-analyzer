@@ -1,7 +1,7 @@
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use dashmap::DashMap;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -35,7 +35,7 @@ pub struct FrozenFileContentSnapshot {
     open_revisions: FxHashMap<FileId, u64>,
     open_texts: Arc<FxHashMap<FileId, Arc<str>>>,
     unreadable: Arc<FxHashSet<FileId>>,
-    disk_aliases: Arc<FxHashMap<PathBuf, PathBuf>>,
+    disk_aliases: Arc<RwLock<FxHashMap<PathBuf, PathBuf>>>,
     drifted: Arc<AtomicBool>,
 }
 
@@ -52,7 +52,7 @@ impl FrozenFileContentSnapshot {
             open_revisions,
             open_texts,
             unreadable: Arc::default(),
-            disk_aliases: Arc::default(),
+            disk_aliases: Arc::new(RwLock::new(FxHashMap::default())),
             drifted: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -62,13 +62,74 @@ impl FrozenFileContentSnapshot {
         mut self,
         aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>,
     ) -> Self {
-        self.disk_aliases = Arc::new(aliases.into_iter().collect());
+        self.disk_aliases = Arc::new(RwLock::new(aliases.into_iter().collect()));
         self
     }
 
+    /// Replaces the walked-spelling table; shared with snapshots cloned from this one.
+    pub fn replace_disk_aliases(&self, aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>) {
+        let mut table = self.disk_aliases.write().unwrap_or_else(|e| e.into_inner());
+        table.clear();
+        table.extend(aliases);
+    }
+
+    /// Adds one walked spelling, leaving the rest of the table intact.
+    pub fn record_disk_alias(&self, canonical: PathBuf, walked: PathBuf) {
+        if canonical != walked {
+            self.disk_aliases.write().unwrap_or_else(|e| e.into_inner()).insert(canonical, walked);
+        }
+    }
+
+    /// A copy of the walked-spelling table.
+    pub fn disk_aliases(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.disk_aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(canonical, walked)| (canonical.clone(), walked.clone()))
+            .collect()
+    }
+
     /// The walked path a canonical disk path was reached through, when it is covered by a pause.
-    pub fn disk_alias(&self, canonical: &Path) -> Option<&Path> {
-        self.disk_aliases.get(canonical).map(PathBuf::as_path)
+    pub fn disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        self.disk_aliases.read().unwrap_or_else(|e| e.into_inner()).get(canonical).cloned()
+    }
+
+    /// Derive a walked spelling for a path not yet in the table by carrying the longest
+    /// shared canonical component prefix over to a known walked spelling. This lets a file
+    /// added under an already-seen symlinked directory inherit its alias immediately.
+    pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        let table = self.disk_aliases.read().unwrap_or_else(|e| e.into_inner());
+        let canonical_components: Vec<_> = canonical.components().collect();
+        let mut best: Option<(usize, PathBuf)> = None;
+        for (known_canonical, known_walked) in table.iter() {
+            let known_components: Vec<_> = known_canonical.components().collect();
+            let common = canonical_components
+                .iter()
+                .zip(&known_components)
+                .take_while(|(left, right)| left == right)
+                .count();
+            if common == 0 || common == canonical_components.len() {
+                continue;
+            }
+            let walked_components: Vec<_> = known_walked.components().collect();
+            if walked_components.len() < common {
+                continue;
+            }
+            let mut walked = PathBuf::new();
+            for component in &walked_components[..common] {
+                walked.push(component.as_os_str());
+            }
+            for component in &canonical_components[common..] {
+                walked.push(component.as_os_str());
+            }
+            if walked != canonical
+                && best.as_ref().is_none_or(|(best_common, _)| common > *best_common)
+            {
+                best = Some((common, walked));
+            }
+        }
+        best.map(|(_, walked)| walked)
     }
 
     /// Marks files whose captured bytes could not be decoded as source text.

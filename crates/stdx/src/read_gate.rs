@@ -207,10 +207,15 @@ impl PauseGate {
     }
 
     fn read_deadline(&self, now: SystemTime) -> Option<SystemTime> {
+        use std::io::Read as _;
         // The signal file lives outside anything a reader is gated on, so reading it here is
-        // not itself a read the gate has to cover.
-        let mtime = std::fs::metadata(&self.signal).ok()?.modified().ok();
-        let content = std::fs::read(&self.signal).unwrap_or_default();
+        // not itself a read the gate has to cover. Both the mtime and the content come from one
+        // open handle: a remove landing between two path lookups would otherwise read as an
+        // empty file and extend the lease for another EMPTY_FILE_LEASE past the resume.
+        let mut file = std::fs::File::open(&self.signal).ok()?;
+        let mtime = file.metadata().ok()?.modified().ok();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).ok()?;
         evaluate(&content, mtime, now)
     }
 }
@@ -572,42 +577,149 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn mod_decl_name(line: &str) -> Option<String> {
-    let mut rest = line.trim_start();
-    if let Some(after_pub) = rest.strip_prefix("pub") {
-        let after_pub = after_pub.trim_start();
-        rest = if let Some(after_paren) = after_pub.strip_prefix('(') {
-            let close = after_paren.find(')')?;
-            after_paren[close + 1..].trim_start()
-        } else {
-            after_pub
-        };
-    }
-    let after_mod = rest.strip_prefix("mod")?;
-    if !after_mod.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let rest = after_mod.trim_start();
-    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-    if name.is_empty() {
-        return None;
-    }
-    let after = rest[name.len()..].trim_start();
-    after.starts_with(';').then_some(name)
+fn child_module_paths(base: &Path, name: &str) -> Vec<PathBuf> {
+    vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")]
 }
 
-fn child_module_paths(file: &Path, name: &str) -> Vec<PathBuf> {
-    let Some(parent) = file.parent() else { return Vec::new() };
-    let Some(file_name) = file.file_name().and_then(|name| name.to_str()) else {
-        return Vec::new();
-    };
-    let base = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        parent.to_path_buf()
+fn module_base(file: &Path) -> Option<PathBuf> {
+    let parent = file.parent()?;
+    let file_name = file.file_name().and_then(|name| name.to_str())?;
+    if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        Some(parent.to_path_buf())
     } else {
-        let Some(stem) = file.file_stem() else { return Vec::new() };
-        parent.join(stem)
-    };
-    vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")]
+        Some(parent.join(file.file_stem()?))
+    }
+}
+
+/// Whether the attribute tokens `[ ... ]` (starting at the `#`'s `[`) are a test gate like
+/// `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
+fn attribute_is_test_cfg(tokens: &[Token<'_>]) -> bool {
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text).collect();
+    if texts.first() != Some(&"cfg") || texts.get(1) != Some(&"(") {
+        return false;
+    }
+    if texts.get(2) == Some(&"test") {
+        return true;
+    }
+    texts.get(2) == Some(&"all") && texts.get(3) == Some(&"(") && texts.get(4) == Some(&"test")
+}
+
+struct ModuleFrame {
+    base: PathBuf,
+    test: bool,
+}
+
+/// Walk one file's `mod` items with the inline-module nesting intact, marking the files behind
+/// external test-only declarations. `force_test` applies to files already known to be pulled
+/// in only by tests: every module they declare is test code too.
+fn mark_test_module_files(
+    path: &Path,
+    force_test: bool,
+    all_set: &HashSet<PathBuf>,
+    test_only: &mut HashSet<PathBuf>,
+    queue: &mut VecDeque<PathBuf>,
+) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut line_offsets = Vec::with_capacity(lines.len());
+    let mut offset = 0usize;
+    for line in &lines {
+        line_offsets.push(offset);
+        offset += line.len() + 1;
+    }
+    let masked = mask_source(&text, &line_offsets, lines.len()).masked;
+    let tokens = tokenize(&masked, &line_offsets);
+    let Some(root_base) = module_base(path) else { return };
+    let root = ModuleFrame { base: root_base, test: force_test };
+    let mut stack: Vec<Option<ModuleFrame>> = Vec::new();
+    let mut pending_test = false;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let text = tokens[index].text;
+        if text == "#" && tokens.get(index + 1).is_some_and(|token| token.text == "[") {
+            let mut depth = 0i32;
+            let mut close = index + 1;
+            while close < tokens.len() {
+                match tokens[close].text {
+                    "[" => depth += 1,
+                    "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                close += 1;
+            }
+            if attribute_is_test_cfg(&tokens[(index + 2).min(close)..close.min(tokens.len())]) {
+                pending_test = true;
+            }
+            index = close.saturating_add(1);
+            continue;
+        }
+        if text == "{" {
+            stack.push(None);
+            pending_test = false;
+            index += 1;
+            continue;
+        }
+        if text == "}" {
+            stack.pop();
+            index += 1;
+            continue;
+        }
+        if text == "mod" {
+            let Some(name) = tokens
+                .get(index + 1)
+                .map(|token| token.text)
+                .filter(|name| name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
+            else {
+                pending_test = false;
+                index += 1;
+                continue;
+            };
+            let current = stack.iter().rev().find_map(|frame| frame.as_ref());
+            let base = current.map_or(&root.base, |frame| &frame.base);
+            let is_test = pending_test || current.is_some_and(|frame| frame.test) || root.test;
+            match tokens.get(index + 2).map(|token| token.text) {
+                Some(";") => {
+                    if is_test {
+                        for candidate in child_module_paths(base, name) {
+                            if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
+                                queue.push_back(candidate);
+                            }
+                        }
+                    }
+                    index += 3;
+                }
+                Some("{") => {
+                    stack.push(Some(ModuleFrame { base: base.join(name), test: is_test }));
+                    index += 3;
+                }
+                _ => index += 2,
+            }
+            pending_test = false;
+            continue;
+        }
+        if matches!(
+            text,
+            "fn" | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "const"
+                | "static"
+                | "type"
+                | "use"
+                | "extern"
+                | "macro_rules"
+        ) {
+            pending_test = false;
+        }
+        index += 1;
+    }
 }
 
 /// Files the crate declares under `#[cfg(test)] mod name;` (at any module path), plus the
@@ -620,39 +732,10 @@ fn declared_test_files(root: &Path) -> HashSet<PathBuf> {
     let mut test_only = HashSet::new();
     let mut queue = VecDeque::new();
     for path in &all {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
-        let text = text.replace("\r\n", "\n");
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let mut index = 0;
-        while index < lines.len() {
-            if is_test_cfg(lines[index]) {
-                let mut at = index + 1;
-                while lines.get(at).is_some_and(|next| next.starts_with("#[")) {
-                    at += 1;
-                }
-                if let Some(name) = lines.get(at).and_then(|line| mod_decl_name(line)) {
-                    for candidate in child_module_paths(path, &name) {
-                        if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
-                            queue.push_back(candidate);
-                        }
-                    }
-                }
-            }
-            index += 1;
-        }
+        mark_test_module_files(path, false, &all_set, &mut test_only, &mut queue);
     }
     while let Some(path) = queue.pop_front() {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let text = text.replace("\r\n", "\n");
-        for line in text.lines() {
-            if let Some(name) = mod_decl_name(line) {
-                for candidate in child_module_paths(&path, &name) {
-                    if all_set.contains(&candidate) && test_only.insert(candidate.clone()) {
-                        queue.push_back(candidate);
-                    }
-                }
-            }
-        }
+        mark_test_module_files(&path, true, &all_set, &mut test_only, &mut queue);
     }
     test_only
 }
@@ -955,11 +1038,15 @@ fn parse_use_tree(
             "{" => {
                 *at += 1;
                 while *at < tokens.len() && tokens[*at].text != "}" {
-                    if tokens[*at].text == "," {
+                    if tokens[*at].text == "," || tokens[*at].text == ";" {
                         *at += 1;
                         continue;
                     }
+                    let before = *at;
                     parse_use_tree(tokens, at, prefix, out);
+                    if *at == before {
+                        *at += 1;
+                    }
                 }
                 if *at < tokens.len() && tokens[*at].text == "}" {
                     *at += 1;
@@ -1035,9 +1122,12 @@ fn collect_imports(
     fs_aliases.insert("fs".to_owned());
     file_aliases.insert("File".to_owned());
     let mut in_use = vec![false; tokens.len()];
+    let mut leaves: Vec<(Vec<String>, Option<String>)> = Vec::new();
     let mut index = 0usize;
     while index < tokens.len() {
-        if tokens[index].text != "use" {
+        if tokens[index].text != "use"
+            || tokens.get(index + 1).is_some_and(|token| token.text == "<")
+        {
             index += 1;
             continue;
         }
@@ -1049,7 +1139,6 @@ fn collect_imports(
         for flag in &mut in_use[start..=end.min(tokens.len().saturating_sub(1))] {
             *flag = true;
         }
-        let mut leaves = Vec::new();
         let mut at = index + 1;
         loop {
             let before = at;
@@ -1061,7 +1150,13 @@ fn collect_imports(
             }
             break;
         }
-        for (path, alias) in leaves {
+        index = end.saturating_add(1);
+    }
+    // Aliases can be declared in any order (`use disk::read as load; use std::fs as disk;`),
+    // so resolve the collected leaves to a fixed point instead of trusting source order.
+    loop {
+        let mut changed = false;
+        for (path, alias) in &leaves {
             let rest: &[String] = if path.len() >= 2 && path[0] == "std" && path[1] == "fs" {
                 &path[2..]
             } else if path.first().is_some_and(|first| fs_aliases.contains(first.as_str())) {
@@ -1071,27 +1166,31 @@ fn collect_imports(
             };
             if rest.is_empty() {
                 if let Some(alias) = alias {
-                    fs_aliases.insert(alias);
+                    changed |= fs_aliases.insert(alias.clone());
                 }
                 continue;
             }
             if rest.len() == 1 {
                 match rest[0].as_str() {
                     "read" | "read_to_string" => {
-                        read_aliases.insert(alias.unwrap_or_else(|| rest[0].clone()));
+                        changed |=
+                            read_aliases.insert(alias.clone().unwrap_or_else(|| rest[0].clone()));
                     }
                     "File" => {
-                        file_aliases.insert(alias.unwrap_or_else(|| "File".to_owned()));
+                        changed |=
+                            file_aliases.insert(alias.clone().unwrap_or_else(|| "File".to_owned()));
                     }
                     "*" => {
-                        read_aliases.insert("read".to_owned());
-                        read_aliases.insert("read_to_string".to_owned());
+                        changed |= read_aliases.insert("read".to_owned());
+                        changed |= read_aliases.insert("read_to_string".to_owned());
                     }
                     _ => {}
                 }
             }
         }
-        index = end.saturating_add(1);
+        if !changed {
+            break;
+        }
     }
     in_use
 }
@@ -1740,6 +1839,32 @@ mod tests {
     }
 
     #[test]
+    fn chained_fs_imports_are_found_regardless_of_declaration_order() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "use disk::read_to_string as load;\nuse std::fs as disk;\n\
+             pub fn f(p: &str) { let _ = load(p); }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn precise_capture_use_is_not_an_import_and_macro_use_terminates() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "fn reader() -> impl Fn() + use<> { || { let _ = std::fs::read(\"x\"); } }\n",
+            &mut found,
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let mut empty = Vec::new();
+        scan_text("x.rs", "macro_rules! m { (use { a; b }) => {}; }\n", &mut empty);
+        assert!(empty.is_empty(), "{empty:?}");
+    }
+
+    #[test]
     fn a_read_signature_inside_a_string_is_not_a_read() {
         let (mut found, mut defects) = (Vec::new(), Vec::new());
         scan_text_full(
@@ -1792,6 +1917,23 @@ mod tests {
         .unwrap();
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn nested_inline_test_modules_do_not_hide_a_production_module_of_the_same_name() {
+        let dir = Dir::new("gate-inline-modules");
+        std::fs::create_dir_all(dir.0.join("tests")).unwrap();
+        std::fs::write(
+            dir.0.join("lib.rs"),
+            "mod io;\n#[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    mod io;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("io.rs"), "pub fn f(p: &str) { let _ = std::fs::read(p); }\n")
+            .unwrap();
+        std::fs::write(dir.0.join("tests/io.rs"), "").unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("io.rs:"), "{found:?}");
     }
 
     #[test]
