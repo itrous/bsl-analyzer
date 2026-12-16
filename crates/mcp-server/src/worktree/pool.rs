@@ -256,6 +256,7 @@ impl Reservation {
         let cap = &self.pool.0;
         if bytes > self.bytes {
             let more = bytes - self.bytes;
+            #[allow(deprecated, reason = "Atomic::try_update is newer than the 1.95 MSRV")]
             let previous = cap
                 .used
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
