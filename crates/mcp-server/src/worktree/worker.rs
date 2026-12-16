@@ -146,11 +146,11 @@ pub(super) fn run(
     let mut next_reconcile = Instant::now() + reconcile;
     let mut pause = None;
     while !control.stopped() {
-        if Instant::now() >= next_reconcile {
+        let reconcile_due = Instant::now() >= next_reconcile;
+        if reconcile_due {
             // File events can be missed (a write through a hard link or another
             // host on a network volume); periodically re-verify the pinned roots.
             control.rescan();
-            next_reconcile = Instant::now() + reconcile;
         }
         if last_drain.elapsed() >= Duration::from_millis(500) {
             if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = drain.try_send(()) {
@@ -202,6 +202,11 @@ pub(super) fn run(
                 }
             }
             _ => {}
+        }
+        if reconcile_due {
+            // Pace from the completed pass so a slow full scan cannot starve the
+            // vector scheduler's otherwise-reachable branch on every iteration.
+            next_reconcile = Instant::now() + reconcile;
         }
         let _ = events.recv_timeout(Duration::from_millis(100));
     }
