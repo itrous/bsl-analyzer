@@ -4,6 +4,7 @@
 use std::{
     collections::HashSet,
     io,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
@@ -23,6 +24,20 @@ use super::{
 };
 use crate::SharedState;
 
+/// An ignored file (a log, an editor backup) is outside every session input:
+/// delivering its event would publish a new generation and cancel paid work.
+fn relevant_event_path(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => project_model::file_role(path) != project_model::FileRole::Ignored,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            path.extension().is_none()
+                || project_model::file_role(path) != project_model::FileRole::Ignored
+        }
+        Err(_) => true,
+    }
+}
+
 /// notify's recursive watcher follows links. Register only the directories
 /// actually reachable from the pinned replacement descriptors.
 fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<RecommendedWatcher> {
@@ -33,7 +48,9 @@ fn watch(control: &Arc<Control>, charge: &mut pool::Reservation) -> io::Result<R
             Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
             Ok(event) => {
                 for path in event.paths {
-                    sink.send(path);
+                    if relevant_event_path(&path) {
+                        sink.send(path);
+                    }
                 }
             }
             Err(_) => sink.rescan(),
@@ -508,4 +525,26 @@ struct IndexInputs<'a> {
     current: &'a WorkspaceSnapshot,
     roots: bsl_search::WorkspaceRoots,
     shared: bsl_search::WorkspaceRoots,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::relevant_event_path;
+
+    #[test]
+    fn ignored_events_do_not_invalidate_a_session() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "log").unwrap();
+        assert!(!relevant_event_path(&log));
+        let module = dir.path().join("Module.bsl");
+        std::fs::write(&module, "Procedure P()\nEndProcedure").unwrap();
+        assert!(relevant_event_path(&module));
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(relevant_event_path(&sub));
+        std::fs::remove_file(&log).unwrap();
+        assert!(!relevant_event_path(&log));
+    }
 }
