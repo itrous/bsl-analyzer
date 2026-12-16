@@ -821,6 +821,49 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     if is_excluded_document(state, &uri) {
         state.scope_dirty_docs.remove(&uri);
         withdraw_document_diagnostics(state, &uri);
+        if let Ok(file_id) = crate::lsp::file_id(state, &uri) {
+            if state.open_files.contains(&file_id) {
+                if let Some(token) = state.preload_tokens.remove(&file_id) {
+                    token.cancel();
+                }
+                let held_elsewhere = state
+                    .open_file_uri_ids
+                    .iter()
+                    .filter(|(other, id)| {
+                        **id == file_id && *other != uri && state.mem_docs.contains(other)
+                    })
+                    .map(|(other, _)| other)
+                    .min()
+                    .and_then(|other| state.mem_docs.get(other))
+                    .map(|text| Arc::<str>::from(text.as_str()));
+                if let Some(text) = held_elsewhere {
+                    if let Some(view) = state.analysis_host.view_mut() {
+                        view.change(file_id, Arc::clone(&text));
+                    }
+                    let path = state.vfs.read().file_path(file_id).clone();
+                    state.vfs.write().set_file_contents(path, Some(text));
+                    if state.analysis_host.owner().is_none() {
+                        state.process_changes(!state.vfs_done);
+                    } else {
+                        let _ = state.vfs.write().take_changes();
+                        state.mark_shared_buffers_changed();
+                    }
+                } else {
+                    state.open_files.remove(&file_id);
+                    if let Some(view) = state.analysis_host.view_mut() {
+                        view.close(file_id);
+                    }
+                    let path = state.vfs.read().file_path(file_id).clone();
+                    state.vfs.write().set_file_contents(path, None);
+                    if state.analysis_host.owner().is_none() {
+                        state.process_changes(!state.vfs_done);
+                    } else {
+                        let _ = state.vfs.write().take_changes();
+                        state.mark_shared_view_changed();
+                    }
+                }
+            }
+        }
         state.mem_docs.remove(&uri);
         state.open_file_uri_ids.remove(&uri);
         return Ok(());
