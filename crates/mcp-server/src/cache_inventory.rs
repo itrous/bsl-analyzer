@@ -764,16 +764,19 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
 /// removed comes. The newest write is compared with the one the plan recorded, so the check
 /// needs no second clock reading and cannot disagree with the age the plan itself used.
 fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
-    let explicit_name = matches!(
+    // Only the selection rules that consulted the registrations at plan time are rechecked
+    // against them: a WorkspaceGone/Unidentified plan is not altered by a late registration
+    // in the same way, and a named removal overrides a live registration by contract.
+    let recheck_registration = matches!(
         entry.selection,
-        Selection::Prune(PruneReason::NamedExplicitly)
-            | Selection::Prune(PruneReason::NamedIdentityUnreadable)
+        Selection::Prune(PruneReason::Superseded) | Selection::Prune(PruneReason::Unidentified)
     );
-    if entry.selection.prune_reason().is_some() && !explicit_name {
+    if recheck_registration {
         let registrations = read_registrations(family);
-        if registrations
-            .get(&entry.name)
-            .is_some_and(|(_, secs)| registration_is_live(*secs, entry.plan_now))
+        if entry.selection == Selection::Prune(PruneReason::Unidentified)
+            && registrations
+                .get(&entry.name)
+                .is_some_and(|(_, secs)| registration_is_live(*secs, entry.plan_now))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -781,6 +784,15 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             ));
         }
         if entry.selection == Selection::Prune(PruneReason::Superseded) {
+            if registrations
+                .get(&entry.name)
+                .is_some_and(|(_, secs)| registration_is_live(*secs, entry.plan_now))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} now has a live scope registration", entry.name),
+                ));
+            }
             let workspace = entry.marker.clone().or_else(|| match &entry.lease {
                 LeaseState::Stale { workspace } => workspace.clone(),
                 _ => None,
@@ -1505,6 +1517,19 @@ mod tests {
         register(&family, "old", tree.path(), now);
         crate::cache::forget_registration(family.path(), "old");
         assert!(family.path().join("old.scope").is_file());
+    }
+
+    #[test]
+    fn a_gone_workspace_is_removed_even_with_a_live_registration() {
+        let family = Family::new();
+        let gone = family.path().join("missing");
+        let now = later();
+        of_tree(&family, "a", &gone);
+        register(&family, "a", &gone, now);
+        let named = family.read_named(&["a"]);
+        let entry = only(&named);
+        assert_eq!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone));
+        remove_entry(family.path(), entry).unwrap();
     }
 
     #[test]
