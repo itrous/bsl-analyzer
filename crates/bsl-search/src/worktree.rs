@@ -343,11 +343,23 @@ impl WorktreeSearchIndex {
     /// right before its debit and again before publishing the response.
     pub fn embed_pending(
         index: &Weak<Self>,
+        check: impl FnMut(&[FileKey]) -> Result<(), WorktreeVectorError>,
+    ) -> Result<(), WorktreeVectorError> {
+        Self::embed_pending_with_batch(
+            index,
+            EmbeddingExecutionPolicy::default().batch_size(),
+            check,
+        )
+    }
+
+    pub fn embed_pending_with_batch(
+        index: &Weak<Self>,
+        batch_size: usize,
         mut check: impl FnMut(&[FileKey]) -> Result<(), WorktreeVectorError>,
     ) -> Result<(), WorktreeVectorError> {
         let connection = index.upgrade().ok_or(WorktreeVectorError::Cancelled)?.connection.clone();
         let _worker = connection.worker.try_lock().map_err(|_| WorktreeVectorError::Busy)?;
-        let result = Self::embed_batches(index, &mut check);
+        let result = Self::embed_batches(index, batch_size, &mut check);
         if let Some(current) = index.upgrade() {
             *current.last_error.lock().unwrap() = result.err();
         }
@@ -375,6 +387,7 @@ impl WorktreeSearchIndex {
 
     fn embed_batches(
         index: &Weak<Self>,
+        batch_size: usize,
         check: &mut impl FnMut(&[FileKey]) -> Result<(), WorktreeVectorError>,
     ) -> Result<(), WorktreeVectorError> {
         let current = || index.upgrade().ok_or(WorktreeVectorError::Cancelled);
@@ -386,7 +399,7 @@ impl WorktreeSearchIndex {
             (embedder, view.pending_documents())
         };
         let mut deadline = None;
-        let batch_size = EmbeddingExecutionPolicy::default().batch_size();
+        let batch_size = batch_size.max(1);
         for batch in pending.chunks(batch_size) {
             let ranges = {
                 let view = current()?;

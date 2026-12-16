@@ -117,6 +117,25 @@ fn worktree_lexical_and_vector_permissions_are_connection_local() {
 }
 
 #[test]
+fn worktree_embedding_respects_the_configured_batch_size() {
+    let server = PayloadServer::new(success);
+    let config = server.config(4096);
+    let session = WorktreeSearchSession::new(Some((2, 65536))).unwrap();
+    let source = format!("{SOURCE}\n{OTHER}");
+    let index = prepare(&session, &config, None, &source);
+    assert_eq!(index.status().documents, 2);
+    WorktreeSearchIndex::embed_pending_with_batch(&Arc::downgrade(&index), 1, |_| Ok(()))
+        .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let body: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(index.status().embedded, 2);
+}
+
+#[test]
 fn worktree_debits_final_json_on_every_attempt_and_accepts_exact_boundaries() {
     let server =
         PayloadServer::new(|i, body| if i == 0 { (503, "{}".into()) } else { success(i, body) });

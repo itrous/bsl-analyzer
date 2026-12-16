@@ -211,6 +211,14 @@ impl Builder<'_> {
         Ok(guard.as_ref().and_then(|engine| engine.embedder_clone()))
     }
 
+    fn embedding_batch_size(&self) -> Option<usize> {
+        if self.ticket.budget.is_none() {
+            return None;
+        }
+        let engine = self.owner.search_engine().try_snapshot()?;
+        engine.as_ref().map(|engine| engine.embedding_batch_size())
+    }
+
     fn profile_changed(&self, index: Option<&SessionIndex>) -> bool {
         let Some(index) = index else { return false };
         match self.embedder() {
@@ -446,6 +454,7 @@ impl Builder<'_> {
         {
             return Ok(());
         }
+        let Some(batch_size) = self.embedding_batch_size() else { return Ok(()) };
         let pool = &self.ticket.storage.pool;
         let Some(permit) = pool.try_vector() else { return Ok(()) };
         let Ok(reservation) = pool.reserve(index.search.vector_reserve_bytes()) else {
@@ -466,7 +475,7 @@ impl Builder<'_> {
                 // Even if the generation has already retired, release the
                 // temporary HTTP charge before waking a waiting publisher.
                 let mut retained = reservation;
-                let _ = WorktreeSearchIndex::embed_pending(&search, |sources| {
+                let _ = WorktreeSearchIndex::embed_pending_with_batch(&search, batch_size, |sources| {
                     use crate::workspace_lease::LeaseOperationOutcome;
                     let control = control.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
                     let current = publication.upgrade().ok_or(WorktreeVectorError::Cancelled)?;
