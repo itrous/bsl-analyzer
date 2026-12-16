@@ -316,6 +316,9 @@ pub(crate) struct DiagnosticsState {
     pub(crate) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<ide::FairMutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
+    /// Serializes the walks themselves; the cache mutex is released during a walk, so two
+    /// misses in one window would otherwise walk twice and publish competing observations.
+    pub(super) scan_walk: Arc<Mutex<()>>,
     /// Bumped whenever a scan cache entry is invalidated, so a walk that started before the
     /// invalidation cannot publish its older snapshot afterwards.
     pub(super) scan_epoch: Arc<AtomicU64>,
@@ -808,6 +811,7 @@ impl DiagnosticsState {
                 stale_build_publications: Arc::new(AtomicUsize::new(0)),
             })),
             scan: Arc::new(Mutex::new(None)),
+            scan_walk: Arc::new(Mutex::new(())),
             scan_epoch: Arc::new(AtomicU64::new(0)),
             last_access: Arc::new(Mutex::new(Instant::now())),
             shutdown: Arc::new(AtomicBool::new(false)),

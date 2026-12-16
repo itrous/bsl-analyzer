@@ -1658,19 +1658,25 @@ impl DiagnosticsState {
 
     pub(super) fn throttled_scan(&self, root: &Path) -> Option<OwnedScan> {
         let _disk_read = self.disk_gate.try_read().ok()?;
-        {
+        let cached = || {
             let cache = lock_recover(&self.scan);
-            if let Some(c) = cache.as_ref() {
-                if c.at.elapsed() < self.drift_interval {
-                    return Some(OwnedScan {
-                        dependency_fingerprint: c.dependency_fingerprint,
-                        stats: c.stats.clone(),
-                        config_fp: c.config_fp,
-                        baseline_epoch: c.baseline_epoch,
-                        verdict: c.verdict,
-                    });
-                }
-            }
+            let c = cache.as_ref()?;
+            (c.at.elapsed() < self.drift_interval).then(|| OwnedScan {
+                dependency_fingerprint: c.dependency_fingerprint,
+                stats: c.stats.clone(),
+                config_fp: c.config_fp,
+                baseline_epoch: c.baseline_epoch,
+                verdict: c.verdict,
+            })
+        };
+        if let Some(scan) = cached() {
+            return Some(scan);
+        }
+        // One walk at a time: a concurrent miss in the same window waits for this walk and
+        // then reuses its cache entry instead of walking the whole project again.
+        let _walk = lock_recover(&self.scan_walk);
+        if let Some(scan) = cached() {
+            return Some(scan);
         }
         // Decided here, where "this call walked" is a fact rather than an inference: the scan
         // counter is shared, so a caller that compared it around this call could be reading
