@@ -357,18 +357,31 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;
-    if context.initialize_params.is_some() {
-        // A rebind follows a retired backend, and one that retired because its executable was
-        // replaced is reached again only under the replacement's identity.
-        mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint()?;
-    } else {
-        mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
-    }
-    let identity = shared::identity(&root, &cache)?;
-    let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
-    let mut stream =
-        mcp_server::broker::proxy::connect_or_launch_stream(key, backend_command(&root, &cache)?)
-            .await?;
+    let mut attempt = 0;
+    let (identity, mut stream) = loop {
+        if context.initialize_params.is_some() {
+            // A rebind follows a retired backend, and one that retired because its executable was
+            // replaced is reached again only under the replacement's identity.
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint()?;
+        } else {
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
+        }
+        let identity = shared::identity(&root, &cache)?;
+        let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+        match mcp_server::broker::proxy::connect_or_launch_stream(
+            key,
+            backend_command(&root, &cache)?,
+        )
+        .await
+        {
+            Ok(stream) => break (identity, stream),
+            Err(error) if attempt == 0 => {
+                attempt += 1;
+                tracing::info!(%error, "backend launch raced an executable replacement; retrying");
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let bytes = serde_json::to_vec(context)?;
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;
     let channel = LspChannel::new(stream, || {});

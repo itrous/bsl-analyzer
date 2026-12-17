@@ -255,7 +255,13 @@ impl LspChannel {
                         None => controls_open = false,
                     },
                     read = app_read.read(&mut buf) => match read {
-                        Ok(0) => { let _ = write_frame(&mut wire_write, 6, &[]).await; break; },
+                        Ok(0) => {
+                            if let Some(session) = &outbound_session {
+                                session.clear_pending();
+                            }
+                            let _ = write_frame(&mut wire_write, 6, &[]).await;
+                            break;
+                        },
                         Ok(len) => {
                             if write_frame_unflushed(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
                             if let Some(traffic) = &outbound_traffic {

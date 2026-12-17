@@ -461,11 +461,17 @@ where
         // arrived in the meantime restarts the quiet period: leaving never cuts one.
         let quiet = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
         loop {
-            while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet) && !stop.is_cancelled()
+            while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet)
+                && !stop.is_cancelled()
+                && !scope_retired.is_cancelled()
+                && !lease_state().0
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || scope_retired.is_cancelled() || lease_state().0 {
+                if lease_state().0 {
+                    superseded = true;
+                }
                 break;
             }
             let gate = traffic.gate();

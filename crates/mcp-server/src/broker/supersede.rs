@@ -45,6 +45,8 @@ struct ChangeStamp {
     len: u64,
     #[cfg(unix)]
     ctime: (i64, i64),
+    #[cfg(unix)]
+    ino: u64,
 }
 
 fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
@@ -53,7 +55,12 @@ fn change_stamp(metadata: &std::fs::Metadata) -> Option<ChangeStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(ChangeStamp { modified, len, ctime: (metadata.ctime(), metadata.ctime_nsec()) })
+        Some(ChangeStamp {
+            modified,
+            len,
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+            ino: metadata.ino(),
+        })
     }
     #[cfg(not(unix))]
     {
@@ -238,8 +245,7 @@ fn executable_ready(path: &std::path::Path) -> bool {
         }
         let Ok(fds) = std::fs::read_dir(proc_entry.path().join("fd")) else { continue };
         for fd in fds.flatten() {
-            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
-            let Ok(fd_meta) = std::fs::metadata(target) else { continue };
+            let Ok(fd_meta) = std::fs::metadata(fd.path()) else { continue };
             if fd_meta.dev() != dev || fd_meta.ino() != ino {
                 continue;
             }
