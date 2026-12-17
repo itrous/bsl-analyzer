@@ -49,6 +49,12 @@ pub fn tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix(PREFIX).tempdir_in(root())
 }
 
+/// [`tempdir`]'s counterpart for a single file: `tempfile::NamedTempFile::new()` rooted in
+/// [`root`].
+pub fn named_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix(PREFIX).tempfile_in(root())
+}
+
 /// Test scratch for pathname sockets that must fit in `sockaddr_un::sun_path`.
 /// On Unix, use the configured temp directory if it is short enough, otherwise `/tmp`.
 /// Socket runs are swept only inside their own private namespace. Other platforms use [`tempdir`].
@@ -194,6 +200,19 @@ mod tests {
         assert!(root().is_dir());
         let name = root().file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(&format!("{PREFIX}{}-", std::process::id())));
+    }
+
+    #[test]
+    fn tempdir_and_named_tempfile_live_under_the_per_run_root() {
+        let dir = tempdir().unwrap();
+        assert!(dir.path().starts_with(root()), "{}", dir.path().display());
+        let file = named_tempfile().unwrap();
+        assert!(file.path().starts_with(root()), "{}", file.path().display());
+        assert!(file.path().is_file());
+        // Control: what `tempfile` does on its own lands outside the root.
+        #[allow(clippy::disallowed_methods, reason = "the control that shows what the ban is for")]
+        let outside = tempfile::tempdir().unwrap();
+        assert!(!outside.path().starts_with(root()), "{}", outside.path().display());
     }
 
     #[test]
