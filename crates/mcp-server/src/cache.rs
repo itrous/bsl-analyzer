@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::workspace_lease::{inspect_lease_dir, LeaseSnapshot};
 
@@ -50,12 +50,16 @@ fn acquire_digest_lock(
     family: &Path,
     digest: &str,
 ) -> Option<crate::workspace_lease::ExclusiveFileLock> {
+    const DIGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
     let lock_path = digest_lock_path(family, digest);
+    let deadline = Instant::now() + DIGEST_LOCK_WAIT;
     loop {
         match crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path) {
             Ok(Some(lock)) => return Some(lock),
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => return None,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Ok(None) | Err(_) => return None,
         }
     }
 }
@@ -333,15 +337,19 @@ impl WorkspaceCacheLayout {
         ensure_private_dir(&self.base.join("workspaces"))?;
         ensure_private_dir(&self.base.join("workspaces/v1"))?;
         let digest_owned = self.root.file_name().and_then(|name| name.to_str()).map(str::to_owned);
-        let _digest_lock =
-            digest_owned.as_deref().and_then(|digest| acquire_digest_lock(&self.family, digest));
+        let digest_lock = match digest_owned.as_deref() {
+            Some(digest) => Some(acquire_digest_lock(&self.family, digest).ok_or_else(|| {
+                invalid("workspace cache digest lock is busy during startup; refusing to race its removal")
+            })?),
+            None => None,
+        };
         ensure_private_dir(&self.root)?;
         if self.root.canonicalize()? != self.root {
             return Err(invalid("workspace cache path changed during startup"));
         }
         self.write_workspace_marker();
         self.write_live_scope();
-        drop(_digest_lock);
+        drop(digest_lock);
         self.cover_sources_with_pause_gate();
         self.sweep_abandoned_siblings();
         Ok(())

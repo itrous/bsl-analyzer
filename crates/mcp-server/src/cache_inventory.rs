@@ -855,6 +855,18 @@ fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             }
         }
     }
+    if matches!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone)) {
+        let workspace = entry.marker.clone().or_else(|| match &entry.lease {
+            LeaseState::Stale { workspace } => workspace.clone(),
+            _ => None,
+        });
+        if !workspace.as_deref().is_some_and(crate::cache::tree_is_gone) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} workspace is no longer gone", entry.name),
+            ));
+        }
+    }
     if lease_state(&entry.path) == LeaseState::Live {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1581,6 +1593,25 @@ mod tests {
         register(&family, "old", tree.path(), now);
         crate::cache::forget_registration(family.path(), "old");
         assert!(family.path().join("old.scope").is_file());
+    }
+
+    #[test]
+    fn a_recreated_gone_workspace_refuses_a_stale_plan() {
+        let family = Family::new();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let now = later();
+        of_tree(&family, "a", &workspace);
+        let plan = family.read_at(now);
+        assert_eq!(only(&plan).selection, Selection::Prune(PruneReason::WorkspaceGone));
+        std::fs::create_dir(&workspace).unwrap();
+        register(&family, "a", &workspace, now);
+        assert_eq!(
+            only(&family.read_at(now)).selection,
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+        assert!(remove_entry(family.path(), only(&plan)).is_err());
+        assert!(family.path().join("a").is_dir());
     }
 
     #[test]

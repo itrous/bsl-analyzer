@@ -63,15 +63,6 @@ impl DiagnosticsState {
                 root.join(requested)
             }
         });
-        if root.as_deref().is_some_and(stdx::read_gate::is_paused)
-            || path.as_deref().is_some_and(stdx::read_gate::is_paused)
-        {
-            // The editor's only event for this path must not vanish behind a pause: keep a
-            // forced disk walk armed for when the sources open again.
-            self.mark_in_use();
-            self.force_rescan_after_drift();
-            return true;
-        }
         let frozen = self.freeze_if_invalid_or_frozen();
         self.mark_in_use();
         let Some(root) = root.as_deref() else { return false };
@@ -111,6 +102,12 @@ impl DiagnosticsState {
         };
         if !admitted {
             return false;
+        }
+        if stdx::read_gate::is_paused(root) || stdx::read_gate::is_paused(&path) {
+            // The editor's only event for this path must not vanish behind a pause: keep a
+            // forced disk walk armed for when the sources open again.
+            self.force_rescan_after_drift();
+            return true;
         }
 
         if let Some(hub) = self.change_hub.as_ref() {
@@ -722,6 +719,7 @@ impl DiagnosticsState {
 
     fn poll_drift_via_scan(&self, root: &Path) -> bool {
         if stdx::read_gate::is_paused(root) {
+            self.force_scan.store(true, Ordering::SeqCst);
             self.drift_deferred.store(true, Ordering::SeqCst);
             return false;
         }
@@ -734,7 +732,8 @@ impl DiagnosticsState {
             let inner = lock_inner(&self.inner);
             scan_drift(&inner, &scan)
         };
-        self.apply_scan_drift(&changes, config_changed, &scan)
+        let _ = self.apply_scan_drift(&changes, config_changed, &scan);
+        !self.drift_deferred.load(Ordering::SeqCst)
     }
 
     /// Refuse a snapshot the baseline has outrun. Says whether it was refused.
@@ -775,6 +774,7 @@ impl DiagnosticsState {
         scan: &OwnedScan,
     ) -> bool {
         if changes.is_empty() && !config_changed {
+            self.drift_deferred.store(false, Ordering::SeqCst);
             return false;
         }
         if self.freeze_if_invalid_or_frozen() {
@@ -784,6 +784,7 @@ impl DiagnosticsState {
         // A snapshot the baseline has outrun speaks for another world, so none of its drift
         // — the config edit included — can be applied to this one.
         if self.refuse_scan_if_stale(scan) {
+            self.drift_deferred.store(true, Ordering::SeqCst);
             return true;
         }
 
@@ -907,10 +908,14 @@ impl DiagnosticsState {
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
         if batch.rescan_required {
-            self.poll_drift_via_scan(root);
+            let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
                 hub.acknowledge(&batch);
                 self.commit_drained_cursor(cursor, batch.cursor);
+                return;
+            }
+            if !reconciled {
+                self.drift_deferred.store(true, Ordering::SeqCst);
                 return;
             }
         }
@@ -1535,10 +1540,9 @@ impl DiagnosticsState {
         // keeps its entries on every input but a channel overflow, and a path it handed over
         // was handed over whatever else it also asked for. The scan still runs — the entries
         // are a SUBSET of the truth, not all of it.
-        if batch.rescan_required {
-            self.poll_drift_via_scan(root);
-        }
-        let completed = batch.entries.is_empty() || self.apply_drained_entries(&batch.entries);
+        let rescan_ok = if batch.rescan_required { self.poll_drift_via_scan(root) } else { true };
+        let completed =
+            rescan_ok && (batch.entries.is_empty() || self.apply_drained_entries(&batch.entries));
         if completed {
             hub.acknowledge(&batch);
             self.commit_drained_cursor(cursor, batch.cursor);
@@ -6429,5 +6433,24 @@ mod tests {
         stdx::read_gate::resume(&root.join("Paused")).unwrap();
         stdx::read_gate::unregister(&root.join("Paused"));
         assert!(matches!(read, crate::workspace_handle::WorkspaceRead::Busy));
+    }
+
+    #[test]
+    fn a_clean_scan_after_a_pause_clears_staleness() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let state = DiagnosticsState::for_workspace(root.to_path_buf());
+        join_load(&state);
+        stdx::read_gate::register(root);
+        stdx::read_gate::pause(root, Duration::from_secs(60)).unwrap();
+        state.poll_drift();
+        stdx::read_gate::resume(root).unwrap();
+        state.invalidate_scan_cache();
+        let ResidentOutcome::Ready((), freshness) = state.read(|_, _| ()) else {
+            panic!("expected Ready");
+        };
+        stdx::read_gate::unregister(root);
+        assert!(!freshness.stale);
     }
 }

@@ -1896,6 +1896,14 @@ pub(super) fn apply_resident_changes(
             Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
         }
     }
+    // The reads above can take time; a pause that began after the last one must still
+    // leave the resident untouched rather than publish this prepared batch.
+    if stdx::read_gate::is_paused(resident.workspace_root())
+        || xml_paths.iter().any(|path| paused(path))
+        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+    {
+        return ApplyResidentOutcome::Deferred;
+    }
     for (canonical, walked) in &all_aliases {
         resident.db.record_disk_alias(Path::new(canonical), walked);
     }

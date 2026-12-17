@@ -228,7 +228,7 @@ static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 /// Owners that registered a root without taking over its lifetime, e.g. a watcher whose
 /// configuration can later stop covering it.
-static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), ()>>> =
+static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -246,10 +246,11 @@ pub fn register(root: &Path) -> Arc<PauseGate> {
 /// Register `root` on behalf of `owner`; another owner may release it without dropping
 /// a gate that was explicitly registered or is still owned elsewhere.
 pub fn register_owned(owner: &str, root: &Path) -> Arc<PauseGate> {
-    OWNED_ROOTS
+    *OWNED_ROOTS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((owner.to_owned(), root.to_path_buf()), ());
+        .entry((owner.to_owned(), root.to_path_buf()))
+        .or_insert(0) += 1;
     ensure_gate(PauseGate::new(root))
 }
 
@@ -271,7 +272,14 @@ fn ensure_gate(gate: PauseGate) -> Arc<PauseGate> {
 /// registration and no other owner remains.
 pub fn release_owned(owner: &str, root: &Path) {
     let mut owned = OWNED_ROOTS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    owned.remove(&(owner.to_owned(), root.to_path_buf()));
+    let key = (owner.to_owned(), root.to_path_buf());
+    if let Some(count) = owned.get_mut(&key) {
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            owned.remove(&key);
+        }
+    }
     let still_owned = owned.keys().any(|(_, owned_root)| owned_root == root);
     let explicit =
         EXPLICIT_ROOTS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(root);
@@ -310,14 +318,35 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
     if GATE_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
+    let (matched, active): (Vec<Arc<PauseGate>>, bool) = {
+        let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matched: Vec<Arc<PauseGate>> = gates
+            .iter()
+            .filter(|gate| {
+                path_starts_with(path, &gate.root)
+                    || gate.resolved().is_some_and(|root| path_starts_with(path, &root))
+            })
+            .cloned()
+            .collect();
+        // Only pay for resolving a foreign spelling while some pause is actually active.
+        let active = matched.is_empty() && gates.iter().any(|gate| gate.deadline().is_some());
+        (matched, active)
+    };
+    if !matched.is_empty() || !active {
+        return matched;
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else { return Vec::new() };
+    if canonical == path {
+        return Vec::new();
+    }
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     gates
         .iter()
         .filter(|gate| {
-            path_starts_with(path, &gate.root)
-                || gate.resolved().is_some_and(|root| path_starts_with(path, &root))
+            path_starts_with(&canonical, &gate.root)
+                || gate.resolved().is_some_and(|root| path_starts_with(&canonical, &root))
         })
-        .map(Arc::clone)
+        .cloned()
         .collect()
 }
 
@@ -1297,12 +1326,12 @@ fn collect_imports(
                 .is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self"));
             if qualified_module && path.len() >= 2 {
                 let last = path.last().map(String::as_str).unwrap_or("");
-                if matches!(last, "read" | "read_to_string") && global.read_aliases.contains(last) {
+                if global.read_aliases.contains(last) {
                     changed |=
                         read_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
                     continue;
                 }
-                if last == "File" && global.file_aliases.contains(last) {
+                if global.file_aliases.contains(last) {
                     changed |=
                         file_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
                     continue;
@@ -1387,15 +1416,20 @@ fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> V
             && ((matches!(token.text, "read" | "read_to_string")
                 && fs_aliases.contains(tokens[at - 2].text))
                 || (token.text == "open" && file_aliases.contains(tokens[at - 2].text)));
+        let previous_segment = (at >= 2).then(|| tokens[at - 2].text).filter(|_| qualified_path);
         let cross_module_match = qualified_path
             && path_has_capture_root(&tokens, at)
-            && (global.read_aliases.contains(token.text)
-                || (token.text == "open" && global.file_aliases.contains(token.text)));
+            && (read_aliases.contains(token.text)
+                || global.read_aliases.contains(token.text)
+                || (matches!(token.text, "read" | "read_to_string")
+                    && previous_segment.is_some_and(|s| global.fs_aliases.contains(s)))
+                || (token.text == "open"
+                    && previous_segment.is_some_and(|s| global.file_aliases.contains(s))));
         let imported_match = !path_match
             && read_aliases.contains(token.text)
             && tokens
                 .get(at.wrapping_sub(1))
-                .is_none_or(|previous| !matches!(previous.text, "." | "fn"));
+                .is_none_or(|previous| !matches!(previous.text, "." | "::" | "fn"));
         if path_match || cross_module_match || imported_match {
             calls.push((token.position, token.line));
         }
@@ -1639,10 +1673,46 @@ impl Drop for AccessWatch {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+struct AccessWatch {
+    _handles: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl AccessWatch {
+    fn watch(root: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut handles = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if let Ok(file) =
+                    std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path)
+                {
+                    handles.push(file);
+                }
+            }
+        }
+        Some(Self { _handles: handles })
+    }
+
+    fn touched(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 struct AccessWatch;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl AccessWatch {
     fn watch(_root: &Path) -> Option<Self> {
         None
@@ -2038,6 +2108,17 @@ mod tests {
     }
 
     #[test]
+    fn a_gated_call_through_the_gate_module_is_not_shadowed_by_a_local_import() {
+        let mut found = Vec::new();
+        scan_text(
+            "x.rs",
+            "fn a(p:&str){ use std::fs::read;\n// gate-exempt: our private cache file\nlet _=read(p); }\nfn b(p:&str){let _=stdx::read_gate::read(p);}\n",
+            &mut found,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
     fn an_imported_read_is_found_through_a_module_path() {
         let mut found = Vec::new();
         scan_text(
@@ -2060,6 +2141,36 @@ mod tests {
         let mut empty = Vec::new();
         scan_text("x.rs", "macro_rules! m { (use { a; b }) => {}; }\n", &mut empty);
         assert!(empty.is_empty(), "{empty:?}");
+    }
+
+    #[test]
+    fn two_owners_of_one_root_need_two_releases() {
+        let dir = Dir::new("gate-owned-count");
+        register_owned("vfs-notify", &dir.0);
+        register_owned("vfs-notify", &dir.0);
+        pause(&dir.0, Duration::from_secs(60)).unwrap();
+        release_owned("vfs-notify", &dir.0);
+        assert!(is_paused(&dir.0.join("M.bsl")));
+        release_owned("vfs-notify", &dir.0);
+        assert!(!is_paused(&dir.0.join("M.bsl")));
+        resume(&dir.0).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_paused_file_is_gated_by_its_physical_path() {
+        let real = Dir::new("gate-real-target");
+        let other = Dir::new("gate-other-link");
+        let file = real.0.join("Module.bsl");
+        std::fs::write(&file, "x").unwrap();
+        let link = other.0.join("Link.bsl");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        register_gate(PauseGate::with_ttl(&real.0, Duration::ZERO));
+        pause(&real.0, Duration::from_secs(60)).unwrap();
+        assert!(is_paused(&link));
+        assert!(read_unless_paused(&link).unwrap().is_none());
+        resume(&real.0).unwrap();
+        unregister(&real.0);
     }
 
     #[test]
@@ -2092,7 +2203,6 @@ mod tests {
         assert_eq!(defects.len(), 1, "{defects:?}");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn assert_waits_for_pause_rejects_a_read_before_the_gated_operation() {
         let dir = Dir::new("gate-raw-read");
@@ -2138,6 +2248,28 @@ mod tests {
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("child.rs:"), "{found:?}");
+    }
+
+    #[test]
+    fn cross_file_renamed_file_and_fs_aliases_are_detected() {
+        let dir = Dir::new("gate-cross-file-alias");
+        std::fs::write(dir.0.join("lib.rs"), "use std::fs::File as Raw; mod child;\n").unwrap();
+        std::fs::write(
+            dir.0.join("child.rs"),
+            "pub fn f(p: &str) { let _ = super::Raw::open(p); }\n",
+        )
+        .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let dir2 = Dir::new("gate-cross-file-fs");
+        std::fs::write(dir2.0.join("lib.rs"), "use std::fs as disk; mod child;\n").unwrap();
+        std::fs::write(
+            dir2.0.join("child.rs"),
+            "pub fn f(p: &str) { let _ = super::disk::read(p); }\n",
+        )
+        .unwrap();
+        let found2 = unmarked_raw_reads(&dir2.0, &[]);
+        assert_eq!(found2.len(), 1, "{found2:?}");
     }
 
     #[test]

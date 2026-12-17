@@ -1027,7 +1027,9 @@ pub(crate) fn handle_loader_msg(
             }
         }
         vfs::loader::Message::Loaded { files } => {
-            if loader_files_collide_with_pending_removal(state, &files) {
+            if state.pending_paused_load_finish.is_some()
+                || loader_files_collide_with_pending_removal(state, &files)
+            {
                 state.pending_paused_loader_files.push((false, files));
                 return Ok(());
             }
@@ -1036,7 +1038,9 @@ pub(crate) fn handle_loader_msg(
             tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
         }
         vfs::loader::Message::Changed { files } => {
-            if loader_files_collide_with_pending_removal(state, &files) {
+            if state.pending_paused_load_finish.is_some()
+                || loader_files_collide_with_pending_removal(state, &files)
+            {
                 state.pending_paused_loader_files.push((true, files));
                 return Ok(());
             }
@@ -1055,10 +1059,12 @@ pub(crate) fn handle_loader_msg(
             process_watch_only(state, files)?;
         }
         vfs::loader::Message::RemovedRecursive { paths } => {
-            if paths.iter().any(|path| {
-                let plain: &std::path::Path = path.as_ref();
-                stdx::read_gate::is_paused(plain)
-            }) {
+            if state.pending_paused_load_finish.is_some()
+                || paths.iter().any(|path| {
+                    let plain: &std::path::Path = path.as_ref();
+                    stdx::read_gate::is_paused(plain)
+                })
+            {
                 state.pending_paused_removed_recursive.extend(paths);
                 return Ok(());
             }

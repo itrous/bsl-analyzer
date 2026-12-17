@@ -206,10 +206,11 @@ impl NotifyActor {
             || !self.deferred_invalidations.borrow().is_empty()
     }
 
-    /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path.
-    /// Checked by walking the event's own ancestors against the deferred sets so a long
-    /// stream of unrelated events stays O(path depth), not O(deferred paths).
-    fn deferred_affects(&self, paths: &[&Path]) -> bool {
+    /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path, or
+    /// (for a directory-appearance event that will walk its whole subtree) a descendant of
+    /// one. Ancestor checks walk the event's own path so a long stream of unrelated events
+    /// stays O(path depth); the descendant check only runs for appearance events.
+    fn deferred_affects(&self, paths: &[&Path], include_descendants: bool) -> bool {
         fn set_contains(set: &RefCell<FxHashSet<AbsPathBuf>>, path: &Path) -> bool {
             let Ok(utf8) = Utf8PathBuf::from_path_buf(path.to_path_buf()) else { return false };
             let Ok(abs) = AbsPathBuf::try_from(utf8) else { return false };
@@ -222,7 +223,16 @@ impl NotifyActor {
             &self.deferred_invalidations,
         ];
         paths.iter().any(|path| {
-            path.ancestors().any(|ancestor| sets.iter().any(|set| set_contains(set, ancestor)))
+            if path.ancestors().any(|ancestor| sets.iter().any(|set| set_contains(set, ancestor))) {
+                return true;
+            }
+            include_descendants
+                && sets.iter().any(|set| {
+                    set.borrow().iter().any(|pending| {
+                        let pending_path: &Path = pending.as_ref();
+                        pending_path.starts_with(path)
+                    })
+                })
         })
     }
 
@@ -566,7 +576,7 @@ impl NotifyActor {
                         let plain: &Path = abs_as_path(path.as_path());
                         if self.deferred_pending()
                             && !read_gate::is_paused(plain)
-                            && self.deferred_affects(&[plain])
+                            && self.deferred_affects(&[plain], false)
                         {
                             self.flush_deferred();
                         }
@@ -601,7 +611,9 @@ impl NotifyActor {
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
         if self.deferred_pending() {
             let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-            if refs.iter().any(|path| !read_gate::is_paused(path)) && self.deferred_affects(&refs) {
+            if refs.iter().any(|path| !read_gate::is_paused(path))
+                && self.deferred_affects(&refs, appeared)
+            {
                 // A removal held during a pause and a fresh creation under that same path
                 // must reach the consumer in the opposite order, or the stale removal would
                 // delete the directory that now exists.
@@ -3432,5 +3444,58 @@ mod tests {
         );
         let defects = stdx::read_gate::exemption_defects(&src, &[]);
         assert!(defects.is_empty(), "exemptions that do not hold up:\n{}", defects.join("\n"));
+    }
+
+    #[test]
+    fn a_deferred_removal_precedes_the_reappearance_of_its_parent() {
+        let dir = gated_dir();
+        let root = abs(dir.path());
+        let parent = root.join("P");
+        let subtree = parent.join("D");
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("Old.bsl"), b"old").unwrap();
+        let (sender, receiver) = unbounded();
+        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(loader::Directories {
+            extensions: vec!["bsl".to_string()],
+            include: vec![root.clone()],
+            exclude: vec![],
+            hard_exclude: Default::default(),
+            rules: Vec::new(),
+        });
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        std::fs::remove_dir_all(&subtree).unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], false);
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("New.bsl"), b"new").unwrap();
+        read_gate::resume(dir.path()).unwrap();
+        actor.process_event_paths(vec![parent.as_path().into()], true);
+        actor.flush_deferred();
+        let mut messages = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            messages.push(match message {
+                loader::Message::RemovedRecursive { paths } => {
+                    format!("removed:{paths:?}")
+                }
+                loader::Message::Changed { files } => {
+                    format!(
+                        "changed:{:?}",
+                        files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+                    )
+                }
+                other => panic!("unexpected message {other:?}"),
+            });
+        }
+        assert!(
+            messages.iter().position(|m| m.starts_with("removed:"))
+                < messages.iter().position(|m| m.starts_with("changed:")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("New.bsl")),
+            "the new file is delivered after the removal: {messages:?}"
+        );
+        read_gate::unregister(dir.path());
     }
 }
