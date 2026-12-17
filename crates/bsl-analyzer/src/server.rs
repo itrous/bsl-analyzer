@@ -1109,12 +1109,32 @@ fn defer_loader_event<'a>(
     state: &GlobalState,
     paths: impl Iterator<Item = &'a paths::AbsPathBuf>,
 ) -> bool {
-    state.pending_paused_load_finish.is_some()
-        || !state.pending_vfs_events.is_empty()
-        || paths.into_iter().any(|path| {
-            let plain: &std::path::Path = path.as_ref();
-            stdx::read_gate::is_paused(plain)
+    if state.pending_paused_load_finish.is_some() {
+        return true;
+    }
+    let paths: Vec<&paths::AbsPathBuf> = paths.collect();
+    if paths.iter().any(|path| {
+        let plain: &std::path::Path = path.as_ref();
+        stdx::read_gate::is_paused(plain)
+    }) {
+        return true;
+    }
+    // Only a path overlapping an already queued event needs ordering behind it; unrelated
+    // loader batches keep streaming while a paused batch waits for the finalize flush.
+    paths.iter().any(|path| {
+        let path: &std::path::Path = path.as_ref();
+        let overlaps = |other: &std::path::Path| {
+            path.starts_with(other) || other.starts_with(path)
+        };
+        state.pending_vfs_events.iter().any(|event| match event {
+            crate::global_state::PendingVfsEvent::Removed(old) => {
+                old.iter().any(|old| overlaps(old.as_ref()))
+            }
+            crate::global_state::PendingVfsEvent::Loader { files, .. } => {
+                files.iter().any(|(old, _)| overlaps(old.as_ref()))
+            }
         })
+    })
 }
 
 /// Process queued loader events in their arrival order once the load finished. One paused
@@ -1145,7 +1165,7 @@ fn flush_paused_vfs_events(state: &mut GlobalState) -> Result<()> {
                     retry.push(crate::global_state::PendingVfsEvent::Removed(paths));
                 }
             }
-            crate::global_state::PendingVfsEvent::Loader { changed, files } => {
+            crate::global_state::PendingVfsEvent::Loader { changed, mut files } => {
                 let ready = files.iter().all(|(path, _)| {
                     let plain: &std::path::Path = path.as_ref();
                     !stdx::read_gate::is_paused(plain)
@@ -1154,6 +1174,18 @@ fn flush_paused_vfs_events(state: &mut GlobalState) -> Result<()> {
                     blocked = true;
                     retry.push(crate::global_state::PendingVfsEvent::Loader { changed, files });
                     continue;
+                }
+                if state.metadata_rename.rescan_version.is_some() {
+                    let message = if changed {
+                        vfs::loader::Message::Changed { files }
+                    } else {
+                        vfs::loader::Message::Loaded { files }
+                    };
+                    files = match crate::metadata_rename::runtime::refresh_loader(message) {
+                        vfs::loader::Message::Changed { files }
+                        | vfs::loader::Message::Loaded { files } => files,
+                        _ => unreachable!("refresh_loader preserves loader batch variant"),
+                    };
                 }
                 if changed {
                     process_changed_files(state, files)?;

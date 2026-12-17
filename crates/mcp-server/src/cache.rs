@@ -515,7 +515,7 @@ impl WorkspaceCacheLayout {
                     crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
                 {
                     let _ = std::fs::remove_dir_all(&path);
-                    forget_registration(&self.family, &raw_name);
+                    forget_registration(&self.family, digest);
                 }
             } else {
                 let abandoned = is_abandoned(&path);

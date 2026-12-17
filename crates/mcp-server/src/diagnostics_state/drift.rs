@@ -91,6 +91,26 @@ impl DiagnosticsState {
                 && !project.is_source_excluded(canonical))
     }
 
+    /// Whether the save/close path would touch a paused source or project config,
+    /// including a parent named by `extends` (whose chain is already stored on the
+    /// resident project and must not be re-discovered by reading the paused tree).
+    fn save_path_pause_active(&self, root: &Path, paths: &[&Path]) -> bool {
+        if stdx::read_gate::is_paused(root)
+            || paths.iter().any(|path| stdx::read_gate::is_paused(path))
+        {
+            return true;
+        }
+        let inner = lock_inner(&self.inner);
+        inner.resident.as_ref().is_some_and(|resident| {
+            resident
+                .project()
+                .config
+                .extends_chain()
+                .iter()
+                .any(|parent| stdx::read_gate::is_paused(parent))
+        })
+    }
+
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
         let Ok(_disk_read) = self.disk_gate.try_read() else { return false };
         let root = self.workspace_root.clone();
@@ -107,7 +127,7 @@ impl DiagnosticsState {
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(&path);
         // Under a pause, avoid the on-disk project validation (which reads config files):
         // admit the hint from the ready resident and defer the disk walk.
-        if stdx::read_gate::is_paused(root) || stdx::read_gate::is_paused(&path) {
+        if self.save_path_pause_active(root, &[&path, &canonical]) {
             let frozen = self.had_invalid_configuration();
             if !self.changed_path_admitted(root, &path, &canonical, frozen) {
                 return false;
@@ -155,11 +175,11 @@ impl DiagnosticsState {
         // and the project/config refresh below would wait on the same signal: defer the whole
         // refresh to the owner's normal change path instead (checked before any freeze probe
         // or other read of the project configuration).
-        if root.as_deref().is_some_and(stdx::read_gate::is_paused)
-            || resolved.as_ref().is_some_and(|(_, path, walked)| {
-                stdx::read_gate::is_paused(path) || stdx::read_gate::is_paused(walked)
-            })
-        {
+        if root.as_deref().is_some_and(|root| {
+            resolved.as_ref().is_some_and(|(_, path, walked)| {
+                self.save_path_pause_active(root, &[path, walked])
+            }) || self.save_path_pause_active(root, &[])
+        }) {
             return WorkspaceRead::Busy;
         }
         if self.freeze_if_invalid_or_frozen() {
@@ -271,11 +291,7 @@ impl DiagnosticsState {
         // A source-config edit changes the meaning of membership even before its reload is
         // published. Do not apply bytes under an identity that has already moved on disk.
         // A pause that began while the bytes were read must win before the config probe.
-        let paused_now = || {
-            stdx::read_gate::is_paused(&root)
-                || stdx::read_gate::is_paused(&path)
-                || stdx::read_gate::is_paused(&walked)
-        };
+        let paused_now = || self.save_path_pause_active(&root, &[&path, &walked]);
         if paused_now() {
             return WorkspaceRead::Busy;
         }
@@ -1045,6 +1061,17 @@ impl DiagnosticsState {
         true
     }
 
+    fn resident_config_tree_paused(&self) -> bool {
+        let inner = lock_inner(&self.inner);
+        inner.resident.as_ref().is_some_and(|resident| {
+            resident
+                .db
+                .all_config_paths()
+                .iter()
+                .any(|(_, root)| stdx::read_gate::is_paused_tree(root))
+        })
+    }
+
     /// Whether the resident is serving the configuration that is on disk right now.
     ///
     /// Asked, never remembered. A postponed rebuild leaves no mark anywhere, and a flag
@@ -1076,6 +1103,7 @@ impl DiagnosticsState {
         aliases: &HashMap<String, PathBuf>,
     ) -> bool {
         if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || self.resident_config_tree_paused()
             || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
             || added_bsl
                 .iter()
@@ -1174,6 +1202,7 @@ impl DiagnosticsState {
         scan: &OwnedScan,
     ) -> bool {
         if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused)
+            || self.resident_config_tree_paused()
             || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
             || added_bsl
                 .iter()

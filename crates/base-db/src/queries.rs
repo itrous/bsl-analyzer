@@ -10,28 +10,26 @@ use vfs::{FileId, VfsPath};
 use crate::input::{content_revision, FileIdInput, SourceRootInput};
 use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDatabase};
 
-thread_local! {
-    /// Set while a resident read runs under the resident mutex: a lazy disk read that
-    /// would wait out a source pause unwinds instead of parking that lock for minutes.
-    static DEFER_ON_PAUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// Nesting count of active resident reads that must not block on a source pause.
+/// Process-wide so lazy reads executed on helper/Rayon threads inherit the mode.
+static DEFER_ON_PAUSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Suppresses blocking disk waits for lazy file reads on this thread; see [`DEFER_ON_PAUSE`].
+/// Suppresses blocking disk waits for lazy file reads while alive; see [`DEFER_ON_PAUSE`].
 pub struct DeferReadsOnPauseGuard(());
 
 pub fn defer_reads_on_pause() -> DeferReadsOnPauseGuard {
-    DEFER_ON_PAUSE.with(|flag| flag.set(true));
+    DEFER_ON_PAUSE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     DeferReadsOnPauseGuard(())
 }
 
 impl Drop for DeferReadsOnPauseGuard {
     fn drop(&mut self) {
-        DEFER_ON_PAUSE.with(|flag| flag.set(false));
+        DEFER_ON_PAUSE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 fn defer_on_pause_active() -> bool {
-    DEFER_ON_PAUSE.with(std::cell::Cell::get)
+    DEFER_ON_PAUSE.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// Read a file's text from disk verbatim — no BOM stripping, no normalization.
@@ -347,20 +345,34 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     let path = disk_path(db, file_id);
     let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
     let walked = alias.as_deref().unwrap_or(&path);
-    if defer_on_pause_active()
-        && (stdx::read_gate::is_paused(&path)
-            || (walked != path.as_path() && stdx::read_gate::is_paused(walked)))
-    {
-        std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
+    enum DiskRead {
+        Text(String),
+        Paused,
+        Cancelled,
+        Failed(std::io::Error),
     }
-    let cancelled = || {
-        db.unwind_if_revision_cancelled();
-        false
+    let outcome = if defer_on_pause_active() {
+        match stdx::read_gate::read_to_string_unless_paused_aliased(&path, walked) {
+            Ok(Some(text)) => DiskRead::Text(text),
+            Ok(None) => DiskRead::Paused,
+            Err(err) => DiskRead::Failed(err),
+        }
+    } else {
+        let cancelled = || {
+            db.unwind_if_revision_cancelled();
+            false
+        };
+        match stdx::read_gate::read_to_string_aliased_until(&path, walked, &cancelled) {
+            Ok(Some(text)) => DiskRead::Text(text),
+            Ok(None) => DiskRead::Cancelled,
+            Err(err) => DiskRead::Failed(err),
+        }
     };
-    let text = match stdx::read_gate::read_to_string_aliased_until(&path, walked, &cancelled) {
-        Ok(Some(text)) => text,
-        Ok(None) => std::panic::resume_unwind(Box::new(salsa::Cancelled::Local)),
-        Err(err) => {
+    let text = match outcome {
+        DiskRead::Text(text) => text,
+        DiskRead::Paused => std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite)),
+        DiskRead::Cancelled => std::panic::resume_unwind(Box::new(salsa::Cancelled::Local)),
+        DiskRead::Failed(err) => {
             tracing::error!(?file_id, ?path, %err, "file_text: disk read failed");
             if let Some(snapshot) = frozen.filter(|snapshot| snapshot.revision(file_id).is_some()) {
                 snapshot.note_drift();

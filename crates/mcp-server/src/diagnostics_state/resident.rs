@@ -1848,7 +1848,10 @@ pub(super) fn apply_resident_changes(
                 all_aliases.get(key).is_some_and(|walked| stdx::read_gate::is_paused(walked))
             })
     };
+    let config_tree_paused =
+        || config_roots.iter().any(|(_, root)| stdx::read_gate::is_paused_tree(root));
     if stdx::read_gate::is_paused(resident.workspace_root())
+        || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
         || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
     {
@@ -1916,6 +1919,7 @@ pub(super) fn apply_resident_changes(
     // The reads above can take time; a pause that began after the last one must still
     // leave the resident untouched rather than publish this prepared batch.
     if stdx::read_gate::is_paused(resident.workspace_root())
+        || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
         || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
     {

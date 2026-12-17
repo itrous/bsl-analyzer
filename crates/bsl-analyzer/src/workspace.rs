@@ -1299,7 +1299,8 @@ impl GlobalState {
                     }
                 }
                 Ok(None) => retry.push((file_id, path)),
-                Err(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => retry.push((file_id, path)),
             }
         }
         if !retry.is_empty() {

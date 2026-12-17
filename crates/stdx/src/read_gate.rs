@@ -228,7 +228,14 @@ impl PauseGate {
         }
         let mtime = metadata.modified().ok();
         let mut content = Vec::new();
-        file.take(64).read_to_end(&mut content).ok()?;
+        if metadata.len() > 64 {
+            // Truncating a long signal could turn a non-number into a valid number (for
+            // example, "0" followed by spaces and junk); classify the whole file as
+            // non-numeric instead so the lease rule applies.
+            content.extend_from_slice(b"not-a-number");
+        } else {
+            file.take(64).read_to_end(&mut content).ok()?;
+        }
         evaluate(&content, mtime, now)
     }
 }
@@ -243,40 +250,46 @@ static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
 /// configuration can later stop covering it.
 static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-/// Cancel hooks let a caller abort readers that are waiting on a pause (a Salsa query
-/// cancelled by a write must release its snapshot instead of parking behind the lease).
-static CANCEL_SEQ: AtomicU64 = AtomicU64::new(0);
-static CANCEL_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
-type CancelHook = Arc<dyn Fn() -> bool + Send + Sync>;
-static CANCEL_HOOKS: LazyLock<Mutex<Vec<(u64, CancelHook)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+type ThreadCancelHook = Box<dyn Fn() -> bool>;
 
-pub struct CancelHookGuard(u64);
+thread_local! {
+    static THREAD_CANCEL: std::cell::RefCell<Option<ThreadCancelHook>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-impl Drop for CancelHookGuard {
+pub struct ThreadCancelGuard {
+    previous: Option<ThreadCancelHook>,
+}
+
+impl Drop for ThreadCancelGuard {
     fn drop(&mut self) {
-        let mut hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        hooks.retain(|(id, _)| *id != self.0);
-        CANCEL_HOOK_COUNT.store(hooks.len(), Ordering::Release);
+        THREAD_CANCEL.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
     }
 }
 
-/// Register a cancellation predicate consulted by every blocking pause wait while the
-/// guard is alive.
-pub fn push_cancel_hook(hook: CancelHook) -> CancelHookGuard {
-    let id = CANCEL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    hooks.push((id, hook));
-    CANCEL_HOOK_COUNT.store(hooks.len(), Ordering::Release);
-    CancelHookGuard(id)
+/// Install a cancellation predicate consulted by blocking pause waits on this thread.
+/// The hook is thread-local so one caller's Salsa cancellation can never disturb
+/// unrelated readers or workers; the previous hook is restored on drop.
+pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuard {
+    let previous = THREAD_CANCEL.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    ThreadCancelGuard { previous }
 }
 
 fn cancel_requested() -> bool {
-    if CANCEL_HOOK_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
+    let hook = THREAD_CANCEL.with(|slot| {
+        // Invoke outside the TLS borrow so the hook may itself inspect gate state.
+        slot.borrow_mut().take()
+    });
+    match hook {
+        Some(hook) => {
+            let result = hook();
+            THREAD_CANCEL.with(|slot| *slot.borrow_mut() = Some(hook));
+            result
+        }
+        None => false,
     }
-    let hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    hooks.iter().any(|(_, hook)| hook())
 }
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -366,39 +379,37 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
     if GATE_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    let (mut matched, active): (Vec<Arc<PauseGate>>, bool) = {
-        let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let matched: Vec<Arc<PauseGate>> = gates
-            .iter()
-            .filter(|gate| {
-                path_starts_with(path, &gate.root)
-                    || gate.resolved().is_some_and(|root| path_starts_with(path, &root))
-            })
-            .cloned()
-            .collect();
-        // Only pay for resolving a foreign spelling while some pause is actually active,
-        // or when the path itself is outside every registered root (a link into one).
-        let active = matched.is_empty() || gates.iter().any(|gate| gate.deadline().is_some());
-        (matched, active)
+    let gates: Vec<Arc<PauseGate>> = {
+        let guard = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
     };
-    if !active {
-        return matched;
-    }
-    // A wrapped root may have been retargeted since registration; refresh before matching
-    // the physical spelling so the old target stops being covered and the new one starts.
+    let matches = |gate: &PauseGate| {
+        path_starts_with(path, &gate.root)
+            || gate.resolved().is_some_and(|root| path_starts_with(path, &root))
+    };
+    let mut matched: Vec<Arc<PauseGate>> =
+        gates.iter().filter(|gate| matches(gate)).cloned().collect();
+    let canonical = std::fs::canonicalize(path).ok();
+    let link_target = canonical.as_deref().is_some_and(|canonical| canonical != path);
+    // Resolve roots again while a pause is active, when the path is outside every
+    // registered root, or when resolving a link: a wrapped root may have been retargeted
+    // since registration.
+    if matched.is_empty()
+        || link_target
+        || gates.iter().any(|gate| gate.deadline().is_some())
     {
-        let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for gate in gates.iter() {
+        for gate in &gates {
             gate.refresh_resolved();
         }
+        matched = gates.iter().filter(|gate| matches(gate)).cloned().collect();
     }
-    let Ok(canonical) = std::fs::canonicalize(path) else { return matched };
-    if canonical == path {
+    // A path under one open root may be a link into another paused root; always include
+    // the physical spelling's gates, even when the lexical match already found a gate.
+    let Some(canonical) = canonical.filter(|canonical| canonical != path) else {
         return matched;
-    }
-    let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    };
     let mut added_physical = false;
-    for gate in gates.iter() {
+    for gate in &gates {
         let covers = path_starts_with(&canonical, &gate.root)
             || gate.resolved().is_some_and(|root| path_starts_with(&canonical, &root));
         if covers && !matched.iter().any(|existing| Arc::ptr_eq(existing, gate)) {
@@ -514,6 +525,9 @@ pub fn is_paused_tree(root: &Path) -> bool {
         return false;
     }
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for gate in gates.iter() {
+        gate.refresh_resolved();
+    }
     gates.iter().filter(|gate| gate_covers_tree(gate, root)).any(|gate| gate.deadline().is_some())
 }
 
@@ -648,6 +662,21 @@ pub fn read_unless_paused_aliased(
     let walked = walked.as_ref();
     let Some(file) = open_watched(path, &[path, walked])? else { return Ok(None) };
     read_file(file).map(Some)
+}
+
+/// UTF-8 content of `canonical`, or `None` when a pause covers `canonical` or its walked
+/// spelling (nothing is held then).
+pub fn read_to_string_unless_paused_aliased(
+    canonical: impl AsRef<Path>,
+    walked: impl AsRef<Path>,
+) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    let path = canonical.as_ref();
+    let walked = walked.as_ref();
+    let Some(mut file) = open_watched(path, &[path, walked])? else { return Ok(None) };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
 }
 
 /// `std::fs::File::open` that waits for the pause covering `path` to end first and re-checks
@@ -1458,14 +1487,96 @@ fn collect_imports(
     }
     // Aliases can be declared in any order (`use disk::read as load; use std::fs as disk;`),
     // so resolve the collected leaves to a fixed point instead of trusting source order.
+    // A local module can re-export an alias (`mod io; pub use std::fs::read as load;`), and
+    // the importer may omit `crate::`/`self::`; consult the per-module export maps as well as
+    // the crate-wide fallback.
+    let module_candidates = |path: &[String]| -> Vec<String> {
+        let mut parts = path;
+        while parts.first().is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self")) {
+            parts = &parts[1..];
+        }
+        if parts.len() < 2 {
+            return Vec::new();
+        }
+        let module = &parts[..parts.len() - 1];
+        let mut out = Vec::new();
+        if !module.is_empty() {
+            out.push(module.join("::"));
+            if let Some(last) = module.last() {
+                out.push(last.clone());
+            }
+        }
+        out
+    };
+    let lookup = |map: &HashMap<String, HashSet<String>>, candidates: &[String]| -> Option<HashSet<String>> {
+        candidates.iter().find_map(|candidate| map.get(candidate).cloned())
+    };
     loop {
         let mut changed = false;
         for (path, alias) in &leaves {
             let qualified_module = path
                 .first()
                 .is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self"));
-            if qualified_module && path.len() >= 2 {
-                let last = path.last().map(String::as_str).unwrap_or("");
+            let last = path.last().map(String::as_str).unwrap_or("");
+            let candidates = module_candidates(path);
+            if last == "*" && path.len() >= 2 {
+                let mut matched_module = false;
+                if let Some(set) = lookup(&global.module_read, &candidates) {
+                    matched_module = true;
+                    for name in set {
+                        changed |= read_aliases.insert(name);
+                    }
+                }
+                if let Some(set) = lookup(&global.module_file, &candidates) {
+                    matched_module = true;
+                    for name in set {
+                        changed |= file_aliases.insert(name);
+                    }
+                }
+                if let Some(set) = lookup(&global.module_fs, &candidates) {
+                    matched_module = true;
+                    for name in set {
+                        changed |= fs_aliases.insert(name);
+                    }
+                }
+                if !matched_module && qualified_module {
+                    for alias in &global.read_aliases {
+                        changed |= read_aliases.insert(alias.clone());
+                    }
+                    for alias in &global.file_aliases {
+                        changed |= file_aliases.insert(alias.clone());
+                    }
+                    for alias in &global.fs_aliases {
+                        changed |= fs_aliases.insert(alias.clone());
+                    }
+                }
+                if matched_module || qualified_module {
+                    continue;
+                }
+            }
+            if last != "*" && !candidates.is_empty() {
+                if lookup(&global.module_read, &candidates)
+                    .is_some_and(|set| set.contains(last))
+                {
+                    changed |=
+                        read_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
+                    continue;
+                }
+                if lookup(&global.module_file, &candidates)
+                    .is_some_and(|set| set.contains(last))
+                {
+                    changed |=
+                        file_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
+                    continue;
+                }
+                if lookup(&global.module_fs, &candidates).is_some_and(|set| set.contains(last)) {
+                    if let Some(alias) = alias {
+                        changed |= fs_aliases.insert(alias.clone());
+                    }
+                    continue;
+                }
+            }
+            if qualified_module {
                 if last == "*" {
                     for alias in &global.read_aliases {
                         changed |= read_aliases.insert(alias.clone());
@@ -1857,12 +1968,24 @@ impl AccessWatch {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let Ok(kind) = entry.file_type() else { continue };
+                let Ok(kind) = entry.file_type() else { return None };
                 if kind.is_dir() {
                     stack.push(path);
-                } else if let Ok(file) =
-                    std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&path)
-                {
+                } else {
+                    // A read-only file rejects a write-desired open; a read-desired
+                    // no-sharing open still blocks concurrent access.
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&path)
+                        .or_else(|_| {
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(0)
+                                .open(&path)
+                        })
+                        .ok()?;
                     handles.push(file);
                 }
             }
@@ -1890,19 +2013,24 @@ impl AccessWatch {
             if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
                 continue;
             }
-            let Ok(read) = std::fs::read_dir(&dir) else { continue };
+            let Ok(read) = std::fs::read_dir(&dir) else { return None };
             for entry in read.flatten() {
                 let path = entry.path();
-                let Ok(kind) = entry.file_type() else { continue };
+                let Ok(kind) = entry.file_type() else { return None };
                 if kind.is_dir() {
                     stack.push(path);
-                } else if let Ok(metadata) = entry.metadata() {
+                } else {
+                    let metadata = entry.metadata().ok()?;
                     let original = metadata.permissions();
                     if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-                        .is_ok()
+                        .is_err()
                     {
-                        entries.push((path, original));
+                        for (restore_path, restore_permissions) in entries {
+                            let _ = std::fs::set_permissions(restore_path, restore_permissions);
+                        }
+                        return None;
                     }
+                    entries.push((path, original));
                 }
             }
         }
@@ -2473,6 +2601,26 @@ mod tests {
             .unwrap();
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_local_module_reexport_imported_without_prefix_is_detected() {
+        let dir = Dir::new("gate-local-use");
+        std::fs::write(dir.0.join("io.rs"), "pub use std::fs::read as load;\n").unwrap();
+        std::fs::write(
+            dir.0.join("lib.rs"),
+            "mod io; use io::load; pub fn f(p:&str){let _=load(p);}\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir.0, &[]).len(), 1);
+        let dir2 = Dir::new("gate-local-glob");
+        std::fs::write(dir2.0.join("io.rs"), "pub use std::fs::read as load;\n").unwrap();
+        std::fs::write(
+            dir2.0.join("lib.rs"),
+            "mod io; use io::*; pub fn f(p:&str){let _=load(p);}\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir2.0, &[]).len(), 1);
     }
 
     #[test]
