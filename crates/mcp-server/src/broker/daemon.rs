@@ -401,8 +401,6 @@ where
                 );
                 if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
                     traffic.close_accepting();
-                    quiet_exit.cancel();
-                    session_retirement.cancel();
                     drop(gate);
                     quiet_left = true;
                     break;
@@ -559,38 +557,26 @@ where
     }
 
     let retired = scope_retired.is_cancelled() || quiet_left;
-    if quiet_left {
-        // A request that began after the decision is answered first, and any traffic that
-        // arrived in the meantime restarts the quiet period: leaving never cuts one.
-        let quiet = quiet_period;
-        loop {
-            while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet)
-                && !stop.is_cancelled()
-                && !scope_retired.is_cancelled()
-                && !lease_state().0
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if stop.is_cancelled() || scope_retired.is_cancelled() || lease_state().0 {
-                if lease_state().0 {
-                    superseded = true;
-                }
-                break;
-            }
-            let gate = traffic.gate();
-            if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet {
-                // LSP clients rebind to the current build and replay their documents; MCP
-                // sessions are told why they end.
-                traffic.close_accepting();
-                quiet_exit.cancel();
-                session_retirement.cancel();
-                drop(gate);
-                break;
-            }
-        }
-    }
     drop(listener);
     drop(reservation);
+    if quiet_left {
+        // Requests accepted before the decision are answered before the sessions are told; the
+        // listener is already closed, so only the in-flight count extends this wait.
+        while traffic.in_flight() != 0
+            && !stop.is_cancelled()
+            && !scope_retired.is_cancelled()
+            && !lease_state().0
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if lease_state().0 {
+            superseded = true;
+        }
+        // LSP clients rebind to the current build and replay their documents; MCP sessions are
+        // told why they end.
+        quiet_exit.cancel();
+        session_retirement.cancel();
+    }
     // Sessions hear of a retirement only now: their client reconnects at once, and a connection
     // waiting in the backlog of a listener about to close would be reset instead of launching the
     // next backend.

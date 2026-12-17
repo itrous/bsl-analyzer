@@ -358,12 +358,8 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;
     let mut attempt = 0;
-    let mut first_key: Option<mcp_server::broker::SharedBackendKey> = None;
-    let mut first_error: Option<anyhow::Error> = None;
-    let (identity, mut stream) = loop {
+    let (identity, mut stream) = 'retry_loop: loop {
         let refresh = if context.initialize_params.is_some() {
-            // A rebind follows a retired backend, and one that retired because its executable was
-            // replaced is reached again only under the replacement's identity.
             mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint().map(|_| ())
         } else {
             mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
@@ -371,41 +367,31 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
         if let Err(error) = refresh {
             if attempt == 0 {
                 attempt = 1;
-                first_error = Some(error.into());
+                tracing::info!(%error, "refreshing the backend identity raced a replacement; retrying");
                 continue;
             }
             return Err(error.into());
         }
-        let identity = shared::identity(&root, &cache)?;
-        let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
-        if let (Some(error), Some(previous)) = (first_error.take(), first_key.as_ref()) {
-            if &key == previous {
-                return Err(error);
-            }
-            let stream = mcp_server::broker::proxy::connect_or_launch_stream(
+        let identities = shared::identity_variants(&root, &cache)?;
+        let mut last_error = None;
+        for identity in identities {
+            let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+            match mcp_server::broker::proxy::connect_or_launch_stream(
                 key,
                 backend_command(&root, &cache)?,
             )
-            .await?;
-            break (identity, stream);
+            .await
+            {
+                Ok(stream) => break 'retry_loop (identity, stream),
+                Err(error) => last_error = Some(error),
+            }
         }
         if attempt == 0 {
-            first_key = Some(key.clone());
+            attempt = 1;
+            tracing::info!(?last_error, "backend launch failed; retrying once after refresh");
+            continue;
         }
-        match mcp_server::broker::proxy::connect_or_launch_stream(
-            key,
-            backend_command(&root, &cache)?,
-        )
-        .await
-        {
-            Ok(stream) => break (identity, stream),
-            Err(error) if attempt == 0 => {
-                attempt = 1;
-                tracing::info!(%error, "backend launch raced an executable replacement; retrying");
-                first_error = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
+        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("broker backend unavailable")));
     };
     let bytes = serde_json::to_vec(context)?;
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;
