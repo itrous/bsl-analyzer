@@ -358,16 +358,40 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;
     let mut attempt = 0;
+    let mut first_key: Option<mcp_server::broker::SharedBackendKey> = None;
+    let mut first_error: Option<anyhow::Error> = None;
     let (identity, mut stream) = loop {
-        if context.initialize_params.is_some() {
+        let refresh = if context.initialize_params.is_some() {
             // A rebind follows a retired backend, and one that retired because its executable was
             // replaced is reached again only under the replacement's identity.
-            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint()?;
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint().map(|_| ())
         } else {
-            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()?;
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
+        };
+        if let Err(error) = refresh {
+            if attempt == 0 {
+                attempt = 1;
+                first_error = Some(error.into());
+                continue;
+            }
+            return Err(error.into());
         }
         let identity = shared::identity(&root, &cache)?;
         let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+        if let (Some(error), Some(previous)) = (first_error.take(), first_key.as_ref()) {
+            if &key == previous {
+                return Err(error);
+            }
+            let stream = mcp_server::broker::proxy::connect_or_launch_stream(
+                key,
+                backend_command(&root, &cache)?,
+            )
+            .await?;
+            break (identity, stream);
+        }
+        if attempt == 0 {
+            first_key = Some(key.clone());
+        }
         match mcp_server::broker::proxy::connect_or_launch_stream(
             key,
             backend_command(&root, &cache)?,
@@ -376,8 +400,9 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
         {
             Ok(stream) => break (identity, stream),
             Err(error) if attempt == 0 => {
-                attempt += 1;
+                attempt = 1;
                 tracing::info!(%error, "backend launch raced an executable replacement; retrying");
+                first_error = Some(error);
             }
             Err(error) => return Err(error),
         }
@@ -549,8 +574,9 @@ async fn relay_lsp(
                     match message {
                         Some(message) => {
                             if awaiting_rebind_ready
-                                && matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
-                                && confirms_rebind_publication(&message.decode()?, &documents)
+                                && (matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
+                                    && confirms_rebind_publication(&message.decode()?, &documents)
+                                    || !matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics"))
                             {
                                 awaiting_rebind_ready = false;
                             }

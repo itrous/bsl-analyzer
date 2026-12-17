@@ -82,8 +82,8 @@ fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
-/// A replacement is ready only when the file at the path is a complete executable: a
-/// script with its first line, or an image whose headers and segments fit.
+/// A replacement is ready only when the file at the path is a complete executable image
+/// of this host platform whose headers, segments and interpreter fit.
 fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     if file.seek(SeekFrom::Start(0)).is_err() {
@@ -188,6 +188,24 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
         if p_type == 1 {
             loadable = true;
             if offset.checked_add(filesz).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        if p_type == 3 {
+            if filesz == 0
+                || filesz > 4096
+                || offset.checked_add(filesz).is_none_or(|end| end > len)
+            {
+                return false;
+            }
+            let mut interp = vec![0u8; filesz as usize];
+            if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut interp).is_err()
+            {
+                return false;
+            }
+            let end = interp.iter().position(|b| *b == 0).unwrap_or(interp.len());
+            let Ok(path) = std::str::from_utf8(&interp[..end]) else { return false };
+            if std::fs::metadata(path).is_err() {
                 return false;
             }
         }
@@ -493,6 +511,9 @@ impl ExeWatch {
         if !self.settled(stamp) {
             return false;
         }
+        if self.running_executable && !executable_ready(&self.path) {
+            return false;
+        }
         let mut judged = self.judged.lock().unwrap_or_else(|p| p.into_inner());
         // Without Unix ctime a same-size rewrite can keep the whole stamp, so only a
         // platform that stamps writes may reuse an earlier verdict.
@@ -538,7 +559,10 @@ mod tests {
             image[5] = 1;
             image[6] = 1;
             image[16..18].copy_from_slice(&2u16.to_le_bytes());
+            #[cfg(target_arch = "x86_64")]
             image[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+            #[cfg(target_arch = "aarch64")]
+            image[18..20].copy_from_slice(&183u16.to_le_bytes());
             image[20..24].copy_from_slice(&1u32.to_le_bytes());
             image[32..40].copy_from_slice(&64u64.to_le_bytes());
             image[52..54].copy_from_slice(&64u16.to_le_bytes());

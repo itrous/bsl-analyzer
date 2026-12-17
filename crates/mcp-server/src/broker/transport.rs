@@ -132,7 +132,7 @@ pub async fn write_session_context<S>(io: &mut S, context: &[u8]) -> anyhow::Res
 where
     S: AsyncWrite + Unpin,
 {
-    anyhow::ensure!(context.len() <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 1 MiB");
+    anyhow::ensure!(context.len() <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 8 MiB");
     io.write_u8(0x20).await?;
     io.write_u32(context.len() as u32).await?;
     for chunk in context.chunks(MAX_DATA_CHUNK) {
@@ -151,7 +151,7 @@ where
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         anyhow::ensure!(io.read_u8().await? == 0x20, "expected session context record");
         let total = io.read_u32().await? as usize;
-        anyhow::ensure!(total <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 1 MiB");
+        anyhow::ensure!(total <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 8 MiB");
         let mut context = Vec::with_capacity(total);
         loop {
             let len = io.read_u32().await? as usize;
