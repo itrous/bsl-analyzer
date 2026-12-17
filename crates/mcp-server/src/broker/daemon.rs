@@ -393,13 +393,19 @@ where
             // Let reader tasks register bytes that arrived while the build was checked.
             tokio::task::yield_now().await;
             let gate = traffic.gate();
-            if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
+            if handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                && traffic.in_flight() == 0
+                && traffic.quiet_for() >= quiet_period
+            {
                 tracing::info!(
                     quiet_secs = traffic.quiet_for().as_secs(),
                     sessions = active.load(Ordering::SeqCst),
                     "shared backend superseded by a newer build and quiet; leaving"
                 );
-                if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
+                if handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                    && traffic.in_flight() == 0
+                    && traffic.quiet_for() >= quiet_period
+                {
                     traffic.close_accepting();
                     drop(gate);
                     quiet_left = true;
@@ -533,7 +539,8 @@ where
                     // executable is read last.
                     let superseded_build = match &supersede {
                         Some(policy) => {
-                            traffic.in_flight() == 0
+                            handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                                && traffic.in_flight() == 0
                                 && traffic.quiet_for() >= policy.quiet
                                 && (policy.superseded)()
                         }

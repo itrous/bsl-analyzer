@@ -483,7 +483,29 @@ async fn relay_lsp(
             {
                 RelayEvent::Control(control) => match control {
                     Some(LspControl::ScopeRetired { .. }) => {
-                        while let Ok(message) = backend.messages.try_recv() {
+                        loop {
+                            let message = match backend.messages.try_recv() {
+                                Ok(message) => Some(message),
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                    if pending.is_empty()
+                                        && pending_server.is_empty()
+                                        && active_progress.is_empty()
+                                    {
+                                        break;
+                                    }
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_millis(50),
+                                        backend.messages.recv(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(message)) => Some(message),
+                                        _ => break,
+                                    }
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                            };
+                            let Some(message) = message else { break };
                             match &message.route {
                                 Route::Response { id } => {
                                     pending.remove(id);
