@@ -2129,8 +2129,10 @@ fn scan_text_full_with_globals(
 /// `reader` (run on its own thread) must still be waiting after a while, and must complete with
 /// its real result once the pause is lifted. Returns that result.
 ///
-/// The wait is the proof that the file system was not touched: a read that had started would
-/// have finished (or failed on a sharing violation) at once, not blocked.
+/// The wait is the proof that a read going through the gate did not pass it: such a read would
+/// have finished (or failed on a sharing violation) at once, not blocked. On Linux an access
+/// observer additionally catches a raw read made before the gated operation; outside Linux there
+/// is no observer, and only the wait remains.
 pub fn assert_waits_for_pause<T: Send + 'static>(
     root: &Path,
     reader: impl FnOnce() -> T + Send + 'static,
@@ -2767,6 +2769,7 @@ mod tests {
         assert_eq!(defects.len(), 1, "{defects:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn assert_waits_for_pause_rejects_a_read_before_the_gated_operation() {
         let dir = Dir::new("gate-raw-read");
