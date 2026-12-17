@@ -965,6 +965,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+      # The Linux lint job cfg's out #[cfg(windows)] test code, and the MCP clippy covers
+      # another crate. Narrow on purpose: --all-features does not build on this target.
+      - name: Windows-only clippy (bsl-analyzer tests)
+        shell: bash
+        run: bash scripts/clippy-windows.sh
       - name: Analyzer CLI, diagnostics configuration and baselines
         shell: bash
         run: |

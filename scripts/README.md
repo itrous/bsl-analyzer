@@ -13,7 +13,7 @@
 Устанавливает pre-commit hook в `.git/hooks/`, который автоматически запускает перед каждым коммитом:
 
 - `cargo fmt --all -- --check`
-- `cargo clippy --all-targets --all-features -- -D warnings`
+- `cargo clippy --all-targets --all-features -- -D warnings` (на Windows хук запускает `bash scripts/clippy-windows.sh`: `cargo clippy -p bsl-analyzer --tests -- -D warnings`)
 
 ## release.sh
 

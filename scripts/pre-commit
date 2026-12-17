@@ -88,11 +88,26 @@ fi
 echo -e "${GREEN}✓ Formatting OK${NC}\n"
 
 echo -e "${YELLOW}[2/3] Running clippy...${NC}"
-if ! cargo clippy --all-targets --all-features -- -D warnings; then
-    echo -e "\n${RED}❌ Clippy found issues!${NC}"
-    echo -e "${YELLOW}Fix the issues above or add --no-verify to skip (not recommended)${NC}\n"
-    exit 1
-fi
+# Linux clippy cannot see test code under #[cfg(windows)]; on Windows lint it too. Narrow
+# on purpose: --all-features does not build there (tikv-jemalloc-sys), so the Windows leg
+# replaces the workspace-wide command instead of running after it.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo -e "${YELLOW}Running Windows-only clippy (cfg(windows) test code)...${NC}"
+        if ! bash scripts/clippy-windows.sh; then
+            echo -e "\n${RED}❌ Clippy found issues!${NC}"
+            echo -e "${YELLOW}Fix the issues above or add --no-verify to skip (not recommended)${NC}\n"
+            exit 1
+        fi
+        ;;
+    *)
+        if ! cargo clippy --all-targets --all-features -- -D warnings; then
+            echo -e "\n${RED}❌ Clippy found issues!${NC}"
+            echo -e "${YELLOW}Fix the issues above or add --no-verify to skip (not recommended)${NC}\n"
+            exit 1
+        fi
+        ;;
+esac
 echo -e "${GREEN}✓ Clippy OK${NC}\n"
 
 echo -e "${YELLOW}[3/3] Running tests...${NC}"
