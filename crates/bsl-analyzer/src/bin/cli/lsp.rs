@@ -408,13 +408,7 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
         .await
         {
             Ok(Ok((index, stream))) => break 'connected (identities[index].clone(), stream),
-            Ok(Err(error)) => {
-                if tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                }
-                return Err(error);
-            }
+            Ok(Err(error)) => return Err(error),
             Err(_) => {
                 return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
             }

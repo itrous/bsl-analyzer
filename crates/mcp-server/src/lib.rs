@@ -3628,6 +3628,14 @@ impl ServerHandler for McpServer {
         info
     }
 
+    async fn set_level(
+        &self,
+        _request: rmcp::model::SetLevelRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), rmcp::model::McpError> {
+        Ok(())
+    }
+
     /// The contract declaration is served as a resource rather than a tool on purpose: it
     /// is for feature detection by consumers, not work an agent does, and a tool would
     /// spend description tokens in every session to say so.
