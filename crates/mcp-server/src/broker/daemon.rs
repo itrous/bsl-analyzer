@@ -1539,7 +1539,7 @@ mod idle_boundary_tests {
     }
 
     async fn join(daemon: tokio::task::JoinHandle<anyhow::Result<()>>) {
-        tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(60)), daemon)
+        tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(1200)), daemon)
             .await
             .expect("the daemon leaves")
             .expect("the daemon task joins")

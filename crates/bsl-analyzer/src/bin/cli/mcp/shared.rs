@@ -174,7 +174,9 @@ fn fingerprint_platform_source(
             } else {
                 let snapshot = installed::AutoSnapshot::new(&context);
                 stamp_slot_snapshot(hasher, snapshot.location());
-                // Bundled help is stamped by the executable build fingerprint.
+                if !snapshot.location().exists() {
+                    hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
+                }
             }
         }
         Request::ExternalUrl(url) => {
@@ -191,8 +193,8 @@ fn fingerprint_platform_source(
             }
         }
         Request::Bundled => {
-            // The build fingerprint already identifies the bundled help version.
             hasher.update(b"bundled\0");
+            hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
         }
         Request::None => {
             hasher.update(b"none\0");
