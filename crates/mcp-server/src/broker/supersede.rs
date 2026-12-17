@@ -224,33 +224,43 @@ fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     true
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn executable_ready(path: &std::path::Path) -> bool {
-    use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let mut waited = std::time::Duration::ZERO;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if waited < std::time::Duration::from_millis(250) => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                waited += std::time::Duration::from_millis(10);
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let (dev, ino) = (meta.dev(), meta.ino());
+    let Ok(procs) = std::fs::read_dir("/proc") else { return true };
+    for proc_entry in procs.flatten() {
+        let name = proc_entry.file_name();
+        let pid = name.to_string_lossy();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(proc_entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+            let Ok(fd_meta) = std::fs::metadata(target) else { continue };
+            if fd_meta.dev() != dev || fd_meta.ino() != ino {
+                continue;
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
+            let fdinfo = proc_entry.path().join("fdinfo").join(fd.file_name());
+            // gate-exempt: checking open write flags of the replacement executable, not a source
+            let Ok(info) = std::fs::read_to_string(fdinfo) else { continue };
+            for line in info.lines() {
+                if let Some(flags) = line.strip_prefix("flags:") {
+                    if u32::from_str_radix(flags.trim(), 8).is_ok_and(|flags| flags & 3 != 0) {
+                        return false;
+                    }
+                }
             }
         }
     }
+    true
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn executable_ready(_path: &std::path::Path) -> bool {
+    true
 }
 
 #[cfg(not(unix))]
@@ -447,11 +457,12 @@ impl ExeWatch {
         {
             return None;
         }
+        let build = crate::broker::name::hash_open_file(&file, metadata.len()).ok()?;
         let after = self.path.metadata().ok().and_then(|meta| change_stamp(&meta))?;
         if after != stamp {
             return None;
         }
-        crate::broker::name::hash_open_file(&file, metadata.len()).ok()
+        Some(build)
     }
 
     pub fn superseded(&self) -> bool {
@@ -499,8 +510,43 @@ mod tests {
         assert!(!exe_supersedes(base + Duration::from_secs(1), base));
     }
 
+    fn executable_image(tag: &[u8]) -> Vec<u8> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut image = vec![0u8; 128];
+            image[..4].copy_from_slice(b"\x7fELF");
+            image[4] = 2;
+            image[5] = 1;
+            image[6] = 1;
+            image[16..18].copy_from_slice(&2u16.to_le_bytes());
+            image[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+            image[20..24].copy_from_slice(&1u32.to_le_bytes());
+            image[32..40].copy_from_slice(&64u64.to_le_bytes());
+            image[52..54].copy_from_slice(&64u16.to_le_bytes());
+            image[54..56].copy_from_slice(&56u16.to_le_bytes());
+            image[56..58].copy_from_slice(&1u16.to_le_bytes());
+            image[64..68].copy_from_slice(&1u32.to_le_bytes());
+            image[68..72].copy_from_slice(&5u32.to_le_bytes());
+            image[96..104].copy_from_slice(&128u64.to_le_bytes());
+            image[104..112].copy_from_slice(&128u64.to_le_bytes());
+            let digest = blake3::hash(tag);
+            image[120..128].copy_from_slice(&digest.as_bytes()[..8]);
+            image
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+            image.extend_from_slice(tag);
+            image
+        }
+    }
+
     fn write_at(path: &std::path::Path, content: &[u8], secs: u64) {
-        std::fs::write(path, content).unwrap();
+        if content.is_empty() {
+            std::fs::write(path, content).unwrap();
+        } else {
+            std::fs::write(path, executable_image(content)).unwrap();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

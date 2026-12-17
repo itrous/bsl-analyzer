@@ -321,9 +321,6 @@ impl LspChannel {
                 }
             }
             let _ = app_write.shutdown().await;
-            if let Some(session) = &traffic {
-                session.clear_pending();
-            }
         });
 
         Self {

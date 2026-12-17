@@ -61,7 +61,7 @@ impl Traffic {
         self.accepting.store(false, Ordering::SeqCst);
     }
 
-    fn is_accepting(&self) -> bool {
+    pub(crate) fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::SeqCst)
     }
 
@@ -1086,8 +1086,12 @@ impl SessionTraffic {
                 match message {
                     rmcp::model::JsonRpcMessage::Request(request) => {
                         let id = key_for_request_id(&request.id);
-                        *state.pending.entry(id).or_insert(0) += 1;
-                        self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            state.pending.entry(id)
+                        {
+                            entry.insert(1);
+                            self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     rmcp::model::JsonRpcMessage::Notification(notification) => {
                         if let rmcp::model::ClientNotification::CancelledNotification(cancelled) =

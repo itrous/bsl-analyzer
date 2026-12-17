@@ -362,10 +362,16 @@ where
                         Err(_) => return,
                     };
                     session_traffic_root.touch();
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
                     let context = match read_session_context(&mut conn).await {
                         Ok(context) => context,
                         Err(_) => return,
                     };
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
                     drop(handshake_slot);
                     session_traffic_root.touch();
                     let session = match handshake.adapter {

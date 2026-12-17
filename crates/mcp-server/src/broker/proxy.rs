@@ -249,7 +249,13 @@ async fn connect_with_launch<K: EndpointKey>(
             match connect_endpoint(key.endpoint_name()?, remaining.min(HANDSHAKE_TIMEOUT)).await {
                 Ok(stream) => {
                     if let Some(trusted) = verify_or_drop_peer(stream) {
-                        reap(&mut children);
+                        for mut child in children.drain(..) {
+                            let _ = std::thread::Builder::new().name("broker-reap".into()).spawn(
+                                move || {
+                                    let _ = child.wait();
+                                },
+                            );
+                        }
                         return Ok(trusted);
                     }
                     // Windows: the pre-existing pipe did not pass the trust gate.
