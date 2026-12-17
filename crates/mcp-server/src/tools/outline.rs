@@ -102,6 +102,9 @@ impl DefaultState {
 /// and the pair the answer carries.
 struct RequestedFile {
     abs: PathBuf,
+    /// The walked spelling before canonicalization; a pause covering the root the request
+    /// named must still hold when reading the canonical target.
+    walked: PathBuf,
     /// The path as the shared resolution returned it — before this tool joined it to the
     /// workspace root to open it. What an in-band refusal echoes, so that `outline` and
     /// `diagnostics file` name one file the same way; see [`resolve`].
@@ -165,8 +168,8 @@ fn resolve(
     // the classification below, where it is answered `not_in_workspace` — the same answer
     // `diagnostics file` gives it. Refusing here would make the two tools disagree about one
     // input, and then the shared code vocabulary stops being shared.
-    let abs = if resolved.is_absolute() { resolved } else { workspace_root.join(resolved) };
-    let abs = abs.canonicalize().unwrap_or(abs);
+    let walked = if resolved.is_absolute() { resolved } else { workspace_root.join(resolved) };
+    let abs = walked.canonicalize().unwrap_or_else(|_| walked.clone());
 
     let location = answer_location(roots, root_id, path, &abs)
         .map_err(|_| refuse("the path lies outside every registered source root"))?;
@@ -185,7 +188,7 @@ fn resolve(
             "no regular file lies at that path: nothing is there, or it is a directory",
         ));
     }
-    Ok(RequestedFile { abs, spelling, location })
+    Ok(RequestedFile { abs, walked, spelling, location })
 }
 
 /// The map of `symbols`, split per level into regions and declarations and fitted to a
@@ -449,8 +452,16 @@ pub(crate) fn answer(
         Ok(file) => file,
         Err(refusal) => return Ok(refusal.into_result(mode)),
     };
-    let text = match base_db::read_disk_text(&file.abs) {
-        Ok(text) => text,
+    let text = match base_db::read_disk_text_unless_paused_aliased(&file.abs, &file.walked) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return Ok(Refusal {
+                error: FileError::Unreadable,
+                detail: "source files are paused; retry after the pause".to_owned(),
+                path: file.spelling,
+            }
+            .into_result(mode))
+        }
         // Gone between the check above and the read: the file the caller named is not there,
         // which is the same fact `not_in_workspace` reports, not a reading failure.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

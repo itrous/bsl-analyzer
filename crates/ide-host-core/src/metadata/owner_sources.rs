@@ -14,6 +14,7 @@ pub(super) fn prepare(
     changed: Option<&[PathBuf]>,
 ) -> bool {
     let snapshot = db.workspace_configs_snapshot();
+    let _aliases = base_db::with_thread_path_aliases(super::root_walked_aliases(&snapshot));
     let dependencies: Vec<_> =
         snapshot.prepared_roots().into_iter().skip(snapshot.paths.len()).collect();
     if dependencies.is_empty() {

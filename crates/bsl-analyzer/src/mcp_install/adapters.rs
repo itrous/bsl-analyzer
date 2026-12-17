@@ -54,6 +54,7 @@ pub(super) struct RealFileStore;
 
 impl FileStore for RealFileStore {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        // gate-exempt: an editor or user MCP config file, never part of a configuration dump
         fs::read_to_string(path)
     }
 

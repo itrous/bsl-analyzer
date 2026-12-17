@@ -114,8 +114,13 @@ fn digest_fingerprint(hash: &[u8; 32]) -> u64 {
 /// the stats scan produces, or `None` if it is absent or not a regular file.
 /// Lets the event-driven drift path re-stat only the changed paths instead of
 /// walking the whole workspace — events are hints, this stat is the truth.
+#[cfg(test)]
 pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
-    let meta = std::fs::metadata(path).ok()?;
+    file_fingerprint_aliased(path, path)
+}
+
+pub(crate) fn file_fingerprint_aliased(canonical: &Path, walked: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(canonical).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -132,7 +137,9 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
             walked: PathBuf::new(),
             mtime,
             len: meta.len(),
-            content_hash: std::fs::read(path).ok().map(|bytes| *blake3::hash(&bytes).as_bytes()),
+            content_hash: stdx::read_gate::read_aliased(canonical, walked)
+                .ok()
+                .map(|bytes| *blake3::hash(&bytes).as_bytes()),
             stat: super::content_hash::StatIdentity::of(&meta),
             observed_at_ns: None,
             text_revision: None,
@@ -501,7 +508,11 @@ pub(crate) fn xml_semantic_hash_u64(xml_text: &str) -> u64 {
 }
 
 pub(crate) fn xml_semantic_hash_file(path: &Path) -> Option<[u8; 32]> {
-    let content = std::fs::read_to_string(path).ok()?;
+    xml_semantic_hash_file_aliased(path, path)
+}
+
+pub(crate) fn xml_semantic_hash_file_aliased(canonical: &Path, walked: &Path) -> Option<[u8; 32]> {
+    let content = String::from_utf8(stdx::read_gate::read_aliased(canonical, walked).ok()?).ok()?;
     Some(xml_semantic_hash(&content))
 }
 
@@ -523,7 +534,7 @@ fn xml_sig_hashes_within(stats: &[FileStat], bytes_in_flight: u64) -> Vec<Option
         .collect();
     let sizes: Vec<u64> = xml.iter().map(|&index| stats[index].len).collect();
     let hashed = super::byte_budget::map_largest_first(&sizes, bytes_in_flight, |at| {
-        xml_semantic_hash_file(&stats[xml[at]].canonical)
+        xml_semantic_hash_file_aliased(&stats[xml[at]].canonical, &stats[xml[at]].walked)
             .map(|h| u64::from_le_bytes(h[..8].try_into().expect("blake3 hash >= 8 bytes")))
     });
     let mut hashes = vec![None; stats.len()];

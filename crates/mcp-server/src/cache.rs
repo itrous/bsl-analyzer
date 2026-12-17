@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::workspace_lease::{inspect_lease_dir, LeaseSnapshot};
 
@@ -22,12 +22,47 @@ pub(crate) const SWEPT_DIR_PREFIX: &str = ".swept-";
 /// `lease_path` and the sweep reads it in sibling directories, so both take the name from here.
 pub(crate) const LEASE_FILE: &str = "writer.lease";
 pub(crate) const LEASE_LOCK_FILE: &str = "writer.lease.lock";
+/// Lock file that serializes a digest's scope registration with its removal. It lives in the
+/// cache family, never inside the digest directory: on Windows an open handle inside a
+/// directory makes renaming that directory fail.
+pub(crate) const DIGEST_LOCK_SUFFIX: &str = ".lock";
 pub(crate) const STALL_REPORT_FILE: &str = "bsl-graph-stall-report.txt";
 /// Records which workspace a cache directory was derived for; see `write_workspace_marker`.
 pub(crate) const WORKSPACE_MARKER_FILE: &str = "workspace.path";
+/// Suffix of the registration file a backend leaves in the family for the scope it serves
+/// (`<digest>.scope`, a plain file next to the digest directory). See `register_live_scope`.
+pub(crate) const SCOPE_REGISTRATION_SUFFIX: &str = ".scope";
+/// How long a registration counts as live without being renewed by a start. Also the time a
+/// superseded directory has to stay unwritten before `cache prune` may take it: a directory in
+/// use is written to far more often than this.
+pub const SCOPE_REGISTRATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const WORKSPACE_CACHE_SCOPE_ENV: &str = "BSL_MCP_CACHE_SCOPE";
 pub const WORKSPACE_CACHE_BASE_ENV: &str = "BSL_CACHE_DIR";
 const SCOPE_DOMAIN: &[u8] = b"bsl-analyzer/workspace-derived-cache/v1";
+
+pub(crate) fn digest_lock_path(family: &Path, digest: &str) -> PathBuf {
+    family.join(format!("{digest}{DIGEST_LOCK_SUFFIX}"))
+}
+
+/// Wait for the digest lock; a removal holding it is about to rename or delete this
+/// directory, so a starting backend must wait until that decision is complete.
+fn acquire_digest_lock(
+    family: &Path,
+    digest: &str,
+) -> Option<crate::workspace_lease::ExclusiveFileLock> {
+    const DIGEST_LOCK_WAIT: Duration = Duration::from_secs(5);
+    let lock_path = digest_lock_path(family, digest);
+    let deadline = Instant::now() + DIGEST_LOCK_WAIT;
+    loop {
+        match crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path) {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
 
 pub fn expected_scope_from_env() -> std::io::Result<Option<String>> {
     std::env::var_os(WORKSPACE_CACHE_SCOPE_ENV)
@@ -301,11 +336,30 @@ impl WorkspaceCacheLayout {
         validate_base_ancestor(&self.base_declared, &self.base)?;
         ensure_private_dir(&self.base.join("workspaces"))?;
         ensure_private_dir(&self.base.join("workspaces/v1"))?;
+        let digest_owned = self.root.file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        let digest_lock = match digest_owned.as_deref() {
+            Some(digest) => {
+                let mut acquired = None;
+                for _ in 0..6 {
+                    if let Some(lock) = acquire_digest_lock(&self.family, digest) {
+                        acquired = Some(lock);
+                        break;
+                    }
+                }
+                Some(acquired.ok_or_else(|| {
+                    invalid("workspace cache digest lock is busy during startup; refusing to race its removal")
+                })?)
+            }
+            None => None,
+        };
         ensure_private_dir(&self.root)?;
         if self.root.canonicalize()? != self.root {
             return Err(invalid("workspace cache path changed during startup"));
         }
         self.write_workspace_marker();
+        self.write_live_scope();
+        drop(digest_lock);
+        self.cover_sources_with_pause_gate();
         self.sweep_abandoned_siblings();
         Ok(())
     }
@@ -326,6 +380,7 @@ impl WorkspaceCacheLayout {
         let Some(workspace) = self.workspace.as_deref() else { return };
         let marker = self.root.join(WORKSPACE_MARKER_FILE);
         let content = workspace.as_os_str().as_encoded_bytes();
+        // gate-exempt: the cache directory marker, not a configuration source
         if std::fs::read(&marker).is_ok_and(|existing| existing == content) {
             return;
         }
@@ -335,6 +390,59 @@ impl WorkspaceCacheLayout {
         if std::fs::write(&staged, content).is_err() || std::fs::rename(&staged, &marker).is_err() {
             let _ = std::fs::remove_file(&staged);
         }
+    }
+
+    /// Record that a backend serves this scope NOW, in `<family>/<digest>.scope`.
+    ///
+    /// The digest directory cannot say which of several digests of one living tree is current:
+    /// the scope changes with the extension topology and the exclusions, and an old digest looks
+    /// exactly like a new one that nobody has started yet. A start renews this record, so
+    /// "registered" means a backend came up under that digest within
+    /// [`SCOPE_REGISTRATION_TTL`], and `cache prune` can tell a digest somebody still starts from
+    /// one nobody does. Content: epoch seconds, a newline, the workspace path. A workspace path
+    /// that is not UTF-8 is not registered, which only means its directories are never judged
+    /// superseded.
+    ///
+    /// Best effort and replaced by a rename, like the marker. Serialized with cache removal
+    /// through the digest's writer lock: a sweep or `cache prune` holding that lock has already
+    /// re-checked the registrations and is about to rename the directory away, so a late
+    /// registration must not be written into the gap and then forgotten with it.
+    #[cfg(test)]
+    pub(crate) fn register_live_scope(&self) {
+        if self.workspace.as_deref().and_then(Path::to_str).is_none() {
+            return;
+        }
+        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
+        let Some(_lock) = acquire_digest_lock(&self.family, digest) else { return };
+        // The directory may have been removed while this start waited for the lock.
+        if !self.root.is_dir() {
+            return;
+        }
+        self.write_live_scope();
+    }
+
+    fn write_live_scope(&self) {
+        let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
+        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let target = self.family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}"));
+        let staged = self
+            .family
+            .join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}.{}.tmp", std::process::id()));
+        if std::fs::write(&staged, format!("{secs}\n{workspace}")).is_err()
+            || std::fs::rename(&staged, &target).is_err()
+        {
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+
+    /// Name the workspace as a tree whose sources an external tool may ask this process to stop
+    /// reading (`stdx::read_gate`). The gate also resolves the root's canonical spelling.
+    fn cover_sources_with_pause_gate(&self) {
+        let Some(workspace) = self.workspace.as_deref() else { return };
+        stdx::read_gate::register(workspace);
     }
 
     /// `ensure` can run more than once per process and a scan of thousands of entries is not
@@ -366,32 +474,90 @@ impl WorkspaceCacheLayout {
     /// processes (measured: every "live" pid in 400 lease files belonged to node, cmd or
     /// python). A stale heartbeat alone is not enough either - an idle cache of a tree that
     /// still exists is wanted, and two digests of one existing tree prove nothing about which
-    /// is current - so a directory goes only when the tree it served is gone too.
+    /// is current - so a directory goes only when the tree it served is gone too, or when a
+    /// registration (see `register_live_scope`) names ANOTHER digest as current.
     fn sweep_family(&self) {
+        self.sweep_family_at(std::time::SystemTime::now());
+    }
+
+    /// [`Self::sweep_family`] at a given moment, so the age rules can be exercised.
+    ///
+    /// Besides a directory whose tree is gone, it takes one that is provably not the current
+    /// digest of a tree that is still there: another digest of the tree is registered by a live
+    /// backend, this one is registered by nobody and has not been written to for
+    /// [`SCOPE_REGISTRATION_TTL`], and nothing holds its lease. The rule is the one `cache
+    /// prune` reports as `Superseded` (`cache_inventory::sweep_supersedes`).
+    pub(crate) fn sweep_family_at(&self, now: std::time::SystemTime) {
         if self.origin != CacheOrigin::Default {
             return;
         }
+        let registrations = crate::cache_inventory::try_read_registrations(&self.family).ok();
         let Ok(entries) = std::fs::read_dir(&self.family) else { return };
-        for entry in entries.take(SWEEP_ENTRY_LIMIT).flatten() {
+        let mut considered = 0usize;
+        for entry in entries.flatten() {
             let path = entry.path();
             // `file_type` does not follow symlinks, so a link is never descended into.
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if !is_dir || path == self.root {
                 continue;
             }
+            if considered >= SWEEP_ENTRY_LIMIT {
+                break;
+            }
+            considered += 1;
             let name = entry.file_name();
+            let raw_name = name.to_string_lossy().into_owned();
+            let digest = raw_name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(&raw_name);
+            let lock_path = digest_lock_path(&self.family, digest);
             if name.as_encoded_bytes().starts_with(SWEPT_DIR_PREFIX.as_bytes()) {
                 // An earlier sweep claimed it and was stopped mid-removal.
-                let _ = std::fs::remove_dir_all(&path);
-            } else if is_abandoned(&path) {
+                if let Ok(Some(_lock)) =
+                    crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                    forget_registration(&self.family, digest);
+                }
+            } else {
+                let abandoned = is_abandoned(&path);
+                let superseded = |registrations: &crate::cache_inventory::Registrations| {
+                    crate::cache_inventory::sweep_supersedes(&path, now, registrations)
+                };
+                let listed = abandoned || registrations.as_ref().is_some_and(superseded);
+                if !listed {
+                    continue;
+                }
                 // Claimed by a rename first: a process can exit in the middle of a removal, and a
                 // half-removed directory may no longer hold what named its tree, so it would stay
                 // forever. A claimed name is finished by whichever sweep sees it next.
                 let mut claimed = OsString::from(SWEPT_DIR_PREFIX);
                 claimed.push(&name);
                 let claimed = self.family.join(claimed);
-                if std::fs::rename(&path, &claimed).is_ok() {
+                // The lock lives in the family, outside the directory being renamed, and is
+                // shared with registration so a start cannot slip between the final check
+                // and the rename.
+                let Ok(Some(_claim_lock)) =
+                    crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
+                else {
+                    continue;
+                };
+                let abandoned_now = is_abandoned(&path);
+                let removable_now = if abandoned_now {
+                    // A workspace whose tree is provably gone is swept whether or not a
+                    // recent registration still names this digest: registration only
+                    // decides between two digests of a tree that still exists.
+                    true
+                } else {
+                    match crate::cache_inventory::try_read_registrations(&self.family) {
+                        Ok(found) => {
+                            !crate::cache_inventory::digest_is_live_in(&found, &raw_name, now)
+                                && superseded(&found)
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if removable_now && std::fs::rename(&path, &claimed).is_ok() {
                     let _ = std::fs::remove_dir_all(&claimed);
+                    forget_registration(&self.family, &raw_name);
                 }
             }
         }
@@ -467,6 +633,27 @@ impl WorkspaceCacheLayout {
 
 /// Liveness comes from the lease (a fresh one always wins); identity comes from the lease's
 /// workspace and, failing that, from the marker `ensure` leaves in every directory.
+/// Drop the registration of a digest directory that has been removed. `name` may be a
+/// `.swept-` claim. Best effort: an orphaned registration names a directory that no longer
+/// exists and is ignored by every reader.
+pub(crate) fn forget_registration(family: &Path, name: &str) {
+    let digest = name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(name);
+    // Finishing removal of `<digest>` (normal or `.swept-<digest>`) must not drop a
+    // registration a fresh start has already written for a re-created `<digest>` directory.
+    let registration = family.join(format!("{digest}{SCOPE_REGISTRATION_SUFFIX}"));
+    // gate-exempt: cache family bookkeeping, not a configuration source
+    let before = std::fs::read(&registration).ok();
+    if family.join(digest).symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    // A registration written while the digest is gone must not be erased by the tail of an
+    // older removal: only remove the exact registration observed before the directory check.
+    // gate-exempt: cache family bookkeeping, not a configuration source
+    if std::fs::read(&registration).ok() == before {
+        let _ = std::fs::remove_file(&registration);
+    }
+}
+
 pub(crate) fn is_abandoned(dir: &Path) -> bool {
     match inspect_lease_dir(dir) {
         LeaseSnapshot::Fresh => false,
@@ -480,6 +667,7 @@ pub(crate) fn is_abandoned(dir: &Path) -> bool {
 /// The tree recorded in `dir`'s marker is provably gone. No marker, an empty or undecodable
 /// one, or a relative path proves nothing.
 fn marked_tree_is_gone(dir: &Path) -> bool {
+    // gate-exempt: the cache directory marker, not a configuration source
     let Ok(bytes) = std::fs::read(dir.join(WORKSPACE_MARKER_FILE)) else { return false };
     let Ok(text) = String::from_utf8(bytes) else { return false };
     !text.is_empty() && tree_is_gone(Path::new(&text))
@@ -520,8 +708,10 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 /// directories measured held only a 51 MB `.prev`). Anything else inside, even beside the log,
 /// makes the directory unidentifiable, so it stays.
 fn is_lone_stale_log(dir: &Path) -> bool {
-    let Ok(mut entries) = std::fs::read_dir(dir) else { return false };
-    let (Some(Ok(only)), None) = (entries.next(), entries.next()) else { return false };
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let entries: Vec<_> =
+        entries.flatten().filter(|entry| entry.file_name() != LEASE_LOCK_FILE).collect();
+    let [only] = entries.as_slice() else { return false };
     if rotated_log_path(&daemon_log_in(dir)).is_none_or(|trail| only.path() != trail) {
         return false;
     }
@@ -2026,6 +2216,7 @@ mod tests {
             let left: Vec<_> = std::fs::read_dir(family.dir.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
+                .filter(|name| !name.to_string_lossy().ends_with(DIGEST_LOCK_SUFFIX))
                 .collect();
             assert_eq!(left, [OsString::from("current")]);
         }

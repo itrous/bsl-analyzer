@@ -340,6 +340,7 @@ impl DiagnosticsBaselineSnapshot {
         // after them would describe whatever a concurrent write left behind, and the
         // stale content would then match on every later comparison.
         let ground = entry_ground(&project.root, &resolved.project_path);
+        // gate-exempt: the diagnostics baseline store, written only by this tool
         let bytes = match std::fs::read(&resolved.path) {
             Ok(bytes) => bytes,
             Err(error) => {

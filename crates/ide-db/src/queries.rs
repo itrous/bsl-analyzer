@@ -225,93 +225,138 @@ pub fn weaving_target<'db>(
     Some(hir::WeavingModuleId::new(db, ext_file, base_file))
 }
 
+/// Derive a canonical→walked prefix alias from the recorded walked spelling of a
+/// module file, covering sibling metadata files (form XML, descriptors) reached by
+/// building paths from the canonical module path.
+fn walked_prefix_alias_for_file(
+    db: &dyn RootDatabase,
+    file_path: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let snapshot = db.frozen_file_content_snapshot()?;
+    let walked =
+        snapshot.disk_alias(file_path).or_else(|| snapshot.derived_disk_alias(file_path))?;
+    if walked == file_path {
+        return None;
+    }
+    let canonical_components: Vec<_> = file_path.components().collect();
+    let walked_components: Vec<_> = walked.components().collect();
+    let mut common = 0usize;
+    while common < canonical_components.len().min(walked_components.len())
+        && canonical_components[canonical_components.len() - 1 - common]
+            == walked_components[walked_components.len() - 1 - common]
+    {
+        common += 1;
+    }
+    let (canonical_prefix, walked_prefix): (std::path::PathBuf, std::path::PathBuf) = if common == 0
+    {
+        (file_path.to_path_buf(), walked.clone())
+    } else {
+        (
+            canonical_components[..canonical_components.len() - common].iter().collect(),
+            walked_components[..walked_components.len() - common].iter().collect(),
+        )
+    };
+    if canonical_prefix.as_os_str().is_empty()
+        || walked_prefix.as_os_str().is_empty()
+        || canonical_prefix == walked_prefix
+    {
+        return Some((file_path.to_path_buf(), walked));
+    }
+    Some((canonical_prefix, walked_prefix))
+}
+
 #[salsa::tracked(lru = 128, heap_size = heap_estimate::module_metadata_heap, returns(clone))]
 pub fn module_metadata_query<'db>(
     db: &'db dyn RootDatabase,
     file_id_input: FileIdInput<'db>,
 ) -> Arc<hir::ModuleMetadata> {
     let _span = tracing::info_span!("module_metadata", ?file_id_input).entered();
-    let file_id = file_id_input.file_id(db);
+    crate::metadata::with_db_cancel_hook(db, || {
+        let file_id = file_id_input.file_id(db);
 
-    let file_path = match crate::vfs_helpers::get_file_path(db, file_id) {
-        Some(path) => path,
-        None => {
-            tracing::debug!("Could not determine file path for metadata");
-            return Arc::new(hir::ModuleMetadata::unknown(bsl_metadata::ModuleType::Unknown));
+        let file_path = match crate::vfs_helpers::get_file_path(db, file_id) {
+            Some(path) => path,
+            None => {
+                tracing::debug!("Could not determine file path for metadata");
+                return Arc::new(hir::ModuleMetadata::unknown(bsl_metadata::ModuleType::Unknown));
+            }
+        };
+
+        let _walked_alias =
+            base_db::with_thread_path_aliases(walked_prefix_alias_for_file(db, &file_path));
+        let mut metadata = crate::metadata::build_module_metadata(&file_path, None);
+
+        match metadata.module_type {
+            bsl_metadata::ModuleType::HTTPServiceModule => {
+                if let Some(http_service) = db.http_service_for_file_id(file_id) {
+                    metadata.http_service = Some(http_service);
+                    return Arc::new(metadata);
+                }
+            }
+            bsl_metadata::ModuleType::WebServiceModule => {
+                if let Some(web_service) = db.web_service_for_file_id(file_id) {
+                    metadata.web_service = Some(web_service);
+                    return Arc::new(metadata);
+                }
+            }
+            _ => {}
         }
-    };
 
-    let mut metadata = crate::metadata::build_module_metadata(&file_path, None);
+        // Resolve via `get_configuration` (an object-safe `RootDatabase` method) rather
+        // than the free `load_configuration` query, so the build-scoped config cache is
+        // consulted and the configuration is not reloaded per batch database. The LSP
+        // database has no cache attached and falls through to the salsa query.
+        let configuration = if let Some(source) = db.source_module_metadata(file_id) {
+            metadata = source;
+            None
+        } else {
+            let configuration = db.get_configuration(file_id);
+            metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
+            configuration
+        };
 
-    match metadata.module_type {
-        bsl_metadata::ModuleType::HTTPServiceModule => {
-            if let Some(http_service) = db.http_service_for_file_id(file_id) {
-                metadata.http_service = Some(http_service);
-                return Arc::new(metadata);
+        // `get_configuration` selects the raw config root that owns this path. For a
+        // common module body in an extension that leaves the adopted metadata at its
+        // overlay defaults (for example omitted ReturnValuesReuse). Resolve the owner
+        // by its name through this file's visibility chain so module-level consumers
+        // receive the same effective metadata as per-name lookups and object resolvers.
+        if metadata.module_type == bsl_metadata::ModuleType::CommonModule {
+            let raw_module =
+                metadata.common_module.clone().or_else(|| db.common_module_for_file_id(file_id));
+            if let Some(raw_module) = raw_module {
+                if let Some(effective) = db.resolve_common_module(file_id, raw_module.name()) {
+                    metadata.execution_context = Some(hir::compute_execution_context(&effective));
+                    metadata.common_module = Some(effective);
+                }
             }
         }
-        bsl_metadata::ModuleType::WebServiceModule => {
-            if let Some(web_service) = db.web_service_for_file_id(file_id) {
-                metadata.web_service = Some(web_service);
-                return Arc::new(metadata);
-            }
+
+        if let (Some(config), Some((root, canonical, kind))) =
+            (configuration.as_deref(), db.external_root_of_path(&file_path))
+        {
+            crate::metadata::attach_external_owner(
+                &mut metadata,
+                &file_path,
+                &root,
+                &canonical,
+                kind,
+                config,
+            );
         }
-        _ => {}
-    }
 
-    // Resolve via `get_configuration` (an object-safe `RootDatabase` method) rather
-    // than the free `load_configuration` query, so the build-scoped config cache is
-    // consulted and the configuration is not reloaded per batch database. The LSP
-    // database has no cache attached and falls through to the salsa query.
-    let configuration = if let Some(source) = db.source_module_metadata(file_id) {
-        metadata = source;
-        None
-    } else {
-        let configuration = db.get_configuration(file_id);
-        metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
-        configuration
-    };
-
-    // `get_configuration` selects the raw config root that owns this path. For a
-    // common module body in an extension that leaves the adopted metadata at its
-    // overlay defaults (for example omitted ReturnValuesReuse). Resolve the owner
-    // by its name through this file's visibility chain so module-level consumers
-    // receive the same effective metadata as per-name lookups and object resolvers.
-    if metadata.module_type == bsl_metadata::ModuleType::CommonModule {
-        let raw_module =
-            metadata.common_module.clone().or_else(|| db.common_module_for_file_id(file_id));
-        if let Some(raw_module) = raw_module {
-            if let Some(effective) = db.resolve_common_module(file_id, raw_module.name()) {
-                metadata.execution_context = Some(hir::compute_execution_context(&effective));
-                metadata.common_module = Some(effective);
-            }
+        if matches!(metadata.module_type, bsl_metadata::ModuleType::IntegrationServiceModule)
+            && metadata.integration_service.is_none()
+        {
+            metadata.integration_service = db.integration_service_for_file_id(file_id);
         }
-    }
 
-    if let (Some(config), Some((root, canonical, kind))) =
-        (configuration.as_deref(), db.external_root_of_path(&file_path))
-    {
-        crate::metadata::attach_external_owner(
-            &mut metadata,
-            &file_path,
-            &root,
-            &canonical,
-            kind,
-            config,
-        );
-    }
+        if let Some(merged) = borrowed_form_with_base_attributes(db, file_id, &file_path, &metadata)
+        {
+            metadata.form = Some(merged);
+        }
 
-    if matches!(metadata.module_type, bsl_metadata::ModuleType::IntegrationServiceModule)
-        && metadata.integration_service.is_none()
-    {
-        metadata.integration_service = db.integration_service_for_file_id(file_id);
-    }
-
-    if let Some(merged) = borrowed_form_with_base_attributes(db, file_id, &file_path, &metadata) {
-        metadata.form = Some(merged);
-    }
-
-    Arc::new(metadata)
+        Arc::new(metadata)
+    })
 }
 
 /// The form of an extension's borrowed form module with the attributes of the

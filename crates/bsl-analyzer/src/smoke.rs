@@ -78,6 +78,7 @@ impl Default for Budgets {
 impl Budgets {
     pub fn load_or_default(path: Option<&Path>) -> Self {
         let Some(path) = path else { return Self::default() };
+        // gate-exempt: the budgets file named on the smoke command line, not a source
         match std::fs::read_to_string(path).and_then(|s| {
             serde_json::from_str::<Budgets>(&s)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))

@@ -92,8 +92,7 @@ impl GlobalState {
         self.workspace_root = Some(root);
         self.project = Some(project);
         self.project_rejected = false;
-        self.update_diagnostics_config();
-        self.update_features_config();
+        self.apply_view_configs_or_defer();
         if diff_base_changed {
             self.request_scope_rebuild();
             self.maybe_spawn_scope_build();
@@ -119,9 +118,62 @@ impl GlobalState {
     /// the state is left untouched: the initial load then has no workspace at
     /// all, and a live reload keeps serving the last valid project. The caller
     /// surfaces the error to the client.
+    /// Whether any root this workspace reads sources from is covered by a source pause now.
+    pub(crate) fn project_roots_paused(&self) -> bool {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree) {
+            return true;
+        }
+        if self.config_extends_paths.iter().any(|path| stdx::read_gate::is_paused_tree(path)) {
+            return true;
+        }
+        let Some(project) = self.project.as_ref() else { return false };
+        project.source_roots().iter().any(|path| stdx::read_gate::is_paused_tree(path))
+            || project
+                .extension_paths()
+                .iter()
+                .any(|(_, path)| stdx::read_gate::is_paused_tree(path))
+            || project
+                .external_paths()
+                .iter()
+                .any(|(_, path)| stdx::read_gate::is_paused_tree(path))
+            || project
+                .semantic_dependency_roots()
+                .iter()
+                .any(|path| stdx::read_gate::is_paused_tree(path))
+            || project.configuration_path().is_some_and(stdx::read_gate::is_paused_tree)
+    }
+
+    /// A config reload would block on a paused root, existing parent, or a parent
+    /// newly named by an edit to the workspace config.
+    pub(crate) fn config_reload_paused(&self) -> bool {
+        self.project_roots_paused()
+            || self
+                .workspace_root
+                .as_deref()
+                .is_some_and(project_model::workspace_config_extends_paused)
+            || self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree)
+    }
+
+    /// Re-apply diagnostics/features configuration unless a source pause covers the roots;
+    /// in that case defer to the event loop so the main thread never waits out the pause.
+    pub(crate) fn apply_view_configs_or_defer(&mut self) {
+        if self.project_roots_paused() {
+            self.pending_paused_view_config = true;
+        } else {
+            self.update_diagnostics_config();
+            self.update_features_config();
+        }
+    }
+
     pub fn set_workspace_root(&mut self, root: PathBuf) -> Result<(), project_model::ProjectError> {
         let start = Instant::now();
         tracing::info!(?root, "setting workspace root");
+        // The documented pause signal lives at the workspace root, whatever nested source
+        // roots the loader scans; cover it before the first project read, and wait for a
+        // pause already in force before snapshotting project topology (existence checks
+        // during discovery do not go through a gated file read themselves).
+        stdx::read_gate::register(&root);
+        stdx::read_gate::wait_until_open(&root, &|| false);
 
         let project = match project_model::Project::new(&root) {
             Ok(project) => project,
@@ -309,6 +361,9 @@ impl GlobalState {
         let take_start = Instant::now();
         let changed_files = self.vfs.write().take_changes();
         let vfs_take_elapsed_ms = take_start.elapsed().as_millis() as u64;
+        let touched: rustc_hash::FxHashSet<vfs::FileId> =
+            changed_files.iter().map(|file| file.file_id).collect();
+        self.flush_pending_closed_rekeys(&touched);
         if changed_files.is_empty() {
             tracing::debug!(vfs_take_elapsed_ms, "process_changes: no VFS changes");
             return ChangeOutcome::default();
@@ -452,6 +507,9 @@ impl GlobalState {
         if config_file_changed {
             if suppress_metadata_bump {
                 tracing::debug!("suppressing project reload during initial sync");
+            } else if self.config_reload_paused() {
+                self.pending_paused_config_reload = true;
+                config_file_changed = false;
             } else if self.reload_project_config() {
                 call_hierarchy_structural_change = true;
             } else {
@@ -507,7 +565,11 @@ impl GlobalState {
         if !suppress_metadata_bump && !changed_listed_bodies.is_empty() {
             let paths: Vec<_> =
                 changed_listed_bodies.iter().map(|(_, path)| path.clone()).collect();
-            self.refresh_metadata_substrate(&paths);
+            if self.project_roots_paused() {
+                self.pending_paused_metadata_substrate.extend(paths);
+            } else {
+                self.refresh_metadata_substrate(&paths);
+            }
         }
 
         if !suppress_metadata_bump {
@@ -1213,6 +1275,61 @@ impl GlobalState {
     pub fn refresh_metadata_substrate(&mut self, changed_paths: &[PathBuf]) -> bool {
         let vfs = LspVfs(&self.vfs);
         self.analysis_host.refresh_metadata_substrate(&vfs, changed_paths)
+    }
+
+    /// Re-key closed documents whose disk re-read was deferred by a source pause. Runs after
+    /// the pause covering their path ends, so an overlay equal to the disk bytes still drops
+    /// even when the reloaded copy deduplicates in the VFS.
+    fn flush_pending_closed_rekeys(&mut self, touched: &rustc_hash::FxHashSet<vfs::FileId>) {
+        if self.pending_closed_rekeys.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_closed_rekeys);
+        let mut retry = Vec::new();
+        let mut rekeyed = 0usize;
+        for (file_id, path, preserve_on_missing) in pending {
+            if touched.contains(&file_id) || self.open_files.contains(&file_id) {
+                continue;
+            }
+            if stdx::read_gate::is_paused(&path) {
+                retry.push((file_id, path, preserve_on_missing));
+                continue;
+            }
+            match stdx::read_gate::read_unless_paused(&path) {
+                Ok(Some(bytes)) => {
+                    if let Some(text) = base_db::decode_disk_bytes(&bytes) {
+                        // Keep the VFS content hash in step with the disk text, like the
+                        // ordinary didClose path does, so a later disk change equal to the
+                        // old buffer does not dedup into nothing.
+                        self.vfs.write().set_file_contents(
+                            vfs::VfsPath::new(path.clone()),
+                            Some(Arc::from(text.as_str())),
+                        );
+                        self.analysis_host.request_cancellation();
+                        let db = self.analysis_host.raw_database_mut();
+                        ide_host_core::set_file_text_source(
+                            db,
+                            file_id,
+                            ide_host_core::FileTextSource::Disk(&text),
+                        );
+                        rekeyed += 1;
+                    } else {
+                        retry.push((file_id, path, preserve_on_missing));
+                    }
+                }
+                Ok(None) => retry.push((file_id, path, preserve_on_missing)),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && !preserve_on_missing => {}
+                Err(_) => retry.push((file_id, path, preserve_on_missing)),
+            }
+        }
+        if !retry.is_empty() {
+            retry.extend(std::mem::take(&mut self.pending_closed_rekeys));
+            self.pending_closed_rekeys = retry;
+        }
+        if rekeyed > 0 {
+            self.mark_workspace_batch_dirty();
+        }
     }
 
     pub fn warm_metadata_cache(&mut self) {

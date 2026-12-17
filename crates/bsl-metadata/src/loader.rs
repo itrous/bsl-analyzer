@@ -4,6 +4,7 @@ use crate::metadata_object::{MdoType, MetadataObject};
 use crate::xml_parser;
 use bsl_conventions::DirTree;
 use rayon::prelude::*;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,6 +59,11 @@ fn load_from_directory_impl(
     let scope = ScopedFs::new(excluded);
     let _span = tracing::info_span!("load_from_directory", ?path, include_inspection).entered();
 
+    // Held back, never refused: a caller above turns a failed load into an empty configuration
+    // and caches it, so an error here would outlive the pause it was caused by. The wait is
+    // bounded by the pause lease. A load already past this point is not interrupted.
+    stdx::read_gate::wait_until_open(path, &|| false);
+
     // Reaching this under an exclusive-pool job means a pre-pool warm-up missed
     // this config root: the load is about to park a build worker for a whole
     // configuration's XML parse. `off_exclusive_pool` keeps that from
@@ -79,14 +85,14 @@ fn load_from_directory_impl(
         path,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
     )
-    .and_then(|file| fs::read_to_string(file).ok())
+    .and_then(|file| stdx::read_gate::read_to_string(file).ok())
     .and_then(|xml| Configuration::from_xml_str(&xml).ok())
     {
         config.apply_source_header(&header);
     }
     if include_inspection {
         for object in discover_read_object_structure(path, &scope) {
-            if let Some(value) = fs::read_to_string(object.main)
+            if let Some(value) = stdx::read_gate::read_to_string(object.main)
                 .ok()
                 .and_then(|xml| crate::read_object::ReadObject::from_xml(&xml, object.kind).ok())
             {
@@ -597,7 +603,7 @@ fn load_common_attributes(
 ) -> crate::common_attribute::CommonAttributeSet {
     let mut set = crate::common_attribute::CommonAttributeSet::default();
     for (_, path) in loose_xml_children(scope, dir) {
-        match fs::read_to_string(&path) {
+        match stdx::read_gate::read_to_string(&path) {
             Ok(xml) => set.push_parsed(parse_common_attribute_from_text(&xml)),
             Err(error) => {
                 tracing::warn!(?path, %error, "common attribute XML is unreadable");
@@ -634,7 +640,7 @@ fn collect_subsystems(
     for entry in entries {
         let path = entry.path();
         if path.is_file() && bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION) {
-            if let Ok(xml) = fs::read_to_string(&path) {
+            if let Ok(xml) = stdx::read_gate::read_to_string(&path) {
                 if let Ok(mut subsystem) = xml_parser::parse_subsystem_xml(&xml) {
                     subsystem.set_source_identity(root, &path);
                     out.push(subsystem);
@@ -672,7 +678,7 @@ fn load_common_modules_parallel(
             let module_bin_path =
                 probe_ext_child(scope, &module_dir, bsl_conventions::ConventionalName::ModuleBin);
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut module = xml_parser::parse_common_module_xml(&xml).ok()?;
 
             let is_protected = module_bin_path.is_some() && module_bsl_path.is_none();
@@ -755,13 +761,13 @@ where
             if path.is_dir() {
                 let name = path.file_name()?.to_str()?;
                 let xml_path = probe_sibling_xml(scope, dir, name)?;
-                let main_xml = fs::read_to_string(&xml_path).ok()?;
+                let main_xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
                 // A sidecar that exists but cannot be read as text goes on as empty text:
                 // it does not parse, so the items are recorded as unreadable, not absent.
                 let predefined_xml =
                     probe_ext_child(scope, &path, bsl_conventions::ConventionalName::PredefinedXml)
                         .map(|p| {
-                            fs::read_to_string(&p).unwrap_or_else(|error| {
+                            stdx::read_gate::read_to_string(&p).unwrap_or_else(|error| {
                         tracing::warn!(%error, path = %p.display(), "cannot read Predefined.xml");
                         String::new()
                     })
@@ -787,7 +793,7 @@ where
                                 bsl_conventions::ConventionalName::ContentXml.canonical(),
                             ],
                         )
-                        .and_then(|file| fs::read_to_string(file).ok())
+                        .and_then(|file| stdx::read_gate::read_to_string(file).ok())
                         .and_then(|xml| crate::source_content::parse_exchange_plan_content(&xml));
                         object.read_properties.exchange_plan_content_complete = content.is_some();
                         object.read_properties.exchange_plan_content = content;
@@ -801,7 +807,7 @@ where
                     return None;
                 }
 
-                let xml = fs::read_to_string(&path).ok()?;
+                let xml = stdx::read_gate::read_to_string(&path).ok()?;
                 let mut object = build_metadata_object(&xml, None, &parser, include_inspection)?;
                 if include_inspection {
                     let origin = source_origin(&path);
@@ -1631,7 +1637,7 @@ fn load_enums_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut object =
                 xml_parser::parse_enum_xml_with_options(&xml, include_inspection).ok()?;
             if include_inspection {
@@ -1670,7 +1676,7 @@ fn load_constants_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut object =
                 xml_parser::parse_constant_xml_with_options(&xml, include_inspection).ok()?;
             if include_inspection {
@@ -1710,7 +1716,7 @@ fn load_registers_by_type_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut register =
                 xml_parser::parse_register_xml_with_options(&xml, mdo_type, include_inspection)
                     .ok()?;
@@ -1750,7 +1756,7 @@ fn load_event_subscriptions_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_event_subscription_xml(&xml).ok()
         })
         .collect()
@@ -1779,7 +1785,7 @@ fn load_scheduled_jobs_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_scheduled_job_xml(&xml).ok()
         })
         .collect()
@@ -1806,7 +1812,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
             }
 
             let name = path.file_stem()?.to_str()?;
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut role = xml_parser::parse_role_xml(&xml).ok()?;
 
             let rights_path = probe_ext_child(
@@ -1815,7 +1821,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
                 bsl_conventions::ConventionalName::RightsXml,
             );
             if let Some(rights_path) = rights_path {
-                if let Ok(rights_xml) = fs::read_to_string(&rights_path) {
+                if let Ok(rights_xml) = stdx::read_gate::read_to_string(&rights_path) {
                     if let Ok(rights_data) = xml_parser::parse_rights_xml(&rights_xml) {
                         role = crate::role::Role::with_data(
                             *role.uuid(),
@@ -1854,7 +1860,7 @@ fn load_defined_types_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_defined_type_xml(&xml).ok()
         })
         .collect()
@@ -1884,7 +1890,7 @@ fn load_http_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut service = xml_parser::parse_http_service_xml(&xml, name).ok()?;
             if let Some(found) =
                 probe_ext_child(scope, &service_dir, bsl_conventions::ConventionalName::Module)
@@ -1926,7 +1932,7 @@ fn load_web_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut service = xml_parser::parse_web_service_xml(&xml, name).ok()?;
             if let Some(found) =
                 probe_ext_child(scope, &service_dir, bsl_conventions::ConventionalName::Module)
@@ -1968,7 +1974,7 @@ fn load_integration_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             xml_parser::parse_integration_service_xml(&xml, name).ok()
         })
         .collect()

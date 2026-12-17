@@ -344,6 +344,7 @@ fn setup_applied_visibility() -> RootDatabaseImpl {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -417,6 +418,7 @@ fn setup_form_resolution_visibility() -> (RootDatabaseImpl, PathBuf) {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths

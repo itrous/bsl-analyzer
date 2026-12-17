@@ -24,7 +24,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::change_hub::{ChangeEntry, ChangeKind};
+#[cfg(test)]
 use crate::graph::scan::file_fingerprint;
+use crate::graph::scan::file_fingerprint_aliased;
 
 /// A changed path in both spellings drift consumers need. `key` is the scan-universe
 /// canonical string (diagnostics stats, resolves, and re-keys by it); `raw` is the
@@ -102,7 +104,7 @@ pub(crate) fn classify_drift(
         }
         let drift_path = |k: &str| DriftPath { key: k.to_owned(), raw: entry.raw.clone() };
 
-        match file_fingerprint(&entry.canonical) {
+        match file_fingerprint_aliased(&entry.canonical, &entry.raw) {
             Some(fp) => match baseline {
                 // Search: any present file is a body edit / metadata edit to act on.
                 None => {

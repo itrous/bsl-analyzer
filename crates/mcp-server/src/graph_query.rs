@@ -141,7 +141,7 @@ impl<'a> NodeText<'a> {
             .get_or_insert_with(|| {
                 #[cfg(test)]
                 GRAPH_CONTEXT_SOURCE_READS.with(|count| count.set(count.get() + 1));
-                std::fs::read_to_string(path).ok()
+                stdx::read_gate::read_to_string(path).ok()
             })
             .as_deref()
     }
@@ -1091,7 +1091,7 @@ impl GraphDb {
     ) -> Result<String, &'static str> {
         let roots = roots.ok_or("roots_unavailable")?;
         let path = roots.resolve(file).ok_or("source_path_unavailable")?;
-        let text = std::fs::read_to_string(path).map_err(|_| "source_drifted")?;
+        let text = stdx::read_gate::read_to_string(path).map_err(|_| "source_drifted")?;
         slice_in(&text, start, end).ok_or("source_drifted")
     }
 
@@ -1793,7 +1793,7 @@ impl GraphDb {
         let path = roots.resolve(file)?;
         #[cfg(test)]
         GRAPH_CONTEXT_SOURCE_READS.with(|count| count.set(count.get() + 1));
-        let source = std::fs::read_to_string(path).ok()?;
+        let source = stdx::read_gate::read_to_string(path).ok()?;
         signature_in(&source, name_offset, sig_end)
     }
 
@@ -2143,7 +2143,8 @@ struct AnswerTexts {
 impl AnswerTexts {
     fn get(&mut self, file: &FileKey, roots: &bsl_search::WorkspaceRoots) -> Option<&str> {
         if !self.read.contains_key(file) {
-            let text = roots.resolve(file).and_then(|path| std::fs::read_to_string(path).ok());
+            let text =
+                roots.resolve(file).and_then(|path| stdx::read_gate::read_to_string(path).ok());
             self.read.insert(file.clone(), text);
         }
         self.read.get(file).and_then(|text| text.as_deref())
