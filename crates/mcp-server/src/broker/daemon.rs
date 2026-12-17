@@ -461,8 +461,6 @@ where
     }
 
     let retired = scope_retired.is_cancelled() || quiet_left;
-    drop(listener);
-    drop(reservation);
     if quiet_left {
         // A request that began after the decision is answered first, and any traffic that
         // arrived in the meantime restarts the quiet period: leaving never cuts one.
@@ -493,6 +491,8 @@ where
             }
         }
     }
+    drop(listener);
+    drop(reservation);
     // Sessions hear of a retirement only now: their client reconnects at once, and a connection
     // waiting in the backlog of a listener about to close would be reset instead of launching the
     // next backend.

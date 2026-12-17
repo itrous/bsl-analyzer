@@ -498,8 +498,46 @@ async fn relay_lsp(
                 RelayEvent::Control(control) => match control {
                     Some(LspControl::ScopeRetired { .. }) => {
                         while let Ok(message) = backend.messages.try_recv() {
-                            if let Route::Response { id } = &message.route {
-                                pending.remove(id);
+                            match &message.route {
+                                Route::Response { id } => {
+                                    pending.remove(id);
+                                }
+                                Route::Request { id, method } => {
+                                    pending_server.insert(id.clone());
+                                    if awaiting_rebind_ready
+                                        && is_supported_rebind_refresh(
+                                            method,
+                                            rebind_refresh_capabilities,
+                                        )
+                                    {
+                                        pending_rebind_refresh.insert(id.clone());
+                                    }
+                                    if let Some(id) = serde_json::to_value(id)?.as_i64() {
+                                        next_server_request_id = next_server_request_id.max(
+                                            i32::try_from(id)?
+                                                .checked_add(1)
+                                                .context("server request id overflow")?,
+                                        );
+                                    }
+                                }
+                                Route::Notification { method } if method == "$/progress" => {
+                                    let Message::Notification(notification) = message.decode()?
+                                    else {
+                                        anyhow::bail!("backend progress is not a notification");
+                                    };
+                                    let token = notification.params["token"].clone();
+                                    let key = serde_json::to_string(&token)?;
+                                    match notification.params["value"]["kind"].as_str() {
+                                        Some("begin") => {
+                                            active_progress.insert(key, token);
+                                        }
+                                        Some("end") => {
+                                            active_progress.remove(&key);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
                             }
                             client.forward(message.body)?;
                         }

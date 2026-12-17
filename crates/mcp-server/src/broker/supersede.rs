@@ -205,7 +205,7 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
             }
             let end = interp.iter().position(|b| *b == 0).unwrap_or(interp.len());
             let Ok(path) = std::str::from_utf8(&interp[..end]) else { return false };
-            if std::fs::metadata(path).is_err() {
+            if std::fs::metadata(path).is_err() || !is_executable(std::path::Path::new(path)) {
                 return false;
             }
         }
@@ -424,119 +424,6 @@ fn executable_ready(_path: &std::path::Path) -> bool {
 #[cfg(not(unix))]
 fn executable_ready(_path: &std::path::Path) -> bool {
     true
-}
-
-#[cfg(target_os = "macos")]
-fn fat_macho_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    if header.len() < 8 {
-        return false;
-    }
-    let big = header[0] == 0xCA && header[1] == 0xFE;
-    let fat64 = header[3] == 0xBF || header[3] == 0xCA && header[0] == 0xBF;
-    let read_u32 = |bytes: &[u8]| -> u32 {
-        if big {
-            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        } else {
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        }
-    };
-    let read_u64 = |bytes: &[u8]| -> u64 {
-        if big {
-            u64::from_be_bytes(bytes.try_into().unwrap())
-        } else {
-            u64::from_le_bytes(bytes.try_into().unwrap())
-        }
-    };
-    let count = read_u32(&header[4..8]) as usize;
-    if count == 0 || count > 64 {
-        return false;
-    }
-    let entry_size = if fat64 { 32 } else { 20 };
-    let Some(table_end) = 8u64.checked_add((count * entry_size) as u64) else { return false };
-    if len < table_end {
-        return false;
-    }
-    let mut table = vec![0u8; count * entry_size];
-    if file.seek(SeekFrom::Start(8)).is_err() || file.read_exact(&mut table).is_err() {
-        return false;
-    }
-    for entry in table.as_chunks::<32>().0.iter().take(if fat64 { count } else { 0 }) {
-        let offset = read_u64(&entry[8..16]);
-        let size = read_u64(&entry[16..24]);
-        if offset.checked_add(size).is_none_or(|end| end > len) {
-            return false;
-        }
-    }
-    if !fat64 {
-        for entry in table.as_chunks::<20>().0 {
-            let offset = u64::from(read_u32(&entry[8..12]));
-            let size = u64::from(read_u32(&entry[12..16]));
-            if offset.checked_add(size).is_none_or(|end| end > len) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[cfg(target_os = "macos")]
-fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: bool) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let header_len = if is_64 { 32u64 } else { 28u64 };
-    if u64::from(header.len() as u32) < header_len {
-        return false;
-    }
-    let sizeofcmds_at = if is_64 { 20 } else { 16 };
-    let sizeofcmds = u32::from_le_bytes([
-        header[sizeofcmds_at],
-        header[sizeofcmds_at + 1],
-        header[sizeofcmds_at + 2],
-        header[sizeofcmds_at + 3],
-    ]) as u64;
-    let Some(commands_end) = header_len.checked_add(sizeofcmds) else { return false };
-    if len < commands_end || sizeofcmds > 1 << 20 {
-        return false;
-    }
-    let mut commands = vec![0u8; sizeofcmds as usize];
-    if file.seek(SeekFrom::Start(header_len)).is_err() || file.read_exact(&mut commands).is_err() {
-        return false;
-    }
-    let mut at = 0usize;
-    while at + 8 <= commands.len() {
-        let cmd = u32::from_le_bytes([
-            commands[at],
-            commands[at + 1],
-            commands[at + 2],
-            commands[at + 3],
-        ]);
-        let cmdsize = u32::from_le_bytes([
-            commands[at + 4],
-            commands[at + 5],
-            commands[at + 6],
-            commands[at + 7],
-        ]) as usize;
-        if cmdsize < 8 || at + cmdsize > commands.len() {
-            return false;
-        }
-        let entry = &commands[at..at + cmdsize];
-        if is_64 && cmd == 0x19 && entry.len() >= 48 {
-            let fileoff = u64::from_le_bytes(entry[32..40].try_into().unwrap());
-            let filesize = u64::from_le_bytes(entry[40..48].try_into().unwrap());
-            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
-                return false;
-            }
-        }
-        if !is_64 && cmd == 0x1 && entry.len() >= 32 {
-            let fileoff = u64::from(u32::from_le_bytes(entry[24..28].try_into().unwrap()));
-            let filesize = u64::from(u32::from_le_bytes(entry[28..32].try_into().unwrap()));
-            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
-                return false;
-            }
-        }
-        at += cmdsize;
-    }
-    at == commands.len()
 }
 
 /// The running process's executable, remembered as it was at start, against what the
