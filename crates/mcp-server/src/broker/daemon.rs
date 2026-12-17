@@ -2354,13 +2354,13 @@ mod idle_boundary_tests {
         join(shared.daemon).await;
         assert!(left_for_quiet(&lines), "the log names the reason: {:?}", lines.lock().unwrap());
         assert_eq!(
-            pipe.events().iter().filter(|(e, _)| matches!(e, Event::Reserved)).count(),
+            pipe.events().into_iter().filter(|(e, _)| *e == Event::Reserved).count(),
             1,
             "a quiet exit reserves the instance before closing the listener"
         );
         assert_eq!(
             pipe.events()
-                .iter()
+                .into_iter()
                 .filter(|(e, _)| matches!(e, Event::ReserveBusy | Event::ReserveFailed))
                 .count(),
             0,
