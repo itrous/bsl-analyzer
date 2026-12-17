@@ -2268,8 +2268,12 @@ struct AccessWatch;
 
 #[cfg(not(target_os = "linux"))]
 impl AccessWatch {
+    /// No file-access observer exists outside Linux, so this stand-in observes nothing: there
+    /// the proof that a paused reader touched no file is the wait itself, as the doc comment of
+    /// `assert_waits_for_pause` states. It still answers `Some`, so the Linux caller stays strict
+    /// about a real observer it failed to place.
     fn watch(_root: &Path) -> Option<Self> {
-        None
+        Some(Self)
     }
 
     fn touched(&self) -> bool {
