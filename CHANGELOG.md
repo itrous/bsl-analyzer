@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/) in the `0.x` phase, see [VERSIONING.md](docs/contributing/VERSIONING.md).
 
+## [0.4.10] - 2026-12-17
+
+### Internal
+
+- perf-gate: облачный гейт расширен на два малых корпуса — `doc3` (Документооборот) и `crm` (CRM) — на той же
+  эфемерной ВМ VK Cloud STD3-16-32 после полного замера ЕРП: `gate --cloud-extras` измеряет снимок и вариант
+  `builtin`, два последовательных чтения готового снимка и три холодных прогона кандидата на каждый корпус,
+  сравнивает их с отдельными рядами `baseline-vkcloud-<id>.json` (порог 5 %, `warning` без `block`); верхние
+  поля ЕРП и его вердикт не смешиваются с `extra_corpora`. Домашний гейт, пороги и правило решения не меняются.
+
 ## [Unreleased]
 
 - `analyze`: нечитаемый BSL-файл (не в UTF-8) больше не прерывает прогон. Файл пропускается,
