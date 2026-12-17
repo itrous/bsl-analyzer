@@ -354,6 +354,9 @@ pub(crate) struct DiagnosticsState {
     /// Set by [`Self::force_rescan`]: forces the next poll onto the scan path even when
     /// the hub is healthy (the `metadata object` miss escape hatch).
     pub(super) force_scan: Arc<AtomicBool>,
+    /// Some drift was deferred by a source pause and still has not been applied; readers
+    /// must report the resident as stale until it lands.
+    pub(super) drift_deferred: Arc<AtomicBool>,
     /// When the hole retry list was last walked. Throttled on `drift_interval` like
     /// the scan, because a retry reads each hole WHOLE off disk (`read_to_string`
     /// fails UTF-8 only after reading), and `poll_drift` runs on every request.
@@ -826,6 +829,7 @@ impl DiagnosticsState {
             change_hub: None,
             hub_cursor: Arc::new(Mutex::new(None)),
             force_scan: Arc::new(AtomicBool::new(false)),
+            drift_deferred: Arc::new(AtomicBool::new(false)),
             last_hole_retry: Arc::new(Mutex::new(None)),
             last_named_hole_retry: Arc::new(Mutex::new(HashMap::new())),
             last_reconcile: Arc::new(Mutex::new(Instant::now())),
@@ -1115,7 +1119,10 @@ impl DiagnosticsState {
         let generation = inner.generation;
         match &inner.status {
             DiagnosticsStatus::Ready { .. } => {
-                let freshness = compute_freshness(inner, scan.as_ref());
+                let mut freshness = compute_freshness(inner, scan.as_ref());
+                if self.drift_deferred.load(Ordering::SeqCst) {
+                    freshness.stale = true;
+                }
                 match inner.resident.as_mut() {
                     Some(resident) => {
                         let result = f(resident, generation);
@@ -1661,6 +1668,7 @@ impl DiagnosticsState {
         let walked: std::collections::HashMap<PathBuf, PathBuf> = universe
             .stats
             .iter()
+            .filter(|stat| stat.canonical != stat.walked)
             .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
             .collect();
         let crate::graph::input::BatchLoad { mut db, unread } =

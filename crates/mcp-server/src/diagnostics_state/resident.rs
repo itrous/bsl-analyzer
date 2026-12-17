@@ -1738,8 +1738,11 @@ fn batch_needs_rebuild(
     })
 }
 
-fn read_disk_text_unless_paused(path: &Path) -> std::io::Result<Option<String>> {
-    match stdx::read_gate::read_unless_paused(path)? {
+fn read_disk_text_unless_paused_aliased(
+    canonical: &Path,
+    walked: &Path,
+) -> std::io::Result<Option<String>> {
+    match stdx::read_gate::read_unless_paused_aliased(canonical, walked)? {
         Some(bytes) => String::from_utf8(bytes)
             .map(Some)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
@@ -1805,12 +1808,32 @@ pub(super) fn apply_resident_changes(
     if batch_needs_rebuild(resident, added_bsl, modified_bsl, removed_bsl, &fp_of, stats) {
         return ApplyResidentOutcome::Rebuild;
     }
+    let mut all_aliases = aliases.clone();
+    let has_aliases = !aliases.is_empty() || !resident.db.disk_aliases().is_empty();
+    if has_aliases {
+        for path in added_bsl.iter().chain(modified_bsl) {
+            if all_aliases.contains_key(path) {
+                continue;
+            }
+            let canonical = Path::new(path);
+            if let Some(walked) = resident
+                .db
+                .disk_alias(canonical)
+                .or_else(|| resident.db.derived_disk_alias(canonical))
+            {
+                all_aliases.insert(path.clone(), walked);
+            }
+        }
+    }
+    let paused = |path: &Path| {
+        stdx::read_gate::is_paused(path)
+            || path.to_str().is_some_and(|key| {
+                all_aliases.get(key).is_some_and(|walked| stdx::read_gate::is_paused(walked))
+            })
+    };
     if stdx::read_gate::is_paused(resident.workspace_root())
-        || xml_paths.iter().any(|path| stdx::read_gate::is_paused(path))
-        || added_bsl
-            .iter()
-            .chain(modified_bsl)
-            .any(|path| stdx::read_gate::is_paused(Path::new(path)))
+        || xml_paths.iter().any(|path| paused(path))
+        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
     {
         return ApplyResidentOutcome::Deferred;
     }
@@ -1824,9 +1847,10 @@ pub(super) fn apply_resident_changes(
         if fp_of(path).is_none() && !Path::new(path).is_file() {
             continue;
         }
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         // Read BEFORE interning: a pending unreadable path has no FileId or FileSet entry, and
         // its next attempt still passes the admission gate.
-        match read_disk_text_unless_paused(Path::new(path)) {
+        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
             Ok(Some(text)) => {
                 let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                 if fp_of(path) != Some(applied) {
@@ -1855,7 +1879,8 @@ pub(super) fn apply_resident_changes(
             assert!(resident.holes.contains_key(path), "batch preflight admitted an unknown path");
             continue;
         };
-        match read_disk_text_unless_paused(Path::new(path)) {
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
+        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
             Ok(Some(text)) => {
                 let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                 if applied != fp {
@@ -1871,13 +1896,8 @@ pub(super) fn apply_resident_changes(
             Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
         }
     }
-    for (canonical, walked) in aliases {
+    for (canonical, walked) in &all_aliases {
         resident.db.record_disk_alias(Path::new(canonical), walked);
-    }
-    for path in added_bsl.iter().chain(modified_bsl).filter(|path| !aliases.contains_key(*path)) {
-        if let Some(walked) = resident.db.derived_disk_alias(Path::new(path)) {
-            resident.db.record_disk_alias(Path::new(path), &walked);
-        }
     }
 
     let mut moved = false;
@@ -3678,6 +3698,48 @@ mod tests {
         assert!(!resident.by_path.contains_key(&added[0]), "the first add must not land");
         assert!(!file_set_serves(&resident, &added[0]));
         assert_eq!(resident.db.snapshot().generation, before, "no generation moved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_on_a_walked_alias_defers_an_apply() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        sample_workspace(&root);
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("CommonModules/New/Ext")).unwrap();
+        std::fs::write(
+            real.join("CommonModules/New/Ext/Module.bsl"),
+            "Процедура Н() КонецПроцедуры\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("Paused")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Paused/link")).unwrap();
+        let walked = root.join("Paused/link/CommonModules/New/Ext/Module.bsl");
+        let canonical = walked.canonicalize().unwrap();
+        let key = canonical_key(&canonical);
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            &root.join("Paused"),
+            std::time::Duration::ZERO,
+        ));
+        stdx::read_gate::pause(&root.join("Paused"), std::time::Duration::from_secs(60)).unwrap();
+        let aliases = HashMap::from([(key.clone(), walked)]);
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &aliases,
+            |_| None,
+            &HashMap::new(),
+        );
+        stdx::read_gate::resume(&root.join("Paused")).unwrap();
+        stdx::read_gate::unregister(&root.join("Paused"));
+        assert_eq!(outcome, ApplyResidentOutcome::Deferred);
+        assert!(!resident.by_path.contains_key(&key));
     }
 
     /// A file added after the load under a symlinked directory must inherit the walked

@@ -142,14 +142,16 @@ impl DiagnosticsState {
             };
             let key = super::resident::canonical_key(&requested);
             let path = PathBuf::from(&key);
-            (key, path)
+            (key, path, requested)
         });
         // This runs on the LSP main loop for a save/close. A pause must not block that loop,
         // and the project/config refresh below would wait on the same signal: defer the whole
         // refresh to the owner's normal change path instead (checked before any freeze probe
         // or other read of the project configuration).
         if root.as_deref().is_some_and(stdx::read_gate::is_paused)
-            || resolved.as_ref().is_some_and(|(_, path)| stdx::read_gate::is_paused(path))
+            || resolved.as_ref().is_some_and(|(_, path, walked)| {
+                stdx::read_gate::is_paused(path) || stdx::read_gate::is_paused(walked)
+            })
         {
             return WorkspaceRead::Busy;
         }
@@ -162,7 +164,7 @@ impl DiagnosticsState {
         };
         // Read the same resolved spelling that keys `by_path`; a symlink alias supplied by
         // an editor must not redirect the point refresh after admission was checked.
-        let (key, path) = resolved.expect("a path exists whenever the root does");
+        let (key, path, requested_path) = resolved.expect("a path exists whenever the root does");
 
         let (
             file_id,
@@ -173,6 +175,7 @@ impl DiagnosticsState {
             config_fp,
             scope,
             old_fp,
+            walked,
         ) = {
             let inner = lock_inner(&self.inner);
             if inner.invalid_configuration.is_some() {
@@ -220,6 +223,7 @@ impl DiagnosticsState {
             if !bsl_conventions::str_has_extension(&key, bsl_conventions::BSL_EXTENSION) {
                 return WorkspaceRead::Ready(resident.db.snapshot());
             }
+            let walked = resident.db.disk_alias(&path).unwrap_or(requested_path);
             (
                 file_id,
                 admitted_hole,
@@ -229,6 +233,7 @@ impl DiagnosticsState {
                 inner.config_fp,
                 resident.scope_identity.clone(),
                 inner.stats.get(&key).copied(),
+                walked,
             )
         };
 
@@ -237,7 +242,7 @@ impl DiagnosticsState {
             Deleted,
             Unreadable(Option<u64>),
         }
-        let disk = match stdx::read_gate::read_unless_paused(&path) {
+        let disk = match stdx::read_gate::read_unless_paused_aliased(&path, &walked) {
             Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
                 Some(text) => {
                     let hash = blake3::hash(&bytes);
@@ -251,19 +256,26 @@ impl DiagnosticsState {
             // Keep the drift baseline aligned with the regular stat path even when the
             // bytes cannot be opened. `file_fingerprint` uses the same unreadable marker
             // derived from (mtime, length) as a workspace scan.
-            Err(_) => DiskState::Unreadable(crate::graph::scan::file_fingerprint(&path)),
+            Err(_) => {
+                DiskState::Unreadable(crate::graph::scan::file_fingerprint_aliased(&path, &walked))
+            }
         };
 
         // A source-config edit changes the meaning of membership even before its reload is
         // published. Do not apply bytes under an identity that has already moved on disk.
         // A pause that began while the bytes were read must win before the config probe.
-        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
+        let paused_now = || {
+            stdx::read_gate::is_paused(&root)
+                || stdx::read_gate::is_paused(&path)
+                || stdx::read_gate::is_paused(&walked)
+        };
+        if paused_now() {
             return WorkspaceRead::Busy;
         }
         if self.freeze_if_invalid_or_frozen() {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
         }
-        if stdx::read_gate::is_paused(&root) || stdx::read_gate::is_paused(&path) {
+        if paused_now() {
             return WorkspaceRead::Busy;
         }
         if config_identity_now(&root) != config_fp {
@@ -709,6 +721,10 @@ impl DiagnosticsState {
     }
 
     fn poll_drift_via_scan(&self, root: &Path) -> bool {
+        if stdx::read_gate::is_paused(root) {
+            self.drift_deferred.store(true, Ordering::SeqCst);
+            return false;
+        }
         let Some(scan) = self.throttled_scan(root) else {
             return false;
         };
@@ -851,8 +867,10 @@ impl DiagnosticsState {
         ) {
             self.force_scan.store(true, Ordering::SeqCst);
             self.invalidate_scan_cache();
+            self.drift_deferred.store(true, Ordering::SeqCst);
             return false;
         }
+        self.drift_deferred.store(false, Ordering::SeqCst);
         true
     }
 
@@ -868,6 +886,7 @@ impl DiagnosticsState {
             return;
         }
         if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+            self.drift_deferred.store(true, Ordering::SeqCst);
             return;
         }
         let Some(cursor) = *lock_recover(&self.hub_cursor) else {
@@ -897,10 +916,12 @@ impl DiagnosticsState {
         }
         let completed = batch.entries.is_empty() || self.apply_drained_entries(&batch.entries);
         if !completed {
+            self.drift_deferred.store(true, Ordering::SeqCst);
             return;
         }
         hub.acknowledge(&batch);
         self.commit_drained_cursor(cursor, batch.cursor);
+        self.drift_deferred.store(false, Ordering::SeqCst);
     }
 
     /// Apply drained entries; `false` means a source pause deferred them and the caller must
@@ -1521,6 +1542,9 @@ impl DiagnosticsState {
         if completed {
             hub.acknowledge(&batch);
             self.commit_drained_cursor(cursor, batch.cursor);
+            self.drift_deferred.store(false, Ordering::SeqCst);
+        } else {
+            self.drift_deferred.store(true, Ordering::SeqCst);
         }
         if completed {
             DeliveredPaths::of(&batch.entries)
@@ -6342,7 +6366,12 @@ mod tests {
         std::fs::write(&new_module, "Функция Н() Экспорт КонецФункции\n").unwrap();
         hub.deliver_modified_for_test(&new_module);
         state.poll_drift_via_drain(&hub, root);
-        assert!(!resident_has_file(&state, &new_module), "nothing is read under the pause");
+        let outcome = state.read(|r, _| r.file_id_for(&new_module).is_some());
+        let ResidentOutcome::Ready(found, freshness) = outcome else {
+            panic!("expected Ready");
+        };
+        assert!(!found, "nothing is read under the pause");
+        assert!(freshness.stale, "deferred events make the answer stale");
         stdx::read_gate::resume(root).unwrap();
         state.poll_drift_via_drain(&hub, root);
         assert!(
@@ -6374,5 +6403,31 @@ mod tests {
             "the editor event raised a rescan that runs after resume"
         );
         stdx::read_gate::unregister(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_saved_path_honours_a_pause_on_the_walked_alias() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        sample_workspace(&root);
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("Module.bsl"), "Функция Н() Экспорт КонецФункции\n").unwrap();
+        std::fs::create_dir_all(root.join("Paused")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Paused/link")).unwrap();
+        let state = DiagnosticsState::for_workspace(root.clone());
+        state.ensure_loading();
+        wait_ready(&state);
+        let walked = root.join("Paused/link/Module.bsl");
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            &root.join("Paused"),
+            Duration::ZERO,
+        ));
+        stdx::read_gate::pause(&root.join("Paused"), Duration::from_secs(60)).unwrap();
+        let read = state.refresh_saved_path(&walked);
+        stdx::read_gate::resume(&root.join("Paused")).unwrap();
+        stdx::read_gate::unregister(&root.join("Paused"));
+        assert!(matches!(read, crate::workspace_handle::WorkspaceRead::Busy));
     }
 }

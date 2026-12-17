@@ -62,7 +62,9 @@ impl FrozenFileContentSnapshot {
         mut self,
         aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>,
     ) -> Self {
-        self.disk_aliases = Arc::new(RwLock::new(aliases.into_iter().collect()));
+        self.disk_aliases = Arc::new(RwLock::new(
+            aliases.into_iter().filter(|(canonical, walked)| canonical != walked).collect(),
+        ));
         self
     }
 
@@ -70,7 +72,7 @@ impl FrozenFileContentSnapshot {
     pub fn replace_disk_aliases(&self, aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>) {
         let mut table = self.disk_aliases.write().unwrap_or_else(|e| e.into_inner());
         table.clear();
-        table.extend(aliases);
+        table.extend(aliases.into_iter().filter(|(canonical, walked)| canonical != walked));
     }
 
     /// Adds one walked spelling, leaving the rest of the table intact.
@@ -101,6 +103,9 @@ impl FrozenFileContentSnapshot {
     /// shared by the known pair is stripped, never a fixed component count.
     pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
         let table = self.disk_aliases.read().unwrap_or_else(|e| e.into_inner());
+        if table.is_empty() {
+            return None;
+        }
         let canonical_components: Vec<_> = canonical.components().collect();
         let mut best: Option<(usize, PathBuf)> = None;
         for (known_canonical, known_walked) in table.iter() {

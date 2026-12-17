@@ -250,7 +250,21 @@ pub fn register_owned(owner: &str, root: &Path) -> Arc<PauseGate> {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert((owner.to_owned(), root.to_path_buf()), ());
-    register_gate(PauseGate::new(root))
+    ensure_gate(PauseGate::new(root))
+}
+
+/// Install a gate without marking its root as explicitly registered.
+fn ensure_gate(gate: PauseGate) -> Arc<PauseGate> {
+    let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = gates.iter().find(|existing| existing.root == gate.root) {
+        // A symlink root may have been retargeted since the first registration.
+        existing.refresh_resolved();
+        return Arc::clone(existing);
+    }
+    let gate = Arc::new(gate);
+    gates.push(Arc::clone(&gate));
+    GATE_COUNT.store(gates.len(), Ordering::Release);
+    gate
 }
 
 /// Release one owner's hold on `root`, removing the gate only when no explicit
@@ -275,16 +289,7 @@ pub fn register_gate(gate: PauseGate) -> Arc<PauseGate> {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(gate.root.clone());
-    let mut gates = GATES.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = gates.iter().find(|existing| existing.root == gate.root) {
-        // A symlink root may have been retargeted since the first registration.
-        existing.refresh_resolved();
-        return Arc::clone(existing);
-    }
-    let gate = Arc::new(gate);
-    gates.push(Arc::clone(&gate));
-    GATE_COUNT.store(gates.len(), Ordering::Release);
-    gate
+    ensure_gate(gate)
 }
 
 /// Stop covering `root`.
@@ -399,6 +404,37 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
     }
 }
 
+/// Whether a gate covers `root` or is itself covered by `root`: a pause below the root
+/// also stalls an operation that walks the whole tree, like a workdir diff.
+fn gate_covers_tree(gate: &PauseGate, root: &Path) -> bool {
+    let covers = |candidate_root: &Path, candidate: &Path| {
+        path_starts_with(candidate, candidate_root) || path_starts_with(candidate_root, candidate)
+    };
+    covers(&gate.root, root) || gate.resolved().is_some_and(|resolved| covers(&resolved, root))
+}
+
+/// Block until no pause covering `root` or any nested registered root is in force.
+/// For multi-file operations (a workdir diff) whose reads are not individually gated.
+pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
+    loop {
+        if cancelled() {
+            return Wait::Cancelled;
+        }
+        let gates: Vec<Arc<PauseGate>> = {
+            if GATE_COUNT.load(Ordering::Acquire) == 0 {
+                return Wait::Open;
+            }
+            let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            gates.iter().filter(|gate| gate_covers_tree(gate, root)).cloned().collect()
+        };
+        let Some(deadline) = latest_deadline(&gates) else {
+            return Wait::Open;
+        };
+        let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
+        std::thread::sleep(remaining.min(WAIT_SLICE));
+    }
+}
+
 fn forget_seen(source_dir: &Path) {
     let source_resolved = std::fs::canonicalize(source_dir).ok();
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -491,6 +527,18 @@ pub fn read_aliased(path: impl AsRef<Path>, walked: impl AsRef<Path>) -> io::Res
 /// For a reader that defers instead of waiting.
 pub fn read_unless_paused(path: impl AsRef<Path>) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = open_unless_paused(path)? else { return Ok(None) };
+    read_file(file).map(Some)
+}
+
+/// Whole content of `canonical`, or `None` when a pause covers `canonical` or its walked
+/// spelling (nothing is held then).
+pub fn read_unless_paused_aliased(
+    canonical: impl AsRef<Path>,
+    walked: impl AsRef<Path>,
+) -> io::Result<Option<Vec<u8>>> {
+    let path = canonical.as_ref();
+    let walked = walked.as_ref();
+    let Some(file) = open_watched(path, &[path, walked])? else { return Ok(None) };
     read_file(file).map(Some)
 }
 
@@ -596,11 +644,80 @@ pub fn exemption_defects(src_dir: &Path, skip_dirs: &[&str]) -> Vec<String> {
 /// Fewest words a `gate-exempt:` reason may have.
 pub const MIN_REASON_WORDS: usize = 3;
 
+#[derive(Default, Clone)]
+struct GlobalImports {
+    fs_aliases: HashSet<String>,
+    read_aliases: HashSet<String>,
+    file_aliases: HashSet<String>,
+}
+
+fn collect_production_files(
+    root: &Path,
+    dir: &Path,
+    skip_dirs: &[&str],
+    test_only: &HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let relative =
+            path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        if path.is_dir() {
+            if skip_dirs.contains(&relative.as_str()) {
+                continue;
+            }
+            collect_production_files(root, &path, skip_dirs, test_only, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !test_only.contains(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn file_tokens(text: &str) -> (String, Vec<usize>) {
+    let text = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut line_offsets = Vec::with_capacity(lines.len());
+    let mut offset = 0usize;
+    for line in &lines {
+        line_offsets.push(offset);
+        offset += line.len() + 1;
+    }
+    let masked = mask_source(&text, &line_offsets, lines.len()).masked;
+    (masked, line_offsets)
+}
+
+fn collect_global_imports(files: &[PathBuf]) -> GlobalImports {
+    let mut global = GlobalImports::default();
+    let empty = GlobalImports::default();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let (masked, line_offsets) = file_tokens(&text);
+        let tokens = tokenize(&masked, &line_offsets);
+        let mut fs_aliases = HashSet::new();
+        let mut read_aliases = HashSet::new();
+        let mut file_aliases = HashSet::new();
+        collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases, &empty);
+        global.fs_aliases.extend(fs_aliases);
+        global.read_aliases.extend(read_aliases);
+        global.file_aliases.extend(file_aliases);
+    }
+    global
+}
+
 fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
     let mut found = Vec::new();
     let mut defects = Vec::new();
     let test_only = declared_test_files(src_dir);
-    scan_dir_inner(src_dir, src_dir, skip_dirs, &test_only, &mut found, &mut defects);
+    let mut files = Vec::new();
+    collect_production_files(src_dir, src_dir, skip_dirs, &test_only, &mut files);
+    let global = collect_global_imports(&files);
+    for path in files {
+        let relative =
+            path.strip_prefix(src_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        scan_text_full_with_globals(&relative, &text, &global, &mut found, &mut defects);
+    }
     found.sort();
     defects.sort();
     (found, defects)
@@ -786,38 +903,9 @@ fn declared_test_files(root: &Path) -> HashSet<PathBuf> {
     test_only
 }
 
-fn scan_dir_inner(
-    root: &Path,
-    dir: &Path,
-    skip_dirs: &[&str],
-    test_only: &HashSet<PathBuf>,
-    found: &mut Vec<String>,
-    defects: &mut Vec<String>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let relative =
-            path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        if path.is_dir() {
-            if skip_dirs.contains(&relative.as_str()) {
-                continue;
-            }
-            scan_dir_inner(root, &path, skip_dirs, test_only, found, defects);
-        } else if name.ends_with(".rs") {
-            if test_only.contains(&path) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            scan_text_full(&relative, &text, found, defects);
-        }
-    }
-}
-
 #[cfg(test)]
 fn scan_text(file: &str, text: &str, found: &mut Vec<String>) {
-    scan_text_full(file, text, found, &mut Vec::new());
+    scan_text_full_with_globals(file, text, &GlobalImports::default(), found, &mut Vec::new());
 }
 
 /// A `gate-exempt:` comment seen by the scan, and whether a raw read has claimed it.
@@ -1164,6 +1252,7 @@ fn collect_imports(
     fs_aliases: &mut HashSet<String>,
     read_aliases: &mut HashSet<String>,
     file_aliases: &mut HashSet<String>,
+    global: &GlobalImports,
 ) -> Vec<bool> {
     fs_aliases.insert("fs".to_owned());
     file_aliases.insert("File".to_owned());
@@ -1203,6 +1292,27 @@ fn collect_imports(
     loop {
         let mut changed = false;
         for (path, alias) in &leaves {
+            let qualified_module = path
+                .first()
+                .is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self"));
+            if qualified_module && path.len() >= 2 {
+                let last = path.last().map(String::as_str).unwrap_or("");
+                if matches!(last, "read" | "read_to_string") && global.read_aliases.contains(last) {
+                    changed |=
+                        read_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
+                    continue;
+                }
+                if last == "File" && global.file_aliases.contains(last) {
+                    changed |=
+                        file_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
+                    continue;
+                }
+                if global.fs_aliases.contains(last) {
+                    if let Some(alias) = alias {
+                        changed |= fs_aliases.insert(alias.clone());
+                    }
+                }
+            }
             let rest: &[String] = if path.len() >= 2 && path[0] == "std" && path[1] == "fs" {
                 &path[2..]
             } else if path.first().is_some_and(|first| fs_aliases.contains(first.as_str())) {
@@ -1244,36 +1354,67 @@ fn collect_imports(
 /// Every raw content read call or function reference in masked production code, as
 /// `(position, line)`: the path forms, calls and values through names imported from
 /// `std::fs`, including grouped/nested `use` trees and turbofish calls.
-fn read_calls(masked: &str, line_offsets: &[usize]) -> Vec<(usize, usize)> {
+fn path_has_capture_root(tokens: &[Token<'_>], at: usize) -> bool {
+    let mut cursor = at;
+    while cursor >= 2 && tokens[cursor - 1].text == "::" {
+        let segment = tokens[cursor - 2].text;
+        if matches!(segment, "super" | "crate" | "self") {
+            return true;
+        }
+        if !segment.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+            return false;
+        }
+        cursor -= 2;
+    }
+    false
+}
+
+fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> Vec<(usize, usize)> {
     let tokens = tokenize(masked, line_offsets);
     let mut fs_aliases = HashSet::new();
     let mut read_aliases = HashSet::new();
     let mut file_aliases = HashSet::new();
-    let in_use = collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases);
+    let in_use =
+        collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases, global);
     let mut calls = Vec::new();
     for at in 0..tokens.len() {
         if in_use[at] {
             continue;
         }
         let token = tokens[at];
-        let path_match = at >= 2
-            && tokens[at - 1].text == "::"
+        let qualified_path = at >= 2 && tokens[at - 1].text == "::";
+        let path_match = qualified_path
             && ((matches!(token.text, "read" | "read_to_string")
                 && fs_aliases.contains(tokens[at - 2].text))
                 || (token.text == "open" && file_aliases.contains(tokens[at - 2].text)));
+        let cross_module_match = qualified_path
+            && path_has_capture_root(&tokens, at)
+            && (global.read_aliases.contains(token.text)
+                || (token.text == "open" && global.file_aliases.contains(token.text)));
         let imported_match = !path_match
             && read_aliases.contains(token.text)
             && tokens
                 .get(at.wrapping_sub(1))
                 .is_none_or(|previous| !matches!(previous.text, "." | "fn"));
-        if path_match || imported_match {
+        if path_match || cross_module_match || imported_match {
             calls.push((token.position, token.line));
         }
     }
     calls
 }
 
+#[cfg(test)]
 fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut Vec<String>) {
+    scan_text_full_with_globals(file, text, &GlobalImports::default(), found, defects);
+}
+
+fn scan_text_full_with_globals(
+    file: &str,
+    text: &str,
+    global: &GlobalImports,
+    found: &mut Vec<String>,
+    defects: &mut Vec<String>,
+) {
     let text = text.replace("\r\n", "\n");
     let lines: Vec<&str> = text.lines().collect();
     let mut line_offsets = Vec::with_capacity(lines.len());
@@ -1337,7 +1478,7 @@ fn scan_text_full(file: &str, text: &str, found: &mut Vec<String>, defects: &mut
         index += 1;
     }
     let masked = String::from_utf8(masked_bytes).expect("blanking kept the source UTF-8 valid");
-    for (_, line) in read_calls(&masked, &line_offsets) {
+    for (_, line) in read_calls(&masked, &line_offsets, global) {
         let claimed = markers
             .iter_mut()
             .rev()
@@ -1922,6 +2063,18 @@ mod tests {
     }
 
     #[test]
+    fn an_owned_only_root_is_released_and_stops_covering_paths() {
+        let dir = Dir::new("gate-owned-release");
+        register_owned("vfs-notify", &dir.0);
+        assert!(!is_paused(&dir.0.join("M.bsl")));
+        pause(&dir.0, Duration::from_secs(60)).unwrap();
+        assert!(is_paused(&dir.0.join("M.bsl")));
+        release_owned("vfs-notify", &dir.0);
+        assert!(!is_paused(&dir.0.join("M.bsl")));
+        resume(&dir.0).unwrap();
+    }
+
+    #[test]
     fn a_read_signature_inside_a_string_is_not_a_read() {
         let (mut found, mut defects) = (Vec::new(), Vec::new());
         scan_text_full(
@@ -1974,6 +2127,17 @@ mod tests {
         .unwrap();
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn an_imported_read_is_found_through_a_module_boundary() {
+        let dir = Dir::new("gate-cross-module-import");
+        std::fs::write(dir.0.join("lib.rs"), "use std::fs::read as load;\nmod child;\n").unwrap();
+        std::fs::write(dir.0.join("child.rs"), "pub fn f(p: &str) { let _ = super::load(p); }\n")
+            .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("child.rs:"), "{found:?}");
     }
 
     #[test]

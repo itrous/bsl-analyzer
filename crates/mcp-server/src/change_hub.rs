@@ -3992,6 +3992,8 @@ impl Poller {
         }
         self.hashes.retain(|key, _| now.contains_key(key));
         self.unpictured.retain(|key| now.contains_key(key));
+        self.partial.retain(|key, _| now.contains_key(key));
+        self.baseline_partial.retain(|key, _| now.contains_key(key));
         self.files = now;
         self.verify(budget, &mut records);
         if map_only {

@@ -114,6 +114,7 @@ fn digest_fingerprint(hash: &[u8; 32]) -> u64 {
 /// the stats scan produces, or `None` if it is absent or not a regular file.
 /// Lets the event-driven drift path re-stat only the changed paths instead of
 /// walking the whole workspace — events are hints, this stat is the truth.
+#[cfg(test)]
 pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
     file_fingerprint_aliased(path, path)
 }

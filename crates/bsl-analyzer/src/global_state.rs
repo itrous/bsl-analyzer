@@ -407,6 +407,10 @@ impl Drop for AnalysisGuard {
     }
 }
 
+/// One loader batch held behind a deferred removal: whether it came from `Changed`
+/// (true) or `Loaded` (false), and the files it carries.
+pub(crate) type PendingLoaderBatch = (bool, Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>);
+
 pub struct GlobalState {
     pub(crate) metadata_rename: crate::metadata_rename::runtime::State,
     pub sender: Sender<Message>,
@@ -658,6 +662,11 @@ pub struct GlobalState {
     pub(crate) pending_paused_load_finish: Option<bool>,
     /// A metadata-rename rescan deferred because a source pause covers the workspace.
     pub(crate) pending_paused_metadata_rename_rescan: bool,
+    /// Loader Loaded/Changed batches held so a deferred removal under the same path is
+    /// delivered first once the pause lifts.
+    pub(crate) pending_paused_loader_files: Vec<PendingLoaderBatch>,
+    /// Metadata substrate paths collected while a source pause covered the workspace.
+    pub(crate) pending_paused_metadata_substrate: Vec<PathBuf>,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -862,6 +871,8 @@ impl GlobalState {
             pending_paused_removed_recursive: Vec::new(),
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,
+            pending_paused_loader_files: Vec::new(),
+            pending_paused_metadata_substrate: Vec::new(),
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,

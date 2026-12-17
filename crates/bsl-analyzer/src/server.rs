@@ -635,11 +635,13 @@ fn hold_shared_test_gate(variable: &str) {
 
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
-        flush_paused_watch_only(state)?;
+        flush_paused_load_finish(state)?;
         flush_paused_removed_recursive(state);
+        flush_paused_loader_files(state)?;
+        flush_paused_watch_only(state)?;
+        flush_paused_metadata_substrate(state);
         flush_paused_config_reload(state)?;
         flush_paused_view_config(state);
-        flush_paused_load_finish(state)?;
         flush_paused_metadata_rename_rescan(state)?;
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
@@ -1025,38 +1027,20 @@ pub(crate) fn handle_loader_msg(
             }
         }
         vfs::loader::Message::Loaded { files } => {
+            if loader_files_collide_with_pending_removal(state, &files) {
+                state.pending_paused_loader_files.push((false, files));
+                return Ok(());
+            }
             let count = files.len();
             handle_vfs_msg(state, files, state.vfs_done)?;
             tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
         }
         vfs::loader::Message::Changed { files } => {
-            for (path, contents) in &files {
-                let path: &std::path::Path = path.as_ref();
-                if contents.is_none() && !path.exists() && project_model::is_bsl_source_path(path) {
-                    let file_id = state.vfs.read().file_id(&vfs::VfsPath::new(path.to_path_buf()));
-                    let mut invalidated_uris: Vec<_> = file_id
-                        .into_iter()
-                        .flat_map(|file_id| {
-                            state
-                                .open_file_uri_ids
-                                .iter()
-                                .filter(move |&(_, &open_file_id)| open_file_id == file_id)
-                                .map(|(uri, _)| uri.clone())
-                        })
-                        .collect();
-                    if let Ok(uri) = lsp_types::Url::from_file_path(path) {
-                        invalidated_uris.push(uri);
-                    }
-                    invalidated_uris.sort_unstable();
-                    invalidated_uris.dedup();
-                    for uri in invalidated_uris {
-                        state.mem_docs.invalidate_identity(&uri);
-                    }
-                }
+            if loader_files_collide_with_pending_removal(state, &files) {
+                state.pending_paused_loader_files.push((true, files));
+                return Ok(());
             }
-            let count = files.len();
-            handle_vfs_msg(state, files, state.vfs_done)?;
-            tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
+            process_changed_files(state, files)?;
         }
         vfs::loader::Message::WatchOnly { files } => {
             // A WatchOnly consumer refreshes metadata by reading the XML synchronously on
@@ -1085,6 +1069,100 @@ pub(crate) fn handle_loader_msg(
         finish_metadata_rename_scan(state)?;
     }
     Ok(())
+}
+
+fn process_changed_files(
+    state: &mut GlobalState,
+    files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>,
+) -> Result<()> {
+    for (path, contents) in &files {
+        let path: &std::path::Path = path.as_ref();
+        if contents.is_none() && !path.exists() && project_model::is_bsl_source_path(path) {
+            let file_id = state.vfs.read().file_id(&vfs::VfsPath::new(path.to_path_buf()));
+            let mut invalidated_uris: Vec<_> = file_id
+                .into_iter()
+                .flat_map(|file_id| {
+                    state
+                        .open_file_uri_ids
+                        .iter()
+                        .filter(move |&(_, &open_file_id)| open_file_id == file_id)
+                        .map(|(uri, _)| uri.clone())
+                })
+                .collect();
+            if let Ok(uri) = lsp_types::Url::from_file_path(path) {
+                invalidated_uris.push(uri);
+            }
+            invalidated_uris.sort_unstable();
+            invalidated_uris.dedup();
+            for uri in invalidated_uris {
+                state.mem_docs.invalidate_identity(&uri);
+            }
+        }
+    }
+    let count = files.len();
+    handle_vfs_msg(state, files, state.vfs_done)?;
+    tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
+    Ok(())
+}
+
+fn loader_files_collide_with_pending_removal(
+    state: &GlobalState,
+    files: &[(paths::AbsPathBuf, Option<Vec<u8>>)],
+) -> bool {
+    if state.pending_paused_removed_recursive.is_empty() {
+        return false;
+    }
+    files.iter().any(|(path, _)| {
+        let plain: &std::path::Path = path.as_ref();
+        state.pending_paused_removed_recursive.iter().any(|removed| {
+            let removed: &std::path::Path = removed.as_ref();
+            plain.starts_with(removed)
+        })
+    })
+}
+
+fn flush_paused_loader_files(state: &mut GlobalState) -> Result<()> {
+    if state.pending_paused_loader_files.is_empty() {
+        return Ok(());
+    }
+    let pending = std::mem::take(&mut state.pending_paused_loader_files);
+    let mut retry = Vec::new();
+    for (changed, files) in pending {
+        let (ready, deferred): (Vec<_>, Vec<_>) = files.into_iter().partition(|(path, _)| {
+            let plain: &std::path::Path = path.as_ref();
+            !stdx::read_gate::is_paused(plain)
+        });
+        if !ready.is_empty() {
+            if changed {
+                process_changed_files(state, ready)?;
+            } else {
+                let count = ready.len();
+                handle_vfs_msg(state, ready, state.vfs_done)?;
+                tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
+            }
+        }
+        if !deferred.is_empty() {
+            retry.push((changed, deferred));
+        }
+    }
+    if !retry.is_empty() {
+        retry.extend(std::mem::take(&mut state.pending_paused_loader_files));
+        state.pending_paused_loader_files = retry;
+    }
+    Ok(())
+}
+
+fn flush_paused_metadata_substrate(state: &mut GlobalState) {
+    if state.pending_paused_metadata_substrate.is_empty() || state.project_roots_paused() {
+        return;
+    }
+    let paths = std::mem::take(&mut state.pending_paused_metadata_substrate);
+    if state.refresh_metadata_substrate(&paths) {
+        for uri in state.opened_document_uris() {
+            crate::handlers::notification::schedule_diagnostics(state, &uri);
+        }
+        state.request_semantic_tokens_refresh();
+    }
 }
 
 fn finish_metadata_rename_scan(state: &mut GlobalState) -> Result<()> {
@@ -1236,6 +1314,8 @@ fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
     if transaction_scan_finished {
         finish_metadata_rename_scan(state)?;
     }
+    flush_paused_removed_recursive(state);
+    flush_paused_loader_files(state)?;
     Ok(())
 }
 
@@ -1354,7 +1434,7 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
 }
 
 fn flush_paused_removed_recursive(state: &mut GlobalState) {
-    if state.pending_paused_removed_recursive.is_empty() {
+    if !state.vfs_done || state.pending_paused_removed_recursive.is_empty() {
         return;
     }
     let pending = std::mem::take(&mut state.pending_paused_removed_recursive);
@@ -1369,6 +1449,7 @@ fn flush_paused_removed_recursive(state: &mut GlobalState) {
         retry.extend(std::mem::take(&mut state.pending_paused_removed_recursive));
         state.pending_paused_removed_recursive = retry;
     }
+    let _ = flush_paused_loader_files(state);
 }
 
 fn process_removed_recursive(state: &mut GlobalState, paths: Vec<paths::AbsPathBuf>) {
@@ -1410,6 +1491,8 @@ fn paused_work_pending(state: &GlobalState) -> bool {
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
+        || !state.pending_paused_loader_files.is_empty()
+        || !state.pending_paused_metadata_substrate.is_empty()
         || (state.scope_build_queued && state.project_roots_paused())
 }
 

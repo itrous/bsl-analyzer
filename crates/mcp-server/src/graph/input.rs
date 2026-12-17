@@ -311,6 +311,7 @@ impl GraphBatchSnapshot {
         let walked: FxHashMap<PathBuf, PathBuf> = universe
             .stats
             .iter()
+            .filter(|stat| stat.canonical != stat.walked)
             .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
             .collect();
         if !missing.is_empty() {

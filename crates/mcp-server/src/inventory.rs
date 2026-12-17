@@ -305,6 +305,9 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The opt-in shared-bootstrap test gate expires at its fixed watchdog deadline.
     ("diagnostics_state/lifecycle.rs", "hold_shared_test_gate", "thread::sleep", Waiting::Bounded),
     // Private LSP control channels close with their transport; data EOF ends the writer select.
+    // The digest lock serializes starting a cache with its removal; the holder finishes
+    // its rename/removal and releases, so this lock wait is bounded by the holder.
+    ("cache.rs", "acquire_digest_lock", "thread::sleep", Waiting::Bounded),
     ("broker/transport.rs", "new", ".recv(", Waiting::OwnProtocol),
     ("broker/transport.rs", "recv_control", ".recv(", Waiting::OwnProtocol),
     // The external baseline service: its own `shutdown`, called before the owners stop.

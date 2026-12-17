@@ -44,6 +44,22 @@ pub(crate) fn digest_lock_path(family: &Path, digest: &str) -> PathBuf {
     family.join(format!("{digest}{DIGEST_LOCK_SUFFIX}"))
 }
 
+/// Wait for the digest lock; a removal holding it is about to rename or delete this
+/// directory, so a starting backend must wait until that decision is complete.
+fn acquire_digest_lock(
+    family: &Path,
+    digest: &str,
+) -> Option<crate::workspace_lease::ExclusiveFileLock> {
+    let lock_path = digest_lock_path(family, digest);
+    loop {
+        match crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path) {
+            Ok(Some(lock)) => return Some(lock),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => return None,
+        }
+    }
+}
+
 pub fn expected_scope_from_env() -> std::io::Result<Option<String>> {
     std::env::var_os(WORKSPACE_CACHE_SCOPE_ENV)
         .map(|value| {
@@ -316,12 +332,16 @@ impl WorkspaceCacheLayout {
         validate_base_ancestor(&self.base_declared, &self.base)?;
         ensure_private_dir(&self.base.join("workspaces"))?;
         ensure_private_dir(&self.base.join("workspaces/v1"))?;
+        let digest_owned = self.root.file_name().and_then(|name| name.to_str()).map(str::to_owned);
+        let _digest_lock =
+            digest_owned.as_deref().and_then(|digest| acquire_digest_lock(&self.family, digest));
         ensure_private_dir(&self.root)?;
         if self.root.canonicalize()? != self.root {
             return Err(invalid("workspace cache path changed during startup"));
         }
         self.write_workspace_marker();
-        self.register_live_scope();
+        self.write_live_scope();
+        drop(_digest_lock);
         self.cover_sources_with_pause_gate();
         self.sweep_abandoned_siblings();
         Ok(())
@@ -370,18 +390,23 @@ impl WorkspaceCacheLayout {
     /// through the digest's writer lock: a sweep or `cache prune` holding that lock has already
     /// re-checked the registrations and is about to rename the directory away, so a late
     /// registration must not be written into the gap and then forgotten with it.
+    #[cfg(test)]
     pub(crate) fn register_live_scope(&self) {
-        let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
-        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
-        let lock_path = digest_lock_path(&self.family, digest);
-        let Ok(Some(_lock)) = crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path)
-        else {
+        if self.workspace.as_deref().and_then(Path::to_str).is_none() {
             return;
-        };
+        }
+        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
+        let Some(_lock) = acquire_digest_lock(&self.family, digest) else { return };
         // The directory may have been removed while this start waited for the lock.
         if !self.root.is_dir() {
             return;
         }
+        self.write_live_scope();
+    }
+
+    fn write_live_scope(&self) {
+        let Some(workspace) = self.workspace.as_deref().and_then(Path::to_str) else { return };
+        let Some(digest) = self.root.file_name().and_then(|name| name.to_str()) else { return };
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -451,13 +476,18 @@ impl WorkspaceCacheLayout {
         }
         let registrations = crate::cache_inventory::try_read_registrations(&self.family).ok();
         let Ok(entries) = std::fs::read_dir(&self.family) else { return };
-        for entry in entries.take(SWEEP_ENTRY_LIMIT).flatten() {
+        let mut considered = 0usize;
+        for entry in entries.flatten() {
             let path = entry.path();
             // `file_type` does not follow symlinks, so a link is never descended into.
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if !is_dir || path == self.root {
                 continue;
             }
+            if considered >= SWEEP_ENTRY_LIMIT {
+                break;
+            }
+            considered += 1;
             let name = entry.file_name();
             let raw_name = name.to_string_lossy().into_owned();
             let digest = raw_name.strip_prefix(SWEPT_DIR_PREFIX).unwrap_or(&raw_name);

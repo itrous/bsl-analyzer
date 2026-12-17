@@ -100,7 +100,7 @@ pub fn generate_workdir_diff_report(
 
     // A workdir diff opens the working files; an external tool rewriting the sources
     // has asked this process to stay away until the pause ends.
-    stdx::read_gate::wait_until_open(&workdir, &|| false);
+    stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
     let mut diff_opts = diff_options(bsl_only);
     diff_opts.include_untracked(true).recurse_untracked_dirs(true);
 
@@ -519,5 +519,20 @@ mod tests {
         let mut hunks = vec![[15, 20], [1, 5], [6, 10]];
         merge_adjacent_hunks(&mut hunks);
         assert_eq!(hunks, vec![[1, 10], [15, 20]]);
+    }
+
+    #[test]
+    fn a_paused_nested_root_holds_the_workdir_diff() {
+        let t = TestRepo::new();
+        t.write("src/Own.bsl", &five_lines("Перем В;"));
+        t.commit("vendor");
+        t.branch("vendor");
+        t.write("src/Own.bsl", &five_lines("Перем Наша;"));
+        let root = t.root().to_path_buf();
+        let paused = t.root().join("src");
+        let result = stdx::read_gate::assert_waits_for_pause(&paused, move || {
+            generate_workdir_diff_report(&root, "vendor", true).unwrap()
+        });
+        assert!(result.report.files.contains_key("src/Own.bsl"));
     }
 }

@@ -538,7 +538,11 @@ impl GlobalState {
         if !suppress_metadata_bump && !changed_listed_bodies.is_empty() {
             let paths: Vec<_> =
                 changed_listed_bodies.iter().map(|(_, path)| path.clone()).collect();
-            self.refresh_metadata_substrate(&paths);
+            if self.project_roots_paused() {
+                self.pending_paused_metadata_substrate.extend(paths);
+            } else {
+                self.refresh_metadata_substrate(&paths);
+            }
         }
 
         if !suppress_metadata_bump {
