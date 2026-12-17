@@ -1106,6 +1106,12 @@ mod tests {
         let base = key("/srv/erp", McpProfile::Workspace, 7).digest();
         assert_ne!(base, key("/srv/other", McpProfile::Workspace, 7).digest(), "source_dir");
         assert_ne!(base, key("/srv/erp", McpProfile::Reference, 7).digest(), "profile");
+        assert_ne!(base, key("/srv/erp", McpProfile::Lite, 7).digest(), "lite profile");
+        assert_ne!(
+            key("/srv/erp", McpProfile::Lite, 7).digest(),
+            key("/srv/erp", McpProfile::Reference, 7).digest(),
+            "lite vs reference profile"
+        );
         assert_ne!(base, key("/srv/erp", McpProfile::Workspace, 8).digest(), "config_fp");
 
         let mut moved_cache = key("/srv/erp", McpProfile::Workspace, 7);

@@ -139,6 +139,8 @@ impl OverlayRetry {
         lease: WorkspaceLease,
         publish_retry_budget: Duration,
     ) -> Arc<Self> {
+        #[cfg(test)]
+        crate::lite_probe::OVERLAY_RETRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let retry =
             Self::new(engine, stop, overlay_warmup, semantic_runtime, lease, publish_retry_budget);
         retry.start();

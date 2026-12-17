@@ -88,11 +88,13 @@ fn retire_registration(
 /// indistinguishable from one that never left — and the short path would leave it
 /// with an id no `path_for_file` can resolve. Every step is idempotent, so paying the
 /// whole sequence costs nothing but is safe on the case that cannot be detected.
+pub(super) type HoleRetry = (Vec<(String, Option<u64>)>, Vec<String>, bool);
+
 pub(super) fn retry_resident_holes(
     resident: &mut DiagnosticsResident,
     config_is_current: bool,
     only: Option<&str>,
-) -> (Vec<(String, Option<u64>)>, Vec<String>) {
+) -> HoleRetry {
     use ide_host_core::{apply_source_batch, BatchTextSource, SourceBatchChange, VfsWrite};
 
     let mut healed = Vec::new();
@@ -137,7 +139,7 @@ pub(super) fn retry_resident_holes(
                 let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                 probes.push(HoleProbe::Healed { key, text, fp });
             }
-            Ok(None) => return (Vec::new(), Vec::new()),
+            Ok(None) => return (Vec::new(), Vec::new(), false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 probes.push(HoleProbe::Vanished { key, origin });
             }
@@ -192,14 +194,16 @@ pub(super) fn retry_resident_holes(
         .map(PathBuf::from)
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .collect();
-    let metadata_changed = !touched.is_empty()
-        && ide_host_core::refresh_metadata_substrate(&mut resident.db, &resident.vfs, &touched);
+    let metadata_refreshed = !touched.is_empty();
+    // Defer metadata discovery: the tree may still be missing a directory behind another
+    // hole, and a point-refresh here would publish a truncated object listing. The drift
+    // poller runs a complete walk and refreshes metadata from a readable tree.
     let mut paths = effects.affected_paths;
     paths.extend(healed.iter().map(|(key, _)| PathBuf::from(key)));
     paths.extend(vanished.iter().map(PathBuf::from));
-    resident.db.publish_change(effects.changed_file_ids, paths, metadata_changed);
+    resident.db.publish_change(effects.changed_file_ids, paths, false);
 
-    (healed, vanished)
+    (healed, vanished, metadata_refreshed)
 }
 
 /// Whether a hole's path was already admitted into the resident that owns it.
@@ -1775,7 +1779,7 @@ pub(super) enum ApplyResidentOutcome {
     /// A pause covered a body before any mutation; the caller must not move the baseline.
     Deferred,
     /// The batch was applied.
-    Applied { moved: bool, read_past_scan: Vec<(String, u64)> },
+    Applied { moved: bool, read_past_scan: Vec<(String, Option<u64>)> },
 }
 
 enum PreparedFile {
@@ -1808,6 +1812,7 @@ pub(super) fn apply_resident_changes(
     aliases: &HashMap<String, PathBuf>,
     fp_of: impl Fn(&str) -> Option<u64>,
     stats: &HashMap<String, u64>,
+    defer_metadata: bool,
 ) -> ApplyResidentOutcome {
     use ide_host_core::{apply_source_batch, BatchTextSource, SourceBatchChange, VfsWrite};
     use rustc_hash::FxHashSet;
@@ -1862,7 +1867,7 @@ pub(super) fn apply_resident_changes(
     // cached here and no resident state is touched, so a pause or read failure cannot leave a
     // half-applied generation behind.
     let mut prepared: Vec<PreparedFile> = Vec::new();
-    let mut read_past_scan: Vec<(String, u64)> = Vec::new();
+    let mut read_past_scan: Vec<(String, Option<u64>)> = Vec::new();
     for path in added_bsl {
         if fp_of(path).is_none() && !Path::new(path).is_file() {
             continue;
@@ -1874,7 +1879,7 @@ pub(super) fn apply_resident_changes(
             Ok(Some(text)) => {
                 let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                 if fp_of(path) != Some(applied) {
-                    read_past_scan.push((path.clone(), applied));
+                    read_past_scan.push((path.clone(), Some(applied)));
                 }
                 prepared.push(PreparedFile::Add {
                     path: path.clone(),
@@ -1904,7 +1909,7 @@ pub(super) fn apply_resident_changes(
             Ok(Some(text)) => {
                 let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
                 if applied != fp {
-                    read_past_scan.push((path.clone(), applied));
+                    read_past_scan.push((path.clone(), Some(applied)));
                 }
                 prepared.push(PreparedFile::Modify {
                     path: path.clone(),
@@ -2028,7 +2033,15 @@ pub(super) fn apply_resident_changes(
         .collect();
     let mut metadata_changed = false;
     let mut metadata_paths = Vec::new();
-    if !xml_paths.is_empty() || !structural_listing_bodies.is_empty() {
+    if !defer_metadata && (!xml_paths.is_empty() || !structural_listing_bodies.is_empty()) {
+        if !xml_paths.is_empty() {
+            for path in xml_paths {
+                if let Some(key) = path.to_str() {
+                    read_past_scan
+                        .push((key.to_owned(), crate::graph::scan::file_fingerprint(path)));
+                }
+            }
+        }
         let mut refresh: Vec<PathBuf> = xml_paths.to_vec();
         refresh.extend(structural_listing_bodies);
         metadata_changed |=
@@ -2065,7 +2078,7 @@ pub(super) fn apply_resident_changes(
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .filter(|p| config_roots.iter().any(|(_, root)| p.starts_with(root)))
         .collect();
-    if !became_holes.is_empty() {
+    if !defer_metadata && !became_holes.is_empty() {
         metadata_changed |= ide_host_core::refresh_metadata_substrate(
             &mut resident.db,
             &resident.vfs,
@@ -2074,7 +2087,9 @@ pub(super) fn apply_resident_changes(
         metadata_paths.extend(became_holes);
     }
 
-    metadata_paths.extend_from_slice(xml_paths);
+    if !defer_metadata {
+        metadata_paths.extend_from_slice(xml_paths);
+    }
     let mut paths = source_effects.affected_paths;
     paths.extend(changed_membership_paths);
     paths.extend(metadata_paths);
@@ -2716,6 +2731,7 @@ mod tests {
                 &HashMap::new(),
                 |_| Some(1),
                 &stats,
+                false,
             );
 
             assert_eq!(
@@ -2790,6 +2806,7 @@ mod tests {
                 &HashMap::new(),
                 |_| None,
                 &HashMap::new(),
+                false,
             );
             let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             let applied = file_set_serves(resident, &added);
@@ -2834,6 +2851,7 @@ mod tests {
             &HashMap::new(),
             |_| None,
             &HashMap::new(),
+            false,
         );
         let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
@@ -2870,6 +2888,7 @@ mod tests {
             &HashMap::new(),
             |_| None,
             &HashMap::new(),
+            false,
         );
         let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
@@ -2906,6 +2925,7 @@ mod tests {
             &HashMap::new(),
             |_| None,
             &HashMap::new(),
+            false,
         );
         let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
@@ -2977,6 +2997,7 @@ mod tests {
                 &HashMap::new(),
                 |path| (path == unknown.as_str()).then_some(2),
                 &stats,
+                false,
             );
             let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             (rebuild, before, resident_view(resident, &added))
@@ -3720,6 +3741,7 @@ mod tests {
             &HashMap::new(),
             |_| None,
             &HashMap::new(),
+            false,
         );
         stdx::read_gate::resume(&paused).unwrap();
         stdx::read_gate::unregister(&paused);
@@ -3764,6 +3786,7 @@ mod tests {
             &aliases,
             |_| None,
             &HashMap::new(),
+            false,
         );
         stdx::read_gate::resume(&root.join("Paused")).unwrap();
         stdx::read_gate::unregister(&root.join("Paused"));
@@ -3809,6 +3832,7 @@ mod tests {
             &HashMap::new(),
             |_| None,
             &HashMap::new(),
+            false,
         );
         assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
         let id = resident.by_path[&key];

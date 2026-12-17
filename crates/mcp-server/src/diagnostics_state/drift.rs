@@ -38,8 +38,11 @@ pub(super) fn clamp_reconcile_interval(secs: Option<u64>) -> Duration {
 
 pub(super) struct ScanCache {
     pub(super) dependency_fingerprint: Option<[u8; 32]>,
+    /// True when semantic-dependency roots exist but their walk could not complete.
+    pub(super) dependency_incomplete: bool,
     pub(super) at: Instant,
     pub(super) stats: Vec<FileStat>,
+    pub(super) metadata_targets: HashMap<String, String>,
     pub(super) config_fp: u64,
     /// The baseline this snapshot is comparable against — see `Inner::baseline_epoch`.
     pub(super) baseline_epoch: u64,
@@ -473,7 +476,7 @@ impl DiagnosticsState {
     }
 
     #[cfg(test)]
-    pub(super) fn scan_count(&self) -> usize {
+    pub(crate) fn scan_count(&self) -> usize {
         self.scan_count.load(Ordering::SeqCst)
     }
 
@@ -712,7 +715,7 @@ impl DiagnosticsState {
         // waits for the next window, which does ask.
         let config_is_current = admits && self.resident_config_is_current();
 
-        let mut rescope: Option<(PathBuf, String)> = None;
+        let mut rescope: Option<(PathBuf, String, u64)> = None;
         {
             let mut inner = lock_inner(&self.inner);
             if inner.invalid_configuration.is_some() {
@@ -723,7 +726,13 @@ impl DiagnosticsState {
                 return false;
             }
             let Inner {
-                resident: Some(resident), stats, generation, baseline_epoch, status, ..
+                resident: Some(resident),
+                stats,
+                generation,
+                baseline_epoch,
+                status,
+                metadata_recheck_pending,
+                ..
             } = &mut *inner
             else {
                 return false;
@@ -735,7 +744,7 @@ impl DiagnosticsState {
             if only.is_none() {
                 *lock_recover(&self.last_hole_retry) = Some(Instant::now());
             }
-            let (healed, vanished) =
+            let (healed, vanished, metadata_refreshed) =
                 super::resident::retry_resident_holes(resident, config_is_current, only);
             if healed.is_empty() && vanished.is_empty() {
                 // Read and found nothing changed: an attempt all the same, and the pacing it
@@ -761,6 +770,13 @@ impl DiagnosticsState {
             for key in &vanished {
                 stats.remove(key);
             }
+            // The heal may have refreshed metadata over a root that is still missing
+            // entries behind another hole; ask the next complete walk to refresh again
+            // without erasing the baseline (removed descriptors must stay visible to diff).
+            if metadata_refreshed {
+                *metadata_recheck_pending = true;
+                self.force_scan.store(true, Ordering::SeqCst);
+            }
             // Both transitions move the served file universe exactly as add/remove do,
             // so the observable count moves with them.
             *status = DiagnosticsStatus::Ready { files: resident.by_path.len() };
@@ -774,13 +790,16 @@ impl DiagnosticsState {
             // The vendor-diff scope was computed against the working copy this heal
             // just changed; both existing appliers recompute for the same reason.
             if let Some(base) = resident.diff_base.clone() {
-                rescope = Some((resident.workspace_root().to_path_buf(), base));
+                rescope = Some((resident.workspace_root().to_path_buf(), base, *generation));
+                let (root, base, generation) = rescope.as_ref().expect("just set");
+                *lock_recover(&self.pending_rescope) =
+                    Some((root.clone(), base.clone(), *generation));
             }
         }
         // Held a stale view of the disk; the next scan must not be compared against it.
         self.invalidate_scan_cache();
-        if let Some((root, base)) = rescope {
-            self.rescope_out_of_lock(&root, &base);
+        if let Some((root, base, generation)) = rescope {
+            self.rescope_out_of_lock(&root, &base, generation);
         }
         true
     }
@@ -842,7 +861,15 @@ impl DiagnosticsState {
         config_changed: bool,
         scan: &OwnedScan,
     ) -> bool {
-        if changes.is_empty() && !config_changed {
+        let metadata_recheck = !changes.is_empty()
+            || config_changed
+            || lock_inner(&self.inner).metadata_recheck_pending
+                && scan.verdict.clean()
+                && !scan.dependency_incomplete;
+        if !metadata_recheck {
+            if lock_inner(&self.inner).metadata_recheck_pending {
+                self.force_scan.store(true, Ordering::SeqCst);
+            }
             self.drift_deferred.store(false, Ordering::SeqCst);
             return false;
         }
@@ -867,7 +894,8 @@ impl DiagnosticsState {
         // serves is not the one on disk". Deriving it in both places, rather than raising a
         // flag in one and reading it in the other, is what keeps the two appliers agreeing
         // about a state neither of them owns.
-        let config_pending = config_changed && !scan.verdict.clean();
+        let scan_incomplete = !scan.verdict.clean() || scan.dependency_incomplete;
+        let config_pending = config_changed && scan_incomplete;
         if config_changed {
             // The rebuild this asks for would be built over the same tree this scan just
             // failed to read whole, and `run_reload` declines to swap such a build in. Not
@@ -878,7 +906,7 @@ impl DiagnosticsState {
             // Postponing the rebuild does NOT postpone the rest of this scan's drift: the
             // usual reason to return here is that the rebuild answers everything, and a
             // rebuild that will not happen answers nothing. Body edits keep landing.
-            if scan.verdict.clean() {
+            if !scan_incomplete {
                 self.kick_full_reload();
                 return true;
             }
@@ -890,13 +918,20 @@ impl DiagnosticsState {
         // XML drift spans all three buckets: an added/removed object is a structural
         // listing change, an edited one a content change — the substrate refresh handles
         // all of them by re-discovery + re-read of changed/new composing files.
+        let unreadable_paths: std::collections::HashSet<&str> = scan
+            .stats
+            .iter()
+            .filter(|stat| stat.content_hash.is_none())
+            .map(|stat| stat.path.as_str())
+            .collect();
         let xml_paths: Vec<PathBuf> = changes
             .added
             .iter()
             .filter(|_| !config_pending)
-            .chain(&changes.removed)
+            .chain(changes.removed.iter().filter(|_| !config_pending))
             .chain(&changes.modified)
-            .filter(|p| bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
+            .filter(|p| project_model::is_metadata_path(Path::new(p)))
+            .filter(|p| !unreadable_paths.contains(p.as_str()))
             .map(PathBuf::from)
             .collect();
         // A file is ADMITTED to the resident by an addition, and admission is a claim that
@@ -912,22 +947,26 @@ impl DiagnosticsState {
             changes
                 .added
                 .iter()
-                .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
+                .filter(|p| project_model::is_bsl_source_path(Path::new(p)))
                 .cloned()
                 .collect()
         };
         let modified_bsl: Vec<String> = changes
             .modified
             .iter()
-            .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
+            .filter(|p| project_model::is_bsl_source_path(Path::new(p)))
             .cloned()
             .collect();
-        let removed_bsl: Vec<String> = changes
-            .removed
-            .iter()
-            .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
-            .cloned()
-            .collect();
+        let removed_bsl: Vec<String> = if config_pending {
+            Vec::new()
+        } else {
+            changes
+                .removed
+                .iter()
+                .filter(|p| project_model::is_bsl_source_path(Path::new(p)))
+                .cloned()
+                .collect()
+        };
         if self.apply_metadata_and_body_drift(
             &xml_paths,
             &added_bsl,
@@ -939,6 +978,11 @@ impl DiagnosticsState {
             self.invalidate_scan_cache();
             self.drift_deferred.store(true, Ordering::SeqCst);
             return false;
+        }
+        if lock_inner(&self.inner).metadata_recheck_pending
+            && (!scan.verdict.clean() || scan.dependency_incomplete)
+        {
+            self.force_scan.store(true, Ordering::SeqCst);
         }
         self.drift_deferred.store(false, Ordering::SeqCst);
         true
@@ -1160,7 +1204,7 @@ impl DiagnosticsState {
         }
         let mut needs_rebuild = false;
         let mut deferred = false;
-        let mut rescope: Option<(PathBuf, String)> = None;
+        let mut rescope: Option<(PathBuf, String, u64)> = None;
         {
             let mut inner = lock_inner(&self.inner);
             if inner.invalid_configuration.is_some() {
@@ -1184,24 +1228,33 @@ impl DiagnosticsState {
                 aliases,
                 |p| new_fp.get(p).copied(),
                 stats,
+                false,
             ) {
                 ApplyResidentOutcome::Deferred => deferred = true,
                 ApplyResidentOutcome::Rebuild => needs_rebuild = true,
                 ApplyResidentOutcome::Applied { moved, read_past_scan } => {
-                    // Body drift moved the working copy the vendor-diff scope was
-                    // computed against (save, checkout, pull). The git diff can take
-                    // seconds, so only capture the inputs here — the recompute runs
-                    // after this lock is released. No-op without a configured base.
                     if !added_bsl.is_empty() || !modified_bsl.is_empty() || !removed_bsl.is_empty()
                     {
                         if let Some(base) = resident.diff_base.clone() {
-                            rescope = Some((resident.workspace_root().to_path_buf(), base));
+                            let generation = *generation;
+                            let root = resident.workspace_root().to_path_buf();
+                            rescope = Some((root.clone(), base.clone(), generation));
+                            *lock_recover(&self.pending_rescope) = Some((root, base, generation));
                         }
                     }
                     for (key, fp) in new_fp {
                         stats.insert(key.clone(), *fp);
                     }
-                    stats.extend(read_past_scan);
+                    for (key, fingerprint) in read_past_scan {
+                        match fingerprint {
+                            Some(fp) => {
+                                stats.insert(key, fp);
+                            }
+                            None => {
+                                stats.remove(&key);
+                            }
+                        }
+                    }
                     for key in removed_keys {
                         stats.remove(key);
                     }
@@ -1209,8 +1262,6 @@ impl DiagnosticsState {
                     if moved {
                         *generation = resident.db.snapshot().generation;
                         super::super::workspace_handle::notify_generation(self, *generation);
-                        // An add/remove changed the served file universe; keep the
-                        // observable `Ready { files }` count truthful.
                         *status = DiagnosticsStatus::Ready { files: resident.by_path.len() };
                         tracing::info!(
                             xml = xml_paths.len(),
@@ -1229,8 +1280,8 @@ impl DiagnosticsState {
         }
         if needs_rebuild {
             self.kick_full_reload();
-        } else if let Some((root, base)) = rescope {
-            self.rescope_out_of_lock(&root, &base);
+        } else if let Some((root, base, generation)) = rescope {
+            self.rescope_out_of_lock(&root, &base, generation);
         }
         false
     }
@@ -1268,7 +1319,7 @@ impl DiagnosticsState {
 
         let mut needs_rebuild = false;
         let mut deferred = false;
-        let mut rescope: Option<(PathBuf, String)> = None;
+        let mut rescope: Option<(PathBuf, String, u64)> = None;
         {
             let mut inner = lock_inner(&self.inner);
             if inner.invalid_configuration.is_some() {
@@ -1282,8 +1333,11 @@ impl DiagnosticsState {
             // Another caller may have reconciled this exact scan already (both passed the
             // throttle, then serialised here); bail so we neither re-walk the roots nor
             // double-bump the generation.
+            let recheck_metadata = inner.metadata_recheck_pending
+                && scan.verdict.clean()
+                && !scan.dependency_incomplete;
             let (residual, config_moved) = scan_drift(&inner, scan);
-            if residual.is_empty() && !config_moved {
+            if residual.is_empty() && !config_moved && !recheck_metadata {
                 return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
@@ -1312,11 +1366,24 @@ impl DiagnosticsState {
                 return false;
             }
             let Inner {
-                resident: Some(resident), stats, generation, status, baseline_epoch, ..
+                resident: Some(resident),
+                stats,
+                generation,
+                status,
+                baseline_epoch,
+                metadata_recheck_pending,
+                metadata_targets,
+                ..
             } = &mut *inner
             else {
                 return false;
             };
+            let metadata_structure_incomplete = !scan.verdict.coverage_complete()
+                || scan.stats.iter().any(|stat| {
+                    stat.content_hash.is_none()
+                        && project_model::is_metadata_path(Path::new(&stat.path))
+                });
+            let defer_metadata = metadata_structure_incomplete || scan.dependency_incomplete;
             match apply_resident_changes(
                 resident,
                 xml_paths,
@@ -1326,51 +1393,113 @@ impl DiagnosticsState {
                 &aliases,
                 |p| new_fp.get(p).copied(),
                 stats,
+                defer_metadata,
             ) {
                 ApplyResidentOutcome::Deferred => deferred = true,
                 ApplyResidentOutcome::Rebuild => needs_rebuild = true,
                 ApplyResidentOutcome::Applied { moved, read_past_scan } => {
-                    // Body drift moved the working copy the vendor-diff scope was
-                    // computed against (save, checkout, pull). The git diff can take
-                    // seconds, so only capture the inputs here — the recompute runs
-                    // after this lock is released. No-op without a configured base.
+                    let mut moved = moved;
+                    if defer_metadata
+                        && (!xml_paths.is_empty()
+                            || !added_bsl.is_empty()
+                            || !modified_bsl.is_empty()
+                            || !removed_bsl.is_empty())
+                    {
+                        *metadata_recheck_pending = true;
+                    }
+                    if *metadata_recheck_pending
+                        && scan.verdict.clean()
+                        && !scan.dependency_incomplete
+                    {
+                        *metadata_recheck_pending = false;
+                        let mut changed_paths: Vec<PathBuf> = resident
+                            .by_path
+                            .keys()
+                            .filter(|key| project_model::is_metadata_path(Path::new(key)))
+                            .map(PathBuf::from)
+                            .collect();
+                        let project = resident.project();
+                        changed_paths.push(project.root.clone());
+                        changed_paths.extend(project.source_roots().iter().cloned());
+                        changed_paths.extend(project.semantic_dependency_roots());
+                        if let Some(path) = project.configuration_path() {
+                            changed_paths.push(path.to_path_buf());
+                        }
+                        if changed_paths.is_empty() {
+                            changed_paths = resident.by_path.keys().map(PathBuf::from).collect();
+                        }
+                        changed_paths = changed_paths
+                            .into_iter()
+                            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+                            .collect();
+                        if !changed_paths.is_empty()
+                            && ide_host_core::refresh_metadata_substrate(
+                                &mut resident.db,
+                                &resident.vfs,
+                                &changed_paths,
+                            )
+                        {
+                            resident.db.publish_change(Vec::new(), changed_paths, true);
+                            moved = true;
+                        }
+                    }
                     if !added_bsl.is_empty() || !modified_bsl.is_empty() || !removed_bsl.is_empty()
                     {
                         if let Some(base) = resident.diff_base.clone() {
-                            rescope = Some((resident.workspace_root().to_path_buf(), base));
+                            let generation = *generation;
+                            let root = resident.workspace_root().to_path_buf();
+                            rescope = Some((root.clone(), base.clone(), generation));
+                            *lock_recover(&self.pending_rescope) = Some((root, base, generation));
                         }
                     }
-                    // Advance the drift baseline to the scan we reconciled against: every
-                    // applied body and every XML add/remove/edit is now reflected in the
-                    // resident, so its state equals `scan`. Rebasing even when nothing moved
-                    // (a pure mtime touch with unchanged content) stops us re-scanning it
-                    // every window.
-                    //
-                    // Only a scan that may speak for the whole tree replaces the baseline
-                    // outright; one that may not merges into it, so the keys it was not
-                    // entitled to call gone survive to be compared against the next scan.
-                    let baseline_moved = if scan.verdict.clean() {
+                    let mut baseline_moved = if scan.verdict.clean() && !defer_metadata {
                         *stats =
                             scan.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
                         true
                     } else {
-                        let applied = xml_paths
+                        let applied_xml: Vec<&str> = if defer_metadata {
+                            Vec::new()
+                        } else {
+                            xml_paths.iter().filter_map(|p| p.to_str()).collect()
+                        };
+                        let applied = applied_xml
                             .iter()
-                            .filter_map(|p| p.to_str())
+                            .copied()
                             .chain(added_bsl.iter().map(String::as_str))
                             .chain(modified_bsl.iter().map(String::as_str));
                         rebase_over_incomplete_scan(stats, applied, &new_fp)
                     };
-                    let baseline_moved = baseline_moved || !read_past_scan.is_empty();
-                    stats.extend(read_past_scan);
+                    let removed_xml: Vec<&str> = if defer_metadata {
+                        Vec::new()
+                    } else {
+                        xml_paths
+                            .iter()
+                            .filter_map(|p| p.to_str())
+                            .filter(|p| !new_fp.contains_key(*p))
+                            .collect()
+                    };
+                    for key in removed_bsl.iter().map(String::as_str).chain(removed_xml) {
+                        baseline_moved |= stats.remove(key).is_some();
+                    }
+                    for (key, fingerprint) in read_past_scan {
+                        match fingerprint {
+                            Some(fp) => {
+                                baseline_moved |= stats.insert(key, fp) != Some(fp);
+                            }
+                            None => {
+                                baseline_moved |= stats.remove(&key).is_some();
+                            }
+                        }
+                    }
                     if baseline_moved {
                         *baseline_epoch += 1;
+                    }
+                    if !defer_metadata {
+                        *metadata_targets = scan.metadata_targets.clone();
                     }
                     if moved {
                         *generation = resident.db.snapshot().generation;
                         super::super::workspace_handle::notify_generation(self, *generation);
-                        // An add/remove changed the served file universe; keep the
-                        // observable `Ready { files }` count truthful.
                         *status = DiagnosticsStatus::Ready { files: resident.by_path.len() };
                         tracing::info!(
                             xml = xml_paths.len(),
@@ -1389,8 +1518,8 @@ impl DiagnosticsState {
         }
         if needs_rebuild {
             self.kick_full_reload();
-        } else if let Some((root, base)) = rescope {
-            self.rescope_out_of_lock(&root, &base);
+        } else if let Some((root, base, generation)) = rescope {
+            self.rescope_out_of_lock(&root, &base, generation);
         }
         false
     }
@@ -1399,19 +1528,65 @@ impl DiagnosticsState {
     /// can take seconds on a large working copy) and publish it under a short
     /// lock — unless a full reload started meanwhile: the rebuilt resident
     /// computes its own fresh scope.
-    fn rescope_out_of_lock(&self, root: &Path, base: &str) {
+    fn mark_pending_rescope(&self, root: &Path, base: &str, generation: u64) {
+        let mut slot = lock_recover(&self.pending_rescope);
+        if slot.as_ref().is_some_and(|(_, _, pending_generation)| *pending_generation > generation)
+        {
+            return;
+        }
+        *slot = Some((root.to_path_buf(), base.to_owned(), generation));
+    }
+
+    fn rescope_out_of_lock(&self, root: &Path, base: &str, expected_generation: u64) {
         if self.freeze_if_invalid_or_frozen() {
             return;
         }
+        self.mark_pending_rescope(root, base, expected_generation);
         let (scope, identity) = super::resident::build_scope(root, base);
         let mut inner = lock_inner(&self.inner);
         if inner.reload == ReloadState::Running || inner.invalid_configuration.is_some() {
+            return;
+        }
+        let has_same_base = inner
+            .resident
+            .as_ref()
+            .is_some_and(|resident| resident.diff_base.as_deref() == Some(base));
+        if !has_same_base {
+            drop(inner);
+            let mut slot = lock_recover(&self.pending_rescope);
+            if slot.as_ref().is_some_and(|(pending_root, pending_base, _)| {
+                pending_root == root && pending_base == base
+            }) {
+                *slot = None;
+            }
+            return;
+        }
+        let current_generation = inner.generation;
+        if current_generation != expected_generation {
+            drop(inner);
+            self.mark_pending_rescope(root, base, current_generation);
             return;
         }
         if let Some(resident) = inner.resident.as_mut() {
             resident.config.scope = scope;
             resident.scope_identity = identity;
         }
+        drop(inner);
+        let mut slot = lock_recover(&self.pending_rescope);
+        if slot.as_ref().is_some_and(|(pending_root, pending_base, pending_generation)| {
+            pending_root == root
+                && pending_base == base
+                && *pending_generation == expected_generation
+        }) {
+            *slot = None;
+        }
+    }
+
+    pub(super) fn flush_pending_rescope(&self) {
+        let Some((root, base, generation)) = lock_recover(&self.pending_rescope).clone() else {
+            return;
+        };
+        self.rescope_out_of_lock(&root, &base, generation);
     }
 
     /// Compare the scope's resolved (base, HEAD) OIDs — and the author
@@ -1443,7 +1618,8 @@ impl DiagnosticsState {
                     tracing::info!(
                         "scope refs moved without file events; rebuilding vendor-diff scope"
                     );
-                    self.rescope_out_of_lock(root, &base);
+                    self.mark_pending_rescope(root, &base, generation);
+                    self.rescope_out_of_lock(root, &base, generation);
                 }
             }
         }
@@ -1681,11 +1857,22 @@ impl DiagnosticsState {
         let Some(scan) = self.throttled_scan(&root) else {
             return;
         };
+        // This tick just performed the walk force_scan asked for; consume it so the
+        // next healthy-hub read goes back to the drain path instead of a cached scan.
+        self.force_scan.store(false, Ordering::SeqCst);
         let (changes, config_changed) = {
             let inner = lock_inner(&self.inner);
             scan_drift(&inner, &scan)
         };
-        if changes.is_empty() && !config_changed {
+        let metadata_recheck = {
+            let inner = lock_inner(&self.inner);
+            changes.is_empty()
+                && !config_changed
+                && inner.metadata_recheck_pending
+                && scan.verdict.clean()
+                && !scan.dependency_incomplete
+        };
+        if changes.is_empty() && !config_changed && !metadata_recheck {
             return;
         }
 
@@ -1775,7 +1962,9 @@ impl DiagnosticsState {
             let c = cache.as_ref()?;
             (c.at.elapsed() < self.drift_interval).then(|| OwnedScan {
                 dependency_fingerprint: c.dependency_fingerprint,
+                dependency_incomplete: c.dependency_incomplete,
                 stats: c.stats.clone(),
+                metadata_targets: c.metadata_targets.clone(),
                 config_fp: c.config_fp,
                 baseline_epoch: c.baseline_epoch,
                 verdict: c.verdict,
@@ -1784,14 +1973,10 @@ impl DiagnosticsState {
         if let Some(scan) = cached() {
             return Some(scan);
         }
-        // One walk at a time: a concurrent miss in the same window waits for this walk and
-        // then reuses its cache entry instead of walking the whole project again.
         let _walk = lock_recover(&self.scan_walk);
         if let Some(scan) = cached() {
             return Some(scan);
         }
-        // Never walk (or cache) a tree version that appeared during a source pause:
-        // the pause may be mid-dump and resume makes the stale snapshot look fresh.
         if stdx::read_gate::is_paused(root) {
             return None;
         }
@@ -1811,10 +1996,23 @@ impl DiagnosticsState {
         // whole lease, and other callers (force_rescan/request_update) must stay responsive.
         let config_files_fp = config_files_fingerprint(root);
         let project = crate::graph::input::ProjectSnapshot::load_excluding(root, &self.excluded);
-        let dependency_fingerprint = (!project.semantic_dependency_roots().is_empty())
+        if self.lite_fresh_read
+            && project.validated
+            && crate::state::snapshot_service_root_placement(&project).is_err()
+        {
+            let reload = lock_inner(&self.inner).reload.clone();
+            if reload == ReloadState::Idle {
+                self.kick_full_reload();
+            }
+            return None;
+        }
+        let has_dependencies = !project.semantic_dependency_roots().is_empty();
+        let dependency_fingerprint = has_dependencies
             .then(|| crate::graph::scan::semantic_dependency_fingerprint(&project))
             .flatten();
-        let (stats, verdict) = crate::graph::scan::scan_stats_over_project(&project);
+        let dependency_incomplete = has_dependencies && dependency_fingerprint.is_none();
+        let (stats, verdict, metadata_targets) =
+            crate::graph::scan::scan_stats_with_targets_over_project(&project);
         let config_fp = config_identity(config_files_fp, &project.configs);
         if armed_before_the_walk {
             // This call read the tree itself, with the watch already holding it: the walk
@@ -1827,15 +2025,25 @@ impl DiagnosticsState {
             if self.scan_epoch.load(Ordering::SeqCst) == scan_epoch {
                 *cache = Some(ScanCache {
                     dependency_fingerprint,
+                    dependency_incomplete,
                     at: Instant::now(),
                     stats: stats.clone(),
+                    metadata_targets: metadata_targets.clone(),
                     config_fp,
                     baseline_epoch,
                     verdict,
                 });
             }
         }
-        Some(OwnedScan { dependency_fingerprint, stats, config_fp, baseline_epoch, verdict })
+        Some(OwnedScan {
+            dependency_fingerprint,
+            dependency_incomplete,
+            stats,
+            metadata_targets,
+            config_fp,
+            baseline_epoch,
+            verdict,
+        })
     }
 }
 
@@ -1916,7 +2124,9 @@ fn has_undelivered_drift(changes: &WorkspaceDiff, delivered: &DeliveredPaths) ->
 
 pub(super) struct OwnedScan {
     pub(super) dependency_fingerprint: Option<[u8; 32]>,
+    pub(super) dependency_incomplete: bool,
     pub(super) stats: Vec<FileStat>,
+    pub(super) metadata_targets: HashMap<String, String>,
     pub(super) config_fp: u64,
     pub(super) baseline_epoch: u64,
     pub(super) verdict: ScanVerdict,
@@ -1930,11 +2140,25 @@ pub(super) struct OwnedScan {
 /// cannot live in three procedures and stay one rule. The config comparison rides along
 /// for the same reason: it is answered from the same snapshot, never re-sampled.
 fn scan_drift(inner: &Inner, scan: &OwnedScan) -> (WorkspaceDiff, bool) {
-    let changes = classify_changes(&inner.stats, &scan.stats);
-    let dependency_changed = inner
-        .resident
-        .as_ref()
-        .is_some_and(|resident| resident.dependency_fingerprint != scan.dependency_fingerprint);
+    let mut changes = classify_changes(&inner.stats, &scan.stats);
+    if scan.metadata_targets != inner.metadata_targets {
+        let mut paths = std::collections::BTreeSet::new();
+        for key in scan.metadata_targets.keys().chain(inner.metadata_targets.keys()) {
+            paths.insert(PathBuf::from(key));
+        }
+        for path in paths {
+            if let Some(key) = path.to_str() {
+                if !changes.modified.iter().any(|existing| existing == key) {
+                    changes.modified.push(key.to_owned());
+                }
+            }
+        }
+    }
+    let dependency_changed = !scan.dependency_incomplete
+        && inner
+            .resident
+            .as_ref()
+            .is_some_and(|resident| resident.dependency_fingerprint != scan.dependency_fingerprint);
     (
         drift_the_scan_may_assert(changes, scan.verdict),
         inner.config_fp != scan.config_fp || dependency_changed,
@@ -1977,10 +2201,10 @@ fn drift_the_scan_may_assert(mut changes: WorkspaceDiff, verdict: ScanVerdict) -
     }
     if !verdict.coverage_complete() {
         changes.added.retain(|p| !restates_a_root_when_added(p));
-        // Only an `.xml` EDIT reaches the re-discovery. A body edit re-reads that one
+        // Only a metadata EDIT reaches the re-discovery. A body edit re-reads that one
         // file: the listing already names it, and its text says nothing about which
         // objects the root contains.
-        changes.modified.retain(|p| !is_metadata_xml(p));
+        changes.modified.retain(|p| !project_model::is_metadata_path(Path::new(p)));
     }
     changes
 }
@@ -1991,11 +2215,8 @@ fn drift_the_scan_may_assert(mut changes: WorkspaceDiff, verdict: ScanVerdict) -
 /// service families) does too, because its `module_file` back-link is published by the
 /// same re-discovery.
 fn restates_a_root_when_added(path: &str) -> bool {
-    is_metadata_xml(path) || project_model::is_substrate_listed_body_path(Path::new(path))
-}
-
-fn is_metadata_xml(path: &str) -> bool {
-    bsl_conventions::str_has_extension(path, bsl_conventions::XML_EXTENSION)
+    project_model::is_metadata_path(Path::new(path))
+        || project_model::is_substrate_listed_body_path(Path::new(path))
 }
 
 /// Advance the drift baseline over a scan the walk could not fully vouch for: the
@@ -2028,7 +2249,11 @@ fn rebase_over_incomplete_scan<'a>(
     moved
 }
 
-pub(super) fn compute_freshness(inner: &Inner, scan: Option<&OwnedScan>) -> Freshness {
+pub(super) fn compute_freshness(
+    inner: &Inner,
+    scan: Option<&OwnedScan>,
+    lite_fresh_read: bool,
+) -> Freshness {
     let drifted = match scan {
         Some(s) => {
             let (changes, config_changed) = scan_drift(inner, s);
@@ -2043,7 +2268,16 @@ pub(super) fn compute_freshness(inner: &Inner, scan: Option<&OwnedScan>) -> Fres
         // is what keeps that from being silent — it does not schedule a rebuild.
         stale: drifted
             || inner.reload == ReloadState::Running
-            || inner.resident.as_ref().is_some_and(|r| r.unread_count() > 0),
+            || inner.resident.as_ref().is_some_and(|r| {
+                r.unread_count() > 0
+                    || (!r.project().semantic_dependency_roots().is_empty()
+                        && r.dependency_fingerprint.is_none())
+            })
+            || inner.metadata_recheck_pending
+            || scan.is_some_and(|s| {
+                (lite_fresh_read && !s.verdict.clean()) || s.dependency_incomplete
+            })
+            || lite_fresh_read && scan.is_none(),
         reload: inner.reload.label(),
         topology: inner.topology,
     }
@@ -2525,6 +2759,7 @@ mod tests {
             max_findings: 50,
             max_output_tokens: None,
             detailed: false,
+            mention_search_hint: true,
         };
         let out = state.read(|resident, _| {
             (
@@ -3890,11 +4125,13 @@ mod tests {
         // A fresh scan (just now) must NOT be force-cleared — the storm guard.
         *lock_recover(&state.scan) = Some(ScanCache {
             dependency_fingerprint: None,
+            dependency_incomplete: false,
             at: Instant::now(),
             stats: Vec::new(),
             config_fp: 0,
             baseline_epoch: 0,
             verdict: ScanVerdict::for_test(0, 0),
+            metadata_targets: HashMap::new(),
         });
         let owed = state.force_rescan();
         assert!(
@@ -3915,11 +4152,13 @@ mod tests {
             .expect("a valid past instant");
         *lock_recover(&state.scan) = Some(ScanCache {
             dependency_fingerprint: None,
+            dependency_incomplete: false,
             at: stale_at,
             stats: Vec::new(),
             config_fp: 0,
             baseline_epoch: 0,
             verdict: ScanVerdict::for_test(0, 0),
+            metadata_targets: HashMap::new(),
         });
         assert_eq!(
             state.force_rescan(),
@@ -4895,11 +5134,13 @@ mod tests {
         // carrying the older epoch.
         *lock_recover(&state.scan) = Some(ScanCache {
             dependency_fingerprint: None,
+            dependency_incomplete: false,
             at: Instant::now(),
             stats: snapshot.stats.clone(),
             config_fp: snapshot.config_fp,
             baseline_epoch: snapshot.baseline_epoch,
             verdict: snapshot.verdict,
+            metadata_targets: snapshot.metadata_targets.clone(),
         });
 
         // Set directly rather than through `force_rescan`, whose storm guard declines to arm
@@ -5011,11 +5252,13 @@ mod tests {
         // carrying the older epoch, exactly as `throttled_scan` caches unconditionally.
         *lock_recover(&state.scan) = Some(ScanCache {
             dependency_fingerprint: None,
+            dependency_incomplete: false,
             at: Instant::now(),
             stats: snapshot.stats.clone(),
             config_fp: snapshot.config_fp,
             baseline_epoch: snapshot.baseline_epoch,
             verdict: snapshot.verdict,
+            metadata_targets: snapshot.metadata_targets.clone(),
         });
 
         let rebuilds = state.rebuilds_started.load(Ordering::SeqCst);
@@ -6445,6 +6688,228 @@ mod tests {
             !resident_has_file(&state, &never_written),
             "control: the walk finds what is on disk, not whatever was asked for"
         );
+    }
+
+    #[test]
+    fn lite_fresh_read_walks_past_the_scan_window_and_marks_incomplete_scans_stale() {
+        use crate::graph::universe::ScanVerdict;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let module = module_path(root, "Сервер");
+
+        // Control: without the lite policy the long window keeps serving the previous walk.
+        let mut control = DiagnosticsState::for_workspace(root.to_path_buf());
+        control.drift_interval = Duration::from_secs(3600);
+        join_load(&control);
+        let warmed = control.throttled_scan(root).expect("first walk");
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать( Экспорт\n",
+        );
+        let cached = control.throttled_scan(root).expect("cached walk");
+        let hash_of = |scan: &OwnedScan| {
+            scan.stats
+                .iter()
+                .find(|stat| {
+                    stat.path.replace('\\', "/").ends_with("CommonModules/Сервер/Ext/Module.bsl")
+                })
+                .and_then(|stat| stat.content_hash)
+        };
+        assert!(hash_of(&warmed).is_some());
+        assert_eq!(
+            hash_of(&warmed),
+            hash_of(&cached),
+            "the non-lite control serves the old walk inside the window"
+        );
+        control.shutdown();
+
+        // Restore a clean body, then exercise lite with the same long window.
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать() Экспорт Возврат 1; КонецФункции\n",
+        );
+        let mut lite = DiagnosticsState::for_workspace(root.to_path_buf()).with_lite_fresh_read();
+        lite.drift_interval = Duration::from_secs(3600);
+        join_load(&lite);
+        let text_of = |state: &DiagnosticsState| match state.read(|resident, _| {
+            let fid = resident.file_id_for(&module).expect("module id");
+            resident.analysis().file_text(fid)
+        }) {
+            ResidentOutcome::Ready(text, _) => text,
+            _ => panic!("lite expected Ready"),
+        };
+        assert!(text_of(&lite).contains("Возврат 1"));
+        // The first read armed the scan cache; request the edit with no wait at all.
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать( Экспорт\n",
+        );
+        assert!(
+            text_of(&lite).contains("Функция Считать( Экспорт"),
+            "lite must observe a saved body inside the throttle window"
+        );
+
+        // A pure XML change reaches the resident substrate on the next read as well.
+        write_common_module_xml(root, "Сервер", false);
+        let is_server = match lite.read(|resident, _| {
+            let fid = resident.file_id_for(&module)?;
+            Some(resident.db().common_module_for_file_id(fid)?.is_server())
+        }) {
+            ResidentOutcome::Ready(value, _) => value.expect("common module resolves"),
+            _ => panic!("lite expected Ready"),
+        };
+        assert!(!is_server, "the XML server flag must change without waiting for the window");
+
+        let clean = lite.throttled_scan(root).expect("scan snapshot");
+        assert!(clean.verdict.clean(), "fixture walk is clean");
+        let mut incomplete = lite.throttled_scan(root).expect("scan snapshot");
+        incomplete.verdict = ScanVerdict::for_test(1, 0);
+        let inner = super::lock_inner(&lite.inner);
+        let clean_freshness = super::compute_freshness(&inner, Some(&clean), true);
+        assert!(!clean_freshness.stale, "a clean lite walk is attested fresh");
+        let incomplete_freshness = super::compute_freshness(&inner, Some(&incomplete), true);
+        assert!(
+            incomplete_freshness.stale,
+            "an incomplete lite walk must never be attested as fresh"
+        );
+        drop(inner);
+        lite.shutdown();
+    }
+
+    #[test]
+    fn workspace_freshness_is_stale_when_dependency_walk_is_incomplete() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        sample_workspace(dir.path());
+        let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
+        join_load(&state);
+        let mut scan = state.throttled_scan(dir.path()).expect("scan");
+        // Equal fingerprints isolate the incomplete-walk signal from a mismatch.
+        scan.dependency_fingerprint = None;
+        {
+            let mut guard = lock_inner(&state.inner);
+            guard.resident.as_mut().expect("resident").dependency_fingerprint = None;
+        }
+        let inner = lock_inner(&state.inner);
+        scan.dependency_incomplete = false;
+        assert!(
+            !compute_freshness(&inner, Some(&scan), false).stale,
+            "control: matching fingerprints with a complete walk are fresh"
+        );
+        scan.dependency_incomplete = true;
+        assert!(
+            compute_freshness(&inner, Some(&scan), false).stale,
+            "a workspace must not look fresh over an incomplete semantic-dependency walk"
+        );
+    }
+
+    #[test]
+    fn lite_pull_scan_does_not_admit_a_binary_form_sidecar_as_bsl() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let state = finality_ready_state(root).with_lite_fresh_read();
+        let path = root.join("Catalogs/C/Forms/F/Ext/Form.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let _ = state.read(|_, _| ());
+        assert_eq!(
+            state.status_report().unread_files,
+            Some(0),
+            "a binary form sidecar is metadata watched, not an unreadable BSL body"
+        );
+    }
+
+    #[test]
+    fn lite_observes_form_xml_attribute_drift_without_a_bsl_edit() {
+        use hir::{DefDatabase, ModuleId};
+
+        fn form_has_attribute(state: &DiagnosticsState, module: &Path, name: &str) -> bool {
+            match state.read(|resident, _| {
+                let file_id = resident.file_id_for(module)?;
+                Some(
+                    resident
+                        .db()
+                        .module_metadata(ModuleId::new(file_id))
+                        .form
+                        .as_ref()
+                        .is_some_and(|form| form.find_attribute(name).is_some()),
+                )
+            }) {
+                ResidentOutcome::Ready(Some(found), _) => found,
+                _ => panic!("expected a ready form module"),
+            }
+        }
+
+        const FORM_XML_REL: &str = "Catalogs/Товары/Forms/Форма/Ext/Form.xml";
+        const MODULE_REL: &str = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+        let form_xml = |attrs: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.10\">\n<Attributes>{attrs}</Attributes>\n</Form>\n"
+            )
+        };
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog(root, "Товары", 9);
+        let body = "&НаСервере\nПроцедура Заполнить()\n    СостояниеПриемки = 1;\nКонецПроцедуры\n";
+        write(root, MODULE_REL, body);
+        write(root, FORM_XML_REL, &form_xml("<Attribute name=\"Объект\"/>"));
+        let bsl = root.join(MODULE_REL);
+        let bsl_before = std::fs::read(&bsl).unwrap();
+
+        let state = DiagnosticsState::for_workspace(root.to_path_buf()).with_lite_fresh_read();
+        join_load(&state);
+        let module = root.join(MODULE_REL);
+        assert!(!form_has_attribute(&state, &module, "СостояниеПриемки"));
+        let gen_before = state.generation();
+        let ready_before = state.read(|_, _| ());
+        assert!(
+            matches!(ready_before, ResidentOutcome::Ready(_, freshness) if !freshness.stale),
+            "the lite baseline is fresh"
+        );
+
+        write(
+            root,
+            FORM_XML_REL,
+            &form_xml("<Attribute name=\"Объект\"/><Attribute name=\"СостояниеПриемки\"/>"),
+        );
+        assert!(
+            form_has_attribute(&state, &module, "СостояниеПриемки"),
+            "the next lite read must see the Form.xml attribute drift"
+        );
+        assert_eq!(std::fs::read(&bsl).unwrap(), bsl_before, "the BSL body was untouched");
+        let after = state.read(|_, _| ());
+        assert!(state.generation() > gen_before, "the XML drift moves the lite generation");
+        assert!(
+            matches!(after, ResidentOutcome::Ready(_, freshness) if !freshness.stale),
+            "the next read after the metadata drift is fresh and complete"
+        );
+    }
+
+    #[test]
+    fn lite_workspace_handle_prevents_idle_eviction_past_the_threshold() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        sample_workspace(dir.path());
+        let mut diagnostics =
+            DiagnosticsState::for_workspace(dir.path().to_path_buf()).with_lite_fresh_read();
+        join_load(&diagnostics);
+        let handle = crate::WorkspaceHandle::new(diagnostics.clone());
+        diagnostics.eviction_after = Duration::from_secs(0);
+        assert!(
+            !diagnostics.evict_if_idle(),
+            "a live workspace handle pins the lite resident past its eviction threshold"
+        );
+        drop(handle);
+        assert!(
+            diagnostics.evict_if_idle(),
+            "once the handle is gone the expired resident can be evicted"
+        );
+        diagnostics.shutdown();
     }
 
     #[test]

@@ -21,6 +21,9 @@
 | `reference` | `search(action=find_docs\|search_docs\|list_platform\|status)` | поиск и перечисление встроенного каталога платформы | `EMBEDDING_URL` только для `search_docs` |
 | `reference` | `syntax_help` | точечная справка по типу, методу, свойству или глобальной функции | ничего |
 | `reference` | `its_help` | вопросы к ИТС / 1С:Напарник | `NAPARNIK_TOKEN` |
+| `lite` | `diagnostics` | то же для одного выбранного файла/фрагмента: `catalog`, `schema`, `status`, `file` (`path`), `snippet` (`code`); без `workspace` и `max_files` | `--source-dir`; только прямой stdio |
+| `lite` | `search` | только справка платформы: `find_docs`, `search_docs`, `list_platform`, `status`; без `search_code` | `EMBEDDING_URL` только для `search_docs` |
+| `lite` | `syntax_help` | точечная справка по типу/члену по `name` или `reference_id` | `--source-dir` |
 | `workspace` | `metadata` | обзор объектов конфигурации, форм, схем отчётов, макетов и прав ролей: `info`, `tree`, `object`, `form`, `template`, `status` (готовность резидентной базы) | `--source-dir` |
 | `workspace` | `search(action=search_code\|find_docs\|search_docs\|list_platform\|status)` | поиск по коду проекта и тот же встроенный каталог платформы, что в `reference` | `EMBEDDING_URL` включает семантику `search_code`/`search_docs`; без него работают лексика и `find_docs` |
 | `workspace` | `syntax_help` | точная карточка платформенного типа или члена по legacy `name`/`type_name` либо по `reference_id` из `list_platform` | `--source-dir`; подключение к 1С не требуется |
@@ -90,7 +93,7 @@
 Без token policy `source_span` отсутствует. Версия `9` описывает эту форму code hit;
 веса и порядок fusion не меняются.
 
-`search` публикует tool-wide `outputSchema` версии `10` в workspace и `7` в reference: `search_code` (включая `not_ready`) — версии `9`,
+`search` публикует tool-wide `outputSchema` версии `10` в workspace, `7` в reference и `7` в lite (lite-проекция без `search_code`, `status.profile` только `lite`): `search_code` (включая `not_ready`) — версии `9`,
 `find_docs` и `search_docs` (включая `not_ready`) — версии `6`; варианты различаются по
 `action` и `schema_version`. Номера действий независимы: `search_code` ранее получил версию `5` из-за
 `freshness.drift_watch`, а версию `9` — из-за `freshness.build`. Контракт `3.0` добавил indexing и повысил версии
@@ -99,7 +102,7 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.7`. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.8`; профиль `lite` добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает

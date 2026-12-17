@@ -87,6 +87,8 @@ pub(crate) fn start(
     advisory: Option<AdvisorySlot>,
     stop: OwnerStop,
 ) -> bool {
+    #[cfg(test)]
+    crate::lite_probe::GRAPH_WATCHER_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut lease = CursorLease::new(hub.clone());
     let Some(cursor) = lease.cursor() else {
         // No cursor, so no watcher, so nobody keeps the advisory current. The slot must say so

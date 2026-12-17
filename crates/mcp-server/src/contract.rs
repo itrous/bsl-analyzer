@@ -155,6 +155,32 @@ const SYNTAX_HELP: ToolDecl = ToolDecl {
     default_enabled: true,
 };
 
+const DIAGNOSTICS_LITE_ACTIONS: &[ActionDecl] = &[
+    action("catalog", &[]),
+    action("schema", &[]),
+    action("status", &[]),
+    action("file", &["path"]),
+    action("snippet", &["code"]),
+];
+
+const LITE_TOOLS: &[ToolDecl] = &[
+    ToolDecl {
+        name: "diagnostics",
+        actions: DIAGNOSTICS_LITE_ACTIONS,
+        note: None,
+        output_schema_version: Some("21"),
+        default_enabled: true,
+    },
+    ToolDecl {
+        name: "search",
+        actions: REFERENCE_SEARCH_ACTIONS,
+        note: None,
+        output_schema_version: Some("7"),
+        default_enabled: true,
+    },
+    SYNTAX_HELP,
+];
+
 const WORKSPACE_TOOLS: &[ToolDecl] = &[
     tool("metadata", METADATA_ACTIONS),
     ToolDecl {
@@ -223,6 +249,7 @@ fn tools_of(profile: McpProfile) -> &'static [ToolDecl] {
     match profile {
         McpProfile::Workspace => WORKSPACE_TOOLS,
         McpProfile::Reference => REFERENCE_TOOLS,
+        McpProfile::Lite => LITE_TOOLS,
     }
 }
 
@@ -272,6 +299,11 @@ pub fn validate_enabled_tools(profile: McpProfile, requested: &[String]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Whether `tool` declares `action` in this profile.
+pub(crate) fn declares_action(profile: McpProfile, tool: &str, action: &str) -> bool {
+    decl_of(profile, tool).is_some_and(|d| d.actions.iter().any(|a| a.name == action))
 }
 
 /// The `Unknown action` error every action-dispatching tool returns, generated from the
@@ -327,6 +359,7 @@ pub fn mcp_surface() -> Value {
         "profiles": {
             McpProfile::Workspace.as_str(): profile_surface(McpProfile::Workspace),
             McpProfile::Reference.as_str(): profile_surface(McpProfile::Reference),
+            McpProfile::Lite.as_str(): profile_surface(McpProfile::Lite),
         }
     })
 }
@@ -554,7 +587,7 @@ mod tests {
             None,
         )))
         .unwrap();
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let schema = output_schema(profile, "search").unwrap();
             let validator = jsonschema::validator_for(&schema).unwrap();
             if profile == McpProfile::Workspace {
@@ -581,6 +614,11 @@ mod tests {
             .attach(&mut actual);
             assert!(validator.is_valid(actual.structured_content.as_ref().unwrap()));
             for action in ["search_code", "find_docs", "search_docs"] {
+                if profile == McpProfile::Lite && action == "search_code" {
+                    let body = json!({"action":action,"schema_version":"6","hits":[],"shown":0,"total":0,"indexing":indexing});
+                    assert!(!validator.is_valid(&body), "lite must not accept search_code: {body}");
+                    continue;
+                }
                 let version = if action == "search_code" && profile == McpProfile::Workspace {
                     "9"
                 } else {
@@ -595,8 +633,17 @@ mod tests {
                     assert!(!validator.is_valid(&body));
                 }
             }
-            let mut status = json!({"action":"status","schema_version":"4","profile":"reference","state":"ready","indexing":indexing});
+            let status_profile = if profile == McpProfile::Lite { "lite" } else { "reference" };
+            let mut status = json!({"action":"status","schema_version":"4","profile":status_profile,"state":"ready","indexing":indexing});
             assert!(validator.is_valid(&status));
+            if profile == McpProfile::Lite {
+                status["profile"] = json!("reference");
+                assert!(!validator.is_valid(&status), "lite status must name lite only");
+                status["profile"] = json!("lite");
+                status.as_object_mut().unwrap().remove("indexing");
+                assert!(!validator.is_valid(&status), "lite status still requires indexing");
+                status["indexing"] = indexing.clone();
+            }
             status["embedding_profile"] = json!({
                 "wire_model": "served-alias",
                 "storage_identity": "profile-v1:0123",
@@ -648,7 +695,7 @@ mod tests {
     /// fails here instead of shipping a contract that points at a field nobody reads.
     #[test]
     fn declared_params_exist_in_schema() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             for decl in tools_of(profile) {
                 let props = schema_props(profile, decl.name);
                 if !decl.actions.is_empty() {
@@ -681,7 +728,7 @@ mod tests {
     /// more than the opt-in set: an over-wide difference empties the served list here.
     #[test]
     fn declared_default_tools_match_default_router() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let router = McpServer::gated_router(profile, &ToolGate::for_launch(profile, &[]));
             let mut served: Vec<String> =
                 router.list_all().iter().map(|t| t.name.to_string()).collect();
@@ -702,7 +749,7 @@ mod tests {
     /// feature detection entirely.
     #[test]
     fn opt_in_and_default_partition_the_declaration() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let declared: BTreeSet<&str> = declared_tools(profile).collect();
             let opt_in: BTreeSet<&str> = opt_in_tools(profile).collect();
             let default: BTreeSet<&str> = tools_of(profile)
@@ -730,7 +777,7 @@ mod tests {
     /// at different daemons while being served exactly the same tools.
     #[test]
     fn effective_opt_in_drops_default_names() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let every_default: Vec<String> = tools_of(profile)
                 .iter()
                 .filter(|decl| decl.default_enabled)
@@ -755,7 +802,7 @@ mod tests {
     /// opt-in tool — an error that named nothing would leave the caller no way forward.
     #[test]
     fn validation_accepts_every_declared_name_and_names_them_on_refusal() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let declared: Vec<String> = declared_tools(profile).map(str::to_owned).collect();
             assert_eq!(validate_enabled_tools(profile, &declared), Ok(()));
             let refusal = validate_enabled_tools(profile, &["no_such_tool".to_owned()])
@@ -770,7 +817,7 @@ mod tests {
     /// served. A new tool that forgets its declaration fails here.
     #[test]
     fn declaration_covers_every_served_tool() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let router = McpServer::profile_router(profile);
             let mut served: Vec<String> =
                 router.list_all().iter().map(|t| t.name.to_string()).collect();
@@ -784,7 +831,7 @@ mod tests {
 
     #[test]
     fn declared_structured_outputs_have_published_schemas() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             for decl in tools_of(profile) {
                 if decl.output_schema_version.is_some() {
                     let schema = output_schema(profile, decl.name).unwrap_or_else(|| {
@@ -823,7 +870,7 @@ mod tests {
     /// spec-compliant client rejects along with the whole listing.
     #[test]
     fn every_published_input_schema_is_object_rooted() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let router = McpServer::profile_router(profile);
             for tool in router.list_all() {
                 assert_eq!(
@@ -863,7 +910,7 @@ mod tests {
             }
         }
 
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let router = McpServer::profile_router(profile);
             for tool in router.list_all() {
                 let schema = Value::Object(tool.input_schema.as_ref().clone());
@@ -981,7 +1028,7 @@ mod tests {
     /// would mean an action-dispatching tool lost its declaration.
     #[test]
     fn unknown_action_never_reports_an_empty_list() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             for decl in tools_of(profile) {
                 if decl.actions.is_empty() {
                     continue;
@@ -1012,6 +1059,224 @@ mod tests {
               "contract_version": "3.8",
               "mcp": {
                 "profiles": {
+                  "lite": {
+                    "opt_in_tools": [],
+                    "tools": [
+                      {
+                        "actions": [
+                          {
+                            "name": "catalog",
+                            "required": []
+                          },
+                          {
+                            "name": "schema",
+                            "required": []
+                          },
+                          {
+                            "name": "status",
+                            "required": []
+                          },
+                          {
+                            "name": "file",
+                            "required": [
+                              "path"
+                            ]
+                          },
+                          {
+                            "name": "snippet",
+                            "required": [
+                              "code"
+                            ]
+                          }
+                        ],
+                        "name": "diagnostics",
+                        "output_schema_fingerprint": "blake3:2de7d4aa984c1a12c46e892e51dd64097a7087221b705850d7ebd90b609e1031",
+                        "output_schema_version": "21",
+                        "params": [
+                          {
+                            "name": "action",
+                            "required": true,
+                            "type": "string"
+                          },
+                          {
+                            "name": "code",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "code_kind",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "codes",
+                            "required": false,
+                            "type": "array<string>"
+                          },
+                          {
+                            "name": "detail",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "environment",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "known_variables",
+                            "required": false,
+                            "type": "array<string>"
+                          },
+                          {
+                            "name": "locale",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "max_findings",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "max_output_tokens",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "min_severity",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "path",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "range_end",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "range_start",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "root_id",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "actions": [
+                          {
+                            "name": "find_docs",
+                            "required": [
+                              "query"
+                            ]
+                          },
+                          {
+                            "name": "search_docs",
+                            "required": [
+                              "query"
+                            ]
+                          },
+                          {
+                            "name": "status",
+                            "required": []
+                          },
+                          {
+                            "name": "list_platform",
+                            "required": []
+                          }
+                        ],
+                        "name": "search",
+                        "output_schema_fingerprint": "blake3:a7c9dffcd3fb4a6d8c0c1f55bd2addd3767df4149169a668d7ffde5cb01b4e68",
+                        "output_schema_version": "7",
+                        "params": [
+                          {
+                            "name": "action",
+                            "required": true,
+                            "type": "string"
+                          },
+                          {
+                            "name": "kind",
+                            "required": false,
+                            "type": "any"
+                          },
+                          {
+                            "name": "limit",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "max_output_tokens",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "name",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "query",
+                            "required": false,
+                            "type": "string"
+                          }
+                        ]
+                      },
+                      {
+                        "actions": [],
+                        "name": "syntax_help",
+                        "note": "exactly one of `name` or `reference_id` is required",
+                        "output_schema_fingerprint": "blake3:219fdb853fb5b1c5a40de0010463c820ba26d85b01d9ee1ad8766ff45b848465",
+                        "output_schema_version": "2",
+                        "params": [
+                          {
+                            "name": "max_output_tokens",
+                            "nullable": true,
+                            "required": false,
+                            "type": "integer"
+                          },
+                          {
+                            "name": "name",
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "reference_id",
+                            "required": false,
+                            "type": "string"
+                          },
+                          {
+                            "name": "type_name",
+                            "nullable": true,
+                            "required": false,
+                            "type": "string"
+                          }
+                        ]
+                      }
+                    ]
+                  },
                   "reference": {
                     "opt_in_tools": [],
                     "tools": [

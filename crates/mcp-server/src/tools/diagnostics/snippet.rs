@@ -116,6 +116,8 @@ pub(crate) struct SnippetRequest {
     pub(crate) known_variables: Vec<String>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) root_id: Option<String>,
+    /// Whether root resolution errors may point at the workspace `search` tool.
+    pub(crate) mention_search_hint: bool,
 }
 
 impl SnippetRequest {
@@ -161,7 +163,13 @@ impl SnippetRequest {
             known_variables,
             path: path.map(PathBuf::from),
             root_id,
+            mention_search_hint: true,
         })
+    }
+
+    pub(crate) fn with_search_hint(mut self, mention: bool) -> Self {
+        self.mention_search_hint = mention;
+        self
     }
 }
 
@@ -208,7 +216,7 @@ pub(crate) fn plan(
             {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    let detail = error.to_string();
+                    let detail = error.detail_with_search_hint(request.mention_search_hint);
                     return Err(refuse(FileError::Rooted(error), &detail, requested));
                 }
             };

@@ -1,7 +1,18 @@
 use crate::error::{EmbeddingFailure, EmbeddingFailureCode, SearchError};
 use crate::ports::EmbeddingGenerator;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use ureq::config::Config as UreqConfig;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
+    RustlsConnector, Transport,
+};
 
 #[derive(Debug, Clone)]
 pub struct EmbedderConfig {
@@ -129,6 +140,10 @@ pub struct Embedder {
     /// is waiting and the engine mutex is held across the call, so the query embed must fail
     /// fast instead of inheriting the batch path's minutes-long timeout-and-retry budget.
     interactive_agent: ureq::Agent,
+    /// Persistent transport+pool for non-cancellable batches; keep-alive connections
+    /// survive between requests. Cancellable calls own a private agent/stop flag so one
+    /// cancellation cannot disturb a concurrent batch on the same Embedder.
+    cancellable_agent: Mutex<Option<ureq::Agent>>,
 }
 
 impl Clone for Embedder {
@@ -156,7 +171,13 @@ impl Embedder {
             .timeout_global(Some(Self::INTERACTIVE_TIMEOUT))
             .build()
             .new_agent();
-        Self { config, storage_identity, agent, interactive_agent }
+        Self {
+            config,
+            storage_identity,
+            agent,
+            interactive_agent,
+            cancellable_agent: Mutex::new(None),
+        }
     }
 
     pub fn dim(&self) -> usize {
@@ -271,12 +292,32 @@ impl Embedder {
 
     /// One bounded HTTP request. Work-set owners call `batch_ranges` before scheduling.
     pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, SearchError> {
+        self.embed_batch_attempts(texts, None)
+    }
+
+    /// Same as [`Self::embed_batch`], but abort retries promptly when `cancelled` is raised.
+    pub fn embed_batch_cancellable(
+        &self,
+        texts: &[&str],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<Vec<f32>>, SearchError> {
+        self.embed_batch_attempts(texts, Some(cancelled))
+    }
+
+    fn embed_batch_attempts(
+        &self,
+        texts: &[&str],
+        cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Vec<Vec<f32>>, SearchError> {
         let body = self.prepare_request(texts)?;
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         for attempt in 0..Self::MAX_RETRIES {
-            match self.send_request(&self.agent, &body, texts.len(), true) {
+            if cancelled.is_some_and(|cancelled| cancelled()) {
+                return Err(failure(EmbeddingFailureCode::EmbeddingFailed));
+            }
+            match self.send_request_attempt(&self.agent, &body, texts.len(), true, cancelled) {
                 Ok(result) => return Ok(result),
                 // Отказ по существу повторять нельзя: полное расписание отсрочек — около
                 // двух минут на партию, и на каждой партии индексации оно платится заново,
@@ -287,7 +328,9 @@ impl Embedder {
                     return Err(error);
                 }
                 Err(BatchFailure::Transient(error)) => {
-                    if attempt + 1 == Self::MAX_RETRIES {
+                    if attempt + 1 == Self::MAX_RETRIES
+                        || cancelled.is_some_and(|cancelled| cancelled())
+                    {
                         return Err(error);
                     }
                     let delay = std::time::Duration::from_millis(500 * 2u64.pow(attempt.min(6)));
@@ -297,7 +340,14 @@ impl Embedder {
                         delay_ms = delay.as_millis() as u64,
                         "embedding batch failed, retrying: {error}"
                     );
-                    std::thread::sleep(delay);
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < delay {
+                        if cancelled.is_some_and(|cancelled| cancelled()) {
+                            return Err(error);
+                        }
+                        let remaining = delay.saturating_sub(started.elapsed());
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
+                    }
                 }
             }
         }
@@ -362,8 +412,118 @@ impl Embedder {
         .into()
     }
 
+    fn make_cancellable_agent(&self, base: &ureq::Agent, stop: Arc<AtomicBool>) -> ureq::Agent {
+        let connector =
+            ().chain(ConnectProxyConnector::default())
+                .chain(CancellableTcpConnector { stop: Arc::clone(&stop) })
+                .chain(RustlsConnector::default());
+        let resolver = CancellableResolver { stop };
+        ureq::Agent::with_parts(base.config().clone(), connector, resolver)
+    }
+
+    fn pooled_agent(&self, base: &ureq::Agent) -> ureq::Agent {
+        let mut slot =
+            self.cancellable_agent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.get_or_insert_with(|| {
+            self.make_cancellable_agent(base, Arc::new(AtomicBool::new(false)))
+        })
+        .clone()
+    }
+
+    fn send_request_attempt(
+        &self,
+        base: &ureq::Agent,
+        body: &[u8],
+        input_count: usize,
+        count_as_document_batch: bool,
+        cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Vec<Vec<f32>>, BatchFailure> {
+        let Some(cancelled) = cancelled else {
+            let agent = self.pooled_agent(base);
+            return Self::send_request_with_config(
+                &self.config,
+                self.dim(),
+                &agent,
+                body,
+                input_count,
+                count_as_document_batch,
+            );
+        };
+        if cancelled() {
+            return Err(BatchFailure::Transient(failure(EmbeddingFailureCode::EmbeddingFailed)));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent = self.make_cancellable_agent(base, Arc::clone(&stop));
+        let config = self.config.clone();
+        let dim = self.dim();
+        let body = body.to_vec();
+        let context = crate::lifecycle::Context::current();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let run = || {
+                Self::send_request_with_config(
+                    &config,
+                    dim,
+                    &agent,
+                    &body,
+                    input_count,
+                    count_as_document_batch,
+                )
+            };
+            let result = match context {
+                Some(context) => context.in_scope(run),
+                None => run(),
+            };
+            let _ = sender.send(result);
+        });
+        loop {
+            match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(result) => {
+                    let _ = handle.join();
+                    return result;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancelled() {
+                        stop.store(true, Ordering::Release);
+                        let result = receiver.recv().unwrap_or_else(|_| {
+                            Err(BatchFailure::Transient(failure(
+                                EmbeddingFailureCode::EmbeddingFailed,
+                            )))
+                        });
+                        let _ = handle.join();
+                        return result;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                    return Err(BatchFailure::Transient(failure(
+                        EmbeddingFailureCode::EmbeddingFailed,
+                    )));
+                }
+            }
+        }
+    }
+
     fn send_request(
         &self,
+        agent: &ureq::Agent,
+        body: &[u8],
+        input_count: usize,
+        count_as_document_batch: bool,
+    ) -> Result<Vec<Vec<f32>>, BatchFailure> {
+        Self::send_request_with_config(
+            &self.config,
+            self.dim(),
+            agent,
+            body,
+            input_count,
+            count_as_document_batch,
+        )
+    }
+
+    fn send_request_with_config(
+        config: &EmbedderConfig,
+        dim: usize,
         agent: &ureq::Agent,
         body: &[u8],
         input_count: usize,
@@ -372,9 +532,9 @@ impl Embedder {
         if count_as_document_batch {
             crate::lifecycle::Context::current_embedding_request(input_count);
         }
-        let url = format!("{}/v1/embeddings", self.config.base_url);
+        let url = format!("{}/v1/embeddings", config.base_url);
         let mut req = agent.post(&url).header("Content-Type", "application/json");
-        if let Some(ref key) = self.config.api_key {
+        if let Some(ref key) = config.api_key {
             req = req.header("Authorization", &format!("Bearer {key}"));
         }
         let mut resp = req.send(body).map_err(|e| {
@@ -417,7 +577,7 @@ impl Embedder {
         if data.len() != input_count
             || data.iter().enumerate().any(|(index, d)| {
                 d.index != index
-                    || d.embedding.len() != self.dim()
+                    || d.embedding.len() != dim
                     || d.embedding.iter().any(|v| !v.is_finite())
                     || d.embedding.iter().all(|v| *v == 0.0)
             })
@@ -518,6 +678,410 @@ fn transport_failure(error: ureq::Error, reading_response: bool) -> SearchError 
         _ => EmbeddingFailed,
     };
     failure(code)
+}
+
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[derive(Debug)]
+struct CancellableTcpConnector {
+    stop: Arc<AtomicBool>,
+}
+
+impl<In: Transport> Connector<In> for CancellableTcpConnector {
+    type Out = Either<In, CancellableTcpTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(inner) = chained {
+            return Ok(Some(Either::A(inner)));
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return Err(cancelled_io_error());
+        }
+        let total = details
+            .timeout
+            .not_zero()
+            .map(|limit| *limit)
+            .unwrap_or(std::time::Duration::from_secs(120));
+        let overall_deadline = std::time::Instant::now() + total;
+        let count = details.addrs.len();
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(count as i32));
+        let mut weight = 1.0_f64;
+        let mut last_error = None;
+        for addr in details.addrs.iter() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+            let secs = total.as_secs_f64() * weight / total_weight;
+            let per_addr = std::time::Duration::from_millis((secs * 1000.0) as u64)
+                .max(std::time::Duration::from_millis(10));
+            weight /= 2.0;
+            let deadline = (std::time::Instant::now() + per_addr).min(overall_deadline);
+            match connect_tcp_stream(*addr, deadline, details.timeout, &self.stop) {
+                Ok(stream) => {
+                    if details.config.no_delay() {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    let _ = stream.set_read_timeout(Some(CANCEL_POLL));
+                    let _ = stream.set_write_timeout(Some(CANCEL_POLL));
+                    let buffers = LazyBuffers::new(
+                        details.config.input_buffer_size(),
+                        details.config.output_buffer_size(),
+                    );
+                    return Ok(Some(Either::B(CancellableTcpTransport {
+                        stream,
+                        buffers,
+                        stop: Arc::clone(&self.stop),
+                    })));
+                }
+                Err(ureq::Error::Io(error)) if is_addr_specific_error(&error) => {
+                    last_error = Some(ureq::Error::Io(error));
+                }
+                Err(ureq::Error::Timeout(_)) => {
+                    if std::time::Instant::now() >= overall_deadline {
+                        return Err(ureq::Error::Timeout(details.timeout.reason));
+                    }
+                    last_error = Some(ureq::Error::Timeout(details.timeout.reason));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match last_error {
+            Some(error) => Err(error),
+            None => Err(ureq::Error::ConnectionFailed),
+        }
+    }
+}
+
+fn is_addr_specific_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+fn connect_tcp_stream(
+    addr: std::net::SocketAddr,
+    deadline: std::time::Instant,
+    timeout: NextTimeout,
+    stop: &AtomicBool,
+) -> Result<TcpStream, ureq::Error> {
+    if stop.load(Ordering::Acquire) {
+        return Err(cancelled_io_error());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let family = match addr {
+            std::net::SocketAddr::V4(_) => libc::AF_INET,
+            std::net::SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+        {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(error.into());
+        }
+        struct CloseFd(libc::c_int);
+        impl Drop for CloseFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe { libc::close(self.0) };
+                }
+            }
+        }
+        let mut guard = CloseFd(fd);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let rc = match addr {
+            std::net::SocketAddr::V4(v4) => {
+                let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                raw.sin_family = libc::AF_INET as _;
+                raw.sin_port = v4.port().to_be();
+                raw.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) };
+                unsafe {
+                    libc::connect(
+                        fd,
+                        &raw as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+            }
+            std::net::SocketAddr::V6(v6) => {
+                let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                raw.sin6_family = libc::AF_INET6 as _;
+                raw.sin6_port = v6.port().to_be();
+                raw.sin6_flowinfo = v6.flowinfo();
+                raw.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+                raw.sin6_scope_id = v6.scope_id();
+                unsafe {
+                    libc::connect(
+                        fd,
+                        &raw as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+            }
+        };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EINPROGRESS) | Some(libc::EWOULDBLOCK)) {
+                return Err(error.into());
+            }
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return Err(cancelled_io_error());
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(ureq::Error::Timeout(timeout.reason));
+                }
+                let step =
+                    deadline.saturating_duration_since(now).min(CANCEL_POLL).as_millis().max(1)
+                        as libc::c_int;
+                let mut pollfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let ready = unsafe { libc::poll(&mut pollfd, 1, step) };
+                if ready < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                if ready == 0 {
+                    continue;
+                }
+                let mut socket_error: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let op = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut socket_error as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                if op < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if socket_error != 0 {
+                    return Err(std::io::Error::from_raw_os_error(socket_error).into());
+                }
+                break;
+            }
+        }
+        let raw = guard.0;
+        guard.0 = -1;
+        let stream = unsafe { TcpStream::from_raw_fd(raw) };
+        let _ = stream.set_nonblocking(false);
+        Ok(stream)
+    }
+    #[cfg(not(unix))]
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(timeout.reason));
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = sender.send(TcpStream::connect_timeout(&addr, remaining));
+        });
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let step = deadline.saturating_duration_since(now).min(CANCEL_POLL);
+            match receiver.recv_timeout(step) {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(error)) => return Err(error.into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ureq::Error::ConnectionFailed)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CancellableTcpTransport {
+    stream: TcpStream,
+    buffers: LazyBuffers,
+    stop: Arc<AtomicBool>,
+}
+
+impl Transport for CancellableTcpTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let total = timeout.not_zero().map(|limit| *limit);
+        let started = std::time::Instant::now();
+        let Self { stream, buffers, stop } = self;
+        let data = buffers.output();
+        let mut written = 0;
+        while written < amount {
+            if stop.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+            if total.is_some_and(|limit| started.elapsed() >= limit) {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            match stream.write(&data[written..amount]) {
+                Ok(0) => {
+                    return Err(ureq::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "embedding request connection closed",
+                    )))
+                }
+                Ok(n) => written += n,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let total = timeout.not_zero().map(|limit| *limit);
+        let started = std::time::Instant::now();
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+            if total.is_some_and(|limit| started.elapsed() >= limit) {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let Self { stream, buffers, .. } = self;
+            let read = {
+                let input = buffers.input_append_buf();
+                stream.read(input)
+            };
+            match read {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    buffers.input_appended(n);
+                    return Ok(true);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut probe = [0u8; 1];
+        let open = matches!(
+            self.stream.peek(&mut probe),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        );
+        let _ = self.stream.set_nonblocking(false);
+        open
+    }
+}
+
+#[derive(Debug)]
+struct CancellableResolver {
+    stop: Arc<AtomicBool>,
+}
+
+impl Resolver for CancellableResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &UreqConfig,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let scheme =
+            uri.scheme().ok_or_else(|| ureq::Error::BadUri("missing scheme".to_owned()))?;
+        let authority =
+            uri.authority().ok_or_else(|| ureq::Error::BadUri("missing authority".to_owned()))?;
+        let address = DefaultResolver::host_and_port(scheme, authority)
+            .ok_or_else(|| ureq::Error::BadUri("unknown scheme".to_owned()))?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = sender.send(address.to_socket_addrs());
+        });
+        let total = timeout.not_zero().map(|limit| *limit);
+        let started = std::time::Instant::now();
+        let addresses = loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(cancelled_io_error());
+            }
+            let wait = total.map(|limit| limit.saturating_sub(started.elapsed()));
+            if wait.is_some_and(|left| left.is_zero()) {
+                return Err(ureq::Error::Timeout(timeout.reason));
+            }
+            let step = wait.map_or(CANCEL_POLL, |left| left.min(CANCEL_POLL));
+            match receiver.recv_timeout(step) {
+                Ok(result) => break result.map_err(ureq::Error::from)?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ureq::Error::HostNotFound)
+                }
+            }
+        };
+        let mut resolved = self.empty();
+        for addr in config.ip_family().keep_wanted(addresses).take(16) {
+            resolved.push(addr);
+        }
+        if resolved.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(resolved)
+        }
+    }
+}
+
+fn cancelled_io_error() -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "embedding request cancelled",
+    ))
 }
 
 impl EmbeddingGenerator for Embedder {

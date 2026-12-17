@@ -12147,6 +12147,8 @@ extensions = [
                     .unwrap_or((0, 0));
                 let content_hash =
                     std::fs::read(&path).ok().map(|bytes| *blake3::hash(&bytes).as_bytes());
+                let sidecar_stale = project_model::file_role::is_form_sidecar_path(&path)
+                    && crate::graph::scan::ordinary_sidecar_is_stale(&path, mtime);
                 stats.push(FileStat {
                     path: path.to_string_lossy().into_owned(),
                     canonical: path,
@@ -12161,6 +12163,7 @@ extensions = [
                     },
                     observed_at_ns: None,
                     text_revision: None,
+                    sidecar_stale,
                 });
             }
         }

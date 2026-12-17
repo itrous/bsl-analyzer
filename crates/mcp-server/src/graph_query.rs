@@ -416,6 +416,8 @@ impl GraphDb {
     /// rows because they are written last) or a stale schema version is rejected so
     /// the caller rebuilds rather than serving a partial graph.
     pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        crate::lite_probe::GRAPH_DB_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
             |error| {
                 let error = anyhow::Error::new(error)

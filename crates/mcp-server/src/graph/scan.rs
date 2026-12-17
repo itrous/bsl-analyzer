@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -33,6 +34,9 @@ pub(crate) struct FileStat {
     pub(crate) observed_at_ns: Option<u128>,
     /// UTF-8 revision computed from the same bytes for `.bsl` files.
     pub(crate) text_revision: Option<super::content_hash::TextRevision>,
+    /// Whether this scan observed an ordinary-form `Form.json` older than its `Form.bin`.
+    /// Captured with the snapshot so one row never changes its fingerprint mid-pass.
+    pub(crate) sidecar_stale: bool,
 }
 
 impl FileStat {
@@ -50,6 +54,7 @@ impl FileStat {
             stat: super::content_hash::StatIdentity { len, mtime_ns: mtime, change: None },
             observed_at_ns: None,
             text_revision: None,
+            sidecar_stale: false,
         }
     }
 
@@ -59,7 +64,16 @@ impl FileStat {
     /// the metadata fallback exists only for synthetic diagnostic fixtures and for
     /// reporting an unreadable file as changed rather than silently unchanged.
     pub(crate) fn fingerprint(&self) -> u64 {
-        digest_fingerprint(&self.persisted_content_hash())
+        let hash = self.persisted_content_hash();
+        if self.sidecar_stale {
+            let mut stale = blake3::Hasher::new();
+            stale.update(b"ordinary-form-sidecar-stale-v1\0");
+            stale.update(&hash);
+            return u64::from_le_bytes(
+                stale.finalize().as_bytes()[..8].try_into().expect("blake3 digest >= 8 bytes"),
+            );
+        }
+        digest_fingerprint(&hash)
     }
 
     /// The complete BLAKE3 digest used by the portable graph fingerprint. It is
@@ -102,6 +116,23 @@ impl FileStat {
 }
 
 /// The fingerprint [`FileStat::fingerprint`] gives a readable file holding `bytes`.
+pub(crate) fn ordinary_sidecar_is_stale(path: &Path, sidecar_mtime_ns: u128) -> bool {
+    let Some(ext_dir) = path.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Some(form_bin) = bsl_conventions::find_child_ci(
+        ext_dir,
+        bsl_conventions::ConventionalName::FormBin.canonical(),
+    ) else {
+        return false;
+    };
+    std::fs::metadata(form_bin)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .is_some_and(|age| age.as_nanos() > sidecar_mtime_ns)
+}
+
 pub(crate) fn fingerprint_of_bytes(bytes: &[u8]) -> u64 {
     digest_fingerprint(blake3::hash(bytes).as_bytes())
 }
@@ -114,7 +145,6 @@ fn digest_fingerprint(hash: &[u8; 32]) -> u64 {
 /// the stats scan produces, or `None` if it is absent or not a regular file.
 /// Lets the event-driven drift path re-stat only the changed paths instead of
 /// walking the whole workspace — events are hints, this stat is the truth.
-#[cfg(test)]
 pub(crate) fn file_fingerprint(path: &Path) -> Option<u64> {
     file_fingerprint_aliased(path, path)
 }
@@ -130,6 +160,8 @@ pub(crate) fn file_fingerprint_aliased(canonical: &Path, walked: &Path) -> Optio
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let sidecar_stale = project_model::file_role::is_form_sidecar_path(walked)
+        && ordinary_sidecar_is_stale(walked, mtime);
     Some(
         FileStat {
             path: String::new(),
@@ -143,6 +175,7 @@ pub(crate) fn file_fingerprint_aliased(canonical: &Path, walked: &Path) -> Optio
             stat: super::content_hash::StatIdentity::of(&meta),
             observed_at_ns: None,
             text_revision: None,
+            sidecar_stale,
         }
         .fingerprint(),
     )
@@ -187,14 +220,24 @@ pub(crate) fn scan_stats_over_roots_excluding(
     roots: &[PathBuf],
     excluded: &[PathBuf],
 ) -> (Vec<FileStat>, super::universe::ScanVerdict) {
-    scan_stats_in_scope(roots, excluded, &project_model::ExcludedPaths::default())
+    let (stats, verdict, _) =
+        scan_stats_in_scope(roots, excluded, &project_model::ExcludedPaths::default());
+    (stats, verdict)
 }
 
 /// [`scan_stats_over_roots`] over one project snapshot's scope: its roots, less its
 /// cache holes and the directories its user excluded.
+#[allow(dead_code, reason = "test helper kept beside the production stats scan")]
 pub(crate) fn scan_stats_over_project(
     project: &super::input::ProjectSnapshot,
 ) -> (Vec<FileStat>, super::universe::ScanVerdict) {
+    let (stats, verdict, _) = scan_stats_with_targets_over_project(project);
+    (stats, verdict)
+}
+
+pub(crate) fn scan_stats_with_targets_over_project(
+    project: &super::input::ProjectSnapshot,
+) -> (Vec<FileStat>, super::universe::ScanVerdict, HashMap<String, String>) {
     scan_stats_in_scope(&project.scan_roots, &project.excluded, &project.user_excluded)
 }
 
@@ -202,12 +245,26 @@ fn scan_stats_in_scope(
     roots: &[PathBuf],
     excluded: &[PathBuf],
     user_excluded: &project_model::ExcludedPaths,
-) -> (Vec<FileStat>, super::universe::ScanVerdict) {
+) -> (Vec<FileStat>, super::universe::ScanVerdict, HashMap<String, String>) {
     let set = SourceSet::scan_in_scope(roots, excluded, user_excluded);
     let scan = super::universe::file_stats_with_content_errors(&set, roots);
+    let metadata_targets = set
+        .files
+        .iter()
+        .filter(|file| {
+            file.walked != file.canonical && project_model::is_metadata_path(&file.walked)
+        })
+        .map(|file| {
+            (
+                file.walked.to_string_lossy().into_owned(),
+                file.canonical.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
     (
         scan.stats,
         super::universe::ScanVerdict::of(&set).with_content_unreadable(scan.content_unreadable),
+        metadata_targets,
     )
 }
 

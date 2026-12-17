@@ -544,6 +544,7 @@ dependencies = [
  "code-chunk",
  "crossbeam-channel",
  "expect-test",
+ "libc",
  "parser",
  "postgres",
  "project-model",

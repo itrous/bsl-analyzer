@@ -10,12 +10,13 @@
 
 ## Как устроены профили
 
-`bsl-analyzer` публикует два отдельных MCP-профиля.
+`bsl-analyzer` публикует три отдельных MCP-профиля.
 
 | Профиль | Для чего нужен | Что обычно требуется |
 |--------|----------------|----------------------|
 | `reference` | справка платформы, поиск по документации, `syntax_help`, `its_help` | при необходимости `EMBEDDING_URL` и `NAPARNIK_TOKEN` |
 | `workspace` | поиск по коду проекта, metadata, SDBL, выполнение BSL-кода, debug | `--source-dir`; для live-инструментов ещё `--onec-url` и учётные данные |
+| `lite` | диагностика одного выбранного файла/фрагмента и справка платформы в resident-сессии | `--source-dir`; только прямой stdio, без проектного индекса и кеша |
 
 Для нескольких ИБ используйте один `workspace`: скопируйте
 `docs/mcp/onec-connections.example.json` за пределы репозитория, заполните и
@@ -43,6 +44,9 @@ MCP анализирует сохранённые исходники. Кажды
 
 > `reference` не использует `--source-dir` и не принимает параметры подключения
 > к 1С. Live-доступ к базе относится только к `workspace`.
+> `lite` требует `--source-dir`, работает только в прямом stdio (без broker/daemon/http)
+> и также не принимает `--cache-dir` и параметры 1С; 1С-подключения и граф/индекс кода
+> он не строит.
 
 ## Рекомендуемая установка
 
@@ -208,6 +212,27 @@ BSL_PLATFORM_HELP_CORPUS=~/platform-help/8.3.27.2214 \
 ```bash
 bsl-analyzer mcp serve --profile workspace --source-dir ./my-project
 ```
+
+Лёгкий профиль для точечной диагностики и справки:
+
+```bash
+bsl-analyzer mcp serve --profile lite --source-dir ./my-project
+```
+
+`lite` — прямой stdio без broker/daemon/http и без `--cache-dir`/1С-флагов. Режим
+брать не нужно: без `--mode` он всегда stdio, даже при `BSL_MCP_BROKER=1`. Сервер
+держит один resident семантики CF+CFE и отдельный индекс справки в пользовательском
+кеше (`lite-reference-<отпечаток справки>.db`, рядом с `reference-search.db`, вне
+`workspaces/v1`). Положительный список инструментов: `diagnostics`
+(`catalog`/`schema`/`status`/`file`/`snippet`, без `workspace` и `max_files`),
+`search` (`find_docs`/`search_docs`/`status`/`list_platform`, без `search_code`) и
+`syntax_help`. Чужие инструменты скрыты и отвечают как неизвестные; недопустимый
+`action` или параметр даёт `-32602` до запуска сервисов. Каждое чтение `diagnostics
+file`/`snippet` само сверяет сохранённые BSL/XML выбранного проекта (pull-модель,
+без окна `ScanCache`); неполный обход не аттестуется как свежий. Ресурс
+`bsl-analyzer://platform-help` возвращает `{source, version, path, digest, reason}`
+фактически загруженной справки (отсутствующие поля — `null`). Тяжёлые проектные
+БД, lease, записи `cache_inventory` и решения sweep профиль не создаёт и не изменяет.
 
 ### Опт-ин инструменты: `--enable-tool`
 
@@ -655,7 +680,8 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.7`: live metadata object использует schema `2` с полнотой и усечением;
+Текущий machine contract — `3.8`: добавлен профиль `lite` (3 инструмента), общие версии
+форм прежних профилей не менялись. В `3.7` live metadata object использует schema `2` с полнотой и усечением;
 успешные ответы поиска и graph lifecycle/loading
 несут структурированный `indexing`, ответы поиска — необязательный `semantic_failure`.
 Search hits/not-ready имеют schema `9` для `search_code` и `6` для docs-действий,
