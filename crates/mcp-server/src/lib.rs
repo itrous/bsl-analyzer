@@ -3617,13 +3617,25 @@ impl ServerHandler for McpServer {
         if tasks::enabled() {
             capabilities = capabilities.enable_tasks();
         }
-        info.capabilities = capabilities.build();
+        let mut built = capabilities.build();
+        built.logging = Some(rmcp::model::JsonObject::new());
+        info.capabilities = built;
         // NOT `Implementation::from_build_env()`: that macro expands inside rmcp, so it
         // reports rmcp's own name and version — a consumer reading `serverInfo` to learn
         // which analyzer build it is talking to gets the transport library instead.
         info.server_info =
             rmcp::model::Implementation::new("bsl-analyzer", env!("CARGO_PKG_VERSION"));
         info
+    }
+
+    // logging/setLevel deprecated in SEP-2577, but logging capability is declared for the quiet-exit notice.
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        _request: rmcp::model::SetLevelRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), rmcp::model::ErrorData> {
+        Ok(())
     }
 
     /// The contract declaration is served as a resource rather than a tool on purpose: it

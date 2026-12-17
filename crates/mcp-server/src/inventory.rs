@@ -308,7 +308,9 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The digest lock serializes starting a cache with its removal; the holder finishes
     // its rename/removal and releases, so this lock wait is bounded by the holder.
     ("cache.rs", "acquire_digest_lock", "thread::sleep", Waiting::Bounded),
-    ("broker/transport.rs", "new", ".recv(", Waiting::OwnProtocol),
+    // Reaps a launched backend child until the backend leaves on its own lifetime.
+    ("broker/proxy.rs", "detach_reaper", ".wait(", Waiting::OwnProtocol),
+    ("broker/transport.rs", "observed", ".recv(", Waiting::OwnProtocol),
     ("broker/transport.rs", "recv_control", ".recv(", Waiting::OwnProtocol),
     // The external baseline service: its own `shutdown`, called before the owners stop.
     ("baseline.rs", "serve", ".recv(", Waiting::OwnProtocol),

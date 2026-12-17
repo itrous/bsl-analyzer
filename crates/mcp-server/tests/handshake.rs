@@ -97,7 +97,7 @@ fn codex_initialize() -> Value {
 /// opts into behaviour by reading this object.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shipping_client_reads_the_surface_we_declare() {
-    let expected_capabilities = json!({"resources": {}, "tools": {}});
+    let expected_capabilities = json!({"logging": {}, "resources": {}, "tools": {}});
 
     let claude = negotiate(claude_code_initialize()).await;
     assert_eq!(

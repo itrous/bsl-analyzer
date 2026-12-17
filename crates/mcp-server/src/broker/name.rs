@@ -192,14 +192,66 @@ impl SharedBackendIdentity {
     /// Callers that ask while the hash is being computed wait for it rather than hash
     /// again. Only a hash is kept: a failed read is tried again by the next caller.
     pub fn current_exe_build_fingerprint() -> io::Result<[u8; 32]> {
-        static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
-        remembered(&BUILD, || file_fingerprint(&std::env::current_exe()?))
+        let path = running_exe_path()?;
+        remembered(&BUILD, || {
+            let (hashed, stamp) = file_fingerprint_and_modified(&path)?;
+            *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stamp);
+            Ok(hashed)
+        })
+    }
+
+    /// Refresh the build identity when the launch path now names another executable than
+    /// the one hashed at start.
+    pub fn refresh_build_fingerprint_if_replaced() -> io::Result<()> {
+        let path = current_exe_path()?;
+        let Ok(metadata) = std::fs::metadata(&path) else { return Ok(()) };
+        let current = build_stamp(&metadata)?;
+        let (has_build, cached) = {
+            let build = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            (build.is_some(), cached)
+        };
+        if has_build && cached == Some(current) {
+            return Ok(());
+        }
+        Self::refresh_build_fingerprint()?;
+        Ok(())
+    }
+
+    /// Hash the executable the launcher resolves NOW and keep that as this process's build
+    /// identity from here on.
+    ///
+    /// For a long-lived client that must follow its backend to a newer build: a backend that
+    /// retires itself because its executable was replaced is reached again only under the
+    /// identity of the replacement, and the replacement is what `current_exe_path` names today.
+    pub fn refresh_build_fingerprint() -> io::Result<[u8; 32]> {
+        let path = current_exe_path()?;
+        let (hashed, stamp) = file_fingerprint_and_modified(&path)?;
+        let mut slot = BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cached = BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(hashed);
+        *cached = Some(stamp);
+        Ok(hashed)
+    }
+
+    /// The mtime of the executable whose fingerprint `current_exe_build_fingerprint` remembered.
+    pub(crate) fn current_exe_build_mtime() -> io::Result<SystemTime> {
+        if let Some(stamp) = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            return Ok(stamp.modified);
+        }
+        let _ = Self::current_exe_build_fingerprint()?;
+        if let Some(stamp) = *BUILD_STAMP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            return Ok(stamp.modified);
+        }
+        std::fs::metadata(running_exe_path()?)?.modified()
     }
 
     /// Start hashing the running executable on a thread of its own, so the hash is ready,
     /// or under way, by the time the launch derives its identity: until then the launch
     /// loads its project and parses the client's request.
     pub fn prefetch_build_fingerprint() {
+        // Remember the launch path before a replacement can rename the running file.
+        let _ = current_exe_path();
         std::thread::spawn(|| {
             let _ = Self::current_exe_build_fingerprint();
         });
@@ -656,6 +708,124 @@ pub fn embedding_endpoint_identity(url: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BuildStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+fn build_stamp(metadata: &std::fs::Metadata) -> io::Result<BuildStamp> {
+    let modified = metadata.modified()?;
+    let len = metadata.len();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(BuildStamp { modified, len, ctime: (metadata.ctime(), metadata.ctime_nsec()) })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(BuildStamp { modified, len })
+    }
+}
+
+static BUILD: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+static BUILD_STAMP: std::sync::Mutex<Option<BuildStamp>> = std::sync::Mutex::new(None);
+static EXE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Path of the running executable as the launcher resolves it now.
+///
+/// The first lookup happens at process start and is remembered: the launch path is kept
+/// unresolved so a repointed symlink or a renamed-over file is followed when it changes,
+/// while `/proc/self/exe` of an unlinked file is resolved to the file at that location.
+pub fn current_exe_path() -> io::Result<PathBuf> {
+    if let Some(path) = EXE_PATH.get() {
+        return Ok(path.clone());
+    }
+    let path = launch_exe_path()
+        .unwrap_or_else(|| resolve_replacement_path(std::env::current_exe().unwrap_or_default()));
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let _ = EXE_PATH.set(path.clone());
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn runnable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn runnable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn launch_exe_path() -> Option<PathBuf> {
+    let arg0 = std::env::args_os().next()?;
+    let path = PathBuf::from(arg0);
+    let found = if !path.is_absolute() && path.components().count() == 1 {
+        let name = path.file_name()?;
+        let paths = std::env::var_os("PATH")?;
+        let candidate = std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| runnable_file(candidate))?;
+        if candidate.is_relative() {
+            std::env::current_dir().ok()?.join(candidate)
+        } else {
+            candidate
+        }
+    } else if path.is_relative() {
+        std::env::current_dir().ok()?.join(path)
+    } else {
+        path
+    };
+    if !std::fs::metadata(&found).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let running = std::fs::canonicalize(running_exe_path().ok()?).ok()?;
+    let launch = std::fs::canonicalize(&found).ok()?;
+    (launch == running).then_some(found)
+}
+
+/// The executable this process is actually running, which is not the launcher's path after a
+/// replacement: on Linux `/proc/self/exe` still opens the running inode even when the installed
+/// path now names a newer build.
+fn running_exe_path() -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe()
+    }
+}
+
+fn resolve_replacement_path(path: PathBuf) -> PathBuf {
+    if std::fs::metadata(&path).is_ok() {
+        return path;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(prefix) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            let candidate = PathBuf::from(std::ffi::OsStr::from_bytes(prefix));
+            if std::fs::metadata(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    path
+}
+
 /// The hash in `slot`, or the one `hash` computes, kept in `slot` if it succeeds.
 fn remembered(
     slot: &std::sync::Mutex<Option<[u8; 32]>>,
@@ -670,32 +840,54 @@ fn remembered(
     Ok(hashed)
 }
 
+fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], BuildStamp)> {
+    #[cfg(test)]
+    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // gate-exempt: the daemon executable hashed for its identity, not a source
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let stamp = build_stamp(&metadata)?;
+    let hashed = hash_open_file(&file, metadata.len())?;
+    Ok((hashed, stamp))
+}
+
 /// The digest of the file's fixed-size chunks, each read and hashed by one of a few
 /// threads, then of their digests in order. The chunk size is fixed, so the value
 /// depends on the content alone and not on how many threads hashed it: a proxy and the
-/// daemon it launched agree.
-fn file_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
-    use std::io::{Read, Seek, SeekFrom};
+/// daemon it launched agree. Without the test counter of the launch's own reads: a caller
+/// that hashes a file of its own must not count against the "read the executable once"
+/// contract.
+#[cfg(test)]
+pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    // gate-exempt: the daemon executable hashed for its identity, not a source
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    hash_open_file(&file, len)
+}
 
+pub(crate) fn hash_open_file(file: &std::fs::File, len: u64) -> io::Result<[u8; 32]> {
     const CHUNK: u64 = 4 << 20;
-    #[cfg(test)]
-    tests::FILE_FINGERPRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let len = std::fs::metadata(path)?.len();
     let chunks = len.div_ceil(CHUNK).max(1) as usize;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(chunks);
+    let handles: Vec<std::fs::File> =
+        (0..workers).map(|_| file.try_clone()).collect::<io::Result<_>>()?;
     let mut digests = vec![None; chunks];
     std::thread::scope(|scope| -> io::Result<()> {
-        let hashed: Vec<_> = (0..workers)
-            .map(|worker| {
+        let hashed: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(worker, file)| {
                 scope.spawn(move || -> io::Result<Vec<(usize, blake3::Hash)>> {
-                    // gate-exempt: the daemon executable hashed for its identity, not a source
-                    let mut file = std::fs::File::open(path)?;
-                    let mut buf = Vec::with_capacity(CHUNK as usize);
                     let mut out = Vec::new();
                     for index in (worker..chunks).step_by(workers) {
-                        file.seek(SeekFrom::Start(index as u64 * CHUNK))?;
-                        buf.clear();
-                        (&mut file).take(CHUNK).read_to_end(&mut buf)?;
+                        let start = index as u64 * CHUNK;
+                        let size = if index + 1 == chunks {
+                            (len - start) as usize
+                        } else {
+                            CHUNK as usize
+                        };
+                        let mut buf = vec![0u8; size];
+                        read_exact_at(&file, &mut buf, start)?;
                         out.push((index, blake3::hash(&buf)));
                     }
                     Ok(out)
@@ -715,6 +907,48 @@ fn file_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
         hasher.update(digest.as_bytes());
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short executable read"));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.seek_read(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short executable read"));
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
 }
 
 /// Stable 64-bit identity of the project's extension topology at `source_dir`, for
@@ -806,6 +1040,21 @@ mod tests {
             "a launch derives its identity several times before its first answer; \
              each derivation must not read the whole executable again",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_executable_path_names_the_file_now_at_its_location() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let exe = dir.path().join("bsl-analyzer");
+        std::fs::write(&exe, b"build").unwrap();
+        let mut deleted_name = exe.as_os_str().to_os_string();
+        deleted_name.push(" (deleted)");
+        assert_eq!(resolve_replacement_path(PathBuf::from(deleted_name)), exe);
+        // A file whose own name ends this way still names itself.
+        let literal = dir.path().join("literal (deleted)");
+        std::fs::write(&literal, b"build").unwrap();
+        assert_eq!(resolve_replacement_path(literal.clone()), literal);
     }
 
     /// A failed read is not the build's identity: the next caller hashes again, and only
