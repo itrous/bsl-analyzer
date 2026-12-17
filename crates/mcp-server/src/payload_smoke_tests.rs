@@ -234,6 +234,14 @@ async fn call(
                 )
                 .await
         }
+        McpProfile::Lite => {
+            server
+                .lite_search(
+                    Parameters(serde_json::from_value(params).unwrap()),
+                    CancellationToken::new(),
+                )
+                .await
+        }
     }
 }
 
@@ -396,7 +404,7 @@ async fn payload_mcp_contract_reference_handlers_both_profiles() {
         for profile in [McpProfile::Workspace, McpProfile::Reference] {
             let profile_state = match profile {
                 McpProfile::Workspace => payload_workspace_reference_state(&state),
-                McpProfile::Reference => state.clone(),
+                McpProfile::Reference | McpProfile::Lite => state.clone(),
             };
             let server = McpServer::new(profile, profile_state);
             let before = endpoint.requests().len();
@@ -427,7 +435,7 @@ async fn payload_mcp_contract_reference_handlers_both_profiles() {
                     payload(&status).get("semantic_failure").is_none(),
                     "workspace status must not borrow the reference owner's failure"
                 ),
-                McpProfile::Reference => assert_eq!(
+                McpProfile::Reference | McpProfile::Lite => assert_eq!(
                     payload(&status)["semantic_failure"]["code"],
                     "embedding_request_too_large"
                 ),
@@ -461,7 +469,7 @@ async fn payload_mcp_contract_reference_handlers_both_profiles() {
         for profile in [McpProfile::Workspace, McpProfile::Reference] {
             let profile_state = match profile {
                 McpProfile::Workspace => payload_workspace_reference_state(&state),
-                McpProfile::Reference => state.clone(),
+                McpProfile::Reference | McpProfile::Lite => state.clone(),
             };
             let server = McpServer::new(profile, profile_state);
             endpoint.reject_after(1);

@@ -563,6 +563,11 @@ impl WorkspaceCacheLayout {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sweep_family_for_test(&self) {
+        self.sweep_family();
+    }
+
     pub fn graph_db_path(&self) -> PathBuf {
         self.root.join("bsl-graph.db")
     }
@@ -1040,7 +1045,7 @@ fn validate_base_ancestor(declared: &Path, resolved: &Path) -> std::io::Result<(
     Ok(())
 }
 
-fn service_directories(workspace_root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+pub(crate) fn service_directories(workspace_root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     [".git", "target", "node_modules"].into_iter().map(|name| workspace_root.join(name))
 }
 

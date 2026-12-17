@@ -319,6 +319,13 @@ impl Record {
             store_path: bounded(&path_string, 512),
             store_role: match path.file_name().and_then(|name| name.to_str()) {
                 Some("reference-search.db") => "reference",
+                Some(name)
+                    if name.len() > "lite-reference-".len() + ".db".len()
+                        && name.as_bytes().get(..15) == Some(b"lite-reference-")
+                        && name.as_bytes().ends_with(b".db") =>
+                {
+                    "reference"
+                }
                 Some("baseline-sync.db" | "reference-baseline-sync.db") => "baseline",
                 _ => "workspace",
             },

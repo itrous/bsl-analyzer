@@ -95,6 +95,7 @@ pub(crate) struct ScannedUniverse {
     /// graph keeps canonical source paths for reading, but durable root attribution
     /// needs the walked alias when a symlink target lies outside the registered roots.
     walked_by_canonical: HashMap<PathBuf, PathBuf>,
+    pub(crate) metadata_targets: HashMap<String, String>,
     verdict: ScanVerdict,
     /// How many files this walk read rather than reusing a remembered hash.
     pub(crate) hashed_files: usize,
@@ -132,6 +133,19 @@ impl ScannedUniverse {
             file_stats_with_content_errors(&set, roots);
         let walked_by_canonical =
             stats.iter().map(|stat| (stat.canonical.clone(), stat.walked.clone())).collect();
+        let metadata_targets = set
+            .files
+            .iter()
+            .filter(|file| {
+                file.walked != file.canonical && project_model::is_metadata_path(&file.walked)
+            })
+            .map(|file| {
+                (
+                    file.walked.to_string_lossy().into_owned(),
+                    file.canonical.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
         // The content pass is part of the same walk's authority. A listed
         // file that could not be hashed must keep the snapshot dirty; it is
         // never equivalent to an empty or deleted input.
@@ -139,6 +153,7 @@ impl ScannedUniverse {
             files: bsl_files_from(&set),
             stats,
             walked_by_canonical,
+            metadata_targets,
             verdict: ScanVerdict::of(&set).with_content_unreadable(unreadable),
             hashed_files: hashed,
         };
@@ -268,6 +283,8 @@ pub(crate) fn file_stats_with_content_errors(set: &SourceSet, roots: &[PathBuf])
         if content.hash.is_none() {
             content_unreadable += 1;
         }
+        let sidecar_stale = project_model::file_role::is_form_sidecar_path(&file.walked)
+            && crate::graph::scan::ordinary_sidecar_is_stale(&file.walked, stat.mtime_ns);
         stats.push(FileStat {
             path,
             canonical: file.canonical.clone(),
@@ -278,6 +295,7 @@ pub(crate) fn file_stats_with_content_errors(set: &SourceSet, roots: &[PathBuf])
             stat,
             observed_at_ns: content.observed_at_ns,
             text_revision: content.text_revision,
+            sidecar_stale,
         });
     }
     // Only a walk that listed everything can tell a deleted file from one it could not see.
@@ -679,6 +697,8 @@ mod tests {
             if content.hash.is_none() {
                 content_unreadable += 1;
             }
+            let sidecar_stale = project_model::file_role::is_form_sidecar_path(&file.walked)
+                && crate::graph::scan::ordinary_sidecar_is_stale(&file.walked, stat.mtime_ns);
             stats.push(FileStat {
                 path,
                 canonical: file.canonical.clone(),
@@ -689,6 +709,7 @@ mod tests {
                 stat,
                 observed_at_ns: content.observed_at_ns,
                 text_revision: content.text_revision,
+                sidecar_stale,
             });
         }
         ContentScan { stats, content_unreadable, hashed }

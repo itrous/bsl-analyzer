@@ -278,6 +278,8 @@ impl GraphDbWriter {
     /// Open `path` as a fresh database, discarding any prior file at that path so
     /// a stale schema can never leak into the new build. Sets bulk-load pragmas.
     pub(crate) fn create(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        crate::lite_probe::GRAPH_DB_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         for suffix in ["", "-wal", "-shm"] {
             let sibling = path.with_file_name(format!(
                 "{}{suffix}",

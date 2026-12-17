@@ -1257,6 +1257,8 @@ impl GraphState {
     /// Start the build a decision asked for. A reload takes the single slot under `inner`, so
     /// two deciders cannot both start one.
     fn start_build(&self, start: BuildStart) -> StartOutcome {
+        #[cfg(test)]
+        crate::lite_probe::GRAPH_BUILD_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The marks' budget pays for an ATTEMPT that goes and reads disk, so it is spent
         // where one is claimed and nowhere else. Charged before the claim, a decision that
         // ends in `Held` (ownership not confirmed this moment) or `Running` (another drive

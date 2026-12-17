@@ -202,6 +202,8 @@ impl DiagnosticsState {
         inner.config_fp = built.config_fp;
         inner.topology = built.topology;
         inner.reload = ReloadState::Idle;
+        inner.metadata_recheck_pending = false;
+        inner.metadata_targets = built.metadata_targets;
         inner.loading_since = None;
         // A build that succeeded answers both the failure it retried and the schedule that
         // failure was being retried on: the next failure starts again from the base pause.
@@ -239,6 +241,7 @@ struct ResidentBuild {
     physical_topology: u64,
     /// Whether the walk this resident was built from could speak for the whole tree.
     scan_clean: bool,
+    metadata_targets: HashMap<String, String>,
 }
 
 /// Everything mutable about the resident db, guarded by one FIFO-fair lock. The lock is
@@ -252,6 +255,13 @@ pub(super) struct Inner {
     pub(super) stats: HashMap<String, u64>,
     /// Folded fingerprint of the analyzer config files, for config drift.
     pub(super) config_fp: u64,
+    /// A hole heal refreshed the metadata substrate while part of the tree was
+    /// unreadable; re-run metadata discovery on the next complete walk.
+    pub(super) metadata_recheck_pending: bool,
+    /// Symlinked metadata descriptor -> canonical target observed by the last applied
+    /// scan; retargeting it inside the tree must refresh metadata even when both
+    /// targets already exist with unchanged bytes.
+    pub(super) metadata_targets: HashMap<String, String>,
     /// The topology hash of the snapshot this resident was built from, published in
     /// the freshness envelope so an answer names the root set it was computed over.
     ///
@@ -316,6 +326,8 @@ pub(crate) struct DiagnosticsState {
     pub(crate) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<ide::FairMutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
+    /// A diff-base rescope dropped because a newer generation won; retried on next read.
+    pub(super) pending_rescope: Arc<Mutex<Option<(PathBuf, String, u64)>>>,
     /// Serializes the walks themselves; the cache mutex is released during a walk, so two
     /// misses in one window would otherwise walk twice and publish competing observations.
     pub(super) scan_walk: Arc<Mutex<()>>,
@@ -328,6 +340,9 @@ pub(crate) struct DiagnosticsState {
     /// only reads on waking would keep it asleep for a whole interval after the daemon has
     /// gone.
     pub(super) shutdown_wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    /// Completion event for build attempts: bumped and broadcast after the attempt
+    /// leaves `Loading`, so any number of waiters joins deterministically.
+    build_settled: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Guards spawning exactly one idle sweeper for the lifetime of the handle.
     pub(super) sweeper_started: Arc<AtomicBool>,
     pub(super) workspace_root: Option<PathBuf>,
@@ -348,6 +363,9 @@ pub(crate) struct DiagnosticsState {
     /// throttled scan otherwise. `None` for reference/shared profiles and tests, which
     /// keep the pure scan path.
     pub(super) change_hub: Option<WorkspaceChangeHub>,
+    /// Lite's pull-on-read policy: every reading request walks the tree instead of reusing
+    /// the throttled scan snapshot, and an incomplete walk is never attested as fresh.
+    pub(super) lite_fresh_read: bool,
     /// This state's cursor into the hub. Subscribed when a resident is (re)built and
     /// dropped on eviction, so an idle diagnostics profile never pins the accumulator.
     pub(super) hub_cursor: Arc<Mutex<Option<SinkCursor>>>,
@@ -548,8 +566,11 @@ impl DiagnosticsState {
     /// failed load leaves behind and cannot provoke one from outside.
     #[cfg(test)]
     pub(crate) fn fail_for_test(&self, message: &str) {
-        let mut inner = lock_inner(&self.inner);
-        publish_build_failure(&mut inner, message.to_owned());
+        {
+            let mut inner = lock_inner(&self.inner);
+            publish_build_failure(&mut inner, message.to_owned());
+        }
+        self.notify_build_settled();
     }
 
     /// State the retry schedule this handle runs with, for a test whose subject is the
@@ -636,7 +657,12 @@ impl DiagnosticsState {
         }
         let root = self.workspace_root.as_deref().ok_or("workspace has no disk owner")?;
         let built = Self::catch_build(|| {
-            Self::build_resident_with_catalog(root, &self.excluded, self.catalog.clone())
+            Self::build_resident_with_catalog(
+                root,
+                &self.excluded,
+                self.catalog.clone(),
+                self.lite_fresh_read,
+            )
         })?;
         if !built.scan_clean {
             return Err("terminal workspace rescan could not read the whole source tree".to_owned());
@@ -650,6 +676,7 @@ impl DiagnosticsState {
             inner.invalid_configuration = None;
             self.publish_build_success(&mut inner, built);
         }
+        self.notify_build_settled();
         self.invalidate_scan_cache();
         if let Some(hub) = &self.change_hub {
             hub.reconcile_after_disk_transaction();
@@ -800,6 +827,8 @@ impl DiagnosticsState {
                 resident: None,
                 stats: HashMap::new(),
                 config_fp: 0,
+                metadata_recheck_pending: false,
+                metadata_targets: HashMap::new(),
                 topology: 0,
                 generation: 0,
                 baseline_epoch: 0,
@@ -817,11 +846,13 @@ impl DiagnosticsState {
                 stale_build_publications: Arc::new(AtomicUsize::new(0)),
             })),
             scan: Arc::new(Mutex::new(None)),
+            pending_rescope: Arc::new(Mutex::new(None)),
             scan_walk: Arc::new(Mutex::new(())),
             scan_epoch: Arc::new(AtomicU64::new(0)),
             last_access: Arc::new(Mutex::new(Instant::now())),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            build_settled: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             sweeper_started: Arc::new(AtomicBool::new(false)),
             workspace_root,
             last_good_on_invalid: false,
@@ -830,6 +861,7 @@ impl DiagnosticsState {
             drift_interval: DRIFT_CHECK_INTERVAL,
             eviction_after: IDLE_EVICTION,
             change_hub: None,
+            lite_fresh_read: false,
             hub_cursor: Arc::new(Mutex::new(None)),
             force_scan: Arc::new(AtomicBool::new(false)),
             drift_deferred: Arc::new(AtomicBool::new(false)),
@@ -871,6 +903,13 @@ impl DiagnosticsState {
     pub(crate) fn with_change_hub(mut self, hub: WorkspaceChangeHub) -> Self {
         self.disk_gate = hub.disk_gate();
         self.change_hub = Some(hub);
+        self
+    }
+
+    /// Enable the lite profile's pull-on-read freshness policy.
+    #[must_use]
+    pub(crate) fn with_lite_fresh_read(mut self) -> Self {
+        self.lite_fresh_read = true;
         self
     }
 
@@ -1012,14 +1051,39 @@ impl DiagnosticsState {
         match spawned {
             Ok(loader) => Some(loader),
             Err(e) => {
-                let mut inner = lock_inner(&self.inner);
-                // The loader never started, so this attempt is over: its failure is published by
-                // the caller that started it, under the token it was given.
-                if inner.build_attempt == attempt {
-                    publish_build_failure(&mut inner, format!("could not spawn loader: {e}"));
+                let settled = {
+                    let mut inner = lock_inner(&self.inner);
+                    // The loader never started, so this attempt is over: its failure is published by
+                    // the caller that started it, under the token it was given.
+                    if inner.build_attempt == attempt {
+                        publish_build_failure(&mut inner, format!("could not spawn loader: {e}"));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if settled {
+                    self.notify_build_settled();
                 }
                 None
             }
+        }
+    }
+
+    fn notify_build_settled(&self) {
+        let (lock, wake) = &*self.build_settled;
+        let mut epoch = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        wake.notify_all();
+    }
+
+    /// Block until the current `Loading` attempt publishes its outcome. The event is the
+    /// build's own completion, never a poll or a wall-clock sleep.
+    pub(crate) fn wait_until_settled(&self) {
+        let (lock, wake) = &*self.build_settled;
+        let mut epoch = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while matches!(self.status(), DiagnosticsStatus::Loading) {
+            epoch = wake.wait(epoch).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
@@ -1091,7 +1155,13 @@ impl DiagnosticsState {
         // same mutex and it is non-reentrant. A full rebuild runs off-thread and this
         // read serves the current (stale) resident meanwhile. After `poll_drift`, the
         // generation read under the lock matches the resident content `f` will query.
+        if self.lite_fresh_read {
+            // Drop only the previous walk's snapshot so the poll below observes saved
+            // bytes immediately; the shared interval still paces hole retries.
+            *lock_recover(&self.scan) = None;
+        }
         self.poll_drift();
+        self.flush_pending_rescope();
         self.refresh_diagnostics_baseline();
 
         // Snapshot the drift scan BEFORE taking the inner lock (scan → inner order,
@@ -1119,13 +1189,14 @@ impl DiagnosticsState {
         } else {
             None
         };
-
         let mut inner = lock_inner(&self.inner);
+        let rescope_pending = lock_recover(&self.pending_rescope).is_some();
         let inner: &mut Inner = &mut inner;
         let generation = inner.generation;
         match &inner.status {
             DiagnosticsStatus::Ready { .. } => {
-                let mut freshness = compute_freshness(inner, scan.as_ref());
+                let mut freshness = compute_freshness(inner, scan.as_ref(), self.lite_fresh_read);
+                freshness.stale |= rescope_pending;
                 if self.drift_deferred.load(Ordering::SeqCst) {
                     freshness.stale = true;
                 }
@@ -1254,10 +1325,18 @@ impl DiagnosticsState {
     /// released. A retired attempt publishes NOTHING and says so in the log.
     fn run_load(&self, attempt: u64) {
         let Ok(_disk_read) = self.disk_gate.try_read() else {
-            let mut inner = lock_inner(&self.inner);
-            if inner.build_attempt == attempt {
-                inner.status = DiagnosticsStatus::Idle;
-                inner.loading_since = None;
+            let settled = {
+                let mut inner = lock_inner(&self.inner);
+                if inner.build_attempt == attempt {
+                    inner.status = DiagnosticsStatus::Idle;
+                    inner.loading_since = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if settled {
+                self.notify_build_settled();
             }
             return;
         };
@@ -1316,7 +1395,12 @@ impl DiagnosticsState {
         }
         tracing::info!(?root, attempt, "diagnostics resident db build started");
         match Self::catch_build(|| {
-            Self::build_resident_with_catalog(&root, &self.excluded, self.catalog.clone())
+            Self::build_resident_with_catalog(
+                &root,
+                &self.excluded,
+                self.catalog.clone(),
+                self.lite_fresh_read,
+            )
         }) {
             Ok(built) => {
                 self.hold_at_build_gate();
@@ -1328,6 +1412,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
+                self.notify_build_settled();
                 self.invalidate_scan_cache();
                 // The build read the tree whole, so the reconcile its fresh cursor carried
                 // is answered. Settled BEFORE the hub re-arm below: that re-arm can raise a
@@ -1374,6 +1459,8 @@ impl DiagnosticsState {
                 }
                 tracing::warn!("diagnostics resident db build failed: {msg}");
                 publish_build_failure(&mut inner, msg);
+                drop(inner);
+                self.notify_build_settled();
             }
         }
     }
@@ -1452,7 +1539,12 @@ impl DiagnosticsState {
         // the new resident, events before it are covered by the rebuild's baseline scan.
         let carried = self.resubscribe_cursor();
         match Self::catch_build(|| {
-            Self::build_resident_with_catalog(&root, &self.excluded, self.catalog.clone())
+            Self::build_resident_with_catalog(
+                &root,
+                &self.excluded,
+                self.catalog.clone(),
+                self.lite_fresh_read,
+            )
         }) {
             Ok(built) => {
                 if self.freeze_if_invalid_or_frozen() {
@@ -1503,6 +1595,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
+                self.notify_build_settled();
                 self.invalidate_scan_cache();
                 // The swap states this build read the tree whole, so the reconcile its
                 // fresh cursor carried is answered here — before the hub re-arm below,
@@ -1596,7 +1689,7 @@ impl DiagnosticsState {
     /// paths). Returns the resident, the per-file drift baseline, and the config fp.
     #[cfg(test)]
     fn build_resident(root: &Path, excluded: &[PathBuf]) -> anyhow::Result<ResidentBuild> {
-        Self::build_resident_with_catalog(root, excluded, WorkspaceCatalog::new())
+        Self::build_resident_with_catalog(root, excluded, WorkspaceCatalog::new(), false)
     }
 
     /// Build synchronously for tests of the resident, independent of the loader lifecycle.
@@ -1609,6 +1702,7 @@ impl DiagnosticsState {
         root: &Path,
         excluded: &[PathBuf],
         catalog: WorkspaceCatalog,
+        reject_service_roots: bool,
     ) -> anyhow::Result<ResidentBuild> {
         // The config-file stat is captured BEFORE the project load: the published
         // identity must describe the config state the resident was built FROM. A
@@ -1621,8 +1715,20 @@ impl DiagnosticsState {
         // this single snapshot, so a reload can never mix two project states.
         let project = crate::project::at(root)
             .map_err(|e| anyhow::anyhow!("invalid project at {}: {e}", root.display()))?;
+        if reject_service_roots {
+            if let Err((service, bad_root)) = crate::state::project_service_root_placement(&project)
+            {
+                return Err(anyhow::anyhow!(
+                    "invalid project at {}: source root {} lies inside service directory {}",
+                    root.display(),
+                    bad_root.display(),
+                    service.display()
+                ));
+            }
+        }
         let snapshot = ProjectSnapshot::from_project_excluding(&project, excluded);
-        let dependency_fingerprint = (!snapshot.semantic_dependency_roots().is_empty())
+        let has_dependencies = !snapshot.semantic_dependency_roots().is_empty();
+        let dependency_fingerprint = has_dependencies
             .then(|| crate::graph::scan::semantic_dependency_fingerprint(&snapshot))
             .flatten();
         // Taken BEFORE the walk, because `WorkspaceRoots::build` canonicalises against the disk
@@ -1724,6 +1830,7 @@ impl DiagnosticsState {
         // scans against that newer baseline would hide the drift forever.
         let stats: HashMap<String, u64> =
             universe.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
+        let metadata_targets = universe.metadata_targets.clone();
         let config_fp = config_identity(config_files_fp, &snapshot.configs);
 
         let topology = snapshot.portable_topology;
@@ -1758,6 +1865,7 @@ impl DiagnosticsState {
             topology,
             physical_topology: crate::graph::scan::topology_u64(&snapshot.configs),
             scan_clean,
+            metadata_targets,
         })
     }
 
@@ -1932,6 +2040,7 @@ impl DiagnosticsState {
         // own `inner` read and which therefore stays outside.
         self.drop_cursor();
         drop(inner);
+        self.notify_build_settled();
         self.invalidate_scan_cache();
         intern::trim_raw_cache();
         profile::purge_allocator();
@@ -1981,6 +2090,8 @@ impl DiagnosticsState {
         inner.build_attempt = inner.build_attempt.wrapping_add(1);
         tracing::warn!("{message}");
         publish_build_failure(&mut inner, message);
+        drop(inner);
+        self.notify_build_settled();
         true
     }
 
@@ -2338,9 +2449,13 @@ mod tests {
         sample_workspace(dir.path());
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf())
             .with_last_good_on_invalid(true);
-        let built =
-            DiagnosticsState::build_resident_with_catalog(dir.path(), &[], state.catalog.clone())
-                .unwrap();
+        let built = DiagnosticsState::build_resident_with_catalog(
+            dir.path(),
+            &[],
+            state.catalog.clone(),
+            false,
+        )
+        .unwrap();
         state.publish_build_success(&mut lock_inner(&state.inner), built);
 
         let derivations_before = crate::project::at_derivations();
@@ -2368,9 +2483,13 @@ mod tests {
         let (_dir, workspace, extension) = workspace_with_an_outside_extension();
         let state =
             DiagnosticsState::for_workspace(workspace.clone()).with_last_good_on_invalid(true);
-        let built =
-            DiagnosticsState::build_resident_with_catalog(&workspace, &[], state.catalog.clone())
-                .unwrap();
+        let built = DiagnosticsState::build_resident_with_catalog(
+            &workspace,
+            &[],
+            state.catalog.clone(),
+            false,
+        )
+        .unwrap();
         state.publish_build_success(&mut lock_inner(&state.inner), built);
 
         assert!(!state.freeze_invalid_project(), "the fixture is valid, so nothing latches yet");

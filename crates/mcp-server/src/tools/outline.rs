@@ -1161,6 +1161,7 @@ mod tests {
             max_findings: 200,
             max_output_tokens: None,
             detailed: false,
+            mention_search_hint: true,
         };
         let from_diagnostics = match state.read(|resident, generation| {
             crate::tools::diagnostics::file_findings(
