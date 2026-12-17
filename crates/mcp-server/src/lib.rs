@@ -3609,8 +3609,7 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.instructions = Some(profile_instructions(self.profile).into());
-        let mut capabilities =
-            ServerCapabilities::builder().enable_tools().enable_resources().enable_logging();
+        let mut capabilities = ServerCapabilities::builder().enable_tools().enable_resources();
         // Declared only where it is served: without the declaration the dispatcher answers
         // `tasks/get` with `-32601`, and with it a client would read a promise of a branch
         // this build does not take. The handshake is thus the one place a caller learns
@@ -3618,7 +3617,9 @@ impl ServerHandler for McpServer {
         if tasks::enabled() {
             capabilities = capabilities.enable_tasks();
         }
-        info.capabilities = capabilities.build();
+        let mut built = capabilities.build();
+        built.logging = Some(rmcp::model::JsonObject::new());
+        info.capabilities = built;
         // NOT `Implementation::from_build_env()`: that macro expands inside rmcp, so it
         // reports rmcp's own name and version — a consumer reading `serverInfo` to learn
         // which analyzer build it is talking to gets the transport library instead.
