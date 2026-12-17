@@ -144,6 +144,7 @@ pub struct PauseGate {
     signal: PathBuf,
     ttl: Duration,
     seen: Mutex<Option<(Instant, Option<SystemTime>)>>,
+    waiters: AtomicUsize,
 }
 
 impl PauseGate {
@@ -162,6 +163,7 @@ impl PauseGate {
             signal: signal_path(root),
             ttl,
             seen: Mutex::new(None),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -204,6 +206,18 @@ impl PauseGate {
     /// written or removed the signal itself and cannot wait out the ttl.
     fn forget(&self) {
         *self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn begin_wait(&self) {
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn end_wait(&self) {
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn is_awaited(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) > 0
     }
 
     fn read_deadline(&self, now: SystemTime) -> Option<SystemTime> {
@@ -617,6 +631,26 @@ pub enum Wait {
     Cancelled,
 }
 
+/// Counts the current thread as waiting on the given gates until the guard is dropped.
+struct PauseWaitGuard(Vec<Arc<PauseGate>>);
+
+impl PauseWaitGuard {
+    fn begin(gates: &[Arc<PauseGate>]) -> Self {
+        for gate in gates {
+            gate.begin_wait();
+        }
+        Self(gates.to_vec())
+    }
+}
+
+impl Drop for PauseWaitGuard {
+    fn drop(&mut self) {
+        for gate in &self.0 {
+            gate.end_wait();
+        }
+    }
+}
+
 /// Block until `path` may be read. For a reader that cannot defer.
 ///
 /// Bounded: the longest a pause lasts is [`MAX_PAUSE`] from its signal file's mtime. Sleeps in
@@ -626,11 +660,15 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
     if gates.is_empty() {
         return Wait::Open;
     }
+    let mut waiting: Option<PauseWaitGuard> = None;
     loop {
         if cancelled() || cancel_requested() {
             return Wait::Cancelled;
         }
         let Some(deadline) = latest_deadline(&gates) else { return Wait::Open };
+        if waiting.is_none() {
+            waiting = Some(PauseWaitGuard::begin(&gates));
+        }
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
     }
@@ -660,6 +698,7 @@ pub fn is_paused_tree(root: &Path) -> bool {
 /// Block until no pause covering `root` or any nested registered root is in force.
 /// For multi-file operations (a workdir diff) whose reads are not individually gated.
 pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
+    let mut waiting: Option<PauseWaitGuard> = None;
     loop {
         if cancelled() || cancel_requested() {
             return Wait::Cancelled;
@@ -674,6 +713,9 @@ pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
         let Some(deadline) = latest_deadline(&gates) else {
             return Wait::Open;
         };
+        if waiting.is_none() {
+            waiting = Some(PauseWaitGuard::begin(&gates));
+        }
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
     }
@@ -2130,14 +2172,15 @@ fn scan_text_full_with_globals(
 /// its real result once the pause is lifted. Returns that result.
 ///
 /// The wait is the proof that a read going through the gate did not pass it: such a read would
-/// have finished (or failed on a sharing violation) at once, not blocked. On Linux an access
-/// observer additionally catches a raw read made before the gated operation; outside Linux there
-/// is no observer, and only the wait remains.
+/// have finished (or failed on a sharing violation) at once, not blocked. The helper checks both
+/// that the reader was still running and that it was counted as waiting on the pause. On Linux an
+/// access observer additionally catches a raw read made before the gated operation; outside Linux
+/// there is no observer, and only the wait remains.
 pub fn assert_waits_for_pause<T: Send + 'static>(
     root: &Path,
     reader: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    register_gate(PauseGate::with_ttl(root, Duration::ZERO));
+    let gate = register_gate(PauseGate::with_ttl(root, Duration::ZERO));
     pause(root, Duration::from_secs(300)).expect("write the pause signal");
     let watcher = AccessWatch::watch(root)
         .expect("a file-access observer is required to prove a paused reader touched nothing");
@@ -2145,11 +2188,13 @@ pub fn assert_waits_for_pause<T: Send + 'static>(
     std::thread::sleep(Duration::from_millis(400));
     let touched = watcher.touched();
     let still_waiting = !worker.is_finished();
+    let awaited = gate.is_awaited();
     drop(watcher);
     resume(root).expect("lift the pause");
     let result = worker.join().expect("the reader does not panic");
     unregister(root);
     assert!(still_waiting, "the reader finished while a pause covered {}", root.display());
+    assert!(awaited, "the reader never waited on the pause covering {}", root.display());
     assert!(!touched, "the reader touched files while a pause covered {}", root.display());
     result
 }
@@ -2271,9 +2316,9 @@ struct AccessWatch;
 #[cfg(not(target_os = "linux"))]
 impl AccessWatch {
     /// No file-access observer exists outside Linux, so this stand-in observes nothing: there
-    /// the proof that a paused reader touched no file is the wait itself, as the doc comment of
-    /// `assert_waits_for_pause` states. It still answers `Some`, so the Linux caller stays strict
-    /// about a real observer it failed to place.
+    /// the proof that a paused reader touched no file is the wait itself, checked through the
+    /// gates' waiter count by `assert_waits_for_pause`. It still answers `Some`, so the Linux
+    /// caller stays strict about a real observer it failed to place.
     fn watch(_root: &Path) -> Option<Self> {
         Some(Self)
     }
@@ -2767,6 +2812,15 @@ mod tests {
         scan_text_full("x.rs", two, &mut found, &mut defects);
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(defects.len(), 1, "{defects:?}");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_rejects_a_reader_that_never_waits_on_the_pause() {
+        let dir = Dir::new("gate-slow-reader");
+        let outcome = std::panic::catch_unwind(|| {
+            assert_waits_for_pause(&dir.0, || std::thread::sleep(Duration::from_millis(600)));
+        });
+        assert!(outcome.is_err(), "work that never waits on the pause must fail the helper");
     }
 
     #[cfg(target_os = "linux")]
