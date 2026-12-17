@@ -357,7 +357,9 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now()
+        + mcp_server::broker::proxy::LAUNCH_TIMEOUT
+        + std::time::Duration::from_secs(1);
     let (identity, mut stream) = 'connected: loop {
         let refresh = if context.initialize_params.is_some() {
             mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint().map(|_| ())
@@ -387,23 +389,25 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
                 break 'connected (identity.clone(), stream);
             }
         }
-        // No existing daemon: launch once with the current build key inside the shared budget.
-        let identity = identities[0].clone();
-        let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+        // No existing daemon: launch once and poll every candidate key within the shared budget.
+        let keys: Vec<_> = identities
+            .iter()
+            .map(|identity| mcp_server::broker::SharedBackendKey::new(identity.clone()))
+            .collect();
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
         }
         match tokio::time::timeout(
             remaining,
-            mcp_server::broker::proxy::connect_or_launch_stream(
-                key,
+            mcp_server::broker::proxy::connect_variants_stream(
+                &keys,
                 backend_command(&root, &cache)?,
             ),
         )
         .await
         {
-            Ok(Ok(stream)) => break (identity, stream),
+            Ok(Ok((index, stream))) => break 'connected (identities[index].clone(), stream),
             Ok(Err(error)) => {
                 if tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
