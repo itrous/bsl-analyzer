@@ -144,7 +144,7 @@ pub struct PauseGate {
     signal: PathBuf,
     ttl: Duration,
     seen: Mutex<Option<(Instant, Option<SystemTime>)>>,
-    waiters: Mutex<HashSet<std::thread::ThreadId>>,
+    waiters: Mutex<HashMap<std::thread::ThreadId, usize>>,
 }
 
 impl PauseGate {
@@ -163,7 +163,7 @@ impl PauseGate {
             signal: signal_path(root),
             ttl,
             seen: Mutex::new(None),
-            waiters: Mutex::new(HashSet::new()),
+            waiters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -209,21 +209,24 @@ impl PauseGate {
     }
 
     fn begin_wait(&self) {
-        self.waiters
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(std::thread::current().id());
+        let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *waiters.entry(std::thread::current().id()).or_insert(0) += 1;
     }
 
     fn end_wait(&self) {
-        self.waiters
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&std::thread::current().id());
+        let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let thread = std::thread::current().id();
+        if let Some(count) = waiters.get_mut(&thread) {
+            if *count <= 1 {
+                waiters.remove(&thread);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
     fn is_awaited_by(&self, thread: std::thread::ThreadId) -> bool {
-        self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&thread)
+        self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&thread)
     }
 
     fn read_deadline(&self, now: SystemTime) -> Option<SystemTime> {
@@ -2224,9 +2227,9 @@ pub fn assert_waits_for_pause<T: Send + 'static>(
     root: &Path,
     reader: impl FnOnce() -> T + Send + 'static,
 ) -> T {
+    pause(root, Duration::from_secs(300)).expect("write the pause signal");
     let gate = register_gate(PauseGate::with_ttl(root, Duration::ZERO));
     let cleanup = PauseCleanup::new(root);
-    pause(root, Duration::from_secs(300)).expect("write the pause signal");
     let watcher = AccessWatch::watch(root)
         .expect("a file-access observer is required to prove a paused reader touched nothing");
     let worker = std::thread::spawn(reader);
@@ -2234,17 +2237,16 @@ pub fn assert_waits_for_pause<T: Send + 'static>(
     std::thread::sleep(Duration::from_millis(400));
     let still_waiting = !worker.is_finished();
     let mut awaited = gate.is_awaited_by(worker_id);
-    let observe_until = Instant::now() + Duration::from_secs(2);
-    while !awaited && !worker.is_finished() && Instant::now() < observe_until {
+    while !awaited && !worker.is_finished() {
         std::thread::sleep(Duration::from_millis(10));
         awaited = gate.is_awaited_by(worker_id);
     }
     let touched = watcher.touched();
     drop(watcher);
     resume(root).expect("lift the pause");
+    let result = worker.join().expect("the reader does not panic");
     unregister(root);
     cleanup.disarm();
-    let result = worker.join().expect("the reader does not panic");
     assert!(still_waiting, "the reader finished while a pause covered {}", root.display());
     assert!(awaited, "the reader never waited on the pause covering {}", root.display());
     assert!(!touched, "the reader touched files while a pause covered {}", root.display());
@@ -2896,11 +2898,86 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let outcome = std::panic::catch_unwind(|| {
             assert_waits_for_pause(&dir.0, move || {
-                std::thread::sleep(Duration::from_millis(900));
+                std::thread::sleep(Duration::from_millis(2500));
                 read(&file).unwrap()
             });
         });
         assert!(outcome.is_ok(), "a gated reader that starts late must pass the helper");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_keeps_the_gate_until_the_reader_finishes() {
+        let dir = Dir::new("gate-second-pause");
+        let root = dir.0.clone();
+        std::fs::write(root.join("a"), b"x").unwrap();
+        let refused = assert_waits_for_pause(&dir.0, move || {
+            wait_until_open_tree(&root, &|| false);
+            std::thread::sleep(Duration::from_millis(50));
+            pause(&root, Duration::from_secs(30)).unwrap();
+            let refused = open_unless_paused(root.join("a")).unwrap().is_none();
+            resume(&root).unwrap();
+            refused
+        });
+        assert!(refused, "the gate stays registered while the reader finishes");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_failure_to_pause_keeps_existing_signal_and_registration() {
+        let dir = Dir::new("gate-failed-stage");
+        let existing = register_owned("watcher", &dir.0);
+        write_signal(&dir, &epoch_in(60));
+        let signal = signal_path(&dir.0);
+        let first = STAGING_SEQ.load(Ordering::Relaxed);
+        let mut staged = Vec::new();
+        for offset in 0..64 {
+            let path =
+                signal.with_extension(format!("{}.{}.tmp", std::process::id(), first + offset));
+            std::fs::create_dir(&path).unwrap();
+            staged.push(path);
+        }
+        let outcome = std::panic::catch_unwind(|| assert_waits_for_pause(&dir.0, || ()));
+        assert!(outcome.is_err(), "the failed pause must fail the helper");
+        assert!(signal.exists(), "a failed pause leaves the previous signal in place");
+        assert!(
+            gates_for(&dir.0).iter().any(|gate| Arc::ptr_eq(gate, &existing)),
+            "a failed pause leaves the existing registration in place"
+        );
+        for path in staged {
+            let _ = std::fs::remove_dir(path);
+        }
+        resume(&dir.0).unwrap();
+        release_owned("watcher", &dir.0);
+    }
+
+    #[test]
+    fn nested_pause_wait_keeps_the_outer_thread_awaited() {
+        let dir = Dir::new("gate-nested-wait");
+        let gate = register_gate(PauseGate::with_ttl(&dir.0, Duration::ZERO));
+        pause(&dir.0, Duration::from_secs(30)).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let seen = std::cell::Cell::new(false);
+        let outcome = wait_until_open(&dir.0, &|| {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => false,
+                2 => {
+                    let once = std::cell::Cell::new(false);
+                    assert_eq!(
+                        wait_until_open_tree(&dir.0, &|| once.replace(true)),
+                        Wait::Cancelled
+                    );
+                    false
+                }
+                _ => {
+                    seen.set(gate.is_awaited_by(std::thread::current().id()));
+                    true
+                }
+            }
+        });
+        resume(&dir.0).unwrap();
+        unregister(&dir.0);
+        assert_eq!(outcome, Wait::Cancelled);
+        assert!(seen.get(), "the outer wait stays recorded after the nested wait ends");
     }
 
     #[test]
