@@ -357,41 +357,64 @@ async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPip
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;
-    let mut attempt = 0;
-    let (identity, mut stream) = 'retry_loop: loop {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (identity, mut stream) = 'connected: loop {
         let refresh = if context.initialize_params.is_some() {
             mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint().map(|_| ())
         } else {
             mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
         };
         if let Err(error) = refresh {
-            if attempt == 0 {
-                attempt = 1;
-                tracing::info!(%error, "refreshing the backend identity raced a replacement; retrying");
+            if tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
             return Err(error.into());
         }
         let identities = shared::identity_variants(&root, &cache)?;
-        let mut last_error = None;
-        for identity in identities {
+        for identity in identities.iter() {
             let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
-            match mcp_server::broker::proxy::connect_or_launch_stream(
-                key,
-                backend_command(&root, &cache)?,
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                remaining.min(std::time::Duration::from_secs(5)),
+                mcp_server::broker::proxy::connect_existing_stream(&key),
             )
             .await
             {
-                Ok(stream) => break 'retry_loop (identity, stream),
-                Err(error) => last_error = Some(error),
+                break 'connected (identity.clone(), stream);
             }
         }
-        if attempt == 0 {
-            attempt = 1;
-            tracing::info!(?last_error, "backend launch failed; retrying once after refresh");
-            continue;
+        // No existing daemon: launch once with the current build key inside the shared budget.
+        let identity = identities[0].clone();
+        let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
         }
-        return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("broker backend unavailable")));
+        match tokio::time::timeout(
+            remaining,
+            mcp_server::broker::proxy::connect_or_launch_stream(
+                key,
+                backend_command(&root, &cache)?,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => break (identity, stream),
+            Ok(Err(error)) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
+            }
+        }
     };
     let bytes = serde_json::to_vec(context)?;
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;

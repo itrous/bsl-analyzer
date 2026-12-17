@@ -89,6 +89,20 @@ pub async fn connect_required(key: BackendKey, expected_pid: u32) -> anyhow::Res
     relay_stdio(stream).await
 }
 
+/// Connect to an already running shared backend without launching one.
+pub async fn connect_existing_stream(key: &SharedBackendKey) -> anyhow::Result<TokioStream> {
+    let stream = connect_endpoint(shared_backend_name(key)?, HANDSHAKE_TIMEOUT).await?;
+    #[cfg(windows)]
+    {
+        return verify_or_drop_peer(stream)
+            .ok_or_else(|| anyhow::anyhow!("untrusted shared backend endpoint"));
+    }
+    #[cfg(unix)]
+    {
+        Ok(stream)
+    }
+}
+
 /// Connect to the shared LSP/MCP backend, launching it if absent, after the existing
 /// platform peer-trust checks. The caller performs the private protocol handshake next.
 pub async fn connect_or_launch_stream(
