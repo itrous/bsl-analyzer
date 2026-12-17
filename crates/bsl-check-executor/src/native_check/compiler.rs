@@ -1270,9 +1270,11 @@ mod tests {
         path
     }
 
+    /// The fake Xvfb binds `<root>/.X11-unix/X<display>`, so the scratch path has to fit in
+    /// `sockaddr_un::sun_path`: the socket-aware root, not the ordinary per-run one.
     #[cfg(target_os = "linux")]
     fn short_test_root() -> tempfile::TempDir {
-        tempfile::Builder::new().prefix("x").tempdir().unwrap()
+        stdx::test_temp::socket_tempdir().unwrap()
     }
 
     /// Deadline for a run that tests something other than its deadline. The run's own durable
