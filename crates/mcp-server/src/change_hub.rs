@@ -1271,10 +1271,7 @@ impl Scope {
 
     /// Whether a change to `path` may be recorded for consumers.
     fn may_record(&self, path: &Path) -> bool {
-        if self
-            .paths
-            .has_component_below_roots(path, std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR))
-        {
+        if is_pause_signal_file(path) {
             return false;
         }
         !self.is_excluded(path) && (self.may_walk(path) || self.is_project_config(path))
@@ -1757,11 +1754,6 @@ fn collect_subtree_noting(
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
-        if entry.depth() > 0
-            && entry.file_name() == std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR)
-        {
-            return false;
-        }
         if entry.file_type().is_dir() || entry.depth() == 0 || entry.path_is_symlink() {
             !user_excluded.prunes_walked_dir(entry.path(), entry.path_is_symlink(), &mut pruned)
         } else {
@@ -1782,7 +1774,7 @@ fn collect_subtree_noting(
                 continue;
             }
         };
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || is_pause_signal_file(entry.path()) {
             continue;
         }
         let file = entry.path();
@@ -1808,6 +1800,14 @@ fn collect_subtree_noting(
         };
         records.push((canonical, file.to_path_buf(), ChangeKind::MaybeChanged));
     }
+}
+
+/// The pause signal file itself is service state, not source drift; other files
+/// (including sources) under a `.bsl-analyzer` directory remain observable.
+fn is_pause_signal_file(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new(stdx::read_gate::SIGNAL_FILE))
+        && path.parent().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR))
 }
 
 /// Re-derive what happened to `path` from its current on-disk state. Returns the

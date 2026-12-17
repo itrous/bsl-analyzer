@@ -15,7 +15,6 @@ bsl-conventions.workspace = true
 stdx.workspace = true
 anyhow.workspace = true
 git2.workspace = true
-libgit2-sys = "0.18.5"
 serde.workspace = true
 tracing.workspace = true
 

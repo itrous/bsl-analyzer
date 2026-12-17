@@ -225,6 +225,46 @@ pub fn weaving_target<'db>(
     Some(hir::WeavingModuleId::new(db, ext_file, base_file))
 }
 
+/// Derive a canonical→walked prefix alias from the recorded walked spelling of a
+/// module file, covering sibling metadata files (form XML, descriptors) reached by
+/// building paths from the canonical module path.
+fn walked_prefix_alias_for_file(
+    db: &dyn RootDatabase,
+    file_path: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let snapshot = db.frozen_file_content_snapshot()?;
+    let walked =
+        snapshot.disk_alias(file_path).or_else(|| snapshot.derived_disk_alias(file_path))?;
+    if walked == file_path {
+        return None;
+    }
+    let canonical_components: Vec<_> = file_path.components().collect();
+    let walked_components: Vec<_> = walked.components().collect();
+    let mut common = 0usize;
+    while common < canonical_components.len().min(walked_components.len())
+        && canonical_components[canonical_components.len() - 1 - common]
+            == walked_components[walked_components.len() - 1 - common]
+    {
+        common += 1;
+    }
+    let (canonical_prefix, walked_prefix): (std::path::PathBuf, std::path::PathBuf) = if common == 0
+    {
+        (file_path.to_path_buf(), walked.clone())
+    } else {
+        (
+            canonical_components[..canonical_components.len() - common].iter().collect(),
+            walked_components[..walked_components.len() - common].iter().collect(),
+        )
+    };
+    if canonical_prefix.as_os_str().is_empty()
+        || walked_prefix.as_os_str().is_empty()
+        || canonical_prefix == walked_prefix
+    {
+        return Some((file_path.to_path_buf(), walked));
+    }
+    Some((canonical_prefix, walked_prefix))
+}
+
 #[salsa::tracked(lru = 128, heap_size = heap_estimate::module_metadata_heap, returns(clone))]
 pub fn module_metadata_query<'db>(
     db: &'db dyn RootDatabase,
@@ -242,6 +282,8 @@ pub fn module_metadata_query<'db>(
             }
         };
 
+        let _walked_alias =
+            base_db::with_thread_path_aliases(walked_prefix_alias_for_file(db, &file_path));
         let mut metadata = crate::metadata::build_module_metadata(&file_path, None);
 
         match metadata.module_type {

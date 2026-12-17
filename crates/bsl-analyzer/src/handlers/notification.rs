@@ -468,7 +468,9 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     };
 
     let file_id = state.vfs_file_for_url(&uri)?;
-    if state.vfs.read().exists(file_id) {
+    let existed_on_disk = state.vfs.read().exists(file_id)
+        || uri.to_file_path().ok().is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
+    if existed_on_disk {
         state.open_disk_existing.insert(file_id);
     } else {
         state.open_disk_existing.remove(&file_id);

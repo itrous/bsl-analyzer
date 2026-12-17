@@ -120,21 +120,27 @@ impl GlobalState {
     /// surfaces the error to the client.
     /// Whether any root this workspace reads sources from is covered by a source pause now.
     pub(crate) fn project_roots_paused(&self) -> bool {
-        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused) {
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree) {
             return true;
         }
-        if self.config_extends_paths.iter().any(|path| stdx::read_gate::is_paused(path)) {
+        if self.config_extends_paths.iter().any(|path| stdx::read_gate::is_paused_tree(path)) {
             return true;
         }
         let Some(project) = self.project.as_ref() else { return false };
-        project.source_roots().iter().any(|path| stdx::read_gate::is_paused(path))
-            || project.extension_paths().iter().any(|(_, path)| stdx::read_gate::is_paused(path))
-            || project.external_paths().iter().any(|(_, path)| stdx::read_gate::is_paused(path))
+        project.source_roots().iter().any(|path| stdx::read_gate::is_paused_tree(path))
+            || project
+                .extension_paths()
+                .iter()
+                .any(|(_, path)| stdx::read_gate::is_paused_tree(path))
+            || project
+                .external_paths()
+                .iter()
+                .any(|(_, path)| stdx::read_gate::is_paused_tree(path))
             || project
                 .semantic_dependency_roots()
                 .iter()
-                .any(|path| stdx::read_gate::is_paused(path))
-            || project.configuration_path().is_some_and(stdx::read_gate::is_paused)
+                .any(|path| stdx::read_gate::is_paused_tree(path))
+            || project.configuration_path().is_some_and(stdx::read_gate::is_paused_tree)
     }
 
     /// A config reload would block on a paused root, existing parent, or a parent

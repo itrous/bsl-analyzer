@@ -55,6 +55,22 @@ pub(crate) fn wait_source_open(
     }
 }
 
+/// Wait for a context directory/input pause without blocking the LSP main thread:
+/// in refusal mode a pause fails fast, while worker contexts wait (and report
+/// cancellation through the thread cancel hook).
+fn wait_context_tree(path: &Path) -> Result<()> {
+    if stdx::read_gate::pause_refusal_mode_active() {
+        if stdx::read_gate::is_paused_tree(path) {
+            bail!("metadata workspace sources are paused; retry after the pause");
+        }
+        return Ok(());
+    }
+    if stdx::read_gate::wait_until_open_tree(path, &|| false) == stdx::read_gate::Wait::Cancelled {
+        bail!("metadata rename cancelled");
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_project_context(project: &Project) -> Result<MetadataProjectContext> {
     if !project.root.is_absolute() {
         bail!("metadata rename requires an absolute project root");
@@ -163,7 +179,7 @@ fn capture_root(source_path: PathBuf, role: MetadataRootRole) -> Result<Metadata
 }
 
 fn capture_case_sensitivity(canonical_path: &Path) -> Result<bool> {
-    stdx::read_gate::wait_until_open_tree(canonical_path, &|| false);
+    wait_context_tree(canonical_path)?;
     let directory = ManagedBaselineDirectory::open_project_root(canonical_path)?;
     let entries = directory.read_directory("")?;
     let mut case_sensitive = None;
@@ -180,7 +196,7 @@ fn capture_case_sensitivity(canonical_path: &Path) -> Result<bool> {
         if entries.iter().any(|candidate| candidate.name == std::ffi::OsStr::new(&alternate)) {
             continue;
         }
-        stdx::read_gate::wait_until_open_tree(canonical_path, &|| false);
+        wait_context_tree(canonical_path)?;
         case_sensitive = Some(match std::fs::symlink_metadata(canonical_path.join(&alternate)) {
             Ok(_) => false,
             Err(error) if error.kind() == ErrorKind::NotFound => true,

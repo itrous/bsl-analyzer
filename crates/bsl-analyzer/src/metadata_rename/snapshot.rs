@@ -62,6 +62,9 @@ pub(crate) fn capture_metadata_snapshot(
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("metadata source path is not Unicode"))?;
                 let relative_file = relative.join(&name);
+                if relative_file == Path::new(stdx::read_gate::SIGNAL_DIR) {
+                    continue;
+                }
                 let kind = if entry.kind == ManagedDirectoryEntryKind::Symlink {
                     MetadataDirectoryEntryKind::Symlink
                 } else if entry.kind == ManagedDirectoryEntryKind::Directory {

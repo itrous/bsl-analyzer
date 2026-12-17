@@ -306,6 +306,32 @@ pub fn set_thread_path_alias(canonical: std::path::PathBuf, walked: std::path::P
     THREAD_PATH_ALIASES.with(|aliases| aliases.borrow_mut().push((canonical, walked)));
 }
 
+pub struct PathAliasGuard {
+    previous_len: usize,
+}
+
+impl Drop for PathAliasGuard {
+    fn drop(&mut self) {
+        THREAD_PATH_ALIASES.with(|aliases| aliases.borrow_mut().truncate(self.previous_len));
+    }
+}
+
+/// Install walked aliases for the duration of a scoped operation on this thread.
+pub fn with_thread_path_aliases(
+    aliases: impl IntoIterator<Item = (std::path::PathBuf, std::path::PathBuf)>,
+) -> PathAliasGuard {
+    THREAD_PATH_ALIASES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let previous_len = slot.len();
+        for (canonical, walked) in aliases {
+            if canonical != walked {
+                slot.push((canonical, walked));
+            }
+        }
+        PathAliasGuard { previous_len }
+    })
+}
+
 thread_local! {
     static REFUSE_PAUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAUSE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -570,6 +596,16 @@ pub fn is_paused(path: &Path) -> bool {
 /// Like [`is_paused`], but reads each covering signal file now instead of trusting its TTL.
 pub fn is_paused_fresh(path: &Path) -> bool {
     gates_for(path).iter().any(|gate| gate.deadline_fresh().is_some())
+}
+
+/// Whether any registered source gate currently has a pause in force. Used by
+/// progress watchdogs that cannot attribute a stall to a specific source root.
+pub fn any_paused() -> bool {
+    if GATE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.iter().any(|gate| gate.deadline().is_some())
 }
 
 /// How a [`wait_until_open`] ended.
@@ -841,6 +877,30 @@ pub fn read_to_string_aliased_until(
                 let mut text = String::new();
                 file.read_to_string(&mut text)?;
                 return Ok(Some(text));
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// [`open_settled`] for a canonical path with a walked spelling checked too.
+pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::fs::File> {
+    loop {
+        if refuse_pause_requested(canonical) || refuse_pause_requested(walked) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+        }
+        if wait_until_open(canonical, &|| false) == Wait::Cancelled
+            || (walked != canonical && wait_until_open(walked, &|| false) == Wait::Cancelled)
+            || cancel_requested()
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+        }
+        match open_watched(canonical, &[canonical, walked]) {
+            Ok(Some(file)) => return Ok(file),
+            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+                note_pause_refusal();
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
             }
             Ok(None) => continue,
             Err(error) => return Err(error),

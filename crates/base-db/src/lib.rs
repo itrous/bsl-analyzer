@@ -22,12 +22,13 @@ pub use input::{
 pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, defer_reads_on_pause, defer_reads_on_pause_for, file_text_query,
-    file_text_unmemoized, method_regions_query, parse_query, read_disk_revision, read_disk_text,
-    read_disk_text_aliased, read_disk_text_cancellable, read_disk_text_unless_paused_aliased,
-    resolve_vfs_path_ci_query, resolve_vfs_path_query, set_parse_lru_sweep_mode,
-    DeferReadsOnPauseGuard,
+    file_text_unmemoized, method_regions_query, parse_query, read_disk_revision,
+    read_disk_revision_aliased, read_disk_text, read_disk_text_aliased, read_disk_text_cancellable,
+    read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query, resolve_vfs_path_query,
+    set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
 };
 pub use scope::AnalysisScope;
+pub use stdx::read_gate::{with_thread_path_aliases, PathAliasGuard};
 
 /// Frozen file inputs used by immutable batch databases that lazily read files
 /// outside their current lowering batch.

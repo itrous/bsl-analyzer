@@ -103,7 +103,7 @@ pub fn generate_workdir_diff_report(
     // progress callback through git2's read-only raw-options pointer.
     let files = loop {
         stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
-        let candidates = workdir_candidate_paths(&repo, &base_tree, bsl_only)?;
+        let candidates = workdir_candidate_paths(&repo, &base_tree, bsl_only, &workdir)?;
         if stdx::read_gate::is_paused_tree(&workdir) {
             continue;
         }
@@ -137,11 +137,14 @@ pub fn generate_workdir_diff_report(
 }
 
 /// Every working-tree path that can differ between `base_tree` and the current index
-/// or workdir: changes already in the index plus status entries for workdir/untracked.
+/// or workdir: index/tree changes plus workdir paths whose stat differs from the index
+/// and untracked files. Uses only tree/index data and directory metadata — never
+/// `Repository::statuses`, which may open and hash uncertain working files under a pause.
 fn workdir_candidate_paths(
     repo: &Repository,
     base_tree: &git2::Tree<'_>,
     bsl_only: bool,
+    workdir: &Path,
 ) -> Result<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
     let mut staged_opts = diff_options(bsl_only);
@@ -155,25 +158,77 @@ fn workdir_candidate_paths(
             paths.insert(path);
         }
     }
-    let mut status_opts = git2::StatusOptions::new();
-    status_opts.include_untracked(true).recurse_untracked_dirs(true).include_ignored(false);
-    let statuses = repo
-        .statuses(Some(&mut status_opts))
-        .map_err(|error| anyhow!("failed to list workdir status: {error}"))?;
-    for entry in statuses.iter() {
-        let Some(path) = entry.path().map(Path::new) else {
-            let bytes = entry.path_bytes();
-            let is_bsl = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".bsl");
-            if !bsl_only || is_bsl {
-                return Err(anyhow!(
-                    "workdir status contains a non-UTF-8 path: {}",
-                    String::from_utf8_lossy(bytes)
-                ));
+    let index = repo.index().map_err(|error| anyhow!("failed to read git index: {error}"))?;
+    let mut tracked: std::collections::HashMap<String, (u32, (i32, u32))> =
+        std::collections::HashMap::new();
+    for entry in index.iter() {
+        let path = match std::str::from_utf8(&entry.path) {
+            Ok(path) => path.to_owned(),
+            Err(_) => {
+                let is_bsl = entry.path.len() >= 4
+                    && entry.path[entry.path.len() - 4..].eq_ignore_ascii_case(b".bsl");
+                if !bsl_only || is_bsl {
+                    return Err(anyhow!(
+                        "git index contains a non-UTF-8 path: {}",
+                        String::from_utf8_lossy(&entry.path)
+                    ));
+                }
+                continue;
             }
+        };
+        let candidate = PathBuf::from(&path);
+        if bsl_only && !is_bsl_path(&candidate) {
+            continue;
+        }
+        tracked.insert(path, (entry.file_size, (entry.mtime.seconds(), entry.mtime.nanoseconds())));
+        let disk = workdir.join(&candidate);
+        let Ok(metadata) = std::fs::symlink_metadata(&disk) else {
+            // Deleted from the workdir; let the path diff report the deletion.
+            paths.insert(candidate);
             continue;
         };
-        if !bsl_only || is_bsl_path(path) {
-            paths.insert(path.to_path_buf());
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| (duration.as_secs() as i32, duration.subsec_nanos()));
+        #[cfg(unix)]
+        let mode_matches = {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = metadata.permissions().mode() & 0o111 != 0;
+            let index_executable = entry.mode & 0o111 != 0;
+            executable == index_executable
+        };
+        #[cfg(not(unix))]
+        let mode_matches = true;
+        let stat_matches = metadata.len() == u64::from(entry.file_size)
+            && modified == Some((entry.mtime.seconds(), entry.mtime.nanoseconds()))
+            && entry.mtime.seconds() != 0
+            && mode_matches;
+        if !stat_matches {
+            paths.insert(candidate);
+        }
+    }
+    let mut stack = vec![workdir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if entry.file_name() != std::ffi::OsStr::new(".git") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(workdir) else { continue };
+            let key = relative.to_string_lossy().replace('\\', "/");
+            if bsl_only && !is_bsl_path(relative) {
+                continue;
+            }
+            if !tracked.contains_key(&key) {
+                paths.insert(relative.to_path_buf());
+            }
         }
     }
     Ok(paths)

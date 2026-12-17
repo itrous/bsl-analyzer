@@ -955,7 +955,9 @@ pub(crate) fn finish_metadata_rename(
     state: &mut GlobalState,
     completion: crate::metadata_rename::runtime::Completion,
 ) -> Result<()> {
-    if state.config_reload_paused() {
+    let needs_pause_wait = crate::metadata_rename::runtime::completion_needs_disk(&completion)
+        || state.metadata_rename.buffers_deferred;
+    if state.config_reload_paused() && needs_pause_wait {
         state.pending_paused_metadata_rename_completion = Some(completion);
         return Ok(());
     }

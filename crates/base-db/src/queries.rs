@@ -115,7 +115,12 @@ pub fn read_disk_text_aliased(canonical: &Path, walked: &Path) -> std::io::Resul
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
 /// the hash are identical to the ones used when Salsa later verifies the full text.
 pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
-    retry_racing_revision(|| read_disk_revision_once(path))
+    read_disk_revision_aliased(path, path)
+}
+
+/// [`read_disk_revision`] with a separate walked spelling for the pause gate.
+pub fn read_disk_revision_aliased(path: &Path, walked: &Path) -> std::io::Result<(u64, usize)> {
+    retry_racing_revision(|| read_disk_revision_once_aliased(path, walked))
 }
 
 /// A writer can grow or truncate the file between the size probe and the chunk
@@ -145,13 +150,17 @@ enum RevisionReadError {
     Unreadable(std::io::Error),
 }
 
-fn read_disk_revision_once(path: &Path) -> Result<(u64, usize), RevisionReadError> {
+fn read_disk_revision_once_aliased(
+    path: &Path,
+    walked: &Path,
+) -> Result<(u64, usize), RevisionReadError> {
     use crate::input::REVISION_CHUNK_BYTES;
     use std::hash::Hasher;
     use std::io::{Error, ErrorKind, Read};
 
     let unreadable = Error::other;
-    let mut file = stdx::read_gate::open(path).map_err(RevisionReadError::Unreadable)?;
+    let mut file = stdx::read_gate::open_aliased_settled(path, walked)
+        .map_err(RevisionReadError::Unreadable)?;
     let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
         .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
     if len <= REVISION_CHUNK_BYTES {

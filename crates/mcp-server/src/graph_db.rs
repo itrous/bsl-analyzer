@@ -1080,6 +1080,8 @@ fn spawn_build_watchdog(
         std::thread::Builder::new().name("bsl-graph-watchdog".to_owned()).spawn(move || {
             let (lock, signal) = &*stop_pair;
             let mut reported_episodes = 0;
+            let mut last_raw_ms = ticker.ms_since_progress();
+            let mut active_stalled_ms = 0u64;
             let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*stopped {
                 // Condvar wait instead of a plain sleep so dropping the watchdog
@@ -1092,7 +1094,17 @@ fn spawn_build_watchdog(
                 if *stopped {
                     break;
                 }
-                let stalled_ms = ticker.ms_since_progress();
+                let raw_ms = ticker.ms_since_progress();
+                if raw_ms < last_raw_ms {
+                    active_stalled_ms = raw_ms;
+                } else {
+                    let delta = raw_ms - last_raw_ms;
+                    if !stdx::read_gate::any_paused() {
+                        active_stalled_ms = active_stalled_ms.saturating_add(delta);
+                    }
+                }
+                last_raw_ms = raw_ms;
+                let stalled_ms = active_stalled_ms;
                 let episodes = stalled_ms / (threshold_secs * 1000);
                 if episodes == 0 {
                     reported_episodes = 0;
