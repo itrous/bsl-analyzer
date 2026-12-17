@@ -3609,7 +3609,8 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.instructions = Some(profile_instructions(self.profile).into());
-        let mut capabilities = ServerCapabilities::builder().enable_tools().enable_resources();
+        let mut capabilities =
+            ServerCapabilities::builder().enable_tools().enable_resources().enable_logging();
         // Declared only where it is served: without the declaration the dispatcher answers
         // `tasks/get` with `-32601`, and with it a client would read a promise of a branch
         // this build does not take. The handshake is thus the one place a caller learns
