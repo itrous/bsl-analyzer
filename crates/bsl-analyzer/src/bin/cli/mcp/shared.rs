@@ -671,6 +671,9 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
         Ok(watch) => Some(mcp_server::broker::supersede::SupersedePolicy {
             quiet: broker_superseded_quiet(),
             superseded: Box::new(move || {
+                if stdx::read_gate::is_paused_tree(&source_for_policy) {
+                    return false;
+                }
                 mcp_server::project::at(&source_for_policy).is_ok() && watch.superseded()
             }),
         }),

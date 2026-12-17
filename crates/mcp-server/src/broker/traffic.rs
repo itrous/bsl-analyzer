@@ -1268,6 +1268,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
         let this = &mut *self;
         let gate_traffic = Arc::clone(&this.session.traffic);
         let _gate = gate_traffic.gate();
+        if !gate_traffic.is_accepting() {
+            return Poll::Ready(Ok(()));
+        }
         this.observe_retirement_read(cx);
         if this.retirement_seen {
             if this.send_farewell(cx).is_pending() {
