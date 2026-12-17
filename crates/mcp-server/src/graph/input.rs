@@ -419,13 +419,25 @@ pub(crate) struct BatchLoad {
 /// also resolve an exact FileId from that root without registering its text or
 /// revision. Registering every file here would re-pay a whole-config-sized loop
 /// for every batch database.
+#[cfg(test)]
 pub(crate) fn db_for_files(
     source_root: &SourceRoot,
     batch_files: &[(FileId, PathBuf)],
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
-    db_for_files_inner(source_root, batch_files, configs, config_cache, None)
+    db_for_files_inner(source_root, batch_files, configs, config_cache, None, None)
+}
+
+/// [`db_for_files`] that honours the walked spelling of each canonical path for the gate.
+pub(crate) fn db_for_files_aliased(
+    source_root: &SourceRoot,
+    batch_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> BatchLoad {
+    db_for_files_inner(source_root, batch_files, configs, config_cache, None, Some(aliases))
 }
 
 /// Open one lowering batch against the build's shared immutable source snapshot.
@@ -435,7 +447,14 @@ pub(crate) fn db_for_files_in_snapshot(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
-    db_for_files_inner(&snapshot.source_root, batch_files, configs, config_cache, Some(snapshot))
+    db_for_files_inner(
+        &snapshot.source_root,
+        batch_files,
+        configs,
+        config_cache,
+        Some(snapshot),
+        None,
+    )
 }
 
 fn db_for_files_inner(
@@ -444,6 +463,7 @@ fn db_for_files_inner(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
     snapshot: Option<&GraphBatchSnapshot>,
+    aliases: Option<&std::collections::HashMap<PathBuf, PathBuf>>,
 ) -> BatchLoad {
     let mut db = RootDatabaseImpl::default();
     if let Some(cache) = config_cache {
@@ -453,6 +473,12 @@ fn db_for_files_inner(
         snapshot.install(&mut db);
     } else {
         db.set_source_root(GRAPH_SOURCE_ROOT, source_root.clone());
+        if let Some(aliases) = aliases.filter(|aliases| !aliases.is_empty()) {
+            db.set_frozen_file_content(Arc::new(
+                FrozenFileContentSnapshot::new(Default::default(), Default::default())
+                    .with_disk_aliases(aliases.clone()),
+            ));
+        }
     }
     // The reads (and their UTF-8 checks) are independent, so they go to the pool;
     // the database inputs are then set in `batch_files` order as before.
@@ -463,6 +489,7 @@ fn db_for_files_inner(
             .map(|(_, path)| {
                 let alias = snapshot
                     .and_then(|snapshot| snapshot.walked.get(path))
+                    .or_else(|| aliases.and_then(|aliases| aliases.get(path)))
                     .map_or(path.as_path(), PathBuf::as_path);
                 base_db::read_disk_text_aliased(path, alias)
             })

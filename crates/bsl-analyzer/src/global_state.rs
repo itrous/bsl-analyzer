@@ -407,9 +407,11 @@ impl Drop for AnalysisGuard {
     }
 }
 
-/// One loader batch held behind a deferred removal: whether it came from `Changed`
-/// (true) or `Loaded` (false), and the files it carries.
-pub(crate) type PendingLoaderBatch = (bool, Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>);
+/// One loader event held while a source pause or a deferred load finish is in force.
+pub(crate) enum PendingVfsEvent {
+    Removed(Vec<paths::AbsPathBuf>),
+    Loader { changed: bool, files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)> },
+}
 
 pub struct GlobalState {
     pub(crate) metadata_rename: crate::metadata_rename::runtime::State,
@@ -655,16 +657,15 @@ pub struct GlobalState {
     pub(crate) pending_paused_config_reload: bool,
     /// A shared-view config application skipped by a source pause.
     pub(crate) pending_paused_view_config: bool,
-    /// RemovedRecursive batches deferred by a source pause.
-    pub(crate) pending_paused_removed_recursive: Vec<paths::AbsPathBuf>,
+
     /// VFS loading finished while a source pause covered the workspace; the boolean is
     /// whether this finish also completes a metadata-rename rescan.
     pub(crate) pending_paused_load_finish: Option<bool>,
     /// A metadata-rename rescan deferred because a source pause covers the workspace.
     pub(crate) pending_paused_metadata_rename_rescan: bool,
-    /// Loader Loaded/Changed batches held so a deferred removal under the same path is
-    /// delivered first once the pause lifts.
-    pub(crate) pending_paused_loader_files: Vec<PendingLoaderBatch>,
+    /// Loader Loaded/Changed/RemovedRecursive events held in arrival order while a source
+    /// pause or a deferred load finish is in force.
+    pub(crate) pending_vfs_events: Vec<PendingVfsEvent>,
     /// Metadata substrate paths collected while a source pause covered the workspace.
     pub(crate) pending_paused_metadata_substrate: Vec<PathBuf>,
 
@@ -868,10 +869,9 @@ impl GlobalState {
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
             pending_paused_view_config: false,
-            pending_paused_removed_recursive: Vec::new(),
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,
-            pending_paused_loader_files: Vec::new(),
+            pending_vfs_events: Vec::new(),
             pending_paused_metadata_substrate: Vec::new(),
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,

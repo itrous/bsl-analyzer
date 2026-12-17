@@ -835,13 +835,56 @@ fn load_configuration_from_disk<'db>(
     tracing::warn!(?path, "METADATA LOAD: loading configuration from directory");
 
     let excluded = source_exclusions_for(db, path_input);
-    let result = if include_inspection {
-        bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
-            inspection_origin_for_path(snapshot.as_deref(), main)
+    // A configuration load waits on the source pause gate. Run it on its own thread and
+    // poll this query's cancellation while waiting, so a write that needs this snapshot
+    // released does not block until the pause ends.
+    let loader_path = path.clone();
+    let loader_snapshot = snapshot.clone();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loader_cancelled = std::sync::Arc::clone(&cancelled);
+    let hooks = stdx::read_gate::push_cancel_hook({
+        let cancelled = std::sync::Arc::clone(&cancelled);
+        std::sync::Arc::new(move || cancelled.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("metadata-load".into())
+        .spawn(move || {
+            let result = if include_inspection {
+                bsl_metadata::load_from_directory_scoped_with_origins(
+                    &loader_path,
+                    &excluded,
+                    &|main| inspection_origin_for_path(loader_snapshot.as_deref(), main),
+                )
+            } else {
+                bsl_metadata::load_from_directory_semantic(&loader_path, &excluded)
+            };
+            let _ = sender.send(result);
         })
-    } else {
-        bsl_metadata::load_from_directory_semantic(&path, &excluded)
+        .expect("spawn metadata loader");
+    let result = loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    db.unwind_if_revision_cancelled();
+                }))
+                .err();
+                if let Some(payload) = payload {
+                    loader_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    drop(hooks);
+                    std::panic::resume_unwind(payload);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(bsl_metadata::MetadataError::InvalidFormat(
+                    "metadata loader thread ended without a result".to_owned(),
+                ));
+            }
+        }
     };
+    drop(hooks);
+    db.unwind_if_revision_cancelled();
     let config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")

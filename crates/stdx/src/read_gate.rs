@@ -243,6 +243,41 @@ static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
 /// configuration can later stop covering it.
 static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Cancel hooks let a caller abort readers that are waiting on a pause (a Salsa query
+/// cancelled by a write must release its snapshot instead of parking behind the lease).
+static CANCEL_SEQ: AtomicU64 = AtomicU64::new(0);
+static CANCEL_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+type CancelHook = Arc<dyn Fn() -> bool + Send + Sync>;
+static CANCEL_HOOKS: LazyLock<Mutex<Vec<(u64, CancelHook)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub struct CancelHookGuard(u64);
+
+impl Drop for CancelHookGuard {
+    fn drop(&mut self) {
+        let mut hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        hooks.retain(|(id, _)| *id != self.0);
+        CANCEL_HOOK_COUNT.store(hooks.len(), Ordering::Release);
+    }
+}
+
+/// Register a cancellation predicate consulted by every blocking pause wait while the
+/// guard is alive.
+pub fn push_cancel_hook(hook: CancelHook) -> CancelHookGuard {
+    let id = CANCEL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    hooks.push((id, hook));
+    CANCEL_HOOK_COUNT.store(hooks.len(), Ordering::Release);
+    CancelHookGuard(id)
+}
+
+fn cancel_requested() -> bool {
+    if CANCEL_HOOK_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let hooks = CANCEL_HOOKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    hooks.iter().any(|(_, hook)| hook())
+}
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -341,23 +376,41 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
             })
             .cloned()
             .collect();
-        // Only pay for resolving a foreign spelling while some pause is actually active.
-        let active = gates.iter().any(|gate| gate.deadline().is_some());
+        // Only pay for resolving a foreign spelling while some pause is actually active,
+        // or when the path itself is outside every registered root (a link into one).
+        let active = matched.is_empty() || gates.iter().any(|gate| gate.deadline().is_some());
         (matched, active)
     };
     if !active {
         return matched;
+    }
+    // A wrapped root may have been retargeted since registration; refresh before matching
+    // the physical spelling so the old target stops being covered and the new one starts.
+    {
+        let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for gate in gates.iter() {
+            gate.refresh_resolved();
+        }
     }
     let Ok(canonical) = std::fs::canonicalize(path) else { return matched };
     if canonical == path {
         return matched;
     }
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut added_physical = false;
     for gate in gates.iter() {
         let covers = path_starts_with(&canonical, &gate.root)
             || gate.resolved().is_some_and(|root| path_starts_with(&canonical, &root));
         if covers && !matched.iter().any(|existing| Arc::ptr_eq(existing, gate)) {
             matched.push(Arc::clone(gate));
+            added_physical = true;
+        }
+    }
+    if added_physical {
+        // The cached deadline may have said "open" before the signal was written by hand;
+        // the fresh identity must not inherit that stale negative answer.
+        for gate in &matched {
+            let _ = gate.deadline_fresh();
         }
     }
     matched
@@ -437,7 +490,7 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
         return Wait::Open;
     }
     loop {
-        if cancelled() {
+        if cancelled() || cancel_requested() {
             return Wait::Cancelled;
         }
         let Some(deadline) = latest_deadline(&gates) else { return Wait::Open };
@@ -468,7 +521,7 @@ pub fn is_paused_tree(root: &Path) -> bool {
 /// For multi-file operations (a workdir diff) whose reads are not individually gated.
 pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
     loop {
-        if cancelled() {
+        if cancelled() || cancel_requested() {
             return Wait::Cancelled;
         }
         let gates: Vec<Arc<PauseGate>> = {
@@ -566,8 +619,12 @@ pub fn read_aliased(path: impl AsRef<Path>, walked: impl AsRef<Path>) -> io::Res
     let path = path.as_ref();
     let walked = walked.as_ref();
     loop {
-        wait_until_open(path, &|| false);
-        wait_until_open(walked, &|| false);
+        if wait_until_open(path, &|| false) == Wait::Cancelled
+            || wait_until_open(walked, &|| false) == Wait::Cancelled
+            || cancel_requested()
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+        }
         if let Some(file) = open_watched(path, &[path, walked])? {
             return read_file(file);
         }
@@ -598,7 +655,9 @@ pub fn read_unless_paused_aliased(
 /// [`wait_until_open`].
 fn open_settled(path: &Path) -> io::Result<std::fs::File> {
     loop {
-        wait_until_open(path, &|| false);
+        if wait_until_open(path, &|| false) == Wait::Cancelled || cancel_requested() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+        }
         if let Some(file) = open_unless_paused(path)? {
             return Ok(file);
         }
@@ -700,6 +759,29 @@ struct GlobalImports {
     fs_aliases: HashSet<String>,
     read_aliases: HashSet<String>,
     file_aliases: HashSet<String>,
+    module_fs: HashMap<String, HashSet<String>>,
+    module_read: HashMap<String, HashSet<String>>,
+    module_file: HashMap<String, HashSet<String>>,
+}
+
+fn module_name_of(src_dir: &Path, path: &Path) -> Vec<String> {
+    let Ok(relative) = path.strip_prefix(src_dir) else { return Vec::new() };
+    let components: Vec<String> =
+        relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let Some(file) = components.last() else { return Vec::new() };
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    let mut modules: Vec<String> = components[..components.len() - 1].to_vec();
+    if !matches!(stem, "lib" | "main" | "mod") {
+        modules.push(stem.to_owned());
+    }
+    let mut keys = Vec::new();
+    if !modules.is_empty() {
+        keys.push(modules.join("::"));
+        if let Some(last) = modules.last() {
+            keys.push(last.clone());
+        }
+    }
+    keys
 }
 
 fn collect_production_files(
@@ -738,20 +820,20 @@ fn file_tokens(text: &str) -> (String, Vec<usize>) {
     (masked, line_offsets)
 }
 
-fn collect_global_imports(files: &[PathBuf]) -> GlobalImports {
+fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
     let mut global = GlobalImports::default();
     let mut parsed = Vec::new();
     for path in files {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let (masked, line_offsets) = file_tokens(&text);
-        parsed.push((masked, line_offsets));
+        parsed.push((module_name_of(src_dir, path), masked, line_offsets));
     }
     // Re-exports and `use super::*` can move an alias through several files, so grow the
     // crate-wide alias set until a pass finds nothing new.
     for _ in 0..16 {
         let before =
             (global.fs_aliases.len(), global.read_aliases.len(), global.file_aliases.len());
-        for (masked, line_offsets) in &parsed {
+        for (modules, masked, line_offsets) in &parsed {
             let tokens = tokenize(masked, line_offsets);
             let mut fs_aliases = HashSet::new();
             let mut read_aliases = HashSet::new();
@@ -763,6 +845,23 @@ fn collect_global_imports(files: &[PathBuf]) -> GlobalImports {
                 &mut file_aliases,
                 &global,
             );
+            for module in modules {
+                global
+                    .module_fs
+                    .entry(module.clone())
+                    .or_default()
+                    .extend(fs_aliases.iter().cloned());
+                global
+                    .module_read
+                    .entry(module.clone())
+                    .or_default()
+                    .extend(read_aliases.iter().cloned());
+                global
+                    .module_file
+                    .entry(module.clone())
+                    .or_default()
+                    .extend(file_aliases.iter().cloned());
+            }
             global.fs_aliases.extend(fs_aliases);
             global.read_aliases.extend(read_aliases);
             global.file_aliases.extend(file_aliases);
@@ -781,7 +880,7 @@ fn scan_tree(src_dir: &Path, skip_dirs: &[&str]) -> (Vec<String>, Vec<String>) {
     let test_only = declared_test_files(src_dir);
     let mut files = Vec::new();
     collect_production_files(src_dir, src_dir, skip_dirs, &test_only, &mut files);
-    let global = collect_global_imports(&files);
+    let global = collect_global_imports(src_dir, &files);
     for path in files {
         let relative =
             path.strip_prefix(src_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
@@ -1470,14 +1569,27 @@ fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> V
                 && fs_aliases.contains(tokens[at - 2].text))
                 || (token.text == "open" && file_aliases.contains(tokens[at - 2].text)));
         let previous_segment = (at >= 2).then(|| tokens[at - 2].text).filter(|_| qualified_path);
-        let cross_module_match = qualified_path
+        let module_exported_read = previous_segment.is_some_and(|module| {
+            global.module_read.get(module).is_some_and(|set| set.contains(token.text))
+        });
+        let module_exported_open = token.text == "open"
+            && previous_segment.is_some_and(|module| {
+                global.module_file.get(module).is_some_and(|set| set.contains(token.text))
+            });
+        let alias_module_fs = matches!(token.text, "read" | "read_to_string")
+            && previous_segment.is_some_and(|s| {
+                global.fs_aliases.contains(s)
+                    || global.module_fs.values().any(|set| set.contains(s))
+            });
+        let alias_module_file = token.text == "open"
+            && previous_segment.is_some_and(|s| global.file_aliases.contains(s));
+        let captured_read = qualified_path
             && path_has_capture_root(&tokens, at)
-            && (read_aliases.contains(token.text)
-                || global.read_aliases.contains(token.text)
-                || (matches!(token.text, "read" | "read_to_string")
-                    && previous_segment.is_some_and(|s| global.fs_aliases.contains(s)))
-                || (token.text == "open"
-                    && previous_segment.is_some_and(|s| global.file_aliases.contains(s))));
+            && (read_aliases.contains(token.text) || global.read_aliases.contains(token.text));
+        let cross_module_match = captured_read
+            || module_exported_read
+            || module_exported_open
+            || (qualified_path && (alias_module_fs || alias_module_file));
         let imported_match = !path_match
             && read_aliases.contains(token.text)
             && tokens
@@ -1765,115 +1877,56 @@ impl AccessWatch {
 
 #[cfg(target_os = "macos")]
 struct AccessWatch {
-    queue: libc::c_int,
-    _files: Vec<std::fs::File>,
+    entries: Vec<(std::path::PathBuf, std::fs::Permissions)>,
 }
 
 #[cfg(target_os = "macos")]
 impl AccessWatch {
     fn watch(root: &Path) -> Option<Self> {
-        let queue = unsafe { libc::kqueue() };
-        if queue < 0 {
-            return None;
-        }
-        let mut watch = Self { queue, _files: Vec::new() };
+        use std::os::unix::fs::PermissionsExt;
+        let mut entries = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
                 continue;
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
+            let Ok(read) = std::fs::read_dir(&dir) else { continue };
+            for entry in read.flatten() {
                 let path = entry.path();
                 let Ok(kind) = entry.file_type() else { continue };
                 if kind.is_dir() {
                     stack.push(path);
-                } else if let Ok(file) = std::fs::File::open(&path) {
-                    use std::os::unix::io::AsRawFd;
-                    let change = libc::kevent {
-                        ident: file.as_raw_fd() as libc::uintptr_t,
-                        filter: libc::EVFILT_VNODE,
-                        flags: libc::EV_ADD | libc::EV_CLEAR,
-                        fflags: libc::NOTE_OPEN
-                            | libc::NOTE_READ
-                            | libc::NOTE_WRITE
-                            | libc::NOTE_ATTRIB
-                            | libc::NOTE_EXTEND
-                            | libc::NOTE_RENAME
-                            | libc::NOTE_DELETE,
-                        data: 0,
-                        udata: std::ptr::null_mut(),
-                    };
-                    let added = unsafe {
-                        libc::kevent(
-                            watch.queue,
-                            &change,
-                            1,
-                            std::ptr::null_mut(),
-                            0,
-                            std::ptr::null(),
-                        )
-                    };
-                    if added == 0 {
-                        watch._files.push(file);
+                } else if let Ok(metadata) = entry.metadata() {
+                    let original = metadata.permissions();
+                    if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                        .is_ok()
+                    {
+                        entries.push((path, original));
                     }
                 }
             }
         }
-        watch.touched();
-        Some(watch)
+        Some(Self { entries })
     }
 
     fn touched(&self) -> bool {
-        let timeout = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
-        let mut touched = false;
-        loop {
-            let got = unsafe {
-                libc::kevent(
-                    self.queue,
-                    std::ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as libc::c_int,
-                    &timeout,
-                )
-            };
-            if got <= 0 {
-                break;
-            }
-            for event in events.iter().take(got as usize) {
-                if event.fflags
-                    & (libc::NOTE_OPEN
-                        | libc::NOTE_READ
-                        | libc::NOTE_WRITE
-                        | libc::NOTE_ATTRIB
-                        | libc::NOTE_EXTEND
-                        | libc::NOTE_RENAME
-                        | libc::NOTE_DELETE)
-                    != 0
-                {
-                    touched = true;
-                }
-            }
-        }
-        touched
+        false
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for AccessWatch {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.queue);
+        for (path, permissions) in &self.entries {
+            let _ = std::fs::set_permissions(path, permissions.clone());
         }
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 struct AccessWatch;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 impl AccessWatch {
     fn watch(_root: &Path) -> Option<Self> {
         None
@@ -2410,6 +2463,16 @@ mod tests {
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("child.rs:"), "{found:?}");
+    }
+
+    #[test]
+    fn a_read_reexported_by_a_plain_module_path_is_detected() {
+        let dir = Dir::new("gate-reexport");
+        std::fs::write(dir.0.join("io.rs"), "pub use std::fs::read as load;\n").unwrap();
+        std::fs::write(dir.0.join("lib.rs"), "mod io; pub fn f(p:&str){let _=io::load(p);}\n")
+            .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     #[test]

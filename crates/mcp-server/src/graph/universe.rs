@@ -158,6 +158,16 @@ impl ScannedUniverse {
         self.verdict.clean()
     }
 
+    /// The walked spellings for canonical paths that differ from their declared
+    /// spelling, for passes that open their own batch database.
+    pub(crate) fn walked_aliases(&self) -> HashMap<PathBuf, PathBuf> {
+        self.walked_by_canonical
+            .iter()
+            .filter(|(canonical, walked)| canonical != walked)
+            .map(|(canonical, walked)| (canonical.clone(), walked.clone()))
+            .collect()
+    }
+
     /// The walked spelling paired with a canonical path in this scan, if the path
     /// was present in the universe.
     pub(crate) fn walked_path_for(&self, canonical: &Path) -> Option<&Path> {

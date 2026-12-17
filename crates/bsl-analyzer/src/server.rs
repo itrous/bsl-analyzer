@@ -636,8 +636,7 @@ fn hold_shared_test_gate(variable: &str) {
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
         flush_paused_load_finish(state)?;
-        flush_paused_removed_recursive(state);
-        flush_paused_loader_files(state)?;
+        flush_paused_vfs_events(state)?;
         flush_paused_watch_only(state)?;
         flush_paused_metadata_substrate(state);
         flush_paused_config_reload(state)?;
@@ -1027,10 +1026,10 @@ pub(crate) fn handle_loader_msg(
             }
         }
         vfs::loader::Message::Loaded { files } => {
-            if state.pending_paused_load_finish.is_some()
-                || loader_files_collide_with_pending_removal(state, &files)
-            {
-                state.pending_paused_loader_files.push((false, files));
+            if defer_loader_event(state, files.iter().map(|(path, _)| path)) {
+                state
+                    .pending_vfs_events
+                    .push(crate::global_state::PendingVfsEvent::Loader { changed: false, files });
                 return Ok(());
             }
             let count = files.len();
@@ -1038,10 +1037,10 @@ pub(crate) fn handle_loader_msg(
             tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
         }
         vfs::loader::Message::Changed { files } => {
-            if state.pending_paused_load_finish.is_some()
-                || loader_files_collide_with_pending_removal(state, &files)
-            {
-                state.pending_paused_loader_files.push((true, files));
+            if defer_loader_event(state, files.iter().map(|(path, _)| path)) {
+                state
+                    .pending_vfs_events
+                    .push(crate::global_state::PendingVfsEvent::Loader { changed: true, files });
                 return Ok(());
             }
             process_changed_files(state, files)?;
@@ -1059,13 +1058,8 @@ pub(crate) fn handle_loader_msg(
             process_watch_only(state, files)?;
         }
         vfs::loader::Message::RemovedRecursive { paths } => {
-            if state.pending_paused_load_finish.is_some()
-                || paths.iter().any(|path| {
-                    let plain: &std::path::Path = path.as_ref();
-                    stdx::read_gate::is_paused(plain)
-                })
-            {
-                state.pending_paused_removed_recursive.extend(paths);
+            if defer_loader_event(state, paths.iter()) {
+                state.pending_vfs_events.push(crate::global_state::PendingVfsEvent::Removed(paths));
                 return Ok(());
             }
             process_removed_recursive(state, paths);
@@ -1111,51 +1105,79 @@ fn process_changed_files(
     Ok(())
 }
 
-fn loader_files_collide_with_pending_removal(
+fn defer_loader_event<'a>(
     state: &GlobalState,
-    files: &[(paths::AbsPathBuf, Option<Vec<u8>>)],
+    paths: impl Iterator<Item = &'a paths::AbsPathBuf>,
 ) -> bool {
-    if state.pending_paused_removed_recursive.is_empty() {
-        return false;
-    }
-    files.iter().any(|(path, _)| {
-        let plain: &std::path::Path = path.as_ref();
-        state.pending_paused_removed_recursive.iter().any(|removed| {
-            let removed: &std::path::Path = removed.as_ref();
-            plain.starts_with(removed)
+    state.pending_paused_load_finish.is_some()
+        || !state.pending_vfs_events.is_empty()
+        || paths.into_iter().any(|path| {
+            let plain: &std::path::Path = path.as_ref();
+            stdx::read_gate::is_paused(plain)
         })
-    })
 }
 
-fn flush_paused_loader_files(state: &mut GlobalState) -> Result<()> {
-    if !state.vfs_done || state.pending_paused_loader_files.is_empty() {
+/// Process queued loader events in their arrival order once the load finished. One paused
+/// event holds the queue so a later removal cannot overtake an earlier change (or the
+/// reverse) for the same tree.
+fn flush_paused_vfs_events(state: &mut GlobalState) -> Result<()> {
+    if !state.vfs_done || state.pending_vfs_events.is_empty() {
         return Ok(());
     }
-    let pending = std::mem::take(&mut state.pending_paused_loader_files);
+    let events = std::mem::take(&mut state.pending_vfs_events);
     let mut retry = Vec::new();
-    for (changed, files) in pending {
-        let (ready, deferred): (Vec<_>, Vec<_>) = files.into_iter().partition(|(path, _)| {
-            let plain: &std::path::Path = path.as_ref();
-            !stdx::read_gate::is_paused(plain)
-        });
-        if !ready.is_empty() {
-            if changed {
-                process_changed_files(state, ready)?;
-            } else {
-                let count = ready.len();
-                handle_vfs_msg(state, ready, state.vfs_done)?;
-                tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
-            }
+    let mut blocked = false;
+    for event in events {
+        if blocked {
+            retry.push(event);
+            continue;
         }
-        if !deferred.is_empty() {
-            retry.push((changed, deferred));
+        match event {
+            crate::global_state::PendingVfsEvent::Removed(paths) => {
+                let ready = paths.iter().all(|path| {
+                    let plain: &std::path::Path = path.as_ref();
+                    !stdx::read_gate::is_paused(plain)
+                });
+                if ready {
+                    process_removed_recursive(state, paths);
+                } else {
+                    blocked = true;
+                    retry.push(crate::global_state::PendingVfsEvent::Removed(paths));
+                }
+            }
+            crate::global_state::PendingVfsEvent::Loader { changed, files } => {
+                let ready = files.iter().all(|(path, _)| {
+                    let plain: &std::path::Path = path.as_ref();
+                    !stdx::read_gate::is_paused(plain)
+                });
+                if !ready {
+                    blocked = true;
+                    retry.push(crate::global_state::PendingVfsEvent::Loader { changed, files });
+                    continue;
+                }
+                if changed {
+                    process_changed_files(state, files)?;
+                } else {
+                    let count = files.len();
+                    handle_vfs_msg(state, files, state.vfs_done)?;
+                    tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
+                }
+            }
         }
     }
     if !retry.is_empty() {
-        retry.extend(std::mem::take(&mut state.pending_paused_loader_files));
-        state.pending_paused_loader_files = retry;
+        retry.extend(std::mem::take(&mut state.pending_vfs_events));
+        state.pending_vfs_events = retry;
     }
     Ok(())
+}
+
+#[allow(
+    dead_code,
+    reason = "standalone entry point kept for tests and callers that flush removal batches on their own"
+)]
+fn flush_paused_removed_recursive(state: &mut GlobalState) {
+    let _ = flush_paused_vfs_events(state);
 }
 
 fn flush_paused_metadata_substrate(state: &mut GlobalState) {
@@ -1320,8 +1342,7 @@ fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
     if transaction_scan_finished {
         finish_metadata_rename_scan(state)?;
     }
-    flush_paused_removed_recursive(state);
-    flush_paused_loader_files(state)?;
+    flush_paused_vfs_events(state)?;
     Ok(())
 }
 
@@ -1439,25 +1460,6 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
     Ok(())
 }
 
-fn flush_paused_removed_recursive(state: &mut GlobalState) {
-    if !state.vfs_done || state.pending_paused_removed_recursive.is_empty() {
-        return;
-    }
-    let pending = std::mem::take(&mut state.pending_paused_removed_recursive);
-    let (ready, mut retry): (Vec<_>, Vec<_>) = pending.into_iter().partition(|path| {
-        let plain: &std::path::Path = path.as_ref();
-        !stdx::read_gate::is_paused(plain)
-    });
-    if !ready.is_empty() {
-        process_removed_recursive(state, ready);
-    }
-    if !retry.is_empty() {
-        retry.extend(std::mem::take(&mut state.pending_paused_removed_recursive));
-        state.pending_paused_removed_recursive = retry;
-    }
-    let _ = flush_paused_loader_files(state);
-}
-
 fn process_removed_recursive(state: &mut GlobalState, paths: Vec<paths::AbsPathBuf>) {
     // A removed directory subtree (a watch backend reported only the
     // directory, not each child). Expand it against the file set and
@@ -1492,12 +1494,11 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 
 fn paused_work_pending(state: &GlobalState) -> bool {
     !state.pending_paused_watch_only.is_empty()
-        || !state.pending_paused_removed_recursive.is_empty()
         || state.pending_paused_config_reload
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
-        || !state.pending_paused_loader_files.is_empty()
+        || !state.pending_vfs_events.is_empty()
         || !state.pending_paused_metadata_substrate.is_empty()
         || (state.scope_build_queued && state.project_roots_paused())
 }

@@ -10,6 +10,30 @@ use vfs::{FileId, VfsPath};
 use crate::input::{content_revision, FileIdInput, SourceRootInput};
 use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDatabase};
 
+thread_local! {
+    /// Set while a resident read runs under the resident mutex: a lazy disk read that
+    /// would wait out a source pause unwinds instead of parking that lock for minutes.
+    static DEFER_ON_PAUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Suppresses blocking disk waits for lazy file reads on this thread; see [`DEFER_ON_PAUSE`].
+pub struct DeferReadsOnPauseGuard(());
+
+pub fn defer_reads_on_pause() -> DeferReadsOnPauseGuard {
+    DEFER_ON_PAUSE.with(|flag| flag.set(true));
+    DeferReadsOnPauseGuard(())
+}
+
+impl Drop for DeferReadsOnPauseGuard {
+    fn drop(&mut self) {
+        DEFER_ON_PAUSE.with(|flag| flag.set(false));
+    }
+}
+
+fn defer_on_pause_active() -> bool {
+    DEFER_ON_PAUSE.with(std::cell::Cell::get)
+}
+
 /// Read a file's text from disk verbatim — no BOM stripping, no normalization.
 ///
 /// Metadata bootstrap uses [`read_disk_revision`] with the same UTF-8 contract.
@@ -323,6 +347,12 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     let path = disk_path(db, file_id);
     let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
     let walked = alias.as_deref().unwrap_or(&path);
+    if defer_on_pause_active()
+        && (stdx::read_gate::is_paused(&path)
+            || (walked != path.as_path() && stdx::read_gate::is_paused(walked)))
+    {
+        std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
+    }
     let cancelled = || {
         db.unwind_if_revision_cancelled();
         false

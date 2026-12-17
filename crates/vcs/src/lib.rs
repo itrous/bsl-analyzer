@@ -21,7 +21,6 @@ pub use author_filter::{
     head_identity, mailmap_fingerprint, AuthorFilter, AuthorFilterError, LineKeep,
 };
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -76,7 +75,7 @@ pub fn generate_diff_report(
         .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut diff_opts))
         .map_err(|e| anyhow!("failed to create diff: {e}"))?;
 
-    let files = collect_file_changes(&diff)?;
+    let files = collect_file_changes(&diff, None)?;
     Ok(RepoDiff {
         workdir,
         report: DiffReport { base_ref: base.to_string(), head_ref: head.to_string(), files },
@@ -135,7 +134,7 @@ pub fn generate_workdir_diff_report(
         }
         let result = repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts));
         match result {
-            Ok(diff) => break collect_file_changes(&diff)?,
+            Ok(diff) => break collect_file_changes(&diff, Some(&workdir))?,
             Err(error)
                 if probe.aborted.load(std::sync::atomic::Ordering::SeqCst)
                     || stdx::read_gate::is_paused_tree(&workdir) =>
@@ -225,61 +224,51 @@ fn is_bsl_path(path: &Path) -> bool {
     bsl_conventions::has_extension(path, bsl_conventions::BSL_EXTENSION)
 }
 
-fn collect_file_changes(diff: &git2::Diff<'_>) -> Result<HashMap<String, FileChange>> {
-    // RefCell for interior mutability across the two foreach closures.
-    let files: RefCell<HashMap<String, FileChange>> = RefCell::new(HashMap::new());
-    // A silently skipped path would be a silent false negative in the scope,
-    // so a non-UTF-8 path aborts the traversal instead.
-    let non_utf8: RefCell<Option<PathBuf>> = RefCell::new(None);
-
-    let walk = diff.foreach(
-        &mut |delta, _progress| {
-            let status = delta.status();
-            if status == Delta::Deleted {
-                return true;
+fn collect_file_changes(
+    diff: &git2::Diff<'_>,
+    pause_root: Option<&Path>,
+) -> Result<HashMap<String, FileChange>> {
+    let mut files: HashMap<String, FileChange> = HashMap::new();
+    let mut idx = 0usize;
+    while let Some(delta) = diff.get_delta(idx) {
+        let current = idx;
+        idx += 1;
+        let status = delta.status();
+        if status == Delta::Deleted {
+            continue;
+        }
+        let Some(path) = delta.new_file().path() else { continue };
+        if !is_bsl_path(path) {
+            continue;
+        }
+        let Some(path) = path.to_str() else {
+            return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
+        };
+        let hunks = if is_whole_file_status(status) {
+            None
+        } else {
+            // Patch generation reads the working-tree file for this delta; wait for the
+            // pause before asking for the next one so no new file is opened under it.
+            if let Some(root) = pause_root {
+                stdx::read_gate::wait_until_open_tree(root, &|| false);
             }
-
-            let Some(path) = delta.new_file().path() else { return true };
-            // The pathspec already narrows the walk; this guards the report
-            // contents even if a caller disables it or a pattern misses.
-            if !is_bsl_path(path) {
-                return true;
-            }
-            let Some(path) = path.to_str() else {
-                *non_utf8.borrow_mut() = Some(path.to_path_buf());
-                return false;
-            };
-
-            let hunks = if is_whole_file_status(status) { None } else { Some(Vec::new()) };
-            files.borrow_mut().insert(path.to_string(), FileChange { hunks });
-            true
-        },
-        None,
-        Some(&mut |delta, hunk| {
-            let Some(path) = delta.new_file().path().and_then(Path::to_str) else { return true };
-
-            if let Some(file_change) = files.borrow_mut().get_mut(path) {
-                // Whole-file entries (hunks = None) ignore individual ranges.
-                if let Some(ref mut hunks) = file_change.hunks {
+            let mut ranges = Vec::new();
+            if let Some(patch) =
+                git2::Patch::from_diff(diff, current).map_err(|e| anyhow!("diff patch: {e}"))?
+            {
+                for hunk_idx in 0..patch.num_hunks() {
+                    let (hunk, _) = patch.hunk(hunk_idx).map_err(|e| anyhow!("diff hunk: {e}"))?;
                     let start = hunk.new_start();
                     let lines = hunk.new_lines();
-                    // A pure deletion has no new-side lines; mark the adjacent
-                    // line so edits around it stay in scope.
                     let end = if lines > 0 { start + lines - 1 } else { start.max(1) };
-                    hunks.push([start.max(1), end]);
+                    ranges.push([start.max(1), end]);
                 }
             }
-            true
-        }),
-        None,
-    );
-
-    if let Some(path) = non_utf8.into_inner() {
-        return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
+            Some(ranges)
+        };
+        files.insert(path.to_string(), FileChange { hunks });
     }
-    walk.map_err(|e| anyhow!("diff traversal error: {e}"))?;
 
-    let mut files = files.into_inner();
     for file_change in files.values_mut() {
         if let Some(ref mut hunks) = file_change.hunks {
             merge_adjacent_hunks(hunks);

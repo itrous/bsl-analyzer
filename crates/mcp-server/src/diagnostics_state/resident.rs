@@ -116,47 +116,64 @@ pub(super) fn retry_resident_holes(
         })
         .collect();
 
+    enum HoleProbe {
+        Healed { key: String, text: String, fp: u64 },
+        Vanished { key: String, origin: HoleOrigin },
+    }
+    // Preflight every read without waiting for a pause: a pause beginning between the
+    // guard in retry_holes_in and here must leave the resident and holes untouched, and
+    // these reads happen under the non-reentrant resident lock.
+    let mut probes = Vec::new();
+    for (key, origin, walked_alias) in candidates {
+        let path = Path::new(&key);
+        let walked = walked_alias.as_deref().unwrap_or(path);
+        match stdx::read_gate::read_unless_paused_aliased(path, walked) {
+            Ok(Some(bytes)) => {
+                // A pending hole is admitted only while its config identity is current.
+                if origin == HoleOrigin::Pending && !config_is_current {
+                    continue;
+                }
+                let Ok(text) = String::from_utf8(bytes) else { continue };
+                let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                probes.push(HoleProbe::Healed { key, text, fp });
+            }
+            Ok(None) => return (Vec::new(), Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                probes.push(HoleProbe::Vanished { key, origin });
+            }
+            Err(_) => {} // still unreadable → stays a hole
+        }
+    }
+
     let effects = {
         let vfs = &resident.vfs;
         let db = &mut resident.db;
         let by_path = &mut resident.by_path;
         let holes = &mut resident.holes;
-        let mut candidates = candidates.into_iter();
-        let changes = std::iter::from_fn(|| {
-            loop {
-                let (key, origin, walked_alias) = candidates.next()?;
-                let path = Path::new(&key);
-                let walked = walked_alias.as_deref().unwrap_or(path);
-                // Stat before reading so the baseline describes the bytes applied.
-                let fp_before = crate::graph::scan::file_fingerprint_aliased(path, walked);
-                // Absence is established by opening the file, not by another walk.
-                match base_db::read_disk_text_aliased(path, walked) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let file_id =
-                            retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
-                        holes.remove(&key);
-                        vanished.push(key);
-                        if let Some(file_id) = file_id {
-                            return Some(SourceBatchChange::Remove { file_id });
-                        }
+        let mut probes = probes.into_iter();
+        let changes = std::iter::from_fn(|| loop {
+            let probe = probes.next()?;
+            match probe {
+                HoleProbe::Vanished { key, origin } => {
+                    let file_id =
+                        retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
+                    holes.remove(&key);
+                    vanished.push(key);
+                    if let Some(file_id) = file_id {
+                        return Some(SourceBatchChange::Remove { file_id });
                     }
-                    Err(_) => {} // still unreadable → stays a hole
-                    Ok(text) => {
-                        // A pending hole is admitted only while its config identity is current.
-                        if origin == HoleOrigin::Pending && !config_is_current {
-                            continue;
-                        }
-                        let vfs_path = VfsPath::new(path.to_path_buf());
-                        let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
-                        by_path.insert(key.clone(), file_id);
-                        holes.remove(&key);
-                        healed.push((key, fp_before));
-                        return Some(SourceBatchChange::Upsert {
-                            file_id,
-                            path: vfs_path,
-                            source: Some(BatchTextSource::DiskOwned(text)),
-                        });
-                    }
+                }
+                HoleProbe::Healed { key, text, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.insert(key.clone(), file_id);
+                    holes.remove(&key);
+                    healed.push((key, Some(fp)));
+                    return Some(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::DiskOwned(text)),
+                    });
                 }
             }
         });

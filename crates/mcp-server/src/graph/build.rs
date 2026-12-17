@@ -1061,10 +1061,11 @@ impl GraphState {
         let profiles = if current_changed_paths.is_empty() {
             rustc_hash::FxHashMap::default()
         } else {
-            match crate::graph_db::recompute_module_profiles(
+            match crate::graph_db::recompute_module_profiles_aliased(
                 &project,
                 &pre.files,
                 &current_changed_paths,
+                &pre.walked_aliases(),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -3045,9 +3046,13 @@ fn catch_up_straddled_candidate(
             };
             delta
         };
-        let profiles =
-            crate::graph_db::recompute_module_profiles(&project, &universe.files, &changed)
-                .map_err(LoadFailure::operation)?;
+        let profiles = crate::graph_db::recompute_module_profiles_aliased(
+            &project,
+            &universe.files,
+            &changed,
+            &universe.walked_aliases(),
+        )
+        .map_err(LoadFailure::operation)?;
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }

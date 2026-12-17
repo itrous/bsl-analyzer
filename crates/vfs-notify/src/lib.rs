@@ -3487,11 +3487,11 @@ mod tests {
                 other => panic!("unexpected message {other:?}"),
             });
         }
-        assert!(
-            messages.iter().position(|m| m.starts_with("removed:"))
-                < messages.iter().position(|m| m.starts_with("changed:")),
-            "{messages:?}"
-        );
+        let removed_at = messages.iter().position(|m| m.starts_with("removed:"));
+        let changed_at = messages.iter().position(|m| m.starts_with("changed:"));
+        assert!(removed_at.is_some(), "the deferred removal must be delivered: {messages:?}");
+        assert!(changed_at.is_some(), "the new file must be delivered: {messages:?}");
+        assert!(removed_at < changed_at, "{messages:?}");
         assert!(
             messages.iter().any(|m| m.contains("New.bsl")),
             "the new file is delivered after the removal: {messages:?}"

@@ -1125,7 +1125,9 @@ impl DiagnosticsState {
                 }
                 match inner.resident.as_mut() {
                     Some(resident) => {
+                        let _defer = base_db::defer_reads_on_pause();
                         let result = f(resident, generation);
+                        drop(_defer);
                         // After the read: its database clone is gone, so the trim never
                         // waits on this request's own handle.
                         resident.trim_after_read();

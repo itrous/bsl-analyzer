@@ -30,13 +30,13 @@ mod types;
 pub(crate) mod universe;
 pub(crate) mod watcher;
 
+#[cfg(test)]
+pub(crate) use input::db_for_files;
 #[allow(
     unused_imports,
     reason = "the stable graph facade preserves crate::graph helper paths while leaf consumers import directly"
 )]
-pub(crate) use input::{
-    build_source_root, db_for_files, db_for_files_lazy, ProjectSnapshot, GRAPH_SOURCE_ROOT,
-};
+pub(crate) use input::{build_source_root, db_for_files_lazy, ProjectSnapshot, GRAPH_SOURCE_ROOT};
 #[allow(
     unused_imports,
     reason = "the stable graph facade preserves crate::graph scan paths while leaf consumers import directly"
