@@ -4243,8 +4243,12 @@ impl ide::FusedChunkSink for FusedChunkWriter<'_> {
                         "failed to record the fused writer's path spelling: {error}"
                     );
                 }
-                let bytes = match stdx::read_gate::read(&disk_path) {
-                    Ok(b) => b,
+                // Do not block on a source pause with rows already extracted from the
+                // previous bytes: leave this file for the standalone indexer and retry on the
+                // next build, so old chunks never get paired with a newer file hash.
+                let bytes = match stdx::read_gate::read_unless_paused(&disk_path) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
                     Err(_) => {
                         bsl_search::lifecycle::decision(
                             self.engine.store().db_path(),

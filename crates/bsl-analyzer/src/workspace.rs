@@ -92,8 +92,7 @@ impl GlobalState {
         self.workspace_root = Some(root);
         self.project = Some(project);
         self.project_rejected = false;
-        self.update_diagnostics_config();
-        self.update_features_config();
+        self.apply_view_configs_or_defer();
         if diff_base_changed {
             self.request_scope_rebuild();
             self.maybe_spawn_scope_build();
@@ -136,6 +135,17 @@ impl GlobalState {
                 .iter()
                 .any(|path| stdx::read_gate::is_paused(path))
             || project.configuration_path().is_some_and(stdx::read_gate::is_paused)
+    }
+
+    /// Re-apply diagnostics/features configuration unless a source pause covers the roots;
+    /// in that case defer to the event loop so the main thread never waits out the pause.
+    pub(crate) fn apply_view_configs_or_defer(&mut self) {
+        if self.project_roots_paused() {
+            self.pending_paused_view_config = true;
+        } else {
+            self.update_diagnostics_config();
+            self.update_features_config();
+        }
     }
 
     pub fn set_workspace_root(&mut self, root: PathBuf) -> Result<(), project_model::ProjectError> {

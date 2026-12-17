@@ -212,10 +212,23 @@ impl PauseGate {
         // not itself a read the gate has to cover. Both the mtime and the content come from one
         // open handle: a remove landing between two path lookups would otherwise read as an
         // empty file and extend the lease for another EMPTY_FILE_LEASE past the resume.
-        let mut file = std::fs::File::open(&self.signal).ok()?;
-        let mtime = file.metadata().ok()?.modified().ok();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(&self.signal).ok()?;
+        let metadata = file.metadata().ok()?;
+        // A FIFO or device planted at the signal path is not a pause signal and must not
+        // block the first deadline check forever.
+        if !metadata.is_file() {
+            return None;
+        }
+        let mtime = metadata.modified().ok();
         let mut content = Vec::new();
-        file.read_to_end(&mut content).ok()?;
+        file.take(64).read_to_end(&mut content).ok()?;
         evaluate(&content, mtime, now)
     }
 }
@@ -318,7 +331,7 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
     if GATE_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    let (matched, active): (Vec<Arc<PauseGate>>, bool) = {
+    let (mut matched, active): (Vec<Arc<PauseGate>>, bool) = {
         let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let matched: Vec<Arc<PauseGate>> = gates
             .iter()
@@ -329,25 +342,25 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
             .cloned()
             .collect();
         // Only pay for resolving a foreign spelling while some pause is actually active.
-        let active = matched.is_empty() && gates.iter().any(|gate| gate.deadline().is_some());
+        let active = gates.iter().any(|gate| gate.deadline().is_some());
         (matched, active)
     };
-    if !matched.is_empty() || !active {
+    if !active {
         return matched;
     }
-    let Ok(canonical) = std::fs::canonicalize(path) else { return Vec::new() };
+    let Ok(canonical) = std::fs::canonicalize(path) else { return matched };
     if canonical == path {
-        return Vec::new();
+        return matched;
     }
     let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    gates
-        .iter()
-        .filter(|gate| {
-            path_starts_with(&canonical, &gate.root)
-                || gate.resolved().is_some_and(|root| path_starts_with(&canonical, &root))
-        })
-        .cloned()
-        .collect()
+    for gate in gates.iter() {
+        let covers = path_starts_with(&canonical, &gate.root)
+            || gate.resolved().is_some_and(|root| path_starts_with(&canonical, &root));
+        if covers && !matched.iter().any(|existing| Arc::ptr_eq(existing, gate)) {
+            matched.push(Arc::clone(gate));
+        }
+    }
+    matched
 }
 
 fn path_starts_with(path: &Path, root: &Path) -> bool {
@@ -440,6 +453,15 @@ fn gate_covers_tree(gate: &PauseGate, root: &Path) -> bool {
         path_starts_with(candidate, candidate_root) || path_starts_with(candidate_root, candidate)
     };
     covers(&gate.root, root) || gate.resolved().is_some_and(|resolved| covers(&resolved, root))
+}
+
+/// Whether any gate covering `root` or a nested root under it has a pause in force now.
+pub fn is_paused_tree(root: &Path) -> bool {
+    if GATE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let gates = GATES.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates.iter().filter(|gate| gate_covers_tree(gate, root)).any(|gate| gate.deadline().is_some())
 }
 
 /// Block until no pause covering `root` or any nested registered root is in force.
@@ -718,18 +740,37 @@ fn file_tokens(text: &str) -> (String, Vec<usize>) {
 
 fn collect_global_imports(files: &[PathBuf]) -> GlobalImports {
     let mut global = GlobalImports::default();
-    let empty = GlobalImports::default();
+    let mut parsed = Vec::new();
     for path in files {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let (masked, line_offsets) = file_tokens(&text);
-        let tokens = tokenize(&masked, &line_offsets);
-        let mut fs_aliases = HashSet::new();
-        let mut read_aliases = HashSet::new();
-        let mut file_aliases = HashSet::new();
-        collect_imports(&tokens, &mut fs_aliases, &mut read_aliases, &mut file_aliases, &empty);
-        global.fs_aliases.extend(fs_aliases);
-        global.read_aliases.extend(read_aliases);
-        global.file_aliases.extend(file_aliases);
+        parsed.push((masked, line_offsets));
+    }
+    // Re-exports and `use super::*` can move an alias through several files, so grow the
+    // crate-wide alias set until a pass finds nothing new.
+    for _ in 0..16 {
+        let before =
+            (global.fs_aliases.len(), global.read_aliases.len(), global.file_aliases.len());
+        for (masked, line_offsets) in &parsed {
+            let tokens = tokenize(masked, line_offsets);
+            let mut fs_aliases = HashSet::new();
+            let mut read_aliases = HashSet::new();
+            let mut file_aliases = HashSet::new();
+            collect_imports(
+                &tokens,
+                &mut fs_aliases,
+                &mut read_aliases,
+                &mut file_aliases,
+                &global,
+            );
+            global.fs_aliases.extend(fs_aliases);
+            global.read_aliases.extend(read_aliases);
+            global.file_aliases.extend(file_aliases);
+        }
+        let after = (global.fs_aliases.len(), global.read_aliases.len(), global.file_aliases.len());
+        if after == before {
+            break;
+        }
     }
     global
 }
@@ -1326,6 +1367,18 @@ fn collect_imports(
                 .is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self"));
             if qualified_module && path.len() >= 2 {
                 let last = path.last().map(String::as_str).unwrap_or("");
+                if last == "*" {
+                    for alias in &global.read_aliases {
+                        changed |= read_aliases.insert(alias.clone());
+                    }
+                    for alias in &global.file_aliases {
+                        changed |= file_aliases.insert(alias.clone());
+                    }
+                    for alias in &global.fs_aliases {
+                        changed |= fs_aliases.insert(alias.clone());
+                    }
+                    continue;
+                }
                 if global.read_aliases.contains(last) {
                     changed |=
                         read_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
@@ -1548,10 +1601,11 @@ pub fn assert_waits_for_pause<T: Send + 'static>(
 ) -> T {
     register_gate(PauseGate::with_ttl(root, Duration::ZERO));
     pause(root, Duration::from_secs(300)).expect("write the pause signal");
-    let watcher = AccessWatch::watch(root);
+    let watcher = AccessWatch::watch(root)
+        .expect("a file-access observer is required to prove a paused reader touched nothing");
     let worker = std::thread::spawn(reader);
     std::thread::sleep(Duration::from_millis(400));
-    let touched = watcher.as_ref().is_some_and(AccessWatch::touched);
+    let touched = watcher.touched();
     let still_waiting = !worker.is_finished();
     drop(watcher);
     resume(root).expect("lift the pause");
@@ -1706,6 +1760,113 @@ impl AccessWatch {
 
     fn touched(&self) -> bool {
         false
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct AccessWatch {
+    queue: libc::c_int,
+    _files: Vec<std::fs::File>,
+}
+
+#[cfg(target_os = "macos")]
+impl AccessWatch {
+    fn watch(root: &Path) -> Option<Self> {
+        let queue = unsafe { libc::kqueue() };
+        if queue < 0 {
+            return None;
+        }
+        let mut watch = Self { queue, _files: Vec::new() };
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if let Ok(file) = std::fs::File::open(&path) {
+                    use std::os::unix::io::AsRawFd;
+                    let change = libc::kevent {
+                        ident: file.as_raw_fd() as libc::uintptr_t,
+                        filter: libc::EVFILT_VNODE,
+                        flags: libc::EV_ADD | libc::EV_CLEAR,
+                        fflags: libc::NOTE_OPEN
+                            | libc::NOTE_READ
+                            | libc::NOTE_WRITE
+                            | libc::NOTE_ATTRIB
+                            | libc::NOTE_EXTEND
+                            | libc::NOTE_RENAME
+                            | libc::NOTE_DELETE,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    let added = unsafe {
+                        libc::kevent(
+                            watch.queue,
+                            &change,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                        )
+                    };
+                    if added == 0 {
+                        watch._files.push(file);
+                    }
+                }
+            }
+        }
+        watch.touched();
+        Some(watch)
+    }
+
+    fn touched(&self) -> bool {
+        let timeout = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
+        let mut touched = false;
+        loop {
+            let got = unsafe {
+                libc::kevent(
+                    self.queue,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &timeout,
+                )
+            };
+            if got <= 0 {
+                break;
+            }
+            for event in events.iter().take(got as usize) {
+                if event.fflags
+                    & (libc::NOTE_OPEN
+                        | libc::NOTE_READ
+                        | libc::NOTE_WRITE
+                        | libc::NOTE_ATTRIB
+                        | libc::NOTE_EXTEND
+                        | libc::NOTE_RENAME
+                        | libc::NOTE_DELETE)
+                    != 0
+                {
+                    touched = true;
+                }
+            }
+        }
+        touched
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AccessWatch {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.queue);
+        }
     }
 }
 
@@ -2166,6 +2327,7 @@ mod tests {
         let link = other.0.join("Link.bsl");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         register_gate(PauseGate::with_ttl(&real.0, Duration::ZERO));
+        register_gate(PauseGate::with_ttl(&other.0, Duration::ZERO));
         pause(&real.0, Duration::from_secs(60)).unwrap();
         assert!(is_paused(&link));
         assert!(read_unless_paused(&link).unwrap().is_none());
@@ -2248,6 +2410,16 @@ mod tests {
         let found = unmarked_raw_reads(&dir.0, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("child.rs:"), "{found:?}");
+    }
+
+    #[test]
+    fn a_glob_import_from_the_parent_brings_the_read_alias_into_the_child() {
+        let dir = Dir::new("gate-glob-child");
+        std::fs::write(dir.0.join("lib.rs"), "use std::fs::read as load; mod child;\n").unwrap();
+        std::fs::write(dir.0.join("child.rs"), "use super::*;\npub fn f(p:&str){let _=load(p);}\n")
+            .unwrap();
+        let found = unmarked_raw_reads(&dir.0, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     #[test]

@@ -1128,7 +1128,7 @@ fn loader_files_collide_with_pending_removal(
 }
 
 fn flush_paused_loader_files(state: &mut GlobalState) -> Result<()> {
-    if state.pending_paused_loader_files.is_empty() {
+    if !state.vfs_done || state.pending_paused_loader_files.is_empty() {
         return Ok(());
     }
     let pending = std::mem::take(&mut state.pending_paused_loader_files);
@@ -1723,8 +1723,7 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
                                 }
                             }
                         }
-                        state.update_diagnostics_config();
-                        state.update_features_config();
+                        state.apply_view_configs_or_defer();
                     }
                 }
                 if state.shared_view_seeded {

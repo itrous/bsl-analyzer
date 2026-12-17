@@ -44,8 +44,8 @@ pub struct CachePruneArgs {
 
     /// Remove exactly these directories, by the name shown by `cache list`. Selects a directory
     /// whose workspace still exists even when a keep verdict (including a registered scope)
-    /// would leave it; only a live lease refuses it even when named. Repeat, or separate with
-    /// commas.
+    /// would leave it; a live lease and a directory written within the last ten minutes still
+    /// refuse it even when named. Repeat, or separate with commas.
     #[arg(long = "dir", value_delimiter = ',')]
     pub dirs: Vec<String>,
 

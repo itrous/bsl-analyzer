@@ -53,6 +53,44 @@ impl DiagnosticsState {
     /// Route a validated editor path hint through this owner's existing bounded change hub.
     /// The event kind is re-derived by the hub from current disk state; callers cannot tell
     /// the owner that a path was deleted merely by naming a watched-file event type.
+    fn changed_path_admitted(
+        &self,
+        root: &Path,
+        path: &Path,
+        canonical: &Path,
+        frozen: bool,
+    ) -> bool {
+        let inner = lock_inner(&self.inner);
+        let Some(resident) = inner.resident.as_ref() else { return false };
+        if !matches!(inner.status, DiagnosticsStatus::Ready { .. }) {
+            return false;
+        }
+        let project = resident.project();
+        let in_source_root = resident.workspace_roots().root_of(path, canonical).is_some()
+            || project
+                .semantic_dependency_roots()
+                .iter()
+                .any(|root| path.starts_with(root) || canonical.starts_with(root));
+        let project_input = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(project_model::is_project_input_file_name)
+            && path.parent().is_some_and(|parent| {
+                std::iter::once(root)
+                    .chain(project.source_roots().iter().map(PathBuf::as_path))
+                    .any(|dir| {
+                        dir == parent
+                            || crate::change_hub::resolve_as_far_as_it_goes(dir)
+                                == canonical.parent().unwrap_or(Path::new(""))
+                    })
+            });
+        project_input
+            || (!frozen
+                && in_source_root
+                && !project.is_source_excluded(path)
+                && !project.is_source_excluded(canonical))
+    }
+
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
         let Ok(_disk_read) = self.disk_gate.try_read() else { return false };
         let root = self.workspace_root.clone();
@@ -63,51 +101,23 @@ impl DiagnosticsState {
                 root.join(requested)
             }
         });
-        let frozen = self.freeze_if_invalid_or_frozen();
-        self.mark_in_use();
         let Some(root) = root.as_deref() else { return false };
         let path = path.expect("a path exists whenever the root does");
+        self.mark_in_use();
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(&path);
-
-        let admitted = {
-            let inner = lock_inner(&self.inner);
-            let Some(resident) = inner.resident.as_ref() else { return false };
-            if !matches!(inner.status, DiagnosticsStatus::Ready { .. }) {
+        // Under a pause, avoid the on-disk project validation (which reads config files):
+        // admit the hint from the ready resident and defer the disk walk.
+        if stdx::read_gate::is_paused(root) || stdx::read_gate::is_paused(&path) {
+            let frozen = self.had_invalid_configuration();
+            if !self.changed_path_admitted(root, &path, &canonical, frozen) {
                 return false;
             }
-            let project = resident.project();
-            let in_source_root = resident.workspace_roots().root_of(&path, &canonical).is_some()
-                || project
-                    .semantic_dependency_roots()
-                    .iter()
-                    .any(|root| path.starts_with(root) || canonical.starts_with(root));
-            let project_input = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(project_model::is_project_input_file_name)
-                && path.parent().is_some_and(|parent| {
-                    std::iter::once(root)
-                        .chain(project.source_roots().iter().map(PathBuf::as_path))
-                        .any(|dir| {
-                            dir == parent
-                                || crate::change_hub::resolve_as_far_as_it_goes(dir)
-                                    == canonical.parent().unwrap_or(Path::new(""))
-                        })
-                });
-            project_input
-                || (!frozen
-                    && in_source_root
-                    && !project.is_source_excluded(&path)
-                    && !project.is_source_excluded(&canonical))
-        };
-        if !admitted {
-            return false;
-        }
-        if stdx::read_gate::is_paused(root) || stdx::read_gate::is_paused(&path) {
-            // The editor's only event for this path must not vanish behind a pause: keep a
-            // forced disk walk armed for when the sources open again.
             self.force_rescan_after_drift();
             return true;
+        }
+        let frozen = self.freeze_if_invalid_or_frozen();
+        if !self.changed_path_admitted(root, &path, &canonical, frozen) {
+            return false;
         }
 
         if let Some(hub) = self.change_hub.as_ref() {
@@ -721,6 +731,7 @@ impl DiagnosticsState {
         if stdx::read_gate::is_paused(root) {
             self.force_scan.store(true, Ordering::SeqCst);
             self.drift_deferred.store(true, Ordering::SeqCst);
+            self.invalidate_scan_cache();
             return false;
         }
         let Some(scan) = self.throttled_scan(root) else {
@@ -1069,6 +1080,7 @@ impl DiagnosticsState {
             || added_bsl
                 .iter()
                 .chain(modified_bsl)
+                .chain(removed_bsl)
                 .any(|path| stdx::read_gate::is_paused(Path::new(path)))
         {
             return true;
@@ -1166,6 +1178,7 @@ impl DiagnosticsState {
             || added_bsl
                 .iter()
                 .chain(modified_bsl)
+                .chain(removed_bsl)
                 .any(|path| stdx::read_gate::is_paused(Path::new(path)))
         {
             return true;

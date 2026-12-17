@@ -50,7 +50,7 @@ fn acquire_digest_lock(
     family: &Path,
     digest: &str,
 ) -> Option<crate::workspace_lease::ExclusiveFileLock> {
-    const DIGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
+    const DIGEST_LOCK_WAIT: Duration = Duration::from_secs(5);
     let lock_path = digest_lock_path(family, digest);
     let deadline = Instant::now() + DIGEST_LOCK_WAIT;
     loop {
@@ -338,9 +338,18 @@ impl WorkspaceCacheLayout {
         ensure_private_dir(&self.base.join("workspaces/v1"))?;
         let digest_owned = self.root.file_name().and_then(|name| name.to_str()).map(str::to_owned);
         let digest_lock = match digest_owned.as_deref() {
-            Some(digest) => Some(acquire_digest_lock(&self.family, digest).ok_or_else(|| {
-                invalid("workspace cache digest lock is busy during startup; refusing to race its removal")
-            })?),
+            Some(digest) => {
+                let mut acquired = None;
+                for _ in 0..6 {
+                    if let Some(lock) = acquire_digest_lock(&self.family, digest) {
+                        acquired = Some(lock);
+                        break;
+                    }
+                }
+                Some(acquired.ok_or_else(|| {
+                    invalid("workspace cache digest lock is busy during startup; refusing to race its removal")
+                })?)
+            }
             None => None,
         };
         ensure_private_dir(&self.root)?;

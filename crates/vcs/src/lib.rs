@@ -99,16 +99,53 @@ pub fn generate_workdir_diff_report(
     let base_tree = merge_base_tree(&repo, base, &head_commit)?;
 
     // A workdir diff opens the working files; an external tool rewriting the sources
-    // has asked this process to stay away until the pause ends.
-    stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
-    let mut diff_opts = diff_options(bsl_only);
-    diff_opts.include_untracked(true).recurse_untracked_dirs(true);
-
-    let diff = repo
-        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts))
-        .map_err(|e| anyhow!("failed to create workdir diff: {e}"))?;
-
-    let files = collect_file_changes(&diff)?;
+    // has asked this process to stay away until the pause ends. The progress callback checks
+    // the gate before every file comparison too, so a pause beginning mid-diff aborts and
+    // this loop waits for the resume instead of opening more files under the pause.
+    struct PauseProbe {
+        root: PathBuf,
+        aborted: std::sync::atomic::AtomicBool,
+    }
+    extern "C" fn pause_progress(
+        _diff: *const libgit2_sys::git_diff,
+        _old_path: *const std::ffi::c_char,
+        _new_path: *const std::ffi::c_char,
+        payload: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        let probe = unsafe { &*(payload as *const PauseProbe) };
+        if stdx::read_gate::is_paused_tree(&probe.root) {
+            probe.aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+            -1
+        } else {
+            0
+        }
+    }
+    let files = loop {
+        stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
+        let probe = Box::new(PauseProbe {
+            root: workdir.clone(),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut diff_opts = diff_options(bsl_only);
+        diff_opts.include_untracked(true).recurse_untracked_dirs(true);
+        unsafe {
+            let raw = diff_opts.raw() as *mut libgit2_sys::git_diff_options;
+            (*raw).progress_cb = Some(pause_progress);
+            (*raw).payload = (&*probe as *const PauseProbe) as *mut std::ffi::c_void;
+        }
+        let result = repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts));
+        match result {
+            Ok(diff) => break collect_file_changes(&diff)?,
+            Err(error)
+                if probe.aborted.load(std::sync::atomic::Ordering::SeqCst)
+                    || stdx::read_gate::is_paused_tree(&workdir) =>
+            {
+                let _ = error;
+                continue;
+            }
+            Err(error) => return Err(anyhow!("failed to create workdir diff: {error}")),
+        }
+    };
     Ok(RepoDiff {
         workdir,
         report: DiffReport { base_ref: base.to_string(), head_ref: "WORKDIR".to_string(), files },

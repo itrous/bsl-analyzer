@@ -1316,14 +1316,7 @@ impl GlobalState {
         self.shared_view_epoch = self.shared_view_epoch.wrapping_add(1);
         self.shared_view_seeded = false;
         self.shared_seed_queued = true;
-        if self.project_roots_paused() {
-            // Re-applying features reads Configuration.xml; the main loop must not wait out
-            // a pause for it. The event loop applies it once the pause lifts.
-            self.pending_paused_view_config = true;
-        } else {
-            self.update_diagnostics_config();
-            self.update_features_config();
-        }
+        self.apply_view_configs_or_defer();
     }
 
     /// Load every configuration root into a newly seeded editor storage, off the event

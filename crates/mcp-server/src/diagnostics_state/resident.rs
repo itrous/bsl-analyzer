@@ -1811,7 +1811,7 @@ pub(super) fn apply_resident_changes(
     let mut all_aliases = aliases.clone();
     let has_aliases = !aliases.is_empty() || !resident.db.disk_aliases().is_empty();
     if has_aliases {
-        for path in added_bsl.iter().chain(modified_bsl) {
+        for path in added_bsl.iter().chain(modified_bsl).chain(removed_bsl) {
             if all_aliases.contains_key(path) {
                 continue;
             }

@@ -6026,6 +6026,7 @@ dependencies = [
  "anyhow",
  "bsl-conventions",
  "git2",
+ "libgit2-sys",
  "serde",
  "serde_json",
  "stdx",
