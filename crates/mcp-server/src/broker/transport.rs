@@ -281,7 +281,11 @@ impl LspChannel {
                 let Ok((kind, payload)) = read_frame(&mut wire_read).await else { break };
                 if let Some(traffic) = &traffic {
                     match kind {
-                        1 => traffic.inbound(&payload),
+                        1 => {
+                            if !traffic.inbound(&payload) {
+                                break;
+                            }
+                        }
                         _ => traffic.touch(),
                     }
                 }

@@ -10,7 +10,7 @@
 //! a cancellation notification retires the request it names. A session that ends takes its
 //! unanswered requests with it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1021,7 +1021,7 @@ fn key_for_request_id(id: &rmcp::model::RequestId) -> String {
 struct SessionState {
     inbound: Scanner,
     outbound: Scanner,
-    pending: HashSet<String>,
+    pending: HashMap<String, u64>,
 }
 
 /// One session's side of the accounting. Dropping it (the session is over) gives back
@@ -1051,7 +1051,7 @@ impl SessionTraffic {
                     }
                 },
                 outbound: Scanner::new(framing),
-                pending: HashSet::new(),
+                pending: HashMap::new(),
             }),
         })
     }
@@ -1060,9 +1060,13 @@ impl SessionTraffic {
         self.traffic.touch();
     }
 
-    pub(crate) fn inbound(&self, bytes: &[u8]) {
+    pub(crate) fn inbound(&self, bytes: &[u8]) -> bool {
         let _gate = self.traffic.gate();
+        if !self.traffic.is_accepting() {
+            return false;
+        }
         self.inbound_locked(bytes);
+        true
     }
 
     fn inbound_locked(&self, bytes: &[u8]) {
@@ -1082,9 +1086,8 @@ impl SessionTraffic {
                 match message {
                     rmcp::model::JsonRpcMessage::Request(request) => {
                         let id = key_for_request_id(&request.id);
-                        if state.pending.insert(id) {
-                            self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
-                        }
+                        *state.pending.entry(id).or_insert(0) += 1;
+                        self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
                     }
                     rmcp::model::JsonRpcMessage::Notification(notification) => {
                         if let rmcp::model::ClientNotification::CancelledNotification(cancelled) =
@@ -1100,11 +1103,11 @@ impl SessionTraffic {
                 continue;
             }
             for head in heads_of(scanned, self.framing) {
-                let Some(method) = head.method.as_deref() else { continue };
-                if method == "$/cancelRequest" {
+                if head.method.as_deref() == Some("$/cancelRequest") && head.id.is_none() {
                     self.retire(&mut state, head.cancel_id);
                 } else if let Some(id) = head.id {
-                    if state.pending.insert(id) {
+                    if head.has_method || head.method.is_some() {
+                        *state.pending.entry(id).or_insert(0) += 1;
                         self.traffic.in_flight.fetch_add(1, Ordering::SeqCst);
                     }
                 }
@@ -1126,15 +1129,22 @@ impl SessionTraffic {
 
     pub(crate) fn clear_pending(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let left = state.pending.drain().count() as u64;
+        let left = state.pending.drain().map(|(_, count)| count).sum::<u64>();
         if left > 0 {
             self.traffic.in_flight.fetch_sub(left, Ordering::SeqCst);
         }
     }
 
     fn retire(&self, state: &mut SessionState, id: Option<String>) {
-        if id.is_some_and(|id| state.pending.remove(&id)) {
+        let Some(id) = id else { return };
+        let mut remove = false;
+        if let Some(count) = state.pending.get_mut(&id) {
+            *count -= 1;
+            remove = *count == 0;
             self.traffic.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+        if remove {
+            state.pending.remove(&id);
         }
     }
 
@@ -1147,7 +1157,7 @@ impl SessionTraffic {
 impl Drop for SessionTraffic {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
-        let left = state.pending.len() as u64;
+        let left = state.pending.values().sum::<u64>();
         if left > 0 {
             self.traffic.in_flight.fetch_sub(left, Ordering::SeqCst);
         }

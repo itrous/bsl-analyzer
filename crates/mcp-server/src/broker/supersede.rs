@@ -88,33 +88,41 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
         return false;
     }
     let bytes = &header[..read];
-    if bytes.starts_with(b"#!") {
-        return bytes.contains(&b'\n');
-    }
-    if bytes.starts_with(b"\x7fELF") {
-        return elf_complete(file, bytes, len);
-    }
     if bytes.starts_with(b"MZ") {
+        #[cfg(not(unix))]
         return pe_complete(file, bytes, len);
+        #[cfg(unix)]
+        return false;
     }
-    const FAT_MACH_O: [&[u8]; 4] = [
-        &[0xCA, 0xFE, 0xBA, 0xBE],
-        &[0xBE, 0xBA, 0xFE, 0xCA],
-        &[0xCA, 0xFE, 0xBA, 0xBF],
-        &[0xBF, 0xBA, 0xFE, 0xCA],
-    ];
-    if FAT_MACH_O.iter().any(|magic| bytes.starts_with(magic)) {
-        return fat_macho_complete(file, bytes, len);
+    #[cfg(not(unix))]
+    return false;
+    #[cfg(unix)]
+    {
+        if bytes.starts_with(b"#!") {
+            return bytes.contains(&b'\n');
+        }
+        if bytes.starts_with(b"\x7fELF") {
+            return elf_complete(file, bytes, len);
+        }
+        const FAT_MACH_O: [&[u8]; 4] = [
+            &[0xCA, 0xFE, 0xBA, 0xBE],
+            &[0xBE, 0xBA, 0xFE, 0xCA],
+            &[0xCA, 0xFE, 0xBA, 0xBF],
+            &[0xBF, 0xBA, 0xFE, 0xCA],
+        ];
+        if FAT_MACH_O.iter().any(|magic| bytes.starts_with(magic)) {
+            return fat_macho_complete(file, bytes, len);
+        }
+        const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
+        const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
+        if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
+            return mach_o_complete(file, bytes, len, true);
+        }
+        if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
+            return mach_o_complete(file, bytes, len, false);
+        }
+        false
     }
-    const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
-    const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
-    if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
-        return mach_o_complete(file, bytes, len, true);
-    }
-    if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
-        return mach_o_complete(file, bytes, len, false);
-    }
-    false
 }
 
 fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
@@ -169,6 +177,7 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     loadable
 }
 
+#[cfg(not(unix))]
 fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     if len < 64 || header.len() < 64 {
@@ -218,13 +227,30 @@ fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
 #[cfg(unix)]
 fn executable_ready(path: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
-    Command::new(path)
+    let Ok(mut child) = Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok()
+        .spawn()
+    else {
+        return false;
+    };
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if waited < std::time::Duration::from_millis(250) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                waited += std::time::Duration::from_millis(10);
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -360,7 +386,7 @@ pub struct ExeWatch {
 impl ExeWatch {
     pub fn for_current_exe() -> io::Result<Self> {
         let path = current_exe_path()?;
-        let running_executable = is_executable(&path);
+        let running_executable = true;
         let running_build = SharedBackendIdentity::current_exe_build_fingerprint()?;
         let running_mtime = SharedBackendIdentity::current_exe_build_mtime()?;
         Ok(Self {
@@ -377,7 +403,7 @@ impl ExeWatch {
     fn for_file(path: PathBuf) -> io::Result<Self> {
         let metadata = std::fs::metadata(&path)?;
         let running_mtime = metadata.modified()?;
-        let running_executable = is_executable(&path);
+        let running_executable = true;
         let running_build = hash_file(&path)?;
         Ok(Self {
             path,
@@ -419,6 +445,10 @@ impl ExeWatch {
                 || !complete_executable_file(&mut file, metadata.len())
                 || !executable_ready(&self.path))
         {
+            return None;
+        }
+        let after = self.path.metadata().ok().and_then(|meta| change_stamp(&meta))?;
+        if after != stamp {
             return None;
         }
         crate::broker::name::hash_open_file(&file, metadata.len()).ok()

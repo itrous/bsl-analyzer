@@ -745,7 +745,10 @@ pub fn current_exe_path() -> io::Result<PathBuf> {
     }
     let path = launch_exe_path()
         .unwrap_or_else(|| resolve_replacement_path(std::env::current_exe().unwrap_or_default()));
-    Ok(EXE_PATH.get_or_init(|| path).clone())
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let _ = EXE_PATH.set(path.clone());
+    }
+    Ok(path)
 }
 
 #[cfg(unix)]
