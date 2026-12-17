@@ -399,12 +399,14 @@ where
                     sessions = active.load(Ordering::SeqCst),
                     "shared backend superseded by a newer build and quiet; leaving"
                 );
-                traffic.close_accepting();
-                quiet_exit.cancel();
-                session_retirement.cancel();
-                drop(gate);
-                quiet_left = true;
-                break;
+                if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
+                    traffic.close_accepting();
+                    quiet_exit.cancel();
+                    session_retirement.cancel();
+                    drop(gate);
+                    quiet_left = true;
+                    break;
+                }
             }
             drop(gate);
             quiet_candidate = false;

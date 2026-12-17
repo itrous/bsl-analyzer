@@ -274,7 +274,7 @@ fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: boo
     if (header.len() as u64) < header_len {
         return false;
     }
-    let sizeofcmds_at = if is_64 { 20 } else { 16 };
+    let sizeofcmds_at = 20;
     let sizeofcmds = u32::from_le_bytes([
         header[sizeofcmds_at],
         header[sizeofcmds_at + 1],
@@ -307,16 +307,16 @@ fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: boo
             return false;
         }
         let entry = &commands[at..at + cmdsize];
-        if is_64 && cmd == 0x19 && entry.len() >= 48 {
-            let fileoff = u64::from_le_bytes(entry[32..40].try_into().unwrap());
-            let filesize = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+        if is_64 && cmd == 0x19 && entry.len() >= 56 {
+            let fileoff = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+            let filesize = u64::from_le_bytes(entry[48..56].try_into().unwrap());
             if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
                 return false;
             }
         }
-        if !is_64 && cmd == 0x1 && entry.len() >= 32 {
-            let fileoff = u64::from(u32::from_le_bytes(entry[24..28].try_into().unwrap()));
-            let filesize = u64::from(u32::from_le_bytes(entry[28..32].try_into().unwrap()));
+        if !is_64 && cmd == 0x1 && entry.len() >= 40 {
+            let fileoff = u64::from(u32::from_le_bytes(entry[32..36].try_into().unwrap()));
+            let filesize = u64::from(u32::from_le_bytes(entry[36..40].try_into().unwrap()));
             if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
                 return false;
             }
