@@ -466,6 +466,7 @@ where
             if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet {
                 // LSP clients rebind to the current build and replay their documents; MCP
                 // sessions are told why they end.
+                traffic.close_accepting();
                 quiet_exit.cancel();
                 session_retirement.cancel();
                 drop(gate);

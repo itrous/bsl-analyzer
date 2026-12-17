@@ -189,21 +189,23 @@ pub struct LspChannel {
 }
 
 struct TaskGuard {
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    outbound: Option<tokio::task::JoinHandle<()>>,
+    inbound: Option<tokio::task::JoinHandle<()>>,
     session: Option<std::sync::Arc<super::traffic::SessionTraffic>>,
 }
 
 impl TaskGuard {
     fn detach(mut self) {
-        self.tasks.clear();
+        self.outbound.take();
+        self.inbound.take();
         self.session = None;
     }
 }
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        if let Some(inbound) = self.inbound.take() {
+            inbound.abort();
         }
         if let Some(session) = &self.session {
             session.clear_pending();
@@ -325,7 +327,8 @@ impl LspChannel {
             incoming_controls: control_rx,
             outgoing_controls: outgoing_tx,
             tasks: managed.then(|| TaskGuard {
-                tasks: vec![outbound_task, inbound_task],
+                outbound: Some(outbound_task),
+                inbound: Some(inbound_task),
                 session: guard_session,
             }),
         }

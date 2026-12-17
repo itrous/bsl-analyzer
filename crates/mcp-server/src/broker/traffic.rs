@@ -39,6 +39,7 @@ pub(crate) struct Traffic {
     last_ms: AtomicU64,
     in_flight: AtomicU64,
     gate: Mutex<()>,
+    accepting: std::sync::atomic::AtomicBool,
 }
 
 impl Traffic {
@@ -48,11 +49,20 @@ impl Traffic {
             last_ms: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             gate: Mutex::new(()),
+            accepting: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
     pub(crate) fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn close_accepting(&self) {
+        self.accepting.store(false, Ordering::SeqCst);
+    }
+
+    fn is_accepting(&self) -> bool {
+        self.accepting.load(Ordering::SeqCst)
     }
 
     fn now_ms(&self) -> u64 {
@@ -1051,6 +1061,14 @@ impl SessionTraffic {
     }
 
     pub(crate) fn inbound(&self, bytes: &[u8]) {
+        let _gate = self.traffic.gate();
+        self.inbound_locked(bytes);
+    }
+
+    fn inbound_locked(&self, bytes: &[u8]) {
+        if !self.traffic.is_accepting() {
+            return;
+        }
         self.traffic.touch();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         for scanned in state.inbound.feed(bytes) {
@@ -1143,7 +1161,8 @@ pub(crate) struct TrafficProbe<S> {
     inner: S,
     session: Arc<SessionTraffic>,
     on_first_byte: Option<Box<dyn FnOnce() + Send>>,
-    retirement: Pin<Box<WaitForCancellationFutureOwned>>,
+    retirement: CancellationToken,
+    retirement_wait: Pin<Box<WaitForCancellationFutureOwned>>,
     retirement_seen: bool,
     farewell: Option<(Vec<u8>, usize)>,
     at_message_boundary: bool,
@@ -1161,7 +1180,8 @@ impl<S> TrafficProbe<S> {
             inner,
             session,
             on_first_byte: Some(Box::new(on_first_byte)),
-            retirement: Box::pin(retirement.cancelled_owned()),
+            retirement_wait: Box::pin(retirement.clone().cancelled_owned()),
+            retirement,
             retirement_seen: false,
             farewell: Some((farewell, 0)),
             at_message_boundary: true,
@@ -1198,14 +1218,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TrafficProbe<S> {
         Poll::Ready(())
     }
 
-    fn observe_retirement(&mut self, cx: &mut Context<'_>) {
-        if !self.retirement_seen && self.retirement.as_mut().poll(cx).is_ready() {
-            self.retirement_seen = true;
-            // A farewell written into the middle of a message would corrupt it: say it only
-            // between messages, and otherwise just close.
-            if !self.at_message_boundary {
-                self.farewell = None;
-            }
+    fn observe_retirement_read(&mut self, cx: &mut Context<'_>) {
+        if !self.retirement_seen && self.retirement_wait.as_mut().poll(cx).is_ready() {
+            self.finish_retirement();
+        }
+    }
+
+    fn observe_retirement_write(&mut self) {
+        if !self.retirement_seen && self.retirement.is_cancelled() {
+            self.finish_retirement();
+        }
+    }
+
+    fn finish_retirement(&mut self) {
+        self.retirement_seen = true;
+        // A farewell written into the middle of a message would corrupt it: say it only
+        // between messages, and otherwise just close.
+        if !self.at_message_boundary {
+            self.farewell = None;
         }
     }
 }
@@ -1219,7 +1249,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
         let this = &mut *self;
         let gate_traffic = Arc::clone(&this.session.traffic);
         let _gate = gate_traffic.gate();
-        this.observe_retirement(cx);
+        this.observe_retirement_read(cx);
         if this.retirement_seen {
             if this.send_farewell(cx).is_pending() {
                 return Poll::Pending;
@@ -1230,7 +1260,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
         let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &poll {
             if buf.filled().len() > before {
-                this.session.inbound(&buf.filled()[before..]);
+                this.session.inbound_locked(&buf.filled()[before..]);
                 if let Some(callback) = this.on_first_byte.take() {
                     callback();
                 }
@@ -1247,7 +1277,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TrafficProbe<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        this.observe_retirement(cx);
+        this.observe_retirement_write();
         if this.retirement_seen && this.send_farewell(cx).is_pending() {
             return Poll::Pending;
         }

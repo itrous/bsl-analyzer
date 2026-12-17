@@ -97,6 +97,15 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
     if bytes.starts_with(b"MZ") {
         return pe_complete(file, bytes, len);
     }
+    const FAT_MACH_O: [&[u8]; 4] = [
+        &[0xCA, 0xFE, 0xBA, 0xBE],
+        &[0xBE, 0xBA, 0xFE, 0xCA],
+        &[0xCA, 0xFE, 0xBA, 0xBF],
+        &[0xBF, 0xBA, 0xFE, 0xCA],
+    ];
+    if FAT_MACH_O.iter().any(|magic| bytes.starts_with(magic)) {
+        return fat_macho_complete(file, bytes, len);
+    }
     const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
     const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
     if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
@@ -201,6 +210,76 @@ fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
             u32::from_le_bytes([section[20], section[21], section[22], section[23]]) as u64;
         if raw_size > 0 && raw_ptr.checked_add(raw_size).is_none_or(|end| end > len) {
             return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn executable_ready(path: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn executable_ready(_path: &std::path::Path) -> bool {
+    true
+}
+
+fn fat_macho_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if header.len() < 8 {
+        return false;
+    }
+    let big = header[0] == 0xCA && header[1] == 0xFE;
+    let fat64 = header[3] == 0xBF || header[3] == 0xCA && header[0] == 0xBF;
+    let read_u32 = |bytes: &[u8]| -> u32 {
+        if big {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+    };
+    let read_u64 = |bytes: &[u8]| -> u64 {
+        if big {
+            u64::from_be_bytes(bytes.try_into().unwrap())
+        } else {
+            u64::from_le_bytes(bytes.try_into().unwrap())
+        }
+    };
+    let count = read_u32(&header[4..8]) as usize;
+    if count == 0 || count > 64 {
+        return false;
+    }
+    let entry_size = if fat64 { 32 } else { 20 };
+    let Some(table_end) = 8u64.checked_add((count * entry_size) as u64) else { return false };
+    if len < table_end {
+        return false;
+    }
+    let mut table = vec![0u8; count * entry_size];
+    if file.seek(SeekFrom::Start(8)).is_err() || file.read_exact(&mut table).is_err() {
+        return false;
+    }
+    for entry in table.as_chunks::<32>().0.iter().take(if fat64 { count } else { 0 }) {
+        let offset = read_u64(&entry[8..16]);
+        let size = read_u64(&entry[16..24]);
+        if offset.checked_add(size).is_none_or(|end| end > len) {
+            return false;
+        }
+    }
+    if !fat64 {
+        for entry in table.as_chunks::<20>().0 {
+            let offset = u64::from(read_u32(&entry[8..12]));
+            let size = u64::from(read_u32(&entry[12..16]));
+            if offset.checked_add(size).is_none_or(|end| end > len) {
+                return false;
+            }
         }
     }
     true
@@ -336,7 +415,9 @@ impl ExeWatch {
             return None;
         }
         if self.running_executable
-            && (!is_executable(&self.path) || !complete_executable_file(&mut file, metadata.len()))
+            && (!is_executable(&self.path)
+                || !complete_executable_file(&mut file, metadata.len())
+                || !executable_ready(&self.path))
         {
             return None;
         }
