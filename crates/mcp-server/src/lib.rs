@@ -3628,11 +3628,13 @@ impl ServerHandler for McpServer {
         info
     }
 
+    // logging/setLevel deprecated in SEP-2577, but logging capability is declared for the quiet-exit notice.
+    #[allow(deprecated)]
     async fn set_level(
         &self,
         _request: rmcp::model::SetLevelRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<(), rmcp::model::McpError> {
+    ) -> Result<(), rmcp::model::ErrorData> {
         Ok(())
     }
 
