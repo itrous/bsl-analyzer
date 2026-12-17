@@ -6,7 +6,7 @@
 # (e.g. `-j 8`). Run from Git Bash on Windows; CI's windows-analyzer job calls it too.
 set -euo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 
 # Git for Windows ships /usr/bin/link (GNU coreutils) that can shadow MSVC link.exe under
 # bash and fails every build script with "extra operand". Name the cause up front.

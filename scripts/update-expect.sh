@@ -13,7 +13,7 @@
 #   scripts/update-expect.sh crates/bsl-analyzer/src/bin/main.rs -- -p bsl-analyzer --bins cli_surface_snapshot -j 8
 set -euo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null && pwd)"
 
 files=()
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do files+=("$1"); shift; done
@@ -36,8 +36,9 @@ restore() {
     converted=()
     if [ "${#pending[@]}" -gt 0 ]; then
         for f in "${pending[@]}"; do
-            # sed would add a CR to a final line that has no newline; those files are refused below
-            if ! sed -i 's/$/\r/' "$f"; then
+            # A file re-saved as CRLF during the run must not get a second CR; a final line
+            # without a newline is refused before conversion.
+            if ! sed -i 's/\r*$/\r/' "$f"; then
                 echo "error: failed to restore CRLF in $f" >&2
                 status=1
             fi
@@ -67,15 +68,46 @@ for f in "${files[@]}"; do
     fi
 done
 
-# expect-test finds the workspace root as the TOPMOST ancestor holding a Cargo.toml, so inside
-# a worktree nested under another checkout (temp/wt-*) it would read and rewrite the OUTER
-# checkout's copy of the file. CARGO_WORKSPACE_DIR is its documented override.
-if root=$(pwd -W 2>/dev/null); then
-    :
-elif command -v cygpath >/dev/null 2>&1 && root=$(cygpath -m "$(pwd)" 2>/dev/null); then
-    :
-else
-    root=$(pwd)
+# expect-test resolves relative file!() paths under CARGO_WORKSPACE_DIR and otherwise picks the
+# TOPMOST ancestor holding a Cargo.toml, so inside a worktree nested under another checkout
+# (temp/wt-*) it would read and rewrite the OUTER checkout's copy of the file. Pin it to the
+# workspace cargo will actually build: the --manifest-path passed to cargo, or this checkout.
+manifest=""
+previous=""
+for arg in "$@"; do
+    if [ "$previous" = "--manifest-path" ]; then
+        manifest="$arg"
+        break
+    fi
+    case "$arg" in
+        --)
+            break
+            ;;
+        --manifest-path)
+            previous="--manifest-path"
+            ;;
+        --manifest-path=*)
+            manifest="${arg#--manifest-path=}"
+            break
+            ;;
+    esac
+done
+root=""
+locate=(cargo locate-project --workspace --message-format plain)
+if [ -n "$manifest" ]; then
+    locate+=(--manifest-path "$manifest")
+fi
+if manifest_path=$("${locate[@]}" 2>/dev/null) && [ -n "$manifest_path" ]; then
+    root=$(dirname "$(printf '%s\n' "$manifest_path" | tr '\\' '/')")
+fi
+if [ -z "$root" ]; then
+    if root=$(pwd -W 2>/dev/null); then
+        :
+    elif command -v cygpath >/dev/null 2>&1 && root=$(cygpath -m "$(pwd)" 2>/dev/null); then
+        :
+    else
+        root=$(pwd)
+    fi
 fi
 export CARGO_WORKSPACE_DIR="$root"
 
