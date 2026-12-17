@@ -198,7 +198,7 @@ fn fingerprint_platform_source(
             } else {
                 let snapshot = installed::AutoSnapshot::new(&context);
                 stamp_slot_snapshot(hasher, snapshot.location());
-                if !snapshot.location().exists() {
+                if include_bundled_version && !snapshot.location().exists() {
                     hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
                 }
             }
@@ -218,7 +218,9 @@ fn fingerprint_platform_source(
         }
         Request::Bundled => {
             hasher.update(b"bundled\0");
-            hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
+            if include_bundled_version {
+                hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
+            }
         }
         Request::None => {
             hasher.update(b"none\0");
