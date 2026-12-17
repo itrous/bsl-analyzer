@@ -95,17 +95,13 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
         return false;
     }
     let bytes = &header[..read];
-    if bytes.starts_with(b"MZ") {
-        #[cfg(not(unix))]
-        return pe_complete(file, bytes, len);
-        #[cfg(unix)]
-        return false;
-    }
     #[cfg(not(unix))]
-    return false;
+    {
+        bytes.starts_with(b"MZ") && pe_complete(file, bytes, len)
+    }
     #[cfg(target_os = "linux")]
-    if bytes.starts_with(b"\x7fELF") {
-        return elf_complete(file, bytes, len);
+    {
+        bytes.starts_with(b"\x7fELF") && elf_complete(file, bytes, len)
     }
     #[cfg(target_os = "macos")]
     {
@@ -126,9 +122,13 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
         if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
             return mach_o_complete(file, bytes, len, false);
         }
+        false
     }
-    let _ = (file, len);
-    false
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let _ = (file, len);
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -147,13 +147,16 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     if phnum == 0 || phentsize == 0 {
         return false;
     }
+    if (header[4] == 2 && phentsize != 56) || (header[4] == 1 && phentsize != 32) {
+        return false;
+    }
     let e_type = le(&header[16..18]);
     let e_machine = le(&header[18..20]);
     #[cfg(target_arch = "x86_64")]
     let expected_machine = 62;
     #[cfg(target_arch = "aarch64")]
     let expected_machine = 183;
-    #[cfg(all(unix, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let expected_machine = e_machine;
     if !matches!(e_type, 2 | 3) || e_machine != expected_machine {
         return false;
@@ -161,10 +164,7 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     let Some(table_end) = phoff.checked_add(phnum.saturating_mul(phentsize)) else {
         return false;
     };
-    if len < table_end {
-        return false;
-    }
-    if phnum > 1024 {
+    if len < table_end || phnum > 1024 {
         return false;
     }
     let mut table = vec![0u8; (phnum * phentsize) as usize];
@@ -213,6 +213,119 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     loadable
 }
 
+#[cfg(target_os = "macos")]
+fn fat_macho_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if header.len() < 8 {
+        return false;
+    }
+    let big = header[0] == 0xCA && header[1] == 0xFE;
+    let fat64 = header[3] == 0xBF || header[3] == 0xCA && header[0] == 0xBF;
+    let read_u32 = |bytes: &[u8]| -> u32 {
+        if big {
+            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+    };
+    let read_u64 = |bytes: &[u8]| -> u64 {
+        if big {
+            u64::from_be_bytes(bytes.try_into().unwrap())
+        } else {
+            u64::from_le_bytes(bytes.try_into().unwrap())
+        }
+    };
+    let count = read_u32(&header[4..8]) as usize;
+    if count == 0 || count > 64 {
+        return false;
+    }
+    let entry_size = if fat64 { 32 } else { 20 };
+    let Some(table_end) = 8u64.checked_add((count * entry_size) as u64) else { return false };
+    if len < table_end {
+        return false;
+    }
+    let mut table = vec![0u8; count * entry_size];
+    if file.seek(SeekFrom::Start(8)).is_err() || file.read_exact(&mut table).is_err() {
+        return false;
+    }
+    for entry in table.as_chunks::<32>().0.iter().take(if fat64 { count } else { 0 }) {
+        let offset = read_u64(&entry[8..16]);
+        let size = read_u64(&entry[16..24]);
+        if offset.checked_add(size).is_none_or(|end| end > len) {
+            return false;
+        }
+    }
+    if !fat64 {
+        for entry in table.as_chunks::<20>().0 {
+            let offset = u64::from(read_u32(&entry[8..12]));
+            let size = u64::from(read_u32(&entry[12..16]));
+            if offset.checked_add(size).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: bool) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let header_len = if is_64 { 32u64 } else { 28u64 };
+    if (header.len() as u64) < header_len {
+        return false;
+    }
+    let sizeofcmds_at = if is_64 { 20 } else { 16 };
+    let sizeofcmds = u32::from_le_bytes([
+        header[sizeofcmds_at],
+        header[sizeofcmds_at + 1],
+        header[sizeofcmds_at + 2],
+        header[sizeofcmds_at + 3],
+    ]) as u64;
+    let Some(commands_end) = header_len.checked_add(sizeofcmds) else { return false };
+    if len < commands_end || sizeofcmds > 1 << 20 {
+        return false;
+    }
+    let mut commands = vec![0u8; sizeofcmds as usize];
+    if file.seek(SeekFrom::Start(header_len)).is_err() || file.read_exact(&mut commands).is_err() {
+        return false;
+    }
+    let mut at = 0usize;
+    while at + 8 <= commands.len() {
+        let cmd = u32::from_le_bytes([
+            commands[at],
+            commands[at + 1],
+            commands[at + 2],
+            commands[at + 3],
+        ]);
+        let cmdsize = u32::from_le_bytes([
+            commands[at + 4],
+            commands[at + 5],
+            commands[at + 6],
+            commands[at + 7],
+        ]) as usize;
+        if cmdsize < 8 || at + cmdsize > commands.len() {
+            return false;
+        }
+        let entry = &commands[at..at + cmdsize];
+        if is_64 && cmd == 0x19 && entry.len() >= 48 {
+            let fileoff = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+            let filesize = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        if !is_64 && cmd == 0x1 && entry.len() >= 32 {
+            let fileoff = u64::from(u32::from_le_bytes(entry[24..28].try_into().unwrap()));
+            let filesize = u64::from(u32::from_le_bytes(entry[28..32].try_into().unwrap()));
+            if filesize > 0 && fileoff.checked_add(filesize).is_none_or(|end| end > len) {
+                return false;
+            }
+        }
+        at += cmdsize;
+    }
+    at == commands.len()
+}
+
 #[cfg(not(unix))]
 fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
@@ -230,6 +343,16 @@ fn pe_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
         return false;
     }
     if &pe[..4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    #[cfg(target_arch = "x86_64")]
+    let expected_machine = 0x8664;
+    #[cfg(target_arch = "aarch64")]
+    let expected_machine = 0xaa64;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let expected_machine = machine;
+    if machine != expected_machine {
         return false;
     }
     let num_sections = u16::from_le_bytes([pe[6], pe[7]]) as u64;

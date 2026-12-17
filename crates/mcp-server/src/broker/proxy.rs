@@ -239,7 +239,7 @@ async fn connect_with_launch<K: EndpointKey>(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            reap(&mut children);
+            detach_reaper(&mut children);
             return Err(anyhow::anyhow!(
                 "broker backend did not become reachable within {}s: connect budget expired",
                 LAUNCH_TIMEOUT.as_secs()
@@ -249,13 +249,7 @@ async fn connect_with_launch<K: EndpointKey>(
             match connect_endpoint(key.endpoint_name()?, remaining.min(HANDSHAKE_TIMEOUT)).await {
                 Ok(stream) => {
                     if let Some(trusted) = verify_or_drop_peer(stream) {
-                        for mut child in children.drain(..) {
-                            let _ = std::thread::Builder::new().name("broker-reap".into()).spawn(
-                                move || {
-                                    let _ = child.wait();
-                                },
-                            );
-                        }
+                        detach_reaper(&mut children);
                         return Ok(trusted);
                     }
                     // Windows: the pre-existing pipe did not pass the trust gate.
@@ -266,7 +260,7 @@ async fn connect_with_launch<K: EndpointKey>(
                 Err(e) => Some(e),
             };
         if Instant::now() >= deadline {
-            reap(&mut children);
+            detach_reaper(&mut children);
             let detail = last_err
                 .map(|e| format!("{e}"))
                 .unwrap_or_else(|| "all successful connects were from unverified pipes".to_owned());
@@ -313,6 +307,15 @@ fn verify_or_drop_peer(stream: TokioStream) -> Option<TokioStream> {
 /// without killing the process, which reparents to init when this proxy exits.
 fn reap(children: &mut Vec<BrokerChild>) {
     children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+fn detach_reaper(children: &mut Vec<BrokerChild>) {
+    reap(children);
+    for mut child in children.drain(..) {
+        let _ = std::thread::Builder::new().name("broker-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Relay the client's stdio to the backend: the production entry point, a thin wrapper

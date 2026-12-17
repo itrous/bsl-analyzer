@@ -1106,6 +1106,11 @@ impl SessionTraffic {
                 }
                 continue;
             }
+            if let Scanned::Body(body) = &scanned {
+                if serde_json::from_slice::<serde_json::Value>(body).is_err() {
+                    continue;
+                }
+            }
             for head in heads_of(scanned, self.framing) {
                 if head.method.as_deref() == Some("$/cancelRequest") && head.id.is_none() {
                     self.retire(&mut state, head.cancel_id);

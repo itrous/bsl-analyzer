@@ -497,6 +497,12 @@ async fn relay_lsp(
             {
                 RelayEvent::Control(control) => match control {
                     Some(LspControl::ScopeRetired { .. }) => {
+                        while let Ok(message) = backend.messages.try_recv() {
+                            if let Route::Response { id } = &message.route {
+                                pending.remove(id);
+                            }
+                            client.forward(message.body)?;
+                        }
                         cancel_pending(&client, &mut pending);
                         if !initialized || shutdown_requested {
                             break Err(anyhow::anyhow!(
@@ -574,9 +580,9 @@ async fn relay_lsp(
                     match message {
                         Some(message) => {
                             if awaiting_rebind_ready
-                                && (matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
-                                    && confirms_rebind_publication(&message.decode()?, &documents)
-                                    || !matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics"))
+                                && (matches!(&message.route, Route::Response { id } if pending.contains_key(id))
+                                    || matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
+                                        && confirms_rebind_publication(&message.decode()?, &documents))
                             {
                                 awaiting_rebind_ready = false;
                             }
