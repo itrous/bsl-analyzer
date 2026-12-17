@@ -144,6 +144,7 @@ pub struct PauseGate {
     signal: PathBuf,
     ttl: Duration,
     seen: Mutex<Option<(Instant, Option<SystemTime>)>>,
+    waiters: Mutex<HashMap<std::thread::ThreadId, usize>>,
 }
 
 impl PauseGate {
@@ -162,6 +163,7 @@ impl PauseGate {
             signal: signal_path(root),
             ttl,
             seen: Mutex::new(None),
+            waiters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -204,6 +206,27 @@ impl PauseGate {
     /// written or removed the signal itself and cannot wait out the ttl.
     fn forget(&self) {
         *self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn begin_wait(&self) {
+        let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *waiters.entry(std::thread::current().id()).or_insert(0) += 1;
+    }
+
+    fn end_wait(&self) {
+        let mut waiters = self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let thread = std::thread::current().id();
+        if let Some(count) = waiters.get_mut(&thread) {
+            if *count <= 1 {
+                waiters.remove(&thread);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn is_awaited_by(&self, thread: std::thread::ThreadId) -> bool {
+        self.waiters.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&thread)
     }
 
     fn read_deadline(&self, now: SystemTime) -> Option<SystemTime> {
@@ -617,6 +640,43 @@ pub enum Wait {
     Cancelled,
 }
 
+/// Counts the current thread as waiting on the gates holding a pause right now, and forgets a
+/// gate once its pause is lifted or no longer covers the operation.
+struct PauseWaitGuard(Vec<Arc<PauseGate>>);
+
+impl PauseWaitGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn sync(&mut self, gates: &[Arc<PauseGate>]) {
+        let active: Vec<Arc<PauseGate>> =
+            gates.iter().filter(|gate| gate.deadline().is_some()).cloned().collect();
+        let held = std::mem::take(&mut self.0);
+        for gate in held {
+            if active.iter().any(|current| Arc::ptr_eq(&gate, current)) {
+                self.0.push(gate);
+            } else {
+                gate.end_wait();
+            }
+        }
+        for gate in active {
+            if !self.0.iter().any(|held| Arc::ptr_eq(held, &gate)) {
+                gate.begin_wait();
+                self.0.push(gate);
+            }
+        }
+    }
+}
+
+impl Drop for PauseWaitGuard {
+    fn drop(&mut self) {
+        for gate in &self.0 {
+            gate.end_wait();
+        }
+    }
+}
+
 /// Block until `path` may be read. For a reader that cannot defer.
 ///
 /// Bounded: the longest a pause lasts is [`MAX_PAUSE`] from its signal file's mtime. Sleeps in
@@ -626,11 +686,13 @@ pub fn wait_until_open(path: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
     if gates.is_empty() {
         return Wait::Open;
     }
+    let mut waiting = PauseWaitGuard::new();
     loop {
         if cancelled() || cancel_requested() {
             return Wait::Cancelled;
         }
         let Some(deadline) = latest_deadline(&gates) else { return Wait::Open };
+        waiting.sync(&gates);
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
     }
@@ -660,6 +722,7 @@ pub fn is_paused_tree(root: &Path) -> bool {
 /// Block until no pause covering `root` or any nested registered root is in force.
 /// For multi-file operations (a workdir diff) whose reads are not individually gated.
 pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
+    let mut waiting = PauseWaitGuard::new();
     loop {
         if cancelled() || cancel_requested() {
             return Wait::Cancelled;
@@ -674,6 +737,7 @@ pub fn wait_until_open_tree(root: &Path, cancelled: &dyn Fn() -> bool) -> Wait {
         let Some(deadline) = latest_deadline(&gates) else {
             return Wait::Open;
         };
+        waiting.sync(&gates);
         let remaining = deadline.duration_since(SystemTime::now()).unwrap_or_default();
         std::thread::sleep(remaining.min(WAIT_SLICE));
     }
@@ -2129,25 +2193,62 @@ fn scan_text_full_with_globals(
 /// `reader` (run on its own thread) must still be waiting after a while, and must complete with
 /// its real result once the pause is lifted. Returns that result.
 ///
-/// The wait is the proof that the file system was not touched: a read that had started would
-/// have finished (or failed on a sharing violation) at once, not blocked.
+/// Removes the helper's pause and gate even when a check panics before the normal cleanup.
+struct PauseCleanup {
+    root: PathBuf,
+    active: bool,
+}
+
+impl PauseCleanup {
+    fn new(root: &Path) -> Self {
+        Self { root: root.to_path_buf(), active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PauseCleanup {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = resume(&self.root);
+            unregister(&self.root);
+        }
+    }
+}
+
+/// The wait is the proof that a read going through the gate did not pass it: such a read would
+/// have finished (or failed on a sharing violation) at once, not blocked. The helper checks both
+/// that the reader was still running and that this very thread was counted as waiting on the
+/// pause. On Linux an access observer additionally catches a raw read made before the gated
+/// operation; outside Linux there is no observer, and only the wait remains.
 pub fn assert_waits_for_pause<T: Send + 'static>(
     root: &Path,
     reader: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    register_gate(PauseGate::with_ttl(root, Duration::ZERO));
     pause(root, Duration::from_secs(300)).expect("write the pause signal");
+    let gate = register_gate(PauseGate::with_ttl(root, Duration::ZERO));
+    let cleanup = PauseCleanup::new(root);
     let watcher = AccessWatch::watch(root)
         .expect("a file-access observer is required to prove a paused reader touched nothing");
     let worker = std::thread::spawn(reader);
+    let worker_id = worker.thread().id();
     std::thread::sleep(Duration::from_millis(400));
-    let touched = watcher.touched();
     let still_waiting = !worker.is_finished();
+    let mut awaited = gate.is_awaited_by(worker_id);
+    while !awaited && !worker.is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+        awaited = gate.is_awaited_by(worker_id);
+    }
+    let touched = watcher.touched();
     drop(watcher);
     resume(root).expect("lift the pause");
     let result = worker.join().expect("the reader does not panic");
     unregister(root);
+    cleanup.disarm();
     assert!(still_waiting, "the reader finished while a pause covered {}", root.display());
+    assert!(awaited, "the reader never waited on the pause covering {}", root.display());
     assert!(!touched, "the reader touched files while a pause covered {}", root.display());
     result
 }
@@ -2268,8 +2369,12 @@ struct AccessWatch;
 
 #[cfg(not(target_os = "linux"))]
 impl AccessWatch {
+    /// No file-access observer exists outside Linux, so this stand-in observes nothing: there
+    /// the proof that a paused reader touched no file is the wait itself, checked through the
+    /// gates' waiter set by `assert_waits_for_pause`. It still answers `Some`, so the Linux
+    /// caller stays strict about a real observer it failed to place.
     fn watch(_root: &Path) -> Option<Self> {
-        None
+        Some(Self)
     }
 
     fn touched(&self) -> bool {
@@ -2763,6 +2868,197 @@ mod tests {
         assert_eq!(defects.len(), 1, "{defects:?}");
     }
 
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+        payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn assert_waits_for_pause_rejects_a_reader_that_never_waits_on_the_pause() {
+        let dir = Dir::new("gate-slow-reader");
+        let outcome = std::panic::catch_unwind(|| {
+            assert_waits_for_pause(&dir.0, || std::thread::sleep(Duration::from_millis(600)));
+        });
+        let payload = outcome.expect_err("work that never waits on the pause must fail the helper");
+        assert!(
+            panic_message(payload.as_ref()).contains("never waited on the pause"),
+            "unexpected panic: {}",
+            panic_message(payload.as_ref())
+        );
+        assert!(!is_paused(&dir.0), "the failed helper leaves no pause behind");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_accepts_a_gated_reader_with_a_slow_start() {
+        let dir = Dir::new("gate-late-reader");
+        let file = dir.0.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            assert_waits_for_pause(&dir.0, move || {
+                std::thread::sleep(Duration::from_millis(2500));
+                read(&file).unwrap()
+            });
+        });
+        assert!(outcome.is_ok(), "a gated reader that starts late must pass the helper");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_keeps_the_gate_until_the_reader_finishes() {
+        let dir = Dir::new("gate-second-pause");
+        let root = dir.0.clone();
+        std::fs::write(root.join("a"), b"x").unwrap();
+        let refused = assert_waits_for_pause(&dir.0, move || {
+            wait_until_open_tree(&root, &|| false);
+            std::thread::sleep(Duration::from_millis(50));
+            pause(&root, Duration::from_secs(30)).unwrap();
+            let refused = open_unless_paused(root.join("a")).unwrap().is_none();
+            resume(&root).unwrap();
+            refused
+        });
+        assert!(refused, "the gate stays registered while the reader finishes");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_failure_to_pause_keeps_existing_signal_and_registration() {
+        let dir = Dir::new("gate-failed-stage");
+        let existing = register_owned("watcher", &dir.0);
+        write_signal(&dir, &epoch_in(60));
+        let signal = signal_path(&dir.0);
+        let first = STAGING_SEQ.load(Ordering::Relaxed);
+        let mut staged = Vec::new();
+        for offset in 0..64 {
+            let path =
+                signal.with_extension(format!("{}.{}.tmp", std::process::id(), first + offset));
+            std::fs::create_dir(&path).unwrap();
+            staged.push(path);
+        }
+        let outcome = std::panic::catch_unwind(|| assert_waits_for_pause(&dir.0, || ()));
+        assert!(outcome.is_err(), "the failed pause must fail the helper");
+        assert!(signal.exists(), "a failed pause leaves the previous signal in place");
+        assert!(
+            gates_for(&dir.0).iter().any(|gate| Arc::ptr_eq(gate, &existing)),
+            "a failed pause leaves the existing registration in place"
+        );
+        for path in staged {
+            let _ = std::fs::remove_dir(path);
+        }
+        resume(&dir.0).unwrap();
+        release_owned("watcher", &dir.0);
+    }
+
+    #[test]
+    fn nested_pause_wait_keeps_the_outer_thread_awaited() {
+        let dir = Dir::new("gate-nested-wait");
+        let gate = register_gate(PauseGate::with_ttl(&dir.0, Duration::ZERO));
+        pause(&dir.0, Duration::from_secs(30)).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let seen = std::cell::Cell::new(false);
+        let outcome = wait_until_open(&dir.0, &|| {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => false,
+                2 => {
+                    let once = std::cell::Cell::new(false);
+                    assert_eq!(
+                        wait_until_open_tree(&dir.0, &|| once.replace(true)),
+                        Wait::Cancelled
+                    );
+                    false
+                }
+                _ => {
+                    seen.set(gate.is_awaited_by(std::thread::current().id()));
+                    true
+                }
+            }
+        });
+        resume(&dir.0).unwrap();
+        unregister(&dir.0);
+        assert_eq!(outcome, Wait::Cancelled);
+        assert!(seen.get(), "the outer wait stays recorded after the nested wait ends");
+    }
+
+    #[test]
+    fn assert_waits_for_pause_rejects_a_reader_while_another_thread_waits() {
+        let dir = Dir::new("gate-foreign-waiter");
+        let root = dir.0.clone();
+        let other = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !is_paused(&root) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if is_paused(&root) {
+                wait_until_open(&root, &|| false)
+            } else {
+                Wait::Open
+            }
+        });
+        let other_id = other.thread().id();
+        let helper_root = dir.0.clone();
+        let helper = std::thread::spawn(move || {
+            std::panic::catch_unwind(|| {
+                assert_waits_for_pause(&helper_root, || {
+                    std::thread::sleep(Duration::from_millis(600));
+                });
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gates_for(&dir.0).iter().any(|gate| gate.is_awaited_by(other_id))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let outcome = helper.join().expect("helper thread");
+        let payload = outcome.expect_err("a foreign waiter must not vouch for the reader");
+        assert!(
+            panic_message(payload.as_ref()).contains("never waited on the pause"),
+            "unexpected panic: {}",
+            panic_message(payload.as_ref())
+        );
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn wait_until_open_tree_tracks_the_gate_that_holds_the_current_wait() {
+        let d = Dir::new("gate-handoff");
+        let nested = d.0.join("src");
+        std::fs::create_dir(&nested).unwrap();
+        let outer = register_gate(PauseGate::with_ttl(&d.0, Duration::ZERO));
+        pause(&d.0, Duration::from_secs(30)).unwrap();
+        let current = std::thread::current().id();
+        let calls = std::cell::Cell::new(0);
+        let outcome = wait_until_open_tree(&d.0, &|| {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 => false,
+                2 => {
+                    assert!(outer.is_awaited_by(current));
+                    let inner = register_gate(PauseGate::with_ttl(&nested, Duration::ZERO));
+                    pause(&nested, Duration::from_secs(30)).unwrap();
+                    resume(&d.0).unwrap();
+                    assert!(!inner.is_awaited_by(current));
+                    false
+                }
+                3 => {
+                    let inner = register_gate(PauseGate::with_ttl(&nested, Duration::ZERO));
+                    assert_eq!(
+                        (outer.is_awaited_by(current), inner.is_awaited_by(current)),
+                        (false, true)
+                    );
+                    true
+                }
+                _ => false,
+            }
+        });
+        assert_eq!(outcome, Wait::Cancelled);
+        resume(&nested).unwrap();
+        unregister(&nested);
+        unregister(&d.0);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn assert_waits_for_pause_rejects_a_read_before_the_gated_operation() {
         let dir = Dir::new("gate-raw-read");
