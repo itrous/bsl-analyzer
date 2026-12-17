@@ -2828,6 +2828,12 @@ fn handle_vfs_msg(
     let decoded = crate::loader_decode::decode_files(accepted, !sync_to_salsa);
     let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
     for ((path, vfs_path, is_bsl), contents_str) in decoded {
+        let decoded_path: &std::path::Path = path.as_ref();
+        if contents_str.is_none()
+            && state.pending_closed_rekeys.iter().any(|(_, pending)| pending == decoded_path)
+        {
+            continue;
+        }
         if is_bsl {
             let mutated = if contents_str.is_some() {
                 state.skipped_bsl.remove(&path)

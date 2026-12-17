@@ -291,6 +291,21 @@ fn cancel_requested() -> bool {
         None => false,
     }
 }
+thread_local! {
+    static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Make gate checks for reads under `canonical` also consult gates covering the
+/// `walked` spelling. Used on a loader's own threads so a symlinked configured root
+/// keeps its pause semantics without traversing the link to read files.
+pub fn set_thread_path_alias(canonical: std::path::PathBuf, walked: std::path::PathBuf) {
+    if canonical == walked {
+        return;
+    }
+    THREAD_PATH_ALIASES.with(|aliases| aliases.borrow_mut().push((canonical, walked)));
+}
+
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -376,6 +391,25 @@ pub fn unregister(root: &Path) {
 /// Every gate whose root contains `path`. A path is covered by all of them: a pause signalled
 /// at the workspace root and one signalled at a nested source root both stop the same read.
 pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
+    let mut matched = gates_for_inner(path);
+    if GATE_COUNT.load(Ordering::Acquire) == 0 {
+        return matched;
+    }
+    let aliases = THREAD_PATH_ALIASES.with(|aliases| aliases.borrow().clone());
+    for (canonical, walked) in aliases {
+        let Ok(relative) = path.strip_prefix(&canonical) else { continue };
+        let mapped =
+            if relative.as_os_str().is_empty() { walked.clone() } else { walked.join(relative) };
+        for gate in gates_for_inner(&mapped) {
+            if !matched.iter().any(|existing| Arc::ptr_eq(existing, &gate)) {
+                matched.push(gate);
+            }
+        }
+    }
+    matched
+}
+
+fn gates_for_inner(path: &Path) -> Vec<Arc<PauseGate>> {
     if GATE_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }

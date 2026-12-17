@@ -1307,10 +1307,11 @@ impl GlobalState {
                             ide_host_core::FileTextSource::Disk(&text),
                         );
                         rekeyed += 1;
+                    } else {
+                        retry.push((file_id, path));
                     }
                 }
                 Ok(None) => retry.push((file_id, path)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => retry.push((file_id, path)),
             }
         }

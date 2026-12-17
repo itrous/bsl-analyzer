@@ -24,6 +24,37 @@ pub(crate) struct MetadataContextInput {
     snapshot: serde_json::Value,
 }
 
+/// Wait until source reads for a rename root may proceed without touching a paused
+/// tree. Checks both declared and canonical spellings (a workspace root pause may cover
+/// only the declared symlink path); reports cancellation when requested.
+pub(crate) fn wait_source_open(
+    root: &MetadataPlanRoot,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let is_cancelled =
+        || cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+    loop {
+        if is_cancelled() {
+            bail!("metadata rename cancelled");
+        }
+        if stdx::read_gate::wait_until_open_tree(&root.source_path, &is_cancelled)
+            == stdx::read_gate::Wait::Cancelled
+        {
+            bail!("metadata rename cancelled");
+        }
+        if stdx::read_gate::wait_until_open_tree(&root.canonical_path, &is_cancelled)
+            == stdx::read_gate::Wait::Cancelled
+        {
+            bail!("metadata rename cancelled");
+        }
+        if !stdx::read_gate::is_paused_tree(&root.source_path)
+            && !stdx::read_gate::is_paused_tree(&root.canonical_path)
+        {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn capture_project_context(project: &Project) -> Result<MetadataProjectContext> {
     if !project.root.is_absolute() {
         bail!("metadata rename requires an absolute project root");
@@ -132,6 +163,7 @@ fn capture_root(source_path: PathBuf, role: MetadataRootRole) -> Result<Metadata
 }
 
 fn capture_case_sensitivity(canonical_path: &Path) -> Result<bool> {
+    stdx::read_gate::wait_until_open_tree(canonical_path, &|| false);
     let directory = ManagedBaselineDirectory::open_project_root(canonical_path)?;
     let entries = directory.read_directory("")?;
     let mut case_sensitive = None;
@@ -148,6 +180,7 @@ fn capture_case_sensitivity(canonical_path: &Path) -> Result<bool> {
         if entries.iter().any(|candidate| candidate.name == std::ffi::OsStr::new(&alternate)) {
             continue;
         }
+        stdx::read_gate::wait_until_open_tree(canonical_path, &|| false);
         case_sensitive = Some(match std::fs::symlink_metadata(canonical_path.join(&alternate)) {
             Ok(_) => false,
             Err(error) if error.kind() == ErrorKind::NotFound => true,

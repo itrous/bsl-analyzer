@@ -842,7 +842,7 @@ fn load_configuration_from_disk<'db>(
 
     let path_str = path_input.path(db);
     let snapshot = WorkspaceConfigsInput::try_get(db).map(|input| input.snapshot(db));
-    let path = snapshot
+    let (path, walked_path) = snapshot
         .as_ref()
         .and_then(|snapshot| {
             snapshot.paths.iter().enumerate().find_map(|(index, (_, configured))| {
@@ -852,57 +852,120 @@ fn load_configuration_from_disk<'db>(
                         canonicalize_configuration_path(&root.to_string_lossy()) == *path_str
                     })
                     .then(|| {
-                        snapshot
+                        let canonical = snapshot
+                            .canonical_paths
+                            .get(index)
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| configured.clone());
+                        let walked = snapshot
                             .walked_paths
                             .get(index)
                             .filter(|path| !path.as_os_str().is_empty())
                             .cloned()
-                            .unwrap_or_else(|| configured.clone())
+                            .unwrap_or_else(|| configured.clone());
+                        (canonical, walked)
                     })
             })
         })
-        .unwrap_or_else(|| PathBuf::from(path_str));
+        .unwrap_or_else(|| (PathBuf::from(&path_str), PathBuf::from(&path_str)));
 
     tracing::warn!(?path, "METADATA LOAD: loading configuration from directory");
 
     let excluded = source_exclusions_for(db, path_input);
-    // A configuration load waits on the source pause gate. The wait consults a
-    // thread-local cancellation hook that unwinds this Salsa query, so a write that
-    // needs the snapshot released does not block until the pause ends. A dedicated
-    // pool keeps the loader off the caller's (possibly global Rayon) pool and gives
-    // its workers a cancellation hook bound to this database token, without
-    // affecting unrelated readers in the process.
-    let token = db.cancellation_token();
-    let result = with_db_cancel_hook(db, || {
-        let threads = rayon::current_num_threads().max(1);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .thread_name(|index| format!("metadata-worker-{index}"))
-            .num_threads(threads)
-            .start_handler({
-                let token = token.clone();
-                move |_| {
-                    let token = token.clone();
-                    let guard = stdx::read_gate::with_thread_cancel(move || token.is_cancelled());
-                    std::mem::forget(guard);
-                }
+    // A configuration load waits on the source pause gate. Run it on a dedicated
+    // thread with its own pool and thread-local cancellation hooks; this query polls
+    // its own Salsa cancellation (local token and shared revision flag) and unwinds
+    // while the loader and its workers stop at the next gate wait. The walked alias
+    // is installed only on those threads, so pauses covering the configured spelling
+    // still stop reads through the canonical root without changing what is loaded.
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loader_cancelled = std::sync::Arc::clone(&cancelled);
+    let loader_path = path.clone();
+    let loader_walked = (walked_path != path).then_some(walked_path);
+    let loader_snapshot = snapshot;
+    let excluded = excluded;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut handle = Some(
+        std::thread::Builder::new()
+            .name("metadata-load".into())
+            .spawn(move || {
+                stdx::read_gate::set_thread_path_alias(
+                    loader_path.clone(),
+                    loader_walked.clone().unwrap_or_else(|| loader_path.clone()),
+                );
+                let thread_flag = std::sync::Arc::clone(&loader_cancelled);
+                let _cancel = stdx::read_gate::with_thread_cancel(move || {
+                    thread_flag.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                let load = || {
+                    if include_inspection {
+                        bsl_metadata::load_from_directory_scoped_with_origins(
+                            &loader_path,
+                            &excluded,
+                            &|main| inspection_origin_for_path(loader_snapshot.as_deref(), main),
+                        )
+                    } else {
+                        bsl_metadata::load_from_directory_semantic(&loader_path, &excluded)
+                    }
+                };
+                let threads = rayon::current_num_threads().max(1);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .thread_name(|index| format!("metadata-worker-{index}"))
+                    .num_threads(threads)
+                    .start_handler({
+                        let flag = std::sync::Arc::clone(&loader_cancelled);
+                        let canonical = loader_path.clone();
+                        let walked = loader_walked.clone();
+                        move |_| {
+                            if let Some(walked) = &walked {
+                                stdx::read_gate::set_thread_path_alias(
+                                    canonical.clone(),
+                                    walked.clone(),
+                                );
+                            }
+                            let flag = std::sync::Arc::clone(&flag);
+                            let guard = stdx::read_gate::with_thread_cancel(move || {
+                                flag.load(std::sync::atomic::Ordering::SeqCst)
+                            });
+                            std::mem::forget(guard);
+                        }
+                    })
+                    .build();
+                let result = match pool {
+                    Ok(pool) => pool.install(load),
+                    Err(_) => load(),
+                };
+                let _ = sender.send(result);
             })
-            .build();
-        let load = || {
-            if include_inspection {
-                bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
-                    inspection_origin_for_path(snapshot.as_deref(), main)
-                })
-            } else {
-                bsl_metadata::load_from_directory_semantic(&path, &excluded)
+            .expect("spawn metadata loader"),
+    );
+    let result = loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    db.unwind_if_revision_cancelled();
+                }))
+                .err();
+                if let Some(payload) = payload {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(handle) = handle.take() {
+                        let _ = handle.join();
+                    }
+                    std::panic::resume_unwind(payload);
+                }
             }
-        };
-        let result = match pool {
-            Ok(pool) => pool.install(load),
-            Err(_) => load(),
-        };
-        db.unwind_if_revision_cancelled();
-        result
-    });
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(bsl_metadata::MetadataError::InvalidFormat(
+                    "metadata loader thread ended without a result".to_owned(),
+                ));
+            }
+        }
+    };
+    if let Some(handle) = handle.take() {
+        let _ = handle.join();
+    }
     let config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")

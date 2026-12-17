@@ -47,10 +47,12 @@ pub(crate) fn capture_metadata_snapshot(
     for root in snapshot.roots.clone() {
         check_cancelled(cancelled)?;
         verify_root_binding(&root)?;
+        super::context::wait_source_open(&root, Some(cancelled))?;
         let directory = ManagedBaselineDirectory::open_project_root(&root.canonical_path)?;
         let mut pending = vec![PathBuf::new()];
         while let Some(relative) = pending.pop() {
             check_cancelled(cancelled)?;
+            super::context::wait_source_open(&root, Some(cancelled))?;
             let entries = directory.read_directory(&portable_path(&relative)?)?;
             let mut roster = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -67,6 +69,7 @@ pub(crate) fn capture_metadata_snapshot(
                     MetadataDirectoryEntryKind::Directory
                 } else if entry.kind == ManagedDirectoryEntryKind::File {
                     let stored_path = portable_path(&relative_file)?;
+                    super::context::wait_source_open(&root, Some(cancelled))?;
                     let file = directory.open_file(&stored_path).with_context(|| {
                         format!("cannot capture metadata source {}", relative_file.display())
                     })?;

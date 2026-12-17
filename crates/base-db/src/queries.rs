@@ -96,6 +96,15 @@ pub fn read_disk_text_cancellable(
     }
 }
 
+/// Non-blocking variant of [`read_disk_text_aliased`]: `Ok(None)` means a pause
+/// covers the canonical or walked spelling and the caller should refuse or defer.
+pub fn read_disk_text_unless_paused_aliased(
+    canonical: &Path,
+    walked: &Path,
+) -> std::io::Result<Option<String>> {
+    stdx::read_gate::read_to_string_unless_paused_aliased(canonical, walked)
+}
+
 /// [`read_disk_text`] against `canonical` while honouring a pause covering `walked` too.
 pub fn read_disk_text_aliased(canonical: &Path, walked: &Path) -> std::io::Result<String> {
     let bytes = stdx::read_gate::read_aliased(canonical, walked)?;

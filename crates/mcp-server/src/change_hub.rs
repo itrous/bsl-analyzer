@@ -1271,6 +1271,11 @@ impl Scope {
 
     /// Whether a change to `path` may be recorded for consumers.
     fn may_record(&self, path: &Path) -> bool {
+        if path.components().any(|component| {
+            component.as_os_str() == std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR)
+        }) {
+            return false;
+        }
         !self.is_excluded(path) && (self.may_walk(path) || self.is_project_config(path))
     }
 
@@ -1751,6 +1756,11 @@ fn collect_subtree_noting(
     // already full of files must not be read inside an exclusion, under any spelling.
     let mut pruned = project_model::ResolvedDirs::default();
     let walk = WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
+        if entry.depth() > 0
+            && entry.file_name() == std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR)
+        {
+            return false;
+        }
         if entry.file_type().is_dir() || entry.depth() == 0 || entry.path_is_symlink() {
             !user_excluded.prunes_walked_dir(entry.path(), entry.path_is_symlink(), &mut pruned)
         } else {

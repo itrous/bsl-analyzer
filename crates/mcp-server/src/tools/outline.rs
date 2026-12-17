@@ -452,8 +452,16 @@ pub(crate) fn answer(
         Ok(file) => file,
         Err(refusal) => return Ok(refusal.into_result(mode)),
     };
-    let text = match base_db::read_disk_text_aliased(&file.abs, &file.walked) {
-        Ok(text) => text,
+    let text = match base_db::read_disk_text_unless_paused_aliased(&file.abs, &file.walked) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return Ok(Refusal {
+                error: FileError::Unreadable,
+                detail: "source files are paused; retry after the pause".to_owned(),
+                path: file.spelling,
+            }
+            .into_result(mode))
+        }
         // Gone between the check above and the read: the file the caller named is not there,
         // which is the same fact `not_in_workspace` reports, not a reading failure.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
