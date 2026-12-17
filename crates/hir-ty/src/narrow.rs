@@ -252,11 +252,11 @@ impl<'db> NarrowingTransfer<'db> {
             }
             Guard::ValueFilled { var } => {
                 if on_true {
-                    let Some(&base) = self.base_types.get(&fold_name(var)) else {
+                    let Some(current) = self.current_arms(state, var) else {
                         return;
                     };
-                    let residual = ty_difference_unfilled_witnesses(self.db, base);
-                    if *residual != *arm_set_from_type_id(self.db, base) {
+                    let residual = ty_difference_unfilled_witnesses(self.db, &current);
+                    if *residual != *current {
                         insert_if_informative(state, var, residual);
                     }
                 }
@@ -306,32 +306,31 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
 
+    /// The type `var` carries at this point: the flow-sensitive arm set when the state holds one,
+    /// and the first-occurrence base only when it does not.
+    ///
+    /// Reading the base where the state has an answer resurrects arms an earlier check already
+    /// ruled out.
+    fn current_arms(&self, state: &NarrowState, var: &Name) -> Option<Box<[TypeId]>> {
+        let folded = fold_name(var);
+        if let Some(arms) = state.narrowed.get(&folded) {
+            return Some(arms.clone());
+        }
+        let &base = self.base_types.get(&folded)?;
+        Some(arm_set_from_type_id(self.db, base))
+    }
+
     fn complement_of(&self, state: &NarrowState, var: &Name, matched: TypeId) -> Box<[TypeId]> {
-        // The tracked arm set is the flow-sensitive type at this point —
-        // subtract from it when it actually carries the matched arm (the
-        // first-occurrence base below may be a single assignment's type and
-        // miss arms that joined in later).
-        if let Some(arms) = state.narrowed.get(&fold_name(var)) {
-            if is_unknown_arms(arms) {
-                return unknown_arms();
-            }
-        }
-        if !is_array_kind(self.db, matched) {
-            if let Some(arms) = state.narrowed.get(&fold_name(var)) {
-                if arms.contains(&matched) {
-                    let remaining: Vec<TypeId> =
-                        arms.iter().copied().filter(|m| *m != matched).collect();
-                    return normalize_arms(self.db, remaining);
-                }
-            }
-        }
-        let Some(&base) = self.base_types.get(&fold_name(var)) else {
+        let Some(arms) = self.current_arms(state, var) else {
             return Box::new([]);
         };
-        if is_array_kind(self.db, matched) {
-            return ty_difference_array_aware(self.db, base);
+        if is_unknown_arms(&arms) {
+            return unknown_arms();
         }
-        ty_difference(self.db, base, matched)
+        if is_array_kind(self.db, matched) {
+            return ty_difference_array_aware(self.db, &arms);
+        }
+        ty_difference(self.db, &arms, matched)
     }
 
     fn infer_rhs_type(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> Box<[TypeId]> {
@@ -492,41 +491,26 @@ fn fold_name(n: &Name) -> Name {
     Name::new(&n.as_str().fold_lower())
 }
 
-fn ty_difference(db: &dyn TypeKernelDb, base: TypeId, matched: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| *m != matched).collect();
-            normalize_arms(db, remaining)
-        }
-        _ => Box::new([]),
-    }
+/// `arms` without `matched`; an arm set that does not carry it is returned as it is, since
+/// there is nothing to subtract.
+fn ty_difference(db: &dyn TypeKernelDb, arms: &[TypeId], matched: TypeId) -> Box<[TypeId]> {
+    let remaining: Vec<TypeId> = arms.iter().copied().filter(|m| *m != matched).collect();
+    normalize_arms(db, remaining)
 }
 
-fn ty_difference_unfilled_witnesses(db: &dyn TypeKernelDb, base: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| !is_unfilled_witness(db, *m)).collect();
-            normalize_arms(db, remaining)
-        }
-        _ => Box::new([]),
-    }
+fn ty_difference_unfilled_witnesses(db: &dyn TypeKernelDb, arms: &[TypeId]) -> Box<[TypeId]> {
+    let remaining: Vec<TypeId> =
+        arms.iter().copied().filter(|m| !is_unfilled_witness(db, *m)).collect();
+    normalize_arms(db, remaining)
 }
 
 fn is_unfilled_witness(db: &dyn TypeKernelDb, id: TypeId) -> bool {
     matches!(db.lookup_type(id), TypeKind::Undefined | TypeKind::Null)
 }
 
-fn ty_difference_array_aware(db: &dyn TypeKernelDb, base: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| !is_array_kind(db, *m)).collect();
-            normalize_arms(db, remaining)
-        }
-        _ => Box::new([]),
-    }
+fn ty_difference_array_aware(db: &dyn TypeKernelDb, arms: &[TypeId]) -> Box<[TypeId]> {
+    let remaining: Vec<TypeId> = arms.iter().copied().filter(|m| !is_array_kind(db, *m)).collect();
+    normalize_arms(db, remaining)
 }
 
 /// Narrowing over `body` along `cfg`, the graph its caller holds for it.
@@ -778,6 +762,7 @@ pub fn refine_by_short_circuit_guard(
     expr_idx: ExprIdx,
     name: &Name,
     base: TypeId,
+    may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
 ) -> TypeId {
     let ops: Vec<ShortCircuit> = body
         .exprs_iter()
@@ -787,9 +772,14 @@ pub fn refine_by_short_circuit_guard(
             _ => None,
         })
         .collect();
-    refine_through_short_circuits(db, body, &ops, expr_idx, name, base)
+    refine_through_short_circuits(db, body, &ops, expr_idx, name, base, may_have_been_rebound)
 }
 
+/// Walks the lazy operators enclosing `expr_idx` from the outermost inwards, which is the order
+/// their operands are evaluated in, so what an earlier operand proved is applied before what a
+/// later one did. A fact about `name` is dropped when a call inside any operand evaluated after
+/// its own, up to the one holding the read, may have rebound the name: it describes the value
+/// from before that call.
 fn refine_through_short_circuits(
     db: &dyn TypeKernelDb,
     body: &Body,
@@ -797,23 +787,63 @@ fn refine_through_short_circuits(
     expr_idx: ExprIdx,
     name: &Name,
     base: TypeId,
+    may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
 ) -> TypeId {
+    let mut enclosing: Vec<&ShortCircuit> = ops
+        .iter()
+        .filter(|(lhs, rhs, _)| {
+            expr_covers_expr(body, *lhs, expr_idx) || expr_covers_expr(body, *rhs, expr_idx)
+        })
+        .collect();
+    if enclosing.is_empty() {
+        return base;
+    }
+    // An operator nested in another sits inside one of the other's operands.
+    let depth = |op: &&ShortCircuit| {
+        enclosing
+            .iter()
+            .filter(|outer| {
+                outer.0 != op.0
+                    && (expr_covers_expr(body, outer.0, op.0)
+                        || expr_covers_expr(body, outer.1, op.0))
+            })
+            .count()
+    };
+    let mut ordered: Vec<(usize, &ShortCircuit)> =
+        enclosing.iter().map(|op| (depth(op), *op)).collect();
+    ordered.sort_by_key(|(depth, _)| *depth);
+    enclosing = ordered.into_iter().map(|(_, op)| op).collect();
+
+    // Only an operator whose right operand holds the read lends it a guarantee.
+    let guarding: Vec<(ExprIdx, Vec<(Guard, bool)>)> = enclosing
+        .iter()
+        .filter(|(_, rhs, _)| expr_covers_expr(body, *rhs, expr_idx))
+        .map(|(lhs, _, is_and)| {
+            let mut facts = Vec::new();
+            collect_operand_guards(body, *lhs, *is_and, &mut facts);
+            facts.retain(|(guard, _)| guard_var(guard).eq_ignore_case(name));
+            (*lhs, facts)
+        })
+        .collect();
+    if guarding.iter().all(|(_, facts)| facts.is_empty()) {
+        return base;
+    }
+
+    // Whether a call in this operand or in a later one on the way to the read may have
+    // rebound the name; asked from the innermost level outwards and stopped at the first yes.
+    let mut rebound_after = vec![false; guarding.len()];
+    let mut rebound = false;
+    for (level, (lhs, _)) in guarding.iter().enumerate().rev() {
+        rebound = rebound || may_have_been_rebound(name, *lhs);
+        rebound_after[level] = rebound;
+    }
+
     let mut refined = base;
-    for &(lhs, rhs, is_and) in ops {
-        if !expr_covers_expr(body, rhs, expr_idx) {
+    for ((_, facts), rebound) in guarding.iter().zip(rebound_after) {
+        if rebound {
             continue;
         }
-        // The left operand may have rewritten the variable (`Свойство("К", Х)`), and then what it
-        // proved is about the value before the write.
-        if expression_writes_property_output(body, lhs, name) {
-            continue;
-        }
-        let mut facts = Vec::new();
-        collect_operand_guards(body, lhs, is_and, &mut facts);
         for (guard, holds) in facts {
-            if !guard_var(&guard).eq_ignore_case(name) {
-                continue;
-            }
             // Only a union can lose an arm, the way the ternary reads it; a type check also
             // fixes the type of a value that carries one, and a check on a name nothing
             // resolves must not leave the type from before it standing.
@@ -822,7 +852,7 @@ fn refine_through_short_circuits(
             if !is_type_check && !matches!(db.lookup_type(refined), TypeKind::Union(_)) {
                 continue;
             }
-            refined = refine_type_by_guard(db, &guard, holds, name, refined);
+            refined = refine_type_by_guard(db, guard, *holds, name, refined);
         }
     }
     refined
@@ -1056,56 +1086,6 @@ fn push_branch_guards(
     }
 }
 
-/// Whether the branches of the `Если` `root` may rewrite the variable `name`: an assignment to
-/// it, a call taking it bare as an argument (which may write it back), a loop, `Выполнить`, or a
-/// label a jump could land on. When none does, the value `name` holds anywhere inside the
-/// branches is the one the condition tested.
-pub fn name_may_change_within(body: &Body, root: StmtIdx, name: &Name) -> bool {
-    body.stmts_iter().any(|(stmt_id, stmt)| {
-        let idx = stmt_id.to_idx();
-        if idx == root || !stmt_covers_stmt(body, root, idx) {
-            return false;
-        }
-        let rewrites = match stmt {
-            Stmt::Assign { target, .. } => {
-                matches!(body.expr_idx(*target), Expr::Path(n) if n.eq_ignore_case(name))
-            }
-            Stmt::For { .. }
-            | Stmt::ForEach { .. }
-            | Stmt::Execute { .. }
-            | Stmt::Goto(_)
-            | Stmt::Label(_) => true,
-            _ => false,
-        };
-        if rewrites {
-            return true;
-        }
-        let mut passed = false;
-        for_each_stmt_expr_root(body, idx, &mut |expr| {
-            passed |= passes_name_as_argument(body, expr, name);
-        });
-        passed
-    })
-}
-
-fn passes_name_as_argument(body: &Body, expr: ExprIdx, name: &Name) -> bool {
-    let takes_it = |args: &[ExprIdx]| {
-        args.iter()
-            .any(|arg| matches!(body.expr_idx(*arg), Expr::Path(n) if n.eq_ignore_case(name)))
-    };
-    let direct = match body.expr_idx(expr) {
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::New { args, .. } => {
-            takes_it(args)
-        }
-        _ => false,
-    };
-    let mut nested = false;
-    for_each_expr_child(body, expr, &mut |child| {
-        nested |= passes_name_as_argument(body, child, name);
-    });
-    direct || nested
-}
-
 /// Whether `target` is `root` itself or one of the statements nested in it.
 pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     if root == target {
@@ -1127,6 +1107,53 @@ pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
         | Stmt::For { body: inner, .. }
         | Stmt::ForEach { body: inner, .. } => covers(inner),
         Stmt::Try { body: inner, except } => covers(inner) || covers(except),
+        _ => false,
+    }
+}
+
+/// Whether the branch of the `Если` `root` that holds `use_stmt` rebinds `name` in a way
+/// reaching definitions cannot attribute to a statement: a `Для` / `Для Каждого` whose loop
+/// variable is `name` (its definition carries a binding, not a statement). Sibling branches
+/// are never entered together with this one, so they are not walked.
+///
+/// A label needs no check here: `push_branch_guards` already gives a branch holding one no
+/// guard at all, so a jump back into the branch never reaches a narrowed receiver.
+pub fn loop_variable_rebinds_within(
+    body: &Body,
+    root: StmtIdx,
+    use_stmt: StmtIdx,
+    name: &Name,
+) -> bool {
+    let Stmt::If(if_stmt) = body.stmt_idx(root) else {
+        return false;
+    };
+    let mut branches: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
+    branches.extend(if_stmt.elsif_branches.iter().map(|(_, branch)| &branch[..]));
+    branches.extend(if_stmt.else_branch.as_deref());
+    branches
+        .into_iter()
+        .filter(|stmts| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
+        .any(|stmts| stmts.iter().any(|s| loop_variable_within(body, *s, name)))
+}
+
+fn loop_variable_within(body: &Body, stmt: StmtIdx, name: &Name) -> bool {
+    let any = |stmts: &[StmtIdx]| stmts.iter().any(|s| loop_variable_within(body, *s, name));
+    match body.stmt_idx(stmt) {
+        Stmt::If(if_stmt) => {
+            any(&if_stmt.then_branch)
+                || if_stmt.elsif_branches.iter().any(|(_, branch)| any(branch))
+                || if_stmt.else_branch.as_ref().is_some_and(|branch| any(branch))
+        }
+        Stmt::PreprocIf(pre) => {
+            any(&pre.then_branch)
+                || pre.elsif_branches.iter().any(|(_, _, branch)| any(branch))
+                || pre.else_branch.as_ref().is_some_and(|branch| any(branch))
+        }
+        Stmt::While { body: inner, .. } => any(inner),
+        Stmt::For { var, body: inner, .. } | Stmt::ForEach { var, body: inner, .. } => {
+            body.binding_idx(*var).name.eq_ignore_case(name) || any(inner)
+        }
+        Stmt::Try { body: inner, except } => any(inner) || any(except),
         _ => false,
     }
 }
@@ -1255,7 +1282,7 @@ fn stmt_covers_expr(body: &Body, stmt_idx: StmtIdx, target: ExprIdx) -> bool {
     found
 }
 
-fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
+pub(crate) fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
     if root == target {
         return true;
     }
@@ -1359,11 +1386,20 @@ impl NarrowExprIndex {
         expr_idx: ExprIdx,
         name: &Name,
         base: TypeId,
+        may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
     ) -> TypeId {
         if self.short_circuit_ops.is_empty() {
             return base;
         }
-        refine_through_short_circuits(db, body, &self.short_circuit_ops, expr_idx, name, base)
+        refine_through_short_circuits(
+            db,
+            body,
+            &self.short_circuit_ops,
+            expr_idx,
+            name,
+            base,
+            may_have_been_rebound,
+        )
     }
 
     /// Indexed equivalent of [`refine_by_ternary_guard`].
@@ -2220,7 +2256,7 @@ mod tests {
     }
 
     fn refined_use(db: &dyn TypeKernelDb, b: &ExprBuilder, x: ExprIdx, base: TypeId) -> TypeId {
-        refine_by_short_circuit_guard(db, &b.body, x, &Name::new("Х"), base)
+        refine_by_short_circuit_guard(db, &b.body, x, &Name::new("Х"), base, &mut |_, _| false)
     }
 
     #[test]
@@ -2449,6 +2485,50 @@ mod tests {
     }
 
     #[test]
+    fn apply_guard_value_filled_true_after_narrowing_subtracts_from_the_narrowed_set() {
+        let db = kdb();
+        let base = db.union(vec![db.string(None, false), db.undefined(), db.null()]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let mut s = NarrowState::new();
+        // An earlier check already ruled `Null` out; the base still carries it.
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            arm_set(&db, vec![db.string(None, false), db.undefined()]),
+        );
+        tr.apply_guard(&mut s, &Guard::ValueFilled { var: Name::new("Х") }, true);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+
+        // The narrowed set has no witness left: the base must not bring them back.
+        let mut s = NarrowState::new();
+        s.narrowed.insert(fold_name(&Name::new("Х")), arm_set(&db, vec![db.string(None, false)]));
+        tr.apply_guard(&mut s, &Guard::ValueFilled { var: Name::new("Х") }, true);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+    }
+
+    #[test]
+    fn apply_guard_not_equal_check_on_an_arm_already_absent_keeps_the_current_arms() {
+        let db = kdb();
+        let base = db.union(vec![db.number(None, None), db.string(None, false), db.undefined()]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let mut s = NarrowState::new();
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            arm_set(&db, vec![db.number(None, None), db.string(None, false)]),
+        );
+        tr.apply_guard(&mut s, &Guard::IsNotUndefined { var: Name::new("Х") }, true);
+        let expected = db.union(vec![db.number(None, None), db.string(None, false)]);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(expected));
+
+        // The same holds for a type check on a name the current set does not carry.
+        tr.apply_guard(
+            &mut s,
+            &Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Дата".to_string() },
+            true,
+        );
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(expected));
+    }
+
+    #[test]
     fn apply_guard_value_filled_true_preserves_prior_overlay_when_no_witness() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
@@ -2463,7 +2543,7 @@ mod tests {
     fn ty_difference_union_minus_member_collapses_to_singleton() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let arms = ty_difference(&db, base, db.string(None, false));
+        let arms = ty_difference(&db, &arm_set_from_type_id(&db, base), db.string(None, false));
         assert_eq!(type_id_of_arms(&db, &arms), db.number(None, None));
     }
 
@@ -2471,7 +2551,8 @@ mod tests {
     fn ty_difference_union_minus_missing_member_returns_whole_union() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let arms = ty_difference(&db, base, db.date(DateComponent::DateTime));
+        let arms =
+            ty_difference(&db, &arm_set_from_type_id(&db, base), db.date(DateComponent::DateTime));
         assert_eq!(type_id_of_arms(&db, &arms), base);
     }
 
@@ -2483,7 +2564,7 @@ mod tests {
             db.string(None, false),
             db.date(DateComponent::DateTime),
         ]);
-        let arms = ty_difference(&db, base, db.string(None, false));
+        let arms = ty_difference(&db, &arm_set_from_type_id(&db, base), db.string(None, false));
         let expected = db.union(vec![db.number(None, None), db.date(DateComponent::DateTime)]);
         assert_eq!(type_id_of_arms(&db, &arms), expected);
     }
@@ -2493,8 +2574,10 @@ mod tests {
         let db = kdb();
         let s = db.string(None, false);
         let n = db.number(None, None);
-        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, s, s)), db.unknown());
-        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, s, n)), db.unknown());
+        let arms = arm_set_from_type_id(&db, s);
+        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, &arms, s)), db.unknown());
+        // Nothing to subtract: the arm set stays as it is rather than collapsing to unknown.
+        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, &arms, n)), s);
     }
 
     #[test]
@@ -2502,7 +2585,10 @@ mod tests {
         let db = kdb();
         let base = db.union(vec![db.string(None, false), db.undefined(), db.null()]);
         assert_eq!(
-            type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, base)),
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, base))
+            ),
             db.string(None, false)
         );
     }
@@ -2517,16 +2603,28 @@ mod tests {
             db.null(),
         ]);
         let expected = db.union(vec![db.number(None, None), db.string(None, false)]);
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, base)), expected);
+        assert_eq!(
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, base))
+            ),
+            expected
+        );
     }
 
     #[test]
-    fn ty_difference_unfilled_witnesses_non_union_collapses_to_unknown() {
+    fn ty_difference_unfilled_witnesses_single_arm_keeps_filled_and_drops_witness() {
         let db = kdb();
         let s = db.string(None, false);
         let u = db.undefined();
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, s)), db.unknown());
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, u)), db.unknown());
+        let unfilled = |id| {
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, id)),
+            )
+        };
+        assert_eq!(unfilled(s), s);
+        assert_eq!(unfilled(u), db.unknown());
     }
 
     #[test]
@@ -2543,10 +2641,9 @@ mod tests {
     fn ty_difference_chain_to_exhaustion_stays_sound() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let step1 = ty_difference(&db, base, db.number(None, None));
+        let step1 = ty_difference(&db, &arm_set_from_type_id(&db, base), db.number(None, None));
         assert_eq!(type_id_of_arms(&db, &step1), db.string(None, false));
-        let step1_id = db.union(step1.to_vec());
-        let step2 = ty_difference(&db, step1_id, db.string(None, false));
+        let step2 = ty_difference(&db, &step1, db.string(None, false));
         assert_eq!(type_id_of_arms(&db, &step2), db.unknown());
     }
 

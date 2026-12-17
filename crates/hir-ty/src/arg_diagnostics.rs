@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use base_db::FileIdInput;
 use dataflow::reaching_defs::{DefSite, ReachingDefsResult};
 use hir_def::body::Body;
-use hir_def::hir::{Expr, Stmt};
+use hir_def::hir::{Expr, ExprIdx, Stmt};
 use hir_def::{
-    BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, ModuleId, StmtId,
+    BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, ModuleId, Name, StmtId,
 };
 use rustc_hash::FxHashMap;
 use stdx::case::CaseExt;
@@ -164,7 +164,7 @@ fn body_arg_diagnostics(
             .iter()
             .map(|arg_id| {
                 let base = expr_types.get(arg_id).copied().unwrap_or_else(|| db.unknown());
-                narrow_arg(db, narrowing_enabled, narrow_pair, body, *arg_id, base)
+                narrow_arg(db, narrowing_enabled, narrow_pair, body, *arg_id, base, &mut values)
             })
             .collect();
 
@@ -197,6 +197,7 @@ fn narrow_arg(
     body: &Body,
     expr_id: ExprId,
     base: TypeId,
+    values: &mut DocumentedValues<'_>,
 ) -> TypeId {
     if !narrowing_enabled {
         return base;
@@ -204,16 +205,24 @@ fn narrow_arg(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
+    let mut rebound = |name: &Name, within: ExprIdx| values.rebound_within(expr_id, name, within);
     match narrow {
         Some((result, index)) => {
             let flow =
                 index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
             let flow = index.refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow);
-            index.refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow)
+            index.refine_by_short_circuit_guard(
+                db,
+                body,
+                expr_id.to_idx(),
+                name,
+                flow,
+                &mut rebound,
+            )
         }
         None => {
             let flow = refine_by_ternary_guard(db, body, expr_id.to_idx(), name, base);
-            refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow)
+            refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow, &mut rebound)
         }
     }
 }
@@ -355,6 +364,54 @@ impl<'a> DocumentedValues<'a> {
             read,
             stmt,
         )
+    }
+
+    /// Whether a call inside `within` may have rebound `name` before the read `read` is
+    /// evaluated: a by-reference or unattested argument of a call that sits in that expression.
+    /// The call holding the read writes only after its arguments are read, so it never counts.
+    /// Without a reaching-definitions solution the absence of such a call is unproven.
+    fn rebound_within(&mut self, read: ExprId, name: &Name, within: ExprIdx) -> bool {
+        use dataflow::reaching_defs::WriteEventKind;
+
+        if hir_def::body::events::hir_suppressed(self.body) {
+            return true;
+        }
+        let Some(defs) = self.flow.executable_reaching_defs(self.db) else {
+            return true;
+        };
+        let index = self.enclosing_stmt.get_or_init(|| self.body.build_enclosing_stmt_index());
+        let Some(stmt) = index.get(read.into_raw().into_u32() as usize).copied().flatten() else {
+            return true;
+        };
+        let Some(reaching) = crate::possible_writes::defs_reaching_read(
+            self.body,
+            &defs,
+            &name.as_str().fold_lower(),
+            read,
+            stmt,
+        ) else {
+            return true;
+        };
+        reaching.iter().any(|def| {
+            let DefSite::MayWrite(id) = def.def_site else {
+                return false;
+            };
+            let rebinds =
+                crate::possible_writes::rebinding(self.db, self.body, self.bindings, &defs, def)
+                    .is_some_and(|rebinding| {
+                        rebinding != crate::possible_writes::Rebinding::Cannot
+                    });
+            if !rebinds {
+                return false;
+            }
+            match defs.write(id).map(|write| write.kind) {
+                Some(WriteEventKind::Argument { call, .. }) => {
+                    crate::narrow::expr_covers_expr(self.body, within, call.to_idx())
+                }
+                Some(WriteEventKind::Execute) => false,
+                None => true,
+            }
+        })
     }
 
     fn reaching(&mut self) -> Option<Arc<ReachingDefsResult>> {

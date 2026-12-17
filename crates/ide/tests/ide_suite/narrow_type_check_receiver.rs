@@ -152,3 +152,218 @@ fn a_rewrite_inside_the_checked_branch_leaves_the_assigned_type_standing() {
     let got = unresolved(text);
     assert_eq!(got.len(), 1, "the object assigned inside the branch is not form data: {got:?}");
 }
+
+fn unresolved_with_narrowing(text: &str, enabled: bool) -> Vec<String> {
+    let (mut db, file_id) = setup(text);
+    db.set_type_narrowing_enabled(enabled);
+    db.infer(file_id)
+        .diagnostics
+        .iter()
+        .filter_map(|(_, d)| match d {
+            InferenceDiagnostic::UnresolvedMethodCall { method_name, receiver_name, .. } => {
+                Some(format!("{} у {}", method_name.as_str(), receiver_name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The switch that turns narrowing off must reach the receiver typing too: with it off, the
+/// stale type of the defaulting assignment stands and the call is reported again.
+#[test]
+fn the_narrowing_switch_off_restores_the_stale_receiver_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = defaulted_source("ДанныеФормыСтруктура", PROPERTY_CALL);
+    let on = unresolved_with_narrowing(&text, true);
+    assert!(on.is_empty(), "control: with narrowing on the call is typed by the check: {on:?}");
+
+    let off = unresolved_with_narrowing(&text, false);
+    assert_eq!(off.len(), 1, "with narrowing off the check no longer types the receiver: {off:?}");
+}
+
+fn parameter_under_check(call: &str) -> String {
+    format!(
+        r#"
+Процедура Тест(Параметр) Экспорт
+    Если ТипЗнч(Параметр) = Тип("Структура") Тогда
+        Параметр.{call};
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// A parameter has no definition that establishes a type, which used to let the branch guard
+/// silence every miss; the type the check proved is authoritative regardless.
+#[test]
+fn a_miss_on_a_proven_type_is_reported_for_an_untyped_parameter() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&parameter_under_check("НесуществующийМетод()"));
+    assert_eq!(got, vec!["НесуществующийМетод у Структура".to_string()], "{got:?}");
+}
+
+#[test]
+fn an_existing_method_on_a_proven_type_stays_silent_for_an_untyped_parameter() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&parameter_under_check(r#"Вставить("Ключ", 1)"#));
+    assert!(got.is_empty(), "{got:?}");
+}
+
+/// A check that names the type inference already holds must not flatten it: the query result
+/// carries its columns, and the bare checked type has none, so the selection read under the
+/// check would lose its projection.
+#[test]
+fn a_confirming_check_keeps_the_columns_of_a_query_result() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест() Экспорт
+    Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Поле");
+    Результат = Запрос.Выполнить();
+    Если ТипЗнч(Результат) = Тип("РезультатЗапроса") Тогда
+        Выборка = Результат.Выбрать();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(text);
+    let ty = db.infer(file_id).var_types.get("выборка").copied().expect("выборка is inferred");
+    let facade = hir::Type::from_id(&db, file_id, ty);
+    assert!(
+        facade.is_query_projection(),
+        "the selection must keep the columns of the query result the check confirmed"
+    );
+}
+
+/// The receiver is fixed by the check, and `Изменить` may take `Х` by reference; the callee is
+/// declared per test.
+fn rewrite_source(branch: &str, otherwise: &str, callee: &str) -> String {
+    format!(
+        r#"
+{callee}
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("ДанныеФормыСтруктура") Тогда
+{branch}
+    Иначе
+{otherwise}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+const BY_REF_CALLEE: &str = "Процедура Изменить(Параметр)\nКонецПроцедуры";
+const BY_VAL_CALLEE: &str = "Процедура Изменить(Знач Параметр)\nКонецПроцедуры";
+const USE: &str = "        Х.Свойство(\"Организация\", Значение);";
+
+/// A write in the sibling branch cannot reach the read, so it does not undo the check.
+#[test]
+fn a_write_in_a_sibling_branch_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = rewrite_source(USE, "        Изменить(Х);", BY_REF_CALLEE);
+    let got = unresolved(&text);
+    assert!(got.is_empty(), "the sibling branch writes a value this branch never sees: {got:?}");
+}
+
+/// Control for the sibling case: the same write placed before the read in the checked branch
+/// does reach it, and the receiver is typed by its definition again.
+#[test]
+fn a_by_reference_call_before_the_use_in_the_same_branch_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("        Изменить(Х);\n{USE}");
+    let got = unresolved(&rewrite_source(&branch, "        Сообщить(\"-\");", BY_REF_CALLEE));
+    assert_eq!(got.len(), 1, "the callee may have replaced the checked value: {got:?}");
+}
+
+/// Control on the passing direction: a `Знач` parameter cannot write the argument back.
+#[test]
+fn a_by_value_call_before_the_use_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("        Изменить(Х);\n{USE}");
+    let got = unresolved(&rewrite_source(&branch, "        Сообщить(\"-\");", BY_VAL_CALLEE));
+    assert!(got.is_empty(), "a by-value parameter leaves the checked value alone: {got:?}");
+}
+
+/// A write before the `Если` is what the condition tested, so it leaves the fact standing.
+#[test]
+fn a_by_reference_call_before_the_check_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = rewrite_source(USE, "        Сообщить(\"-\");", BY_REF_CALLEE)
+        .replace("    Х = ЭтотОбъект;\n", "    Х = ЭтотОбъект;\n    Изменить(Х);\n");
+    let got = unresolved(&text);
+    assert!(got.is_empty(), "the check tested the value after the call: {got:?}");
+}
+
+/// The assignment half: a definition made inside the branch before the read is another value.
+#[test]
+fn an_assignment_before_the_use_in_the_same_branch_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("        Х = ЭтотОбъект;\n{USE}");
+    let got = unresolved(&rewrite_source(&branch, "        Сообщить(\"-\");", BY_VAL_CALLEE));
+    assert_eq!(got.len(), 1, "the object assigned inside the branch is not form data: {got:?}");
+}
+
+const LOOP_OVER_X: &str =
+    "        Для Каждого Х Из Метаданные.Справочники Цикл\n            Сообщить(\"-\");\n        КонецЦикла;";
+const LOOP_OVER_OTHER: &str =
+    "        Для Каждого Элемент Из Метаданные.Справочники Цикл\n            Сообщить(\"-\");\n        КонецЦикла;";
+const MISS: &str = "        Х.НесуществующийМетод();";
+const MISS_ON_CHECKED_TYPE: &str = "НесуществующийМетод у Структура";
+
+/// The receiver is fixed to `Структура`, which lacks the method, so a report that names
+/// `Структура` is the narrowing standing; a loop that rebinds the name leaves the receiver
+/// with a definition inference cannot type, and a miss on it is unprovable.
+fn loop_source(branch: &str, otherwise: &str) -> String {
+    rewrite_source(branch, otherwise, BY_VAL_CALLEE).replace("ДанныеФормыСтруктура", "Структура")
+}
+
+/// A loop variable's definition carries a binding, not a statement, so reaching definitions
+/// cannot say it sits inside the branch; the loop itself is what rebinds the name.
+#[test]
+fn a_loop_binding_the_name_before_the_use_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("{LOOP_OVER_X}\n{MISS}");
+    let got = unresolved(&loop_source(&branch, "        Сообщить(\"-\");"));
+    assert!(got.is_empty(), "the loop replaced the checked value: {got:?}");
+}
+
+/// Control: a loop binding another name leaves the checked value alone.
+#[test]
+fn a_loop_binding_another_name_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("{LOOP_OVER_OTHER}\n{MISS}");
+    let got = unresolved(&loop_source(&branch, "        Сообщить(\"-\");"));
+    assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the check still fixes the type");
+}
+
+/// Control: a loop over the name in the sibling branch is not on the path to the read.
+#[test]
+fn a_loop_in_a_sibling_branch_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&loop_source(MISS, LOOP_OVER_X));
+    assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the sibling loop is never entered");
+}

@@ -2778,6 +2778,33 @@ impl<'db> InferenceContext<'db> {
         id == self.db.unknown()
     }
 
+    /// The arms of `inferred` that a check proving `checked` leaves standing, or `None` when
+    /// none is assignable to it. `Результат` of `Выполнить()` is a query result or
+    /// `Неопределено`, and `ТипЗнч(Результат) = Тип("РезультатЗапроса")` keeps the first arm
+    /// whole, columns included; a type nothing resolves proves nothing and confirms nothing.
+    fn confirmed_by_type_check(&self, inferred: TypeId, checked: TypeId) -> Option<TypeId> {
+        if self.is_unknown(inferred) || self.is_unknown(checked) {
+            return None;
+        }
+        // A query result with columns is its own kind, not the platform object `Тип("РезультатЗапроса")`
+        // names, so assignability alone never confirms it: the platform name is the shared answer.
+        let checked_key = crate::method_lookup::platform_type_key_id(self.db, checked);
+        let assignable = |ty: TypeId| {
+            crate::subtype::is_assignable(self.db, ty, checked)
+                || crate::method_lookup::platform_type_key_id(self.db, ty)
+                    .zip(checked_key.as_deref())
+                    .is_some_and(|(own, proven)| stdx::case::eq_ignore_case(&own, proven))
+        };
+        let TypeKind::Union(arms) = self.db.lookup_type(inferred) else {
+            return assignable(inferred).then_some(inferred);
+        };
+        let kept: Vec<TypeId> = arms.iter().copied().filter(|arm| assignable(*arm)).collect();
+        if kept.is_empty() {
+            return None;
+        }
+        Some(self.db.union(kept))
+    }
+
     /// A write that gives the local `ty` from here on in walk order.
     fn record_local_type(&mut self, name: NormName, ty: TypeId) {
         self.reset_vars.remove(&name);
@@ -4577,8 +4604,11 @@ impl<'db> InferenceContext<'db> {
     /// The fact is about the value that flowed into the `Если`: a definition made inside it, or
     /// one a call may have written unseen, is another value and leaves the receiver as typed.
     fn type_checked_receiver(&self, receiver_expr: ExprId) -> Option<TypeId> {
-        use crate::narrow::{checked_type_by_name, guard_var, name_may_change_within};
+        use crate::narrow::{checked_type_by_name, guard_var};
 
+        if !self.db.type_narrowing_enabled() {
+            return None;
+        }
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
             return None;
         };
@@ -4590,10 +4620,74 @@ impl<'db> InferenceContext<'db> {
         )?;
         let type_name = branch.exact_type_name()?;
 
-        if name_may_change_within(&self.body, branch.if_stmt, name) {
+        if self.name_rewritten_within_branch(receiver_expr, name, use_stmt, branch.if_stmt) {
             return None;
         }
         Some(checked_type_by_name(self.db, type_name).unwrap_or_else(|| self.db.unknown()))
+    }
+
+    /// Whether the value `name` holds at `read` may differ from the one the `Если` at `if_stmt`
+    /// tested: a definition made inside it reaches the read, or a call or `Выполнить` inside it
+    /// may have written the name back first, or a loop in its branch binds the name. Only what reaches THIS read counts, so a write in a
+    /// sibling branch or an unrelated loop leaves the fact standing; a write before the `Если`
+    /// is what the condition tested. Without a reaching-definitions solution an absence of
+    /// writes is unproven, so it answers true.
+    fn name_rewritten_within_branch(
+        &self,
+        read: ExprId,
+        name: &Name,
+        use_stmt: StmtId,
+        if_stmt: StmtIdx,
+    ) -> bool {
+        use dataflow::reaching_defs::DefSite;
+        use hir_def::body::events::EvalPoint;
+
+        if hir_def::body::events::hir_suppressed(&self.body) {
+            return true;
+        }
+        // A loop variable's definition carries a binding, not a statement, so reaching
+        // definitions cannot place it inside the branch.
+        if crate::narrow::loop_variable_rebinds_within(&self.body, if_stmt, use_stmt.to_idx(), name)
+        {
+            return true;
+        }
+        let key = name.as_str().fold_lower();
+        let inside =
+            |stmt: StmtId| crate::narrow::stmt_covers_stmt(&self.body, if_stmt, stmt.to_idx());
+        let Some(defs) = self.executable_reaching_defs() else {
+            return true;
+        };
+        let Some(reaching) =
+            crate::possible_writes::defs_reaching_read(&self.body, &defs, &key, read, use_stmt)
+        else {
+            return true;
+        };
+        reaching.iter().any(|def| {
+            let id = match def.def_site {
+                DefSite::Assignment(stmt) => return inside(StmtId::from_raw(stmt)),
+                DefSite::MayWrite(id) => id,
+                _ => return false,
+            };
+            let rebinds = crate::possible_writes::rebinding(
+                self.db,
+                &self.body,
+                &self.call_arg_bindings,
+                &defs,
+                def,
+            )
+            .is_some_and(|rebinding| rebinding != crate::possible_writes::Rebinding::Cannot);
+            if !rebinds {
+                return false;
+            }
+            let Some(write) = defs.write(id) else {
+                return true;
+            };
+            let at = match write.point {
+                EvalPoint::Stmt(stmt) => Some(stmt),
+                EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
+            };
+            at.is_none_or(inside)
+        })
     }
 
     /// True when the `Если` branch holding this call rules out every definition
@@ -7464,9 +7558,13 @@ impl<'db> InferenceContext<'db> {
 
             let mut receiver_ty = self.infer_expr(base_id);
             if let Some(checked) = self.type_checked_receiver(base_id) {
-                receiver_ty = checked;
                 self.checked_receivers.insert(base_id, checked);
-                self.expr_types.insert(base_id, checked);
+                // A check proves only what it names, so it overrides inference only where it
+                // says something new. The part of the inferred type already assignable to the
+                // proven one is confirmed and kept: replacing it with the bare checked type
+                // would drop detail the check never spoke of (a query result's columns).
+                receiver_ty = self.confirmed_by_type_check(receiver_ty, checked).unwrap_or(checked);
+                self.expr_types.insert(base_id, receiver_ty);
             }
 
             if !self.is_unknown(receiver_ty) {
@@ -7732,13 +7830,12 @@ impl<'db> InferenceContext<'db> {
                         self.expr_types.insert(callee, self.db.unknown());
                         return result;
                     }
-                    if (!self.checked_receivers.contains_key(&base_id)
-                        && self.method_resolves_on_alternate_assignment(
+                    if !self.checked_receivers.contains_key(&base_id)
+                        && (self.method_resolves_on_alternate_assignment(
                             base_id,
                             receiver_ty,
                             &method_name,
-                        ))
-                        || self.branch_guard_rules_out_every_reaching_def(base_id)
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
                     {
                         // Inference is sequential, so at this use the variable
                         // carries the type of its textually-last assignment even
@@ -7752,6 +7849,10 @@ impl<'db> InferenceContext<'db> {
                         // that do reach this use may all be ruled out by the
                         // condition the branch settled, and then nothing about the
                         // receiver is established here either.
+                        //
+                        // Neither applies to a receiver whose type a type check
+                        // proved: that type is authoritative, whatever the reaching
+                        // definitions establish or fail to establish on their own.
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {

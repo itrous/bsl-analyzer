@@ -66,6 +66,15 @@ const MODULE: &str = r#"
 Функция Удалить(Индекс) Экспорт
     Возврат Индекс;
 КонецФункции
+
+// The parameter is taken by reference: the callee may put another value into the argument.
+Функция Сбросить(Индекс) Экспорт
+    Возврат Истина;
+КонецФункции
+
+Функция Сохранить(Знач Индекс) Экспорт
+    Возврат Истина;
+КонецФункции
 "#;
 
 /// `Индекс` is `Число | Неопределено`; `Удалить(Индекс)` is the use that wants a number.
@@ -206,4 +215,62 @@ fn a_guard_on_another_variable_does_not_guard_the_use() {
 #[test]
 fn a_use_outside_any_logical_expression_still_reports() {
     assert_eq!(count("    ПервыйОбщийМодуль.Удалить(Индекс);\n"), 1);
+}
+
+// A call between the guard and the use may have written the variable back, and then the guard
+// describes the value from before it.
+
+const WRITE: &str = "ПервыйОбщийМодуль.Сбросить(Индекс)";
+const COPY: &str = "ПервыйОбщийМодуль.Сохранить(Индекс)";
+const NUMBER: &str = "ТипЗнч(Индекс) = Тип(\"Число\")";
+const NOT_NUMBER: &str = "ТипЗнч(Индекс) <> Тип(\"Число\")";
+
+fn condition(text: &str) -> usize {
+    count(&format!("    Если {text} Тогда\n    КонецЕсли;\n"))
+}
+
+/// Finding 1 and 2: guard in the first operand, by-reference write in the middle one, use in
+/// the third.
+#[test]
+fn a_by_reference_call_in_the_middle_operand_of_an_and_chain_drops_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {WRITE} И {USE}")), 1);
+}
+
+/// The `ИЛИ` mirror of the chain above.
+#[test]
+fn a_by_reference_call_in_the_middle_operand_of_an_or_chain_drops_the_guard() {
+    assert_eq!(condition(&format!("{NOT_NUMBER} ИЛИ {WRITE} ИЛИ {USE}")), 1);
+}
+
+/// The same chain nested to the right: the write sits in the left part of an inner operator the
+/// outer guard also reaches.
+#[test]
+fn a_write_in_the_left_part_of_an_inner_operator_drops_the_outer_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({WRITE} И {USE})")), 1);
+}
+
+/// Finding 3 with the other operator inside: the outer check must not come back because the
+/// inner operator's own facts say nothing about the name.
+#[test]
+fn a_write_in_the_left_part_of_an_inner_or_drops_the_outer_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И (Не {WRITE} ИЛИ {USE})")), 1);
+}
+
+/// Control on the passing direction: a `Знач` parameter cannot write the argument back.
+#[test]
+fn a_by_value_call_in_the_middle_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {COPY} И {USE}")), 0);
+}
+
+/// Control: the call holding the use writes only after its arguments are read, so a guard
+/// before it stands even though the parameter is by reference.
+#[test]
+fn the_call_that_holds_the_use_is_not_a_write_before_it() {
+    assert_eq!(condition(&format!("{NUMBER} И {USE}")), 0);
+}
+
+/// Control: a write in an operand after the use cannot have happened before it.
+#[test]
+fn a_by_reference_call_after_the_use_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {USE} И {WRITE}")), 0);
 }
