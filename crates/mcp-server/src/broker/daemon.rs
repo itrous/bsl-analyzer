@@ -296,9 +296,118 @@ where
     let mut superseded = false;
     let mut reservation: Option<L::Reservation> = None;
     let session_retirement = CancellationToken::new();
+    let quiet_period = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
+    let mut quiet_candidate = false;
 
     tracing::info!(pid = std::process::id(), "shared broker listening");
     loop {
+        if quiet_candidate {
+            let accepted = tokio::select! {
+                biased;
+                accepted = listener.accept() => Some(accepted),
+                _ = std::future::ready(()) => None,
+            };
+            if let Some(accepted) = accepted {
+                let conn = match accepted {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        tracing::warn!(%error, "accepting a connection during quiet check failed");
+                        quiet_candidate = false;
+                        continue;
+                    }
+                };
+                if !listener.peer_authorized(&conn) {
+                    tracing::warn!("rejected shared broker connection from an unauthorized peer");
+                    quiet_candidate = false;
+                    continue;
+                }
+                let Ok(handshake_slot) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    tracing::warn!("shared broker handshake limit reached");
+                    quiet_candidate = false;
+                    continue;
+                };
+                let active_guard = ActiveGuard::new(Arc::clone(&active));
+                idle_since = None;
+                let session_traffic_root = Arc::clone(&traffic);
+                let quiet_exit_session = quiet_exit.clone();
+                let callback = Arc::clone(&on_session);
+                let key = key.clone();
+                let shutdown = shutdown.clone();
+                let scope_retired_session = session_retirement.clone();
+                let warmed = Arc::clone(&warmed);
+                sessions.spawn(async move {
+                    let _active_guard = active_guard;
+                    let mut conn = conn;
+                    let handshake = match server_handshake(&mut conn, &key).await {
+                        Ok(handshake) => handshake,
+                        Err(_) => return,
+                    };
+                    session_traffic_root.touch();
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    let context = match read_session_context(&mut conn).await {
+                        Ok(context) => context,
+                        Err(_) => return,
+                    };
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    drop(handshake_slot);
+                    session_traffic_root.touch();
+                    let session = match handshake.adapter {
+                        AdapterKind::Mcp => {
+                            let warmed = Arc::clone(&warmed);
+                            SharedSession::Mcp(Box::new(TrafficProbe::new(
+                                conn,
+                                SessionTraffic::new(session_traffic_root, Framing::Lines),
+                                move || warmed.store(true, Ordering::SeqCst),
+                                quiet_exit_session,
+                                QUIET_EXIT_NOTICE.to_vec(),
+                            )))
+                        }
+                        AdapterKind::Lsp => {
+                            let warmed = Arc::clone(&warmed);
+                            SharedSession::Lsp(LspChannel::observed(
+                                conn,
+                                move || warmed.store(true, Ordering::SeqCst),
+                                Some(SessionTraffic::new(
+                                    session_traffic_root,
+                                    Framing::ContentLength,
+                                )),
+                            ))
+                        }
+                    };
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {},
+                        result = callback(handshake, context, session, shutdown.clone(), scope_retired_session) => {
+                            if result.is_err() {
+                                tracing::warn!("shared broker adapter session ended with error");
+                            }
+                        }
+                    }
+                });
+                quiet_candidate = false;
+                continue;
+            }
+            let gate = traffic.gate();
+            if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
+                tracing::info!(
+                    quiet_secs = traffic.quiet_for().as_secs(),
+                    sessions = active.load(Ordering::SeqCst),
+                    "shared backend superseded by a newer build and quiet; leaving"
+                );
+                traffic.close_accepting();
+                quiet_exit.cancel();
+                session_retirement.cancel();
+                drop(gate);
+                quiet_left = true;
+                break;
+            }
+            drop(gate);
+            quiet_candidate = false;
+            continue;
+        }
         tokio::select! {
             biased;
             _ = scope_retired.cancelled() => {
@@ -429,22 +538,7 @@ where
                         None => false,
                     };
                     if superseded_build {
-                        // Let a reader task register bytes that arrived while the build was checked.
-                        tokio::task::yield_now().await;
-                    }
-                    if let Some(policy) = &supersede {
-                        if superseded_build
-                            && traffic.in_flight() == 0
-                            && traffic.quiet_for() >= policy.quiet
-                        {
-                            tracing::info!(
-                                quiet_secs = traffic.quiet_for().as_secs(),
-                                sessions = active.load(Ordering::SeqCst),
-                                "shared backend superseded by a newer build and quiet; leaving"
-                            );
-                            quiet_left = true;
-                            break;
-                        }
+                        quiet_candidate = true;
                     }
                 } else {
                     let since = *idle_since.get_or_insert_with(Instant::now);
@@ -464,7 +558,7 @@ where
     if quiet_left {
         // A request that began after the decision is answered first, and any traffic that
         // arrived in the meantime restarts the quiet period: leaving never cuts one.
-        let quiet = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
+        let quiet = quiet_period;
         loop {
             while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet)
                 && !stop.is_cancelled()
