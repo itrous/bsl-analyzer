@@ -35,7 +35,12 @@ pub fn answer(
     let gate = read_gate::register(workspace_root);
     match action {
         "pause" => {
-            let lasting = Duration::from_secs(seconds.unwrap_or(DEFAULT_PAUSE_SECONDS).max(1));
+            // The answer is held back for SETTLE so reads already in flight drain before the
+            // client starts its rewrite. The signal must still be in force when that answer
+            // arrives, so the deadline covers both that wait and the requested duration.
+            let requested = Duration::from_secs(seconds.unwrap_or(DEFAULT_PAUSE_SECONDS).max(1))
+                .min(Duration::from_secs(30 * 60));
+            let lasting = requested.saturating_add(read_gate::SETTLE);
             read_gate::pause(workspace_root, lasting).map_err(|error| {
                 McpError::internal_error(format!("cannot write the pause signal: {error}"), None)
             })?;
@@ -128,6 +133,9 @@ mod tests {
         let left = body(&paused)["remaining_seconds"].as_u64().unwrap();
         assert!(left <= read_gate::MAX_PAUSE.as_secs() + 1, "{left}");
         assert!(answer(&root, "stop", None).is_err());
+        read_gate::resume(&root).unwrap();
+        let paused = answer(&root, "pause", Some(u64::MAX)).unwrap();
+        assert_eq!(body(&paused)["paused"], true);
         read_gate::resume(&root).unwrap();
         read_gate::unregister(&root);
     }

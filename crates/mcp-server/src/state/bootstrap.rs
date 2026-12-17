@@ -706,6 +706,10 @@ impl SharedState {
     /// one configured.
     pub fn workspace(source_dir: PathBuf) -> Result<Self, WorkspaceInitError> {
         let root = source_dir.canonicalize().map_err(WorkspaceInitError::Cache)?;
+        // Cover the workspace before the first project read: a pause signal may already
+        // exist when the daemon starts, and project::at must wait for it like every reader.
+        stdx::read_gate::register(&root);
+        stdx::read_gate::wait_until_open(&root, &|| false);
         let project = crate::project::at(&root)?;
         let cache = crate::cache::WorkspaceCacheLayout::for_project_in_current_dir(
             &project,
@@ -750,6 +754,8 @@ impl SharedState {
         frozen_prefixes: Option<super::types::EmbeddingPrefixes>,
         disk_only: bool,
     ) -> Result<Self, WorkspaceInitError> {
+        stdx::read_gate::register(&source_dir);
+        stdx::read_gate::wait_until_open(&source_dir, &|| false);
         let project = crate::project::at(&source_dir)?;
         cache.verify_project(&project).map_err(WorkspaceInitError::Cache)?;
         if cache.origin() == crate::cache::CacheOrigin::Explicit {

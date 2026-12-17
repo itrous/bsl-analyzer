@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vfs::VfsPath;
 
 use crate::change_hub::{Health, SinkCursor, WorkspaceChangeHub};
-use crate::graph::input::{db_for_files_lazy, ProjectSnapshot};
+use crate::graph::input::{db_for_files_lazy_with_aliases, ProjectSnapshot};
 
 use super::drift::{
     compute_freshness, config_identity, config_identity_now, config_identity_probe,
@@ -174,6 +174,14 @@ struct PublishTail {
 }
 
 impl DiagnosticsState {
+    /// Drop the cached scan and invalidate any walk still in flight, so it cannot restore
+    /// an older snapshot over the newer baseline or a forced rescan.
+    pub(super) fn invalidate_scan_cache(&self) {
+        let mut cache = lock_recover(&self.scan);
+        self.scan_epoch.fetch_add(1, Ordering::SeqCst);
+        *cache = None;
+    }
+
     /// Publish a built resident on `inner`: the swap-in EVERY successful (re)build performs,
     /// in one place so a first build and a reload cannot publish different states. A reload
     /// that forgot to clear the failure bookkeeping, say, would leave a `Ready` resident still
@@ -308,6 +316,12 @@ pub(crate) struct DiagnosticsState {
     pub(crate) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<ide::FairMutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
+    /// Serializes the walks themselves; the cache mutex is released during a walk, so two
+    /// misses in one window would otherwise walk twice and publish competing observations.
+    pub(super) scan_walk: Arc<Mutex<()>>,
+    /// Bumped whenever a scan cache entry is invalidated, so a walk that started before the
+    /// invalidation cannot publish its older snapshot afterwards.
+    pub(super) scan_epoch: Arc<AtomicU64>,
     pub(super) last_access: Arc<Mutex<Instant>>,
     pub(super) shutdown: Arc<AtomicBool>,
     /// Released together with the flag above: the sweeper parks between ticks, and a flag it
@@ -340,6 +354,9 @@ pub(crate) struct DiagnosticsState {
     /// Set by [`Self::force_rescan`]: forces the next poll onto the scan path even when
     /// the hub is healthy (the `metadata object` miss escape hatch).
     pub(super) force_scan: Arc<AtomicBool>,
+    /// Some drift was deferred by a source pause and still has not been applied; readers
+    /// must report the resident as stale until it lands.
+    pub(super) drift_deferred: Arc<AtomicBool>,
     /// When the hole retry list was last walked. Throttled on `drift_interval` like
     /// the scan, because a retry reads each hole WHOLE off disk (`read_to_string`
     /// fails UTF-8 only after reading), and `poll_drift` runs on every request.
@@ -633,7 +650,7 @@ impl DiagnosticsState {
             inner.invalid_configuration = None;
             self.publish_build_success(&mut inner, built);
         }
-        *lock_recover(&self.scan) = None;
+        self.invalidate_scan_cache();
         if let Some(hub) = &self.change_hub {
             hub.reconcile_after_disk_transaction();
         }
@@ -690,13 +707,16 @@ impl DiagnosticsState {
         // bsl-analyzer.toml stays untouched, and only a fresh derivation sees that. The verdict
         // and the identity come from that one derivation, so a valid project costs one per call.
         let (identity_before, valid_before) = config_identity_probe(root);
-        if valid_before {
+        if stdx::read_gate::pause_refused_on_this_thread() || valid_before {
             return false;
         }
         // Do not latch an error based on a config that was being repaired while it was
         // parsed. The fingerprint is deliberately cheap and does not load source files.
         let (identity_after, valid_after) = config_identity_probe(root);
-        if valid_after || identity_after != identity_before {
+        if stdx::read_gate::pause_refused_on_this_thread()
+            || valid_after
+            || identity_after != identity_before
+        {
             return false;
         }
 
@@ -797,6 +817,8 @@ impl DiagnosticsState {
                 stale_build_publications: Arc::new(AtomicUsize::new(0)),
             })),
             scan: Arc::new(Mutex::new(None)),
+            scan_walk: Arc::new(Mutex::new(())),
+            scan_epoch: Arc::new(AtomicU64::new(0)),
             last_access: Arc::new(Mutex::new(Instant::now())),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -810,6 +832,7 @@ impl DiagnosticsState {
             change_hub: None,
             hub_cursor: Arc::new(Mutex::new(None)),
             force_scan: Arc::new(AtomicBool::new(false)),
+            drift_deferred: Arc::new(AtomicBool::new(false)),
             last_hole_retry: Arc::new(Mutex::new(None)),
             last_named_hole_retry: Arc::new(Mutex::new(HashMap::new())),
             last_reconcile: Arc::new(Mutex::new(Instant::now())),
@@ -1088,7 +1111,10 @@ impl DiagnosticsState {
             &self.change_hub,
             Some(hub) if matches!(hub.health_for(cursor), Health::Healthy)
         );
-        let scan = if matches!(self.status(), DiagnosticsStatus::Ready { .. }) && !hub_healthy {
+        let scan = if matches!(self.status(), DiagnosticsStatus::Ready { .. })
+            && !hub_healthy
+            && !self.drift_deferred.load(Ordering::SeqCst)
+        {
             self.workspace_root.as_deref().and_then(|root| self.throttled_scan(root))
         } else {
             None
@@ -1099,10 +1125,15 @@ impl DiagnosticsState {
         let generation = inner.generation;
         match &inner.status {
             DiagnosticsStatus::Ready { .. } => {
-                let freshness = compute_freshness(inner, scan.as_ref());
+                let mut freshness = compute_freshness(inner, scan.as_ref());
+                if self.drift_deferred.load(Ordering::SeqCst) {
+                    freshness.stale = true;
+                }
                 match inner.resident.as_mut() {
                     Some(resident) => {
+                        let _defer = base_db::defer_reads_on_pause_for(resident.db.database());
                         let result = f(resident, generation);
+                        drop(_defer);
                         // After the read: its database clone is gone, so the trim never
                         // waits on this request's own handle.
                         resident.trim_after_read();
@@ -1297,7 +1328,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 // The build read the tree whole, so the reconcile its fresh cursor carried
                 // is answered. Settled BEFORE the hub re-arm below: that re-arm can raise a
                 // window of its own, and that one is nobody's to pay here.
@@ -1461,7 +1492,7 @@ impl DiagnosticsState {
                     // instead of leaving them to the watchdog a minute and a half later.
                     // What that scan may then apply is its own question — body text yes,
                     // structure not until the tree reads whole.
-                    *lock_recover(&self.scan) = None;
+                    self.invalidate_scan_cache();
                     self.force_scan.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -1472,7 +1503,7 @@ impl DiagnosticsState {
                 }
                 let tail = self.publish_build_success(&mut inner, built);
                 drop(inner);
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 // The swap states this build read the tree whole, so the reconcile its
                 // fresh cursor carried is answered here — before the hub re-arm below,
                 // whose window would be a new debt and nobody's to settle.
@@ -1530,7 +1561,7 @@ impl DiagnosticsState {
                 // still arming, and the window between arming and its baseline is carried by
                 // no event at all. A scan re-derives it from disk — the same repair the
                 // declined-swap branch above makes, for the same reason.
-                *lock_recover(&self.scan) = None;
+                self.invalidate_scan_cache();
                 self.hub_armed.store(false, Ordering::SeqCst);
                 self.force_scan.store(true, Ordering::SeqCst);
             }
@@ -1642,8 +1673,14 @@ impl DiagnosticsState {
         // whole-workspace resident is not pinned as salsa inputs (which OOMs on a large
         // config). `file_text_query` re-reads on demand under its LRU cap — the same
         // model the LSP server and CLI `analyze` use.
+        let walked: std::collections::HashMap<PathBuf, PathBuf> = universe
+            .stats
+            .iter()
+            .filter(|stat| stat.canonical != stat.walked)
+            .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
+            .collect();
         let crate::graph::input::BatchLoad { mut db, unread } =
-            db_for_files_lazy(&source_root, &shared_files, &configs, None);
+            db_for_files_lazy_with_aliases(&source_root, &shared_files, &configs, None, &walked);
         // The same project-level semantic inputs CLI `analyze` and the LSP apply:
         // without them `[features]` (checked environments, type narrowing), the
         // platform target/floor and the execution model derived from them silently
@@ -1895,7 +1932,7 @@ impl DiagnosticsState {
         // own `inner` read and which therefore stays outside.
         self.drop_cursor();
         drop(inner);
-        *lock_recover(&self.scan) = None;
+        self.invalidate_scan_cache();
         intern::trim_raw_cache();
         profile::purge_allocator();
         tracing::info!("diagnostics resident db evicted after idle period");
@@ -1928,6 +1965,12 @@ impl DiagnosticsState {
         let Some(since) = inner.loading_since else {
             return false;
         };
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree) {
+            // A source pause legitimately stalls configuration reads; keep the build
+            // alive and restart its budget so a long pause is not reported as a hang.
+            inner.loading_since = Some(Instant::now());
+            return false;
+        }
         if since.elapsed() < inner.pacing.build_timeout {
             return false;
         }

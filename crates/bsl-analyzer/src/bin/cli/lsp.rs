@@ -352,6 +352,8 @@ async fn next_relay_event<B>(
 
 async fn connect_backend(root: &Path, context: &LspContext) -> Result<BackendPipe> {
     let root = root.canonicalize()?;
+    stdx::read_gate::register(&root);
+    stdx::read_gate::wait_until_open(&root, &|| false);
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     shared::prepare_platform_identity(&root)?;

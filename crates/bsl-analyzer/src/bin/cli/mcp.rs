@@ -315,6 +315,8 @@ impl McpCommand {
         // Project parsing and cache resolution cannot disagree with the later
         // server launch.
         let source_dir = args.source_dir.as_deref()?.canonicalize().ok()?;
+        stdx::read_gate::register(&source_dir);
+        stdx::read_gate::wait_until_open(&source_dir, &|| false);
         install_source_set(args, &source_dir).ok()?;
         let project = mcp_server::project::at(&source_dir).ok()?;
         let layout = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -481,6 +483,11 @@ pub fn run(command: McpCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     let http_options = validate_serve_args(&args)?;
+    // The source root is known before any project read below: cover it with the pause gate
+    // so a signal already on disk holds even the first configuration read.
+    if let Some(dir) = args.source_dir.as_deref() {
+        stdx::read_gate::register(dir);
+    }
     if let Some(ref options) = http_options {
         warn_on_wildcard_allowlist(&options.allowed_hosts);
     }
@@ -857,6 +864,8 @@ fn resolve_workspace_inputs(
             format!("failed to canonicalize --source-dir {}: {error}", source_dir.display()),
         )
     })?;
+    stdx::read_gate::register(&canonical_source);
+    stdx::read_gate::wait_until_open(&canonical_source, &|| false);
     let project = mcp_server::project::at(&canonical_source)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -1758,6 +1767,8 @@ fn build_server(
             let workspace_cache = match workspace_cache {
                 Some(cache) => cache,
                 None => {
+                    stdx::read_gate::register(&source_dir);
+                    stdx::read_gate::wait_until_open(&source_dir, &|| false);
                     let project = mcp_server::project::at(&source_dir)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(

@@ -267,6 +267,7 @@ impl JournalStore {
                     .context("metadata source root is already held by another participant")?;
             locks.push(lock);
             verify_binding(&approved)?;
+            super::context::wait_source_open(&approved, None)?;
             let identity = root_identity(&approved.canonical_path)?;
             let directory = ManagedBaselineDirectory::open_project_root(&approved.canonical_path)?;
             ensure!(identity == root_identity(&approved.canonical_path)?);
@@ -438,6 +439,11 @@ impl RootLocks {
         Ok(&self.roots.get(root).context("unapproved source root")?.directory)
     }
 
+    fn wait_source_open(&self, root: &str) -> Result<()> {
+        let approved = &self.roots.get(root).context("unapproved source root")?.approved;
+        super::context::wait_source_open(approved, None)
+    }
+
     fn writable(&self, root: &str) -> Result<()> {
         ensure!(
             self.roots.get(root).context("unapproved source root")?.approved.writable,
@@ -448,6 +454,7 @@ impl RootLocks {
 
     fn read_version(&self, root: &str, path: &str) -> Result<Version> {
         valid_path(path, false)?;
+        self.wait_source_open(root)?;
         let directory = self.directory(root)?;
         let mut file = directory.open_file(path)?;
         let metadata = file.metadata()?;
@@ -991,6 +998,7 @@ impl RootLocks {
                     .map_err(|_| anyhow::anyhow!("invalid original byte edits"))?
                     == file.after_bytes
             );
+            self.wait_source_open(&file.root_id)?;
             let handle = self.directory(&file.root_id)?.open_file(&path)?;
             ensure!(
                 !handle.metadata()?.permissions().readonly(),
@@ -1134,6 +1142,7 @@ impl RootLocks {
                 "observed source exceeds journal budget; preserved in source"
             );
             let mut bytes = Vec::new();
+            self.wait_source_open(&root)?;
             Read::by_ref(&mut self.directory(&root)?.open_file(&path)?)
                 .take(self.bounds.blob_bytes + 1)
                 .read_to_end(&mut bytes)?;
@@ -1490,6 +1499,7 @@ impl RootLocks {
                 let blob = if undo { before } else { after };
                 let bytes = self.read_blob(&blob)?;
                 let temporary = temporary_path(record, index, &path, undo);
+                self.wait_source_open(&root)?;
                 let directory = self.directory(&root)?;
                 let destination_metadata = directory.open_file(&path)?.metadata()?;
                 let permissions = destination_metadata.permissions();

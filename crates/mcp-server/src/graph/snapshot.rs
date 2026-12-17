@@ -2009,7 +2009,7 @@ impl GraphState {
                 fp_state.clean = false;
                 return;
             };
-            match stdx::read_gate::read(&entry.canonical) {
+            match stdx::read_gate::read_aliased(&entry.canonical, &entry.raw) {
                 Ok(bytes) => updates.push((key, Some(*blake3::hash(&bytes).as_bytes()))),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     updates.push((key, None));

@@ -176,6 +176,12 @@ enum Finished {
     },
 }
 
+/// Whether finalizing this completion may publish or read disk state and therefore
+/// must wait for a source pause to lift. Plain preview responses and errors do not.
+pub(crate) fn completion_needs_disk(completion: &Completion) -> bool {
+    matches!(&completion.result, Ok(Finished::Commit { .. }) | Ok(Finished::Recovered { .. }))
+}
+
 pub(crate) fn is_request(method: &str) -> bool {
     matches!(method, protocol::PREVIEW | protocol::COMMIT | protocol::ABORT)
 }
@@ -224,6 +230,14 @@ pub(crate) fn handle_request(state: &mut GlobalState, request: Request) -> Resul
             id,
             ErrorCode::InvalidRequest as i32,
             "metadata rename requires protocolVersion=1 and buffersOwnReloads=true".into(),
+        ));
+        return Ok(());
+    }
+    if request.method != protocol::ABORT && state.config_reload_paused() {
+        state.respond(Response::new_err(
+            id,
+            ErrorCode::RequestFailed as i32,
+            "metadata workspace sources are paused; retry after the pause".into(),
         ));
         return Ok(());
     }
@@ -285,7 +299,16 @@ fn start_request(state: &mut GlobalState, request: Request) -> Result<()> {
     };
     let project = state.project.as_ref().context("metadata project is not loaded")?;
     let shared_project = state.analysis_host.owner().is_some();
-    let context = capture_selected_context(project, shared_project)?;
+    let context = {
+        let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+        let context = capture_selected_context(project, shared_project);
+        let refused = stdx::read_gate::take_pause_refusal();
+        drop(_refuse);
+        if refused {
+            anyhow::bail!("metadata workspace sources are paused; retry after the pause");
+        }
+        context?
+    };
     #[cfg(test)]
     let store = match &state.metadata_rename.cache_authority {
         Some(path) => JournalStore::open(path, JOURNAL_BOUNDS)?,
@@ -807,7 +830,13 @@ fn execute(
                 "recovery_required: exclusive recovery session changed before writes"
             );
             let mut receipts = Vec::new();
-            validate_live_context(&context.project, &roots, context_sha256, shared_project)?;
+            validate_live_context_cancellable(
+                &context.project,
+                &roots,
+                context_sha256,
+                shared_project,
+                Some(cancelled),
+            )?;
             let publication_only = pending
                 .iter()
                 .filter(|journal| journal.publication_only)
@@ -937,11 +966,12 @@ fn execute(
                 !violated.load(Ordering::Acquire) && !shared_violation.load(Ordering::Acquire),
                 "recovery_required: exclusive session changed before writes"
             );
-            validate_live_context(
+            validate_live_context_cancellable(
                 &context.project,
                 &plan.roots,
                 plan.context_sha256,
                 shared_project,
+                Some(cancelled),
             )?;
             validate_resource_selection(&context.project, &plan)?;
             let mut before_write = || {
@@ -949,11 +979,12 @@ fn execute(
                     !violated.load(Ordering::Acquire) && !shared_violation.load(Ordering::Acquire),
                     "recovery_required: exclusive session changed before writes"
                 );
-                validate_live_context(
+                validate_live_context_cancellable(
                     &context.project,
                     &plan.roots,
                     plan.context_sha256,
                     shared_project,
+                    Some(cancelled),
                 )?;
                 validate_resource_selection(&context.project, &plan)?;
                 if let Some(filter) = reload_filter.take() {
@@ -1063,6 +1094,27 @@ fn validate_live_context(
     expected: [u8; 32],
     shared_project: bool,
 ) -> Result<()> {
+    validate_live_context_cancellable(project, roots, expected, shared_project, None)
+}
+
+fn validate_live_context_cancellable(
+    project: &project_model::Project,
+    roots: &[MetadataPlanRoot],
+    expected: [u8; 32],
+    shared_project: bool,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    let cancel_ptr = cancelled.map(|flag| flag as *const AtomicBool as usize);
+    let _cancel = cancel_ptr.map(|ptr| {
+        stdx::read_gate::with_thread_cancel(move || {
+            // SAFETY: the flag outlives this guard on the same worker stack.
+            let cancelled = unsafe { &*(ptr as *const AtomicBool) }.load(Ordering::Acquire);
+            // Cancellation interrupts a pause wait, but must not fail ordinary
+            // context checks when no pause is in force (a commit may legitimately
+            // cancel and roll back after writes begin).
+            cancelled && stdx::read_gate::any_paused()
+        })
+    });
     let live = capture_selected_context(project, shared_project)?;
     ensure!(
         live.roots == roots && live.context_sha256 == expected,

@@ -1162,6 +1162,7 @@ mod tests {
 
         let paths = vec![(None, base.clone()), (Some("EXPORT".to_string()), export.clone())];
         db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+            walked_paths: Vec::new(),
             external_owners: Vec::new(),
             compilation_overrides: Default::default(),
             extension_scopes: vec![None, None],

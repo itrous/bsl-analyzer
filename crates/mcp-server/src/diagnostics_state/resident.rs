@@ -97,53 +97,83 @@ pub(super) fn retry_resident_holes(
 
     let mut healed = Vec::new();
     let mut vanished = Vec::new();
-    let candidates: Vec<(String, HoleOrigin)> = resident
+    let raw_candidates: Vec<(String, HoleOrigin)> = resident
         .holes
         .iter()
         .filter(|(key, _)| only.is_none_or(|wanted| wanted == key.as_str()))
         .map(|(k, o)| (k.clone(), *o))
         .collect();
+    let candidates: Vec<(String, HoleOrigin, Option<PathBuf>)> = raw_candidates
+        .into_iter()
+        .map(|(key, origin)| {
+            let path = Path::new(&key);
+            let alias =
+                resident.db.disk_alias(path).or_else(|| resident.db.derived_disk_alias(path));
+            if let Some(walked) = &alias {
+                resident.db.record_disk_alias(path, walked);
+            }
+            (key, origin, alias)
+        })
+        .collect();
+
+    enum HoleProbe {
+        Healed { key: String, text: String, fp: u64 },
+        Vanished { key: String, origin: HoleOrigin },
+    }
+    // Preflight every read without waiting for a pause: a pause beginning between the
+    // guard in retry_holes_in and here must leave the resident and holes untouched, and
+    // these reads happen under the non-reentrant resident lock.
+    let mut probes = Vec::new();
+    for (key, origin, walked_alias) in candidates {
+        let path = Path::new(&key);
+        let walked = walked_alias.as_deref().unwrap_or(path);
+        match stdx::read_gate::read_unless_paused_aliased(path, walked) {
+            Ok(Some(bytes)) => {
+                // A pending hole is admitted only while its config identity is current.
+                if origin == HoleOrigin::Pending && !config_is_current {
+                    continue;
+                }
+                let Ok(text) = String::from_utf8(bytes) else { continue };
+                let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                probes.push(HoleProbe::Healed { key, text, fp });
+            }
+            Ok(None) => return (Vec::new(), Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                probes.push(HoleProbe::Vanished { key, origin });
+            }
+            Err(_) => {} // still unreadable → stays a hole
+        }
+    }
 
     let effects = {
         let vfs = &resident.vfs;
         let db = &mut resident.db;
         let by_path = &mut resident.by_path;
         let holes = &mut resident.holes;
-        let mut candidates = candidates.into_iter();
-        let changes = std::iter::from_fn(|| {
-            loop {
-                let (key, origin) = candidates.next()?;
-                let path = Path::new(&key);
-                // Stat before reading so the baseline describes the bytes applied.
-                let fp_before = crate::graph::scan::file_fingerprint(path);
-                // Absence is established by opening the file, not by another walk.
-                match base_db::read_disk_text(path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let file_id =
-                            retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
-                        holes.remove(&key);
-                        vanished.push(key);
-                        if let Some(file_id) = file_id {
-                            return Some(SourceBatchChange::Remove { file_id });
-                        }
+        let mut probes = probes.into_iter();
+        let changes = std::iter::from_fn(|| loop {
+            let probe = probes.next()?;
+            match probe {
+                HoleProbe::Vanished { key, origin } => {
+                    let file_id =
+                        retire_registration(vfs, by_path, &key, origin == HoleOrigin::Admitted);
+                    holes.remove(&key);
+                    vanished.push(key);
+                    if let Some(file_id) = file_id {
+                        return Some(SourceBatchChange::Remove { file_id });
                     }
-                    Err(_) => {} // still unreadable → stays a hole
-                    Ok(text) => {
-                        // A pending hole is admitted only while its config identity is current.
-                        if origin == HoleOrigin::Pending && !config_is_current {
-                            continue;
-                        }
-                        let vfs_path = VfsPath::new(path.to_path_buf());
-                        let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
-                        by_path.insert(key.clone(), file_id);
-                        holes.remove(&key);
-                        healed.push((key, fp_before));
-                        return Some(SourceBatchChange::Upsert {
-                            file_id,
-                            path: vfs_path,
-                            source: Some(BatchTextSource::DiskOwned(text)),
-                        });
-                    }
+                }
+                HoleProbe::Healed { key, text, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.insert(key.clone(), file_id);
+                    holes.remove(&key);
+                    healed.push((key, Some(fp)));
+                    return Some(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::DiskOwned(text)),
+                    });
                 }
             }
         });
@@ -590,7 +620,9 @@ pub(crate) type ScopeBuild =
     (Option<std::sync::Arc<base_db::AnalysisScope>>, Option<(String, String)>);
 
 pub(crate) fn build_scope(root: &Path, base: &str) -> ScopeBuild {
+    stdx::read_gate::wait_until_open(root, &|| false);
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    stdx::read_gate::wait_until_open(&root, &|| false);
     let identity = vcs::scope_ref_identity(&root, base).ok();
     match vcs::generate_workdir_diff_report(&root, base, true) {
         Ok(diff) => {
@@ -1723,28 +1755,60 @@ fn batch_needs_rebuild(
     })
 }
 
+fn read_disk_text_unless_paused_aliased(
+    canonical: &Path,
+    walked: &Path,
+) -> std::io::Result<Option<String>> {
+    match stdx::read_gate::read_unless_paused_aliased(canonical, walked)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        None => Ok(None),
+    }
+}
+
+/// Outcome of reconciling one drift batch into the resident.
+#[derive(Debug, PartialEq)]
+pub(super) enum ApplyResidentOutcome {
+    /// A full rebuild is needed; the resident was left untouched.
+    Rebuild,
+    /// A pause covered a body before any mutation; the caller must not move the baseline.
+    Deferred,
+    /// The batch was applied.
+    Applied { moved: bool, read_past_scan: Vec<(String, u64)> },
+}
+
+enum PreparedFile {
+    Add { path: String, revision: u64 },
+    AddHole { path: String },
+    Remove { path: String },
+    Modify { path: String, file_id: FileId, revision: u64 },
+    ModifyUnreadable { path: String, file_id: FileId },
+}
+
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
 /// already-held lock, shared by the scan and event-driven drift paths so both mutate
-/// the resident identically. Returns `(needs_rebuild, moved)`: a full rebuild is
-/// needed when an XML path resolves outside every config root (a symlink the
-/// point-refresh cannot express) or [`batch_needs_rebuild`] finds a path the delta
-/// cannot express. A `needs_rebuild` answer leaves the resident untouched; `moved` is
-/// whether any Salsa input actually changed. `fp_of` yields the on-disk fingerprint of a
-/// `modified_bsl` path so an already-current body is skipped. The caller owns the
-/// drift-baseline update (full rebase vs incremental), and lays the third answer over it:
-/// the bodies whose bytes, read here, differ from what the scan saw, each with the
-/// fingerprint of the bytes actually applied. A baseline that kept the scan's fingerprint
-/// for such a body would read a later return to the scanned bytes as "no drift", and the
-/// body's revision would describe bytes no longer on disk for good.
+/// the resident identically. All disk reads happen BEFORE the first mutation, so a pause
+/// that begins mid-batch leaves the resident untouched and returns [`Deferred`]; callers
+/// then leave the drift baseline where it was so the next poll retries. `fp_of` yields the
+/// on-disk fingerprint of a `modified_bsl` path so an already-current body is skipped. The
+/// caller owns the drift-baseline update (full rebase vs incremental), and lays the
+/// `read_past_scan` answer over it: the bodies whose bytes, read here, differ from what the
+/// scan saw, each with the fingerprint of the bytes actually applied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the drift batch fields are already the shared caller interface; bundling hides which list is which"
+)]
 pub(super) fn apply_resident_changes(
     resident: &mut DiagnosticsResident,
     xml_paths: &[PathBuf],
     added_bsl: &[String],
     modified_bsl: &[String],
     removed_bsl: &[String],
+    aliases: &HashMap<String, PathBuf>,
     fp_of: impl Fn(&str) -> Option<u64>,
     stats: &HashMap<String, u64>,
-) -> (bool, bool, Vec<(String, u64)>) {
+) -> ApplyResidentOutcome {
     use ide_host_core::{apply_source_batch, BatchTextSource, SourceBatchChange, VfsWrite};
     use rustc_hash::FxHashSet;
 
@@ -1756,71 +1820,147 @@ pub(super) fn apply_resident_changes(
     let xml_outside_roots =
         xml_paths.iter().any(|p| !config_roots.iter().any(|(_, root)| p.starts_with(root)));
     if xml_outside_roots {
-        return (true, false, Vec::new());
+        return ApplyResidentOutcome::Rebuild;
     }
     if batch_needs_rebuild(resident, added_bsl, modified_bsl, removed_bsl, &fp_of, stats) {
-        return (true, false, Vec::new());
+        return ApplyResidentOutcome::Rebuild;
+    }
+    let mut all_aliases = aliases.clone();
+    let has_aliases = !aliases.is_empty() || !resident.db.disk_aliases().is_empty();
+    if has_aliases {
+        for path in added_bsl.iter().chain(modified_bsl).chain(removed_bsl) {
+            if all_aliases.contains_key(path) {
+                continue;
+            }
+            let canonical = Path::new(path);
+            if let Some(walked) = resident
+                .db
+                .disk_alias(canonical)
+                .or_else(|| resident.db.derived_disk_alias(canonical))
+            {
+                all_aliases.insert(path.clone(), walked);
+            }
+        }
+    }
+    let paused = |path: &Path| {
+        stdx::read_gate::is_paused(path)
+            || path.to_str().is_some_and(|key| {
+                all_aliases.get(key).is_some_and(|walked| stdx::read_gate::is_paused(walked))
+            })
+    };
+    let config_tree_paused =
+        || config_roots.iter().any(|(_, root)| stdx::read_gate::is_paused_tree(root));
+    if stdx::read_gate::is_paused(resident.workspace_root())
+        || config_tree_paused()
+        || xml_paths.iter().any(|path| paused(path))
+        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+    {
+        return ApplyResidentOutcome::Deferred;
+    }
+
+    // Read pass: only paths and computed revisions enter the plan; no source text stays
+    // cached here and no resident state is touched, so a pause or read failure cannot leave a
+    // half-applied generation behind.
+    let mut prepared: Vec<PreparedFile> = Vec::new();
+    let mut read_past_scan: Vec<(String, u64)> = Vec::new();
+    for path in added_bsl {
+        if fp_of(path).is_none() && !Path::new(path).is_file() {
+            continue;
+        }
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
+        // Read BEFORE interning: a pending unreadable path has no FileId or FileSet entry, and
+        // its next attempt still passes the admission gate.
+        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
+            Ok(Some(text)) => {
+                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                if fp_of(path) != Some(applied) {
+                    read_past_scan.push((path.clone(), applied));
+                }
+                prepared.push(PreparedFile::Add {
+                    path: path.clone(),
+                    revision: base_db::content_revision(&text),
+                });
+            }
+            Ok(None) => return ApplyResidentOutcome::Deferred,
+            Err(_) => prepared.push(PreparedFile::AddHole { path: path.clone() }),
+        }
+    }
+    for path in removed_bsl {
+        prepared.push(PreparedFile::Remove { path: path.clone() });
+    }
+    for path in modified_bsl {
+        let Some(fp) = fp_of(path) else { continue };
+        if stats.get(path).copied() == Some(fp) {
+            continue;
+        }
+        let Some(&file_id) = resident.by_path.get(path) else {
+            // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
+            // a body missing from `by_path` is a hole.
+            assert!(resident.holes.contains_key(path), "batch preflight admitted an unknown path");
+            continue;
+        };
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
+        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
+            Ok(Some(text)) => {
+                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
+                if applied != fp {
+                    read_past_scan.push((path.clone(), applied));
+                }
+                prepared.push(PreparedFile::Modify {
+                    path: path.clone(),
+                    file_id,
+                    revision: base_db::content_revision(&text),
+                });
+            }
+            Ok(None) => return ApplyResidentOutcome::Deferred,
+            Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
+        }
+    }
+    // The reads above can take time; a pause that began after the last one must still
+    // leave the resident untouched rather than publish this prepared batch.
+    if stdx::read_gate::is_paused(resident.workspace_root())
+        || config_tree_paused()
+        || xml_paths.iter().any(|path| paused(path))
+        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+    {
+        return ApplyResidentOutcome::Deferred;
+    }
+    for (canonical, walked) in &all_aliases {
+        resident.db.record_disk_alias(Path::new(canonical), walked);
     }
 
     let mut moved = false;
     let mut became_holes: Vec<PathBuf> = Vec::new();
     let mut changed_membership_paths: Vec<PathBuf> = Vec::new();
-    let mut read_past_scan: Vec<(String, u64)> = Vec::new();
-    let mut phase = 0;
-    let (mut added, mut removed, mut modified) = (0, 0, 0);
-
-    // Keep the operation plan path-only. This iterator performs each disk read just
-    // before the shared batch applies it, so at most one MCP source text is resident
-    // in the reconciliation path at a time.
-    let db = &mut resident.db;
-    let vfs = &resident.vfs;
-    let by_path = &mut resident.by_path;
-    let holes = &mut resident.holes;
-    let changes = std::iter::from_fn(|| {
-        loop {
-            match phase {
-                0 if added < added_bsl.len() => {
-                    let path = &added_bsl[added];
-                    added += 1;
-                    if fp_of(path).is_none() && !Path::new(path).is_file() {
-                        continue;
-                    }
-                    // Read BEFORE interning: a pending unreadable path has no FileId or
-                    // FileSet entry, and its next attempt still passes the admission gate.
-                    let text = match base_db::read_disk_text(Path::new(path)) {
-                        Ok(text) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                            if fp_of(path) != Some(applied) {
-                                read_past_scan.push((path.clone(), applied));
-                            }
-                            text
-                        }
-                        Err(_) => {
-                            let inserted =
-                                holes.insert(path.clone(), HoleOrigin::Pending).is_none();
-                            moved |= inserted;
-                            if inserted {
-                                changed_membership_paths.push(PathBuf::from(path));
-                            }
-                            continue;
-                        }
-                    };
+    let source_effects = {
+        let db = &mut resident.db;
+        let vfs = &resident.vfs;
+        let by_path = &mut resident.by_path;
+        let holes = &mut resident.holes;
+        let mut source_changes = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            match item {
+                PreparedFile::Add { path, revision } => {
                     let vfs_path = VfsPath::new(path.clone());
                     // `batch_needs_rebuild` has ruled out an alias, so this registration
                     // cannot displace another id.
                     let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
                     by_path.insert(path.clone(), file_id);
                     holes.remove(path.as_str());
-                    return Some(SourceBatchChange::Upsert {
+                    source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: vfs_path,
-                        source: Some(BatchTextSource::DiskOwned(text)),
+                        source: Some(BatchTextSource::DiskRevision(revision)),
                     });
                 }
-                0 => phase = 1,
-                1 if removed < removed_bsl.len() => {
-                    let path = &removed_bsl[removed];
-                    removed += 1;
+                PreparedFile::AddHole { path } => {
+                    let inserted = holes.insert(path.clone(), HoleOrigin::Pending).is_none();
+                    moved |= inserted;
+                    if inserted {
+                        changed_membership_paths.push(PathBuf::from(path));
+                    }
+                }
+                PreparedFile::Remove { path } => {
                     let was_hole = holes.remove(path.as_str());
                     let registered = was_hole == Some(HoleOrigin::Admitted);
                     let moved_here = was_hole.is_some() || by_path.contains_key(path.as_str());
@@ -1828,7 +1968,7 @@ pub(super) fn apply_resident_changes(
                         registered
                             .then(|| {
                                 vfs.with_write(|vfs| {
-                                    vfs.file_id(&VfsPath::new(PathBuf::from(path)))
+                                    vfs.file_id(&VfsPath::new(PathBuf::from(&path)))
                                 })
                             })
                             .flatten()
@@ -1838,60 +1978,36 @@ pub(super) fn apply_resident_changes(
                         changed_membership_paths.push(PathBuf::from(path));
                     }
                     if let Some(file_id) = file_id {
-                        return Some(SourceBatchChange::Remove { file_id });
+                        source_changes.push(SourceBatchChange::Remove { file_id });
                     }
                 }
-                1 => phase = 2,
-                2 if modified < modified_bsl.len() => {
-                    let path = &modified_bsl[modified];
-                    modified += 1;
-                    let Some(fp) = fp_of(path) else { continue };
-                    if stats.get(path).copied() == Some(fp) {
-                        continue;
-                    }
-                    let Some(&file_id) = by_path.get(path) else {
-                        // `batch_needs_rebuild` admitted only bodies this batch or the
-                        // resident holds, so a body missing from `by_path` is a hole.
-                        assert!(
-                            holes.contains_key(path),
-                            "batch preflight admitted an unknown path"
-                        );
-                        continue;
-                    };
-                    let vfs_path = VfsPath::new(PathBuf::from(path));
-                    match base_db::read_disk_text(Path::new(path)) {
-                        Ok(text) => {
-                            let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                            if applied != fp {
-                                read_past_scan.push((path.clone(), applied));
-                            }
-                            return Some(SourceBatchChange::Upsert {
-                                file_id,
-                                path: vfs_path,
-                                source: Some(BatchTextSource::DiskOwned(text)),
-                            });
-                        }
-                        Err(_) => {
-                            // Keep the FileSet registration but mark the body unreadable;
-                            // this preserves the admitted module identity during retries.
-                            by_path.remove(path);
-                            holes.insert(path.clone(), HoleOrigin::Admitted);
-                            became_holes.push(PathBuf::from(path));
-                            return Some(SourceBatchChange::Upsert {
-                                file_id,
-                                path: vfs_path,
-                                source: Some(BatchTextSource::Unreadable),
-                            });
-                        }
-                    }
+                PreparedFile::Modify { path, file_id, revision } => {
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: VfsPath::new(PathBuf::from(path)),
+                        source: Some(BatchTextSource::DiskRevision(revision)),
+                    });
                 }
-                2 => phase = 3,
-                _ => return None,
+                PreparedFile::ModifyUnreadable { path, file_id } => {
+                    // Keep the FileSet registration but mark the body unreadable; this
+                    // preserves the admitted module identity during retries.
+                    by_path.remove(&path);
+                    holes.insert(path.clone(), HoleOrigin::Admitted);
+                    became_holes.push(PathBuf::from(&path));
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: VfsPath::new(PathBuf::from(path)),
+                        source: Some(BatchTextSource::Unreadable),
+                    });
+                }
             }
         }
-    });
-    let source_effects =
-        apply_source_batch(db.database_mut(), crate::graph::input::GRAPH_SOURCE_ROOT, changes);
+        apply_source_batch(
+            db.database_mut(),
+            crate::graph::input::GRAPH_SOURCE_ROOT,
+            source_changes,
+        )
+    };
     moved |= source_effects.bsl_source_changed;
     let changed_source_paths: FxHashSet<_> =
         source_effects.affected_paths.iter().chain(&changed_membership_paths).cloned().collect();
@@ -1964,7 +2080,7 @@ pub(super) fn apply_resident_changes(
     paths.extend(metadata_paths);
     resident.db.publish_change(source_effects.changed_file_ids, paths, metadata_changed);
 
-    (false, moved, read_past_scan)
+    ApplyResidentOutcome::Applied { moved, read_past_scan }
 }
 
 #[cfg(test)]
@@ -2591,12 +2707,20 @@ mod tests {
             let added = [key.clone()];
             let stats = HashMap::new();
 
-            let result =
-                apply_resident_changes(resident, &[], &added, &[], &[], |_| Some(1), &stats);
+            let result = apply_resident_changes(
+                resident,
+                &[],
+                &added,
+                &[],
+                &[],
+                &HashMap::new(),
+                |_| Some(1),
+                &stats,
+            );
 
             assert_eq!(
                 result,
-                (true, false, Vec::new()),
+                ApplyResidentOutcome::Rebuild,
                 "an existing path/id collision requests rebuild"
             );
             assert_eq!(resident.by_path.get(&key).copied(), by_path_before);
@@ -2623,7 +2747,7 @@ mod tests {
         });
 
         assert!(
-            matches!(outcome, ResidentOutcome::Ready((true, false, _), _)),
+            matches!(outcome, ResidentOutcome::Ready(ApplyResidentOutcome::Rebuild, _)),
             "the resident reports rebuild required without a partial source mutation"
         );
     }
@@ -2657,15 +2781,17 @@ mod tests {
         let (rebuild, applied, before, after) = {
             let resident = &mut resident;
             let before = resident.db.snapshot().generation;
-            let (rebuild, _, _) = apply_resident_changes(
+            let outcome = apply_resident_changes(
                 resident,
                 &[],
                 std::slice::from_ref(&added),
                 &[],
                 &[],
+                &HashMap::new(),
                 |_| None,
                 &HashMap::new(),
             );
+            let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             let applied = file_set_serves(resident, &added);
             (rebuild, applied, before, resident.db.snapshot().generation)
         };
@@ -2699,15 +2825,17 @@ mod tests {
         assert_eq!(setting(&resident), Some(false));
 
         write(root, "Configuration.xml", &xml("true"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert_eq!(setting(&resident), Some(true));
     }
@@ -2733,15 +2861,17 @@ mod tests {
         assert!(resident.db.env_options().managed_run_mode);
 
         write(root, "Configuration.xml", &xml("OrdinaryApplication"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert!(!resident.db.env_options().managed_run_mode);
     }
@@ -2767,15 +2897,17 @@ mod tests {
         assert!(!resident.config().ordinary_app_support);
 
         write(root, "Configuration.xml", &xml("OrdinaryApplication"));
-        let (rebuild, _, _) = apply_resident_changes(
+        let outcome = apply_resident_changes(
             &mut resident,
             &[root.join("Configuration.xml")],
             &[],
             &[],
             &[],
+            &HashMap::new(),
             |_| None,
             &HashMap::new(),
         );
+        let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
         assert!(!rebuild, "an edit inside the configuration root is applied in place");
         assert!(resident.config().ordinary_app_support);
         assert!(
@@ -2836,15 +2968,17 @@ mod tests {
         let (rebuild, before, after) = {
             let resident = &mut resident;
             let before = resident_view(resident, &added);
-            let (rebuild, _, _) = apply_resident_changes(
+            let outcome = apply_resident_changes(
                 resident,
                 &[],
                 std::slice::from_ref(&added),
                 std::slice::from_ref(&unknown),
                 &[],
+                &HashMap::new(),
                 |path| (path == unknown.as_str()).then_some(2),
                 &stats,
             );
+            let rebuild = matches!(outcome, ApplyResidentOutcome::Rebuild);
             (rebuild, before, resident_view(resident, &added))
         };
 
@@ -3553,6 +3687,136 @@ mod tests {
             ),
             _ => panic!("expected Ready outcome from a loaded db"),
         }
+    }
+
+    /// A pause reached mid-batch must defer the whole batch before the first mutation: the
+    /// already-read first file must not land in the resident without a publication.
+    #[test]
+    fn a_pause_mid_preflight_leaves_the_resident_untouched() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        sample_workspace(&root);
+        let paused = root.join("Paused");
+        std::fs::create_dir_all(&paused).unwrap();
+        let first = root.join("First.bsl");
+        let second = paused.join("Second.bsl");
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        let before = resident.db.snapshot().generation;
+        std::fs::write(&first, "Функция П() Экспорт КонецФункции\n").unwrap();
+        std::fs::write(&second, "Функция В() Экспорт КонецФункции\n").unwrap();
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            &paused,
+            std::time::Duration::ZERO,
+        ));
+        stdx::read_gate::pause(&paused, std::time::Duration::from_secs(60)).unwrap();
+        let added = vec![canonical_key(&first), canonical_key(&second)];
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            &added,
+            &[],
+            &[],
+            &HashMap::new(),
+            |_| None,
+            &HashMap::new(),
+        );
+        stdx::read_gate::resume(&paused).unwrap();
+        stdx::read_gate::unregister(&paused);
+        assert!(matches!(outcome, ApplyResidentOutcome::Deferred), "{outcome:?}");
+        assert!(!resident.by_path.contains_key(&added[0]), "the first add must not land");
+        assert!(!file_set_serves(&resident, &added[0]));
+        assert_eq!(resident.db.snapshot().generation, before, "no generation moved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_on_a_walked_alias_defers_an_apply() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        sample_workspace(&root);
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("CommonModules/New/Ext")).unwrap();
+        std::fs::write(
+            real.join("CommonModules/New/Ext/Module.bsl"),
+            "Процедура Н() КонецПроцедуры\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("Paused")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Paused/link")).unwrap();
+        let walked = root.join("Paused/link/CommonModules/New/Ext/Module.bsl");
+        let canonical = walked.canonicalize().unwrap();
+        let key = canonical_key(&canonical);
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            &root.join("Paused"),
+            std::time::Duration::ZERO,
+        ));
+        stdx::read_gate::pause(&root.join("Paused"), std::time::Duration::from_secs(60)).unwrap();
+        let aliases = HashMap::from([(key.clone(), walked)]);
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &aliases,
+            |_| None,
+            &HashMap::new(),
+        );
+        stdx::read_gate::resume(&root.join("Paused")).unwrap();
+        stdx::read_gate::unregister(&root.join("Paused"));
+        assert_eq!(outcome, ApplyResidentOutcome::Deferred);
+        assert!(!resident.by_path.contains_key(&key));
+    }
+
+    /// A file added after the load under a symlinked directory must inherit the walked
+    /// spelling, or a pause on the workspace root would not cover its lazy disk read.
+    #[cfg(unix)]
+    #[test]
+    fn an_added_file_through_a_symlinked_dir_inherits_the_walked_alias() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path();
+        let root = base.join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let real = base.join("real");
+        super::super::test_support::write_common_module(
+            &real,
+            "Сервер",
+            true,
+            "&НаСервере\nФункция Ч() Экспорт КонецФункции",
+        );
+        std::os::unix::fs::symlink(real.join("CommonModules"), root.join("CommonModules")).unwrap();
+
+        let mut resident = DiagnosticsState::build_resident_for_test(&root);
+        // Created only after the initial walk, so the alias table cannot already hold it.
+        let new_module = real.join("CommonModules/Новый/Ext/Module.bsl");
+        std::fs::create_dir_all(new_module.parent().unwrap()).unwrap();
+        std::fs::write(&new_module, "Процедура Н() КонецПроцедуры\n").unwrap();
+        let key = canonical_key(&new_module);
+        assert!(!resident.by_path.contains_key(&key), "the file must be genuinely new");
+        assert!(
+            !resident.db.disk_aliases().iter().any(|(path, _)| path == Path::new(&key)),
+            "its alias cannot be known before the add"
+        );
+        let outcome = apply_resident_changes(
+            &mut resident,
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::new(),
+            |_| None,
+            &HashMap::new(),
+        );
+        assert!(matches!(outcome, ApplyResidentOutcome::Applied { .. }), "{outcome:?}");
+        let id = resident.by_path[&key];
+        let analysis = resident.analysis();
+        let held = stdx::read_gate::assert_waits_for_pause(&root, move || {
+            analysis.file_text(id).to_string()
+        });
+        assert!(held.contains("Процедура Н"), "{held}");
     }
 }
 
