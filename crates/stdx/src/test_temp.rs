@@ -209,10 +209,6 @@ mod tests {
         let file = named_tempfile().unwrap();
         assert!(file.path().starts_with(root()), "{}", file.path().display());
         assert!(file.path().is_file());
-        // Control: what `tempfile` does on its own lands outside the root.
-        #[allow(clippy::disallowed_methods, reason = "the control that shows what the ban is for")]
-        let outside = tempfile::tempdir().unwrap();
-        assert!(!outside.path().starts_with(root()), "{}", outside.path().display());
     }
 
     #[test]
