@@ -70,7 +70,13 @@ done
 # expect-test finds the workspace root as the TOPMOST ancestor holding a Cargo.toml, so inside
 # a worktree nested under another checkout (temp/wt-*) it would read and rewrite the OUTER
 # checkout's copy of the file. CARGO_WORKSPACE_DIR is its documented override.
-if root=$(pwd -W 2>/dev/null); then :; else root=$(pwd); fi
+if root=$(pwd -W 2>/dev/null); then
+    :
+elif command -v cygpath >/dev/null 2>&1 && root=$(cygpath -m "$(pwd)" 2>/dev/null); then
+    :
+else
+    root=$(pwd)
+fi
 export CARGO_WORKSPACE_DIR="$root"
 
 status=0
