@@ -390,6 +390,8 @@ where
                 quiet_candidate = false;
                 continue;
             }
+            // Let reader tasks register bytes that arrived while the build was checked.
+            tokio::task::yield_now().await;
             let gate = traffic.gate();
             if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet_period {
                 tracing::info!(
