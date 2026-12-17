@@ -42,6 +42,51 @@ struct RootStructureListing {
     data: MetadataListingData,
 }
 
+/// Canonical-root → walked-root aliases from a workspace config snapshot, so
+/// gate checks on reads through canonical paths also see pauses covering the
+/// configured symlink spelling.
+fn root_walked_aliases(
+    snapshot: &ide_db::metadata::WorkspaceConfigsSnapshot,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut aliases = Vec::new();
+    for (index, (_, configured)) in snapshot.paths.iter().enumerate() {
+        let Some(canonical) = snapshot.canonical_paths.get(index) else { continue };
+        let walked = snapshot
+            .walked_paths
+            .get(index)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(configured);
+        for base in [canonical, configured] {
+            if base != walked && !aliases.iter().any(|(root, _)| root == base) {
+                aliases.push((base.clone(), walked.clone()));
+            }
+        }
+    }
+    for (_, owner) in &snapshot.external_owners {
+        if let Some(root) = owner.compilation_root() {
+            if root.path != root.canonical_path
+                && !aliases.iter().any(|(base, _)| base == &root.canonical_path)
+            {
+                aliases.push((root.canonical_path.clone(), root.path.clone()));
+            }
+        }
+    }
+    aliases
+}
+
+fn walked_path_for(aliases: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
+    for (canonical, walked) in aliases {
+        if let Ok(relative) = path.strip_prefix(canonical) {
+            return if relative.as_os_str().is_empty() {
+                walked.clone()
+            } else {
+                walked.join(relative)
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Build the metadata substrate for every config root the database knows about.
 /// `alloc_file_id` is idempotent, so it reuses the FileId already interned for a
 /// watched path. Runs after the source root is initialised and re-runs on reload.
@@ -52,6 +97,9 @@ struct RootStructureListing {
 pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWrite) {
     let start = Instant::now();
 
+    let alias_snapshot = db.workspace_configs_snapshot();
+    let aliases = root_walked_aliases(&alias_snapshot);
+    let _aliases = base_db::with_thread_path_aliases(aliases.clone());
     owner_sources::prepare(db, vfs, None);
     let snapshot = db.workspace_configs_snapshot();
     // Discovery reads through the user's exclusions, so nothing inside them is listed,
@@ -169,10 +217,17 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let revisions_by_path: HashMap<PathBuf, u64> = {
         use rayon::prelude::*;
-        to_read
+        let reads: Vec<(PathBuf, PathBuf)> = to_read
+            .into_iter()
+            .map(|path| {
+                let walked = walked_path_for(&aliases, &path);
+                (path, walked)
+            })
+            .collect();
+        reads
             .into_par_iter()
-            .filter_map(|path| {
-                let (revision, bytes) = base_db::read_disk_revision(&path).ok()?;
+            .filter_map(|(path, walked)| {
+                let (revision, bytes) = base_db::read_disk_revision_aliased(&path, &walked).ok()?;
                 bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                 Some((path, revision))
             })
@@ -483,6 +538,9 @@ pub fn refresh_metadata_substrate(
         return false;
     }
 
+    let alias_snapshot = db.workspace_configs_snapshot();
+    let aliases = root_walked_aliases(&alias_snapshot);
+    let _aliases = base_db::with_thread_path_aliases(aliases);
     let owner_sources_changed = owner_sources::prepare(db, vfs, Some(changed_paths));
     let snapshot = db.workspace_configs_snapshot();
     // Discovery reads through the user's exclusions, so nothing inside them is listed,

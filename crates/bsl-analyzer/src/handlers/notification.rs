@@ -468,6 +468,14 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     };
 
     let file_id = state.vfs_file_for_url(&uri)?;
+    let existed_on_disk = state.vfs.read().exists(file_id)
+        || uri.to_file_path().ok().is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
+    if existed_on_disk {
+        state.open_disk_existing.insert(file_id);
+    } else {
+        state.open_disk_existing.remove(&file_id);
+    }
+    state.pending_closed_rekeys.retain(|(id, _, _)| *id != file_id);
     if state.analysis_host.is_shared() {
         open_shared_document(state, &uri, file_id, &text);
         return Ok(());
@@ -718,6 +726,7 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
             }
         } else {
             state.open_files.remove(&file_id);
+            state.open_disk_existing.remove(&file_id);
             if let Some(view) = state.analysis_host.view_mut() {
                 view.close(file_id);
             }
@@ -882,13 +891,33 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                 token.cancel();
             }
             state.open_files.remove(&file_id);
+            let existed_on_disk = state.open_disk_existing.remove(&file_id);
             // The file is no longer open: drop its editor-buffer overlay and
             // re-key on the on-disk content so its text becomes LRU-evictable
             // (discarding any unsaved edits, which the client also discards).
             // If it isn't readable from disk (e.g. never saved), keep the
             // overlay as a safe fallback rather than leave a dangling revision.
             let vfs_path = state.vfs.read().file_path(file_id).clone();
-            let disk = std::fs::read_to_string(vfs_path.as_path()).ok();
+            let disk = stdx::read_gate::read_unless_paused(vfs_path.as_path());
+            if matches!(disk, Ok(None)) {
+                // Closed during a source pause: the disk text cannot be read now, and this
+                // close produces no watcher event of its own. Ask the loader to re-read the
+                // path (it defers until the pause ends), and remember the closed file so its
+                // overlay is dropped on resume even when the disk bytes equal the buffer's.
+                state.pending_closed_rekeys.push((
+                    file_id,
+                    vfs_path.as_path().to_path_buf(),
+                    !existed_on_disk,
+                ));
+                if let Some(abs_path) =
+                    paths::Utf8PathBuf::from_path_buf(vfs_path.as_path().to_path_buf())
+                        .ok()
+                        .and_then(|path| paths::AbsPathBuf::try_from(path).ok())
+                {
+                    state.loader.invalidate(abs_path);
+                }
+            }
+            let disk = disk.ok().flatten().and_then(|bytes| String::from_utf8(bytes).ok());
             if let Some(content) = disk {
                 // Route the disk text through the VFS so its content hash
                 // reflects what is actually on disk. Leaving the last editor
@@ -989,10 +1018,17 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             let config_input = project_model::is_project_input_file_name(name)
                 || state.is_config_extends_path(&path);
-            if config_input && state.reload_project_config() {
-                config_reloaded = true;
-                for uri in state.opened_document_uris() {
-                    schedule_diagnostics(state, &uri);
+            if config_input {
+                let paused = stdx::read_gate::is_paused(&path) || state.config_reload_paused();
+                if paused {
+                    // The main loop must not wait out a source pause; retry the reload once
+                    // the pause covering the project config ends.
+                    state.pending_paused_config_reload = true;
+                } else if state.reload_project_config() {
+                    config_reloaded = true;
+                    for uri in state.opened_document_uris() {
+                        schedule_diagnostics(state, &uri);
+                    }
                 }
             }
         }
@@ -1963,6 +1999,46 @@ mod tests {
     }
 
     #[test]
+    fn did_close_during_pause_drops_overlay_even_when_buffer_matches_disk() {
+        use base_db::SourceDatabase;
+
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
+        let path = tmp.path().join("mod.bsl");
+        let disk = "Процедура НаДиске() КонецПроцедуры";
+        std::fs::write(&path, disk).expect("write");
+        let uri = lsp_types::Url::from_file_path(&path).unwrap();
+        let (mut state, _receiver) = create_test_state();
+        handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: disk.to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+        assert!(state.analysis_host.raw_database().try_file_text(file_id).is_some());
+
+        stdx::read_gate::register(tmp.path());
+        stdx::read_gate::pause(tmp.path(), std::time::Duration::from_secs(60)).unwrap();
+        handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri } },
+        )
+        .unwrap();
+        stdx::read_gate::resume(tmp.path()).unwrap();
+        state.process_changes(false);
+        let db = state.analysis_host.raw_database_mut();
+        assert!(db.try_file_text(file_id).is_none(), "overlay drops although bytes match disk");
+        assert_eq!(&*db.file_text(file_id), disk);
+        stdx::read_gate::unregister(tmp.path());
+    }
+
+    #[test]
     fn reopen_after_close_restores_editor_overlay_for_bom_file() {
         use base_db::SourceDatabase;
 
@@ -2466,5 +2542,106 @@ mod tests {
         let mut unscoped = workspace.state(workspace.snapshot(2), None, true);
         unscoped.workspace_root = None;
         assert_eq!(pushed_self_assign_lines(&mut unscoped, &uri), vec![2, 3, 4], "control");
+    }
+
+    #[test]
+    fn did_close_during_a_source_pause_defers_disk_reload_without_waiting() {
+        use base_db::SourceDatabase;
+
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
+        let path = tmp.path().join("mod.bsl");
+        let disk = "Процедура НаДиске() КонецПроцедуры";
+        std::fs::write(&path, disk).expect("write");
+        let uri = lsp_types::Url::from_file_path(&path).unwrap();
+        let (mut state, _receiver) = create_test_state();
+        handle_did_open(
+            &mut state,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "bsl".to_string(),
+                    version: 1,
+                    text: "Процедура Буфер() КонецПроцедуры".to_string(),
+                },
+            },
+        )
+        .unwrap();
+        let file_id = state.vfs_file_for_url(&uri).unwrap();
+        assert!(state.open_files.contains(&file_id));
+
+        stdx::read_gate::register(tmp.path());
+        stdx::read_gate::pause(tmp.path(), std::time::Duration::from_secs(60)).unwrap();
+        let started = std::time::Instant::now();
+        handle_did_close(
+            &mut state,
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+            },
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "main loop must not wait");
+        assert!(!state.open_files.contains(&file_id));
+        stdx::read_gate::resume(tmp.path()).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let reloaded = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match state.loader_receiver.recv_timeout(left) {
+                Ok(vfs::loader::Message::Changed { files }) => {
+                    if let Some((_, content)) =
+                        files.into_iter().find(|(file, _)| file.as_path() == path.as_path())
+                    {
+                        break content.expect("the deferred reload carries the disk bytes");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("no deferred reload arrived: {error:?}"),
+            }
+        };
+        assert_eq!(reloaded.as_slice(), disk.as_bytes());
+        let vfs_path = vfs::VfsPath::new(path.clone());
+        state.vfs.write().set_file_contents(vfs_path, Some(Arc::from(disk)));
+        state.process_changes(false);
+        let db = state.analysis_host.raw_database_mut();
+        assert!(db.try_file_text(file_id).is_none(), "closed file drops the editor overlay");
+        assert_eq!(&*db.file_text(file_id), disk);
+        stdx::read_gate::unregister(tmp.path());
+    }
+}
+
+/// Test helper: disk text of a closed file when no pause covers it. The close handler itself
+/// asks the loader to re-read the file instead of waiting out a pause.
+#[cfg(test)]
+fn disk_text_unless_paused(path: &std::path::Path) -> Option<String> {
+    stdx::read_gate::read_unless_paused(path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+#[cfg(test)]
+mod gated_close_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_closed_file_is_read_from_disk_unless_a_source_pause_is_in_force() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let file = dir.path().join("Module.bsl");
+        std::fs::write(&file, "text").unwrap();
+        stdx::read_gate::register_gate(stdx::read_gate::PauseGate::with_ttl(
+            dir.path(),
+            Duration::ZERO,
+        ));
+        assert_eq!(disk_text_unless_paused(&file).as_deref(), Some("text"), "control");
+
+        stdx::read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(disk_text_unless_paused(&file), None, "the overlay stays");
+        assert!(started.elapsed() < Duration::from_secs(2), "the main loop never waits");
+
+        stdx::read_gate::resume(dir.path()).unwrap();
+        assert_eq!(disk_text_unless_paused(&file).as_deref(), Some("text"));
+        stdx::read_gate::unregister(dir.path());
     }
 }

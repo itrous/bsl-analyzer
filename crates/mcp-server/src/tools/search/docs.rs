@@ -48,6 +48,7 @@ fn engine_guard<'a>(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn find_docs(
     engine: &crate::state::SharedSearchEngine,
@@ -59,11 +60,43 @@ pub fn find_docs(
     limit: usize,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, SearchFailure> {
+    find_docs_with_runtime(
+        engine,
+        cancel,
+        semantic_failure,
+        None,
+        configured_baseline,
+        external_baseline,
+        query,
+        limit,
+        max_output_tokens,
+    )
+}
+
+fn runtime_embedding_failure(
+    runtime: Option<&Arc<std::sync::Mutex<crate::state::SemanticRuntimeStatus>>>,
+) -> Option<EmbeddingFailure> {
+    runtime.and_then(|runtime| runtime.lock().ok().and_then(|status| status.embedding_failure()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_docs_with_runtime(
+    engine: &crate::state::SharedSearchEngine,
+    cancel: &CancellationToken,
+    semantic_failure: Option<EmbeddingFailure>,
+    semantic_runtime: Option<&Arc<std::sync::Mutex<crate::state::SemanticRuntimeStatus>>>,
+    configured_baseline: Option<&ConfiguredBaselineStatus>,
+    external_baseline: Option<Arc<ExternalBaselineService>>,
+    query: &str,
+    limit: usize,
+    max_output_tokens: usize,
+) -> Result<CallToolResult, SearchFailure> {
     ensure_reference_baseline_runtime_ready(configured_baseline, external_baseline.as_ref())?;
     let guard = match engine_guard(engine, cancel, "find_docs")? {
         Ok(guard) => guard,
         Err(not_ready) => return Ok(not_ready_with_failure(not_ready, semantic_failure)),
     };
+    let semantic_failure = runtime_embedding_failure(semantic_runtime).or(semantic_failure);
 
     if let Some(source) = external_baseline {
         if let Some((_, snapshot)) = map_reference_baseline_resolution(
@@ -159,11 +192,37 @@ fn semantic_not_available() -> McpError {
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn search_docs(
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
     semantic_failure: Option<EmbeddingFailure>,
+    configured_baseline: Option<&ConfiguredBaselineStatus>,
+    external_baseline: Option<Arc<ExternalBaselineService>>,
+    query: &str,
+    limit: usize,
+    max_output_tokens: usize,
+) -> Result<CallToolResult, SearchFailure> {
+    search_docs_with_runtime(
+        engine,
+        cancel,
+        semantic_failure,
+        None,
+        configured_baseline,
+        external_baseline,
+        query,
+        limit,
+        max_output_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_docs_with_runtime(
+    engine: &crate::state::SharedSearchEngine,
+    cancel: &CancellationToken,
+    semantic_failure: Option<EmbeddingFailure>,
+    semantic_runtime: Option<&Arc<std::sync::Mutex<crate::state::SemanticRuntimeStatus>>>,
     configured_baseline: Option<&ConfiguredBaselineStatus>,
     external_baseline: Option<Arc<ExternalBaselineService>>,
     query: &str,
@@ -198,6 +257,11 @@ pub fn search_docs(
             Ok(guard) => guard,
             Err(not_ready) => return Ok(not_ready),
         };
+        if let Some(failure) = runtime_embedding_failure(semantic_runtime) {
+            drop(guard);
+            resolve_baseline()?;
+            return Err(embedding_mcp_error(failure).into());
+        }
         let Some(engine) = guard.as_ref() else {
             return Ok(docs_not_ready("search_docs"));
         };

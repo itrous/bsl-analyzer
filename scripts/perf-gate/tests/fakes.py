@@ -8,6 +8,7 @@ is a property of the recorded hosts, not of a comment.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -30,6 +31,8 @@ TOKEN = "tok-not-a-real-token"
 VM_IP = "10.0.0.5"
 FLAVOR_ID = "flavor-uuid"
 IMAGE_ID = "image-uuid"
+IMAGE_ID_3C = "image-3c-uuid"
+IMAGE_NAME_3C = "perf-gate-ubuntu24-3c-v1"
 NETWORK_ID = "net-uuid"
 PASSWORD = "pw-not-a-real-secret"
 
@@ -239,8 +242,8 @@ class FakeShell:
         return [argv for argv in self.commands if marker in " ".join(argv)]
 
 
-def base_env(data_dir: str, key_path: str) -> dict:
-    return {
+def base_env(data_dir: str, key_path: str, image_3c: str | None = None) -> dict:
+    env = {
         "OS_AUTH_URL": AUTH_URL,
         "OS_USERNAME": "perf",
         "OS_PASSWORD": PASSWORD,
@@ -253,6 +256,39 @@ def base_env(data_dir: str, key_path: str) -> dict:
         "PERF_GATE_SSH_KEY": key_path,
         "PERF_GATE_DATA": data_dir,
     }
+    if image_3c is not None:
+        env["PERF_GATE_3C_IMAGE_ID"] = image_3c
+    return env
+
+
+def toml_manifest(entries: list[dict]) -> str:
+    lines = ['[platform_help]\nsource = "external"\npath = "/opt/perf-gate/help.json"\n']
+    for entry in entries:
+        lines.append("[[corpus]]")
+        lines.extend(f"{key} = {json.dumps(value)}" for key, value in entry.items())
+        lines.append("")
+    return "\n".join(lines)
+
+
+def local_data_dir(home: str) -> str:
+    return os.path.join(home, ".pio", "jobs", "perf-nightly", "data")
+
+
+def local_config_path(home: str) -> str:
+    return os.path.join(local_data_dir(home), "configs", "doc3.toml")
+
+
+def write_local_inputs(home: str, entries: list[dict], doc3_config: str) -> dict:
+    data = local_data_dir(home)
+    os.makedirs(os.path.join(data, "configs"), exist_ok=True)
+    config = local_config_path(home)
+    with open(config, "w", encoding="utf-8") as fh:
+        fh.write(doc3_config)
+    manifest = os.path.join(data, "corpora.toml")
+    with open(manifest, "w", encoding="utf-8") as fh:
+        fh.write(toml_manifest(entries))
+    return {"data": data, "config": config, "manifest": manifest,
+            "sha256": hashlib.sha256(doc3_config.encode()).hexdigest()}
 
 
 class Bench:
@@ -273,8 +309,11 @@ class Bench:
         install_cloud(self.http, self.cloud)
         self._install_shell()
 
-    def make(self) -> vm.Controller:
-        return vm.Controller(self.settings, http=self.http, shell=self.shell, clock=self.clock)
+    def env_settings(self, **extra) -> vm.Settings:
+        return vm.Settings({**self.env, **extra})
+
+    def make(self, settings=None) -> vm.Controller:
+        return vm.Controller(settings or self.settings, http=self.http, shell=self.shell, clock=self.clock)
 
     def _install_shell(self) -> None:
         self.shell.on("rev-parse --verify refs/tags/", stdout=BASE_SHA + "\n")

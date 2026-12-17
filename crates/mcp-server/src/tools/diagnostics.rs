@@ -215,6 +215,8 @@ pub(crate) struct FileFilters {
     pub max_output_tokens: Option<usize>,
     /// Detailed mode adds `internal_severity` (7-grade) and the fix label per finding.
     pub detailed: bool,
+    /// Whether root resolution errors may point at the workspace `search` tool.
+    pub mention_search_hint: bool,
 }
 
 /// The static catalog of diagnostic codes in `locale`, optionally narrowed to
@@ -298,6 +300,43 @@ pub fn catalog(
 /// is bumped in lockstep with any response-shape change.
 pub fn schema() -> CallToolResult {
     structured(schema_json())
+}
+
+/// The lite profile's self-description: the same action shapes without the sweep, cache
+/// ownership or code-index hints.
+pub fn lite_schema() -> CallToolResult {
+    structured(lite_schema_json())
+}
+
+pub(crate) fn lite_schema_json() -> Value {
+    let mut body = schema_json();
+    body["actions"] = json!(["catalog", "schema", "status", "file", "snippet"]);
+    if let Some(status) = body["status_result"].as_object_mut() {
+        status.remove("owns_caches");
+        if let Some(generation) = status.get_mut("generation") {
+            *generation =
+                json!("u64 — bumped on each build/reload (independent of any code index revision)");
+        }
+    }
+    if let Some(file_params) = body["file_params"].as_object_mut() {
+        if let Some(root_id) = file_params.get_mut("root_id") {
+            *root_id = json!(
+                "string — the source root `path` is spelled against; omit for a workspace-relative path, \"\" names the configuration (optional)"
+            );
+        }
+    }
+    if let Some(finding) = body["finding"].as_object_mut() {
+        if let Some(graph_id) = finding.get_mut("graph_id") {
+            *graph_id = json!(
+                "durable id of the containing method — local decoration (omitted when not in a method or not an indexable module)"
+            );
+        }
+    }
+    if let Some(object) = body.as_object_mut() {
+        object.remove("workspace_params");
+        object.remove("workspace_result");
+    }
+    body
 }
 
 /// A transient "still building the resident database" result, emitted while the
@@ -428,7 +467,7 @@ pub(crate) fn file_findings(
     let path = match resident.resolve_rooted_path(root_id, path) {
         Ok(resolved) => resolved,
         Err(error) => {
-            let detail = error.to_string();
+            let detail = error.detail_with_search_hint(filters.mention_search_hint);
             let error = FileError::Rooted(error);
             let completeness = error.completeness();
             let mut body = error.to_value(&detail, requested_spelling);
@@ -1875,6 +1914,7 @@ mod tests {
                 max_findings: DEFAULT_MAX_FINDINGS,
                 max_output_tokens: None,
                 detailed: false,
+                mention_search_hint: true,
             }
         }
 

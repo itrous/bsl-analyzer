@@ -50,10 +50,17 @@ impl CallHierarchyIndexFrozenSnapshot {
             .keys()
             .map(|&file_id| (file_id, db.file_revision_input(file_id).revision(db)))
             .collect();
-        let file_content = Arc::new(FrozenFileContentSnapshot::new(
-            Arc::new(disk_revisions.clone()),
-            Arc::new(open_texts.clone()),
-        ));
+        let aliases = db
+            .frozen_file_content_snapshot()
+            .map(|snapshot| snapshot.disk_aliases())
+            .unwrap_or_default();
+        let file_content = Arc::new(
+            FrozenFileContentSnapshot::new(
+                Arc::new(disk_revisions.clone()),
+                Arc::new(open_texts.clone()),
+            )
+            .with_disk_aliases(aliases),
+        );
         Self {
             disk_read,
             source_root_id,
@@ -77,10 +84,13 @@ impl CallHierarchyIndexFrozenSnapshot {
     }
 
     fn materialize_with_open_texts(&self, open_texts: Arc<FxHashMap<FileId, Arc<str>>>) -> Self {
-        let file_content = Arc::new(FrozenFileContentSnapshot::new(
-            Arc::clone(&self.disk_revisions),
-            Arc::clone(&open_texts),
-        ));
+        let file_content = Arc::new(
+            FrozenFileContentSnapshot::new(
+                Arc::clone(&self.disk_revisions),
+                Arc::clone(&open_texts),
+            )
+            .with_disk_aliases(self.file_content.disk_aliases()),
+        );
         Self {
             disk_read: self.disk_read.clone(),
             source_root_id: self.source_root_id,

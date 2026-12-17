@@ -21,8 +21,7 @@ pub use author_filter::{
     head_identity, mailmap_fingerprint, AuthorFilter, AuthorFilterError, LineKeep,
 };
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -76,7 +75,7 @@ pub fn generate_diff_report(
         .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut diff_opts))
         .map_err(|e| anyhow!("failed to create diff: {e}"))?;
 
-    let files = collect_file_changes(&diff)?;
+    let files = collect_file_changes(&diff, None)?;
     Ok(RepoDiff {
         workdir,
         report: DiffReport { base_ref: base.to_string(), head_ref: head.to_string(), files },
@@ -98,18 +97,144 @@ pub fn generate_workdir_diff_report(
     let head_commit = resolve_commit(&repo, "HEAD")?;
     let base_tree = merge_base_tree(&repo, base, &head_commit)?;
 
-    let mut diff_opts = diff_options(bsl_only);
-    diff_opts.include_untracked(true).recurse_untracked_dirs(true);
-
-    let diff = repo
-        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts))
-        .map_err(|e| anyhow!("failed to create workdir diff: {e}"))?;
-
-    let files = collect_file_changes(&diff)?;
+    // A workdir diff opens the working files; an external tool rewriting the sources
+    // has asked this process to stay away until the pause ends. Diff one candidate path
+    // at a time, waiting for the pause before each new file, instead of installing a
+    // progress callback through git2's read-only raw-options pointer.
+    let files = loop {
+        stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
+        let candidates = workdir_candidate_paths(&repo, &base_tree, bsl_only, &workdir)?;
+        if stdx::read_gate::is_paused_tree(&workdir) {
+            continue;
+        }
+        let mut files = HashMap::new();
+        let mut paused_midway = false;
+        for path in candidates {
+            if stdx::read_gate::is_paused_tree(&workdir) {
+                paused_midway = true;
+                break;
+            }
+            let Some(path_text) = path.to_str() else {
+                return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
+            };
+            let mut diff_opts = diff_options(false);
+            diff_opts.include_untracked(true).recurse_untracked_dirs(true);
+            diff_opts.pathspec(path_text);
+            let diff = repo
+                .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut diff_opts))
+                .map_err(|error| anyhow!("failed to create workdir diff: {error}"))?;
+            files.extend(collect_file_changes(&diff, Some(&workdir))?);
+        }
+        if paused_midway || stdx::read_gate::is_paused_tree(&workdir) {
+            continue;
+        }
+        break files;
+    };
     Ok(RepoDiff {
         workdir,
         report: DiffReport { base_ref: base.to_string(), head_ref: "WORKDIR".to_string(), files },
     })
+}
+
+/// Every working-tree path that can differ between `base_tree` and the current index
+/// or workdir: index/tree changes plus workdir paths whose stat differs from the index
+/// and untracked files. Uses only tree/index data and directory metadata — never
+/// `Repository::statuses`, which may open and hash uncertain working files under a pause.
+fn workdir_candidate_paths(
+    repo: &Repository,
+    base_tree: &git2::Tree<'_>,
+    bsl_only: bool,
+    workdir: &Path,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::new();
+    let mut staged_opts = diff_options(bsl_only);
+    let staged = repo
+        .diff_tree_to_index(Some(base_tree), None, Some(&mut staged_opts))
+        .map_err(|error| anyhow!("failed to create index diff: {error}"))?;
+    for delta in staged.deltas() {
+        let path =
+            delta.new_file().path().or_else(|| delta.old_file().path()).map(Path::to_path_buf);
+        if let Some(path) = path.filter(|path| !bsl_only || is_bsl_path(path)) {
+            paths.insert(path);
+        }
+    }
+    let index = repo.index().map_err(|error| anyhow!("failed to read git index: {error}"))?;
+    let mut tracked: std::collections::HashMap<String, (u32, (i32, u32))> =
+        std::collections::HashMap::new();
+    for entry in index.iter() {
+        let path = match std::str::from_utf8(&entry.path) {
+            Ok(path) => path.to_owned(),
+            Err(_) => {
+                let suffix_len = bsl_conventions::BSL_EXTENSION.len() + 1;
+                let is_bsl = entry.path.len() >= suffix_len
+                    && entry.path[entry.path.len() - suffix_len] == b'.'
+                    && entry.path[entry.path.len() - suffix_len + 1..]
+                        .eq_ignore_ascii_case(bsl_conventions::BSL_EXTENSION.as_bytes());
+                if !bsl_only || is_bsl {
+                    return Err(anyhow!(
+                        "git index contains a non-UTF-8 path: {}",
+                        String::from_utf8_lossy(&entry.path)
+                    ));
+                }
+                continue;
+            }
+        };
+        let candidate = PathBuf::from(&path);
+        if bsl_only && !is_bsl_path(&candidate) {
+            continue;
+        }
+        tracked.insert(path, (entry.file_size, (entry.mtime.seconds(), entry.mtime.nanoseconds())));
+        let disk = workdir.join(&candidate);
+        let Ok(metadata) = std::fs::symlink_metadata(&disk) else {
+            // Deleted from the workdir; let the path diff report the deletion.
+            paths.insert(candidate);
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| (duration.as_secs() as i32, duration.subsec_nanos()));
+        #[cfg(unix)]
+        let mode_matches = {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = metadata.permissions().mode() & 0o111 != 0;
+            let index_executable = entry.mode & 0o111 != 0;
+            executable == index_executable
+        };
+        #[cfg(not(unix))]
+        let mode_matches = true;
+        let stat_matches = metadata.len() == u64::from(entry.file_size)
+            && modified == Some((entry.mtime.seconds(), entry.mtime.nanoseconds()))
+            && entry.mtime.seconds() != 0
+            && mode_matches;
+        if !stat_matches {
+            paths.insert(candidate);
+        }
+    }
+    let mut stack = vec![workdir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                if entry.file_name() != std::ffi::OsStr::new(".git") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(workdir) else { continue };
+            let key = relative.to_string_lossy().replace('\\', "/");
+            if bsl_only && !is_bsl_path(relative) {
+                continue;
+            }
+            if !tracked.contains_key(&key) {
+                paths.insert(relative.to_path_buf());
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Cheap identity of a scope's inputs: the resolved OIDs of `base` and `HEAD`.
@@ -185,61 +310,51 @@ fn is_bsl_path(path: &Path) -> bool {
     bsl_conventions::has_extension(path, bsl_conventions::BSL_EXTENSION)
 }
 
-fn collect_file_changes(diff: &git2::Diff<'_>) -> Result<HashMap<String, FileChange>> {
-    // RefCell for interior mutability across the two foreach closures.
-    let files: RefCell<HashMap<String, FileChange>> = RefCell::new(HashMap::new());
-    // A silently skipped path would be a silent false negative in the scope,
-    // so a non-UTF-8 path aborts the traversal instead.
-    let non_utf8: RefCell<Option<PathBuf>> = RefCell::new(None);
-
-    let walk = diff.foreach(
-        &mut |delta, _progress| {
-            let status = delta.status();
-            if status == Delta::Deleted {
-                return true;
+fn collect_file_changes(
+    diff: &git2::Diff<'_>,
+    pause_root: Option<&Path>,
+) -> Result<HashMap<String, FileChange>> {
+    let mut files: HashMap<String, FileChange> = HashMap::new();
+    let mut idx = 0usize;
+    while let Some(delta) = diff.get_delta(idx) {
+        let current = idx;
+        idx += 1;
+        let status = delta.status();
+        if status == Delta::Deleted {
+            continue;
+        }
+        let Some(path) = delta.new_file().path() else { continue };
+        if !is_bsl_path(path) {
+            continue;
+        }
+        let Some(path) = path.to_str() else {
+            return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
+        };
+        let hunks = if is_whole_file_status(status) {
+            None
+        } else {
+            // Patch generation reads the working-tree file for this delta; wait for the
+            // pause before asking for the next one so no new file is opened under it.
+            if let Some(root) = pause_root {
+                stdx::read_gate::wait_until_open_tree(root, &|| false);
             }
-
-            let Some(path) = delta.new_file().path() else { return true };
-            // The pathspec already narrows the walk; this guards the report
-            // contents even if a caller disables it or a pattern misses.
-            if !is_bsl_path(path) {
-                return true;
-            }
-            let Some(path) = path.to_str() else {
-                *non_utf8.borrow_mut() = Some(path.to_path_buf());
-                return false;
-            };
-
-            let hunks = if is_whole_file_status(status) { None } else { Some(Vec::new()) };
-            files.borrow_mut().insert(path.to_string(), FileChange { hunks });
-            true
-        },
-        None,
-        Some(&mut |delta, hunk| {
-            let Some(path) = delta.new_file().path().and_then(Path::to_str) else { return true };
-
-            if let Some(file_change) = files.borrow_mut().get_mut(path) {
-                // Whole-file entries (hunks = None) ignore individual ranges.
-                if let Some(ref mut hunks) = file_change.hunks {
+            let mut ranges = Vec::new();
+            if let Some(patch) =
+                git2::Patch::from_diff(diff, current).map_err(|e| anyhow!("diff patch: {e}"))?
+            {
+                for hunk_idx in 0..patch.num_hunks() {
+                    let (hunk, _) = patch.hunk(hunk_idx).map_err(|e| anyhow!("diff hunk: {e}"))?;
                     let start = hunk.new_start();
                     let lines = hunk.new_lines();
-                    // A pure deletion has no new-side lines; mark the adjacent
-                    // line so edits around it stay in scope.
                     let end = if lines > 0 { start + lines - 1 } else { start.max(1) };
-                    hunks.push([start.max(1), end]);
+                    ranges.push([start.max(1), end]);
                 }
             }
-            true
-        }),
-        None,
-    );
-
-    if let Some(path) = non_utf8.into_inner() {
-        return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
+            Some(ranges)
+        };
+        files.insert(path.to_string(), FileChange { hunks });
     }
-    walk.map_err(|e| anyhow!("diff traversal error: {e}"))?;
 
-    let mut files = files.into_inner();
     for file_change in files.values_mut() {
         if let Some(ref mut hunks) = file_change.hunks {
             merge_adjacent_hunks(hunks);
@@ -516,5 +631,20 @@ mod tests {
         let mut hunks = vec![[15, 20], [1, 5], [6, 10]];
         merge_adjacent_hunks(&mut hunks);
         assert_eq!(hunks, vec![[1, 10], [15, 20]]);
+    }
+
+    #[test]
+    fn a_paused_nested_root_holds_the_workdir_diff() {
+        let t = TestRepo::new();
+        t.write("src/Own.bsl", &five_lines("Перем В;"));
+        t.commit("vendor");
+        t.branch("vendor");
+        t.write("src/Own.bsl", &five_lines("Перем Наша;"));
+        let root = t.root().to_path_buf();
+        let paused = t.root().join("src");
+        let result = stdx::read_gate::assert_waits_for_pause(&paused, move || {
+            generate_workdir_diff_report(&root, "vendor", true).unwrap()
+        });
+        assert!(result.report.files.contains_key("src/Own.bsl"));
     }
 }

@@ -249,14 +249,33 @@ struct LoadingVerdict(ReferenceSearchState);
 
 impl Drop for LoadingVerdict {
     fn drop(&mut self) {
-        let mut lifecycle =
-            self.0.lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(*lifecycle, ReferenceSearchLifecycle::Loading) {
-            *lifecycle = ReferenceSearchLifecycle::Failed {
-                message: "reference search initialization ended without a verdict".to_owned(),
-                reason_code: "worker_gone".to_owned(),
-            };
+        let changed = {
+            let mut lifecycle =
+                self.0.lifecycle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(*lifecycle, ReferenceSearchLifecycle::Loading) {
+                *lifecycle = ReferenceSearchLifecycle::Failed {
+                    message: "reference search initialization ended without a verdict".to_owned(),
+                    reason_code: "worker_gone".to_owned(),
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.0.announce_terminal_lifecycle();
         }
+    }
+}
+
+struct ReferenceWorkerDone(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for ReferenceWorkerDone {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        wake.notify_all();
     }
 }
 
@@ -274,6 +293,35 @@ impl ReferenceSearchState {
             SharedState::reference_search_db_path().as_deref(),
             true,
         )
+    }
+
+    /// Lite keeps its own help index next to the reference one and never builds a
+    /// configured baseline (no PostgreSQL connect, no credential resolver).
+    fn new_lite(
+        embedding_prefixes: super::types::EmbeddingPrefixes,
+        reference_cache: Option<&Path>,
+        db_lock: Option<Arc<std::fs::File>>,
+        lifecycle: ReferenceSearchLifecycle,
+    ) -> Self {
+        Self {
+            engine: super::shared_engine(None),
+            progress: IndexProgress::new(),
+            semantic_runtime: Arc::new(Mutex::new(initial_semantic_runtime_status(
+                &embedding_prefixes,
+            ))),
+            baseline: DeferredBaselineRuntime::absent(),
+            baseline_resolution: Arc::new(Mutex::new(None)),
+            db_path: reference_cache.map(Path::to_path_buf),
+            db_lock,
+            embedding_prefixes,
+            lifecycle: Arc::new(Mutex::new(lifecycle)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            stop: super::OwnerStop::default(),
+            worker: Arc::new(Mutex::new(None)),
+            worker_started: Arc::new(AtomicBool::new(false)),
+            worker_done: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            terminal_announced: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn new_with_reference_cache(
@@ -380,11 +428,16 @@ impl ReferenceSearchState {
             ))),
             baseline,
             baseline_resolution: Arc::new(Mutex::new(baseline_resolution)),
+            db_path: reference_cache.map(Path::to_path_buf),
+            db_lock: None,
             embedding_prefixes,
             lifecycle: Arc::new(Mutex::new(lifecycle)),
             stopped: Arc::new(AtomicBool::new(false)),
             stop: super::OwnerStop::default(),
             worker: Arc::new(Mutex::new(None)),
+            worker_started: Arc::new(AtomicBool::new(false)),
+            worker_done: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            terminal_announced: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -407,8 +460,10 @@ impl ReferenceSearchState {
         let state = self.clone();
         let baseline_resolution =
             self.baseline_resolution.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        let worker_done = Arc::clone(&self.worker_done);
         let spawn = std::thread::Builder::new().name("bsl-search-reference-init".to_owned()).spawn(
             move || {
+                let _done = ReferenceWorkerDone(worker_done);
                 let _verdict = LoadingVerdict(state.clone());
                 if state.stopped.load(Ordering::Acquire) {
                     return;
@@ -444,17 +499,27 @@ impl ReferenceSearchState {
                         None,
                     ))
                 } else {
-                    SharedState::init_reference_search_engine(
-                        &state.progress,
-                        baseline.external,
-                        &state.embedding_prefixes,
-                    )
+                    match state.db_path.as_deref() {
+                        Some(db_path) => SharedState::init_reference_search_engine_at(
+                            db_path,
+                            &state.progress,
+                            baseline.external,
+                            Some(&state.embedding_prefixes),
+                            Some(Arc::clone(&state.stopped)),
+                        ),
+                        None => Err((
+                            "reference cache path is unavailable".to_owned(),
+                            "storage_error".to_owned(),
+                            None,
+                        )),
+                    }
                 };
                 state.finish_initialization(initialization);
             },
         );
         match spawn {
             Ok(handle) => {
+                self.worker_started.store(true, Ordering::Release);
                 *self.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
             }
             Err(error) => {
@@ -463,6 +528,7 @@ impl ReferenceSearchState {
                         message: error.to_string(),
                         reason_code: "worker_spawn_failed".to_owned(),
                     };
+                self.announce_terminal_lifecycle();
             }
         }
     }
@@ -548,6 +614,29 @@ impl ReferenceSearchState {
                 *lock_lifecycle() = ReferenceSearchLifecycle::Failed { message, reason_code };
             }
         }
+        self.announce_terminal_lifecycle();
+    }
+
+    /// Emit one terminal event after all engine/lifecycle guards are released, so a
+    /// listener that observes it can immediately use the published state.
+    fn announce_terminal_lifecycle(&self) {
+        let state = self.lifecycle();
+        if !matches!(
+            state,
+            ReferenceSearchLifecycle::Ready | ReferenceSearchLifecycle::Failed { .. }
+        ) {
+            return;
+        }
+        if self.terminal_announced.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match state {
+            ReferenceSearchLifecycle::Ready => tracing::info!("reference search engine ready"),
+            ReferenceSearchLifecycle::Failed { reason_code, .. } => {
+                tracing::info!(reason_code = %reason_code, "reference search initialization failed")
+            }
+            ReferenceSearchLifecycle::Uninitialized | ReferenceSearchLifecycle::Loading => {}
+        }
     }
 
     pub(crate) fn lifecycle(&self) -> ReferenceSearchLifecycle {
@@ -567,6 +656,23 @@ impl ReferenceSearchState {
                 matches!(*poisoned.into_inner(), ReferenceSearchLifecycle::Loading)
             }
             Err(TryLockError::WouldBlock) => true,
+        }
+    }
+
+    pub(crate) fn join_worker(&self) {
+        if !self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let (lock, wake) = &*self.worker_done;
+            let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*done {
+                done = wake.wait(done).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        let worker = self.worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(worker) = worker {
+            worker.join().expect("reference search initialization worker panicked");
         }
     }
 
@@ -600,15 +706,100 @@ fn reference_storage_overlap(project_root: &Path, path: Option<&Path>) -> Option
     let Some(path) = path else {
         return Some("reference cache path is unavailable".to_owned());
     };
-    match crate::cache::WorkspaceCacheLayout::overlapping_source_root(&project, path) {
-        Ok(Some(root)) => Some(format!(
-            "reference cache {} overlaps source root {}",
-            path.display(),
-            root.display()
-        )),
-        Ok(None) => None,
-        Err(error) => Some(format!("cannot validate reference cache path: {error}")),
+    for candidate in std::iter::once(path).chain(path.parent()) {
+        match crate::cache::WorkspaceCacheLayout::overlapping_source_root(&project, candidate) {
+            Ok(Some(root)) => {
+                return Some(format!(
+                    "reference cache {} overlaps source root {}",
+                    path.display(),
+                    root.display()
+                ))
+            }
+            Ok(None) => {}
+            Err(error) => return Some(format!("cannot validate reference cache path: {error}")),
+        }
     }
+    None
+}
+
+fn lite_reference_lock_path(db: &Path) -> PathBuf {
+    db.with_file_name("lite-reference.lock")
+}
+
+fn is_lite_reference_hex_part(part: &str) -> bool {
+    part.len() == 16 && part.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Recognise our own `lite-reference-<16hex>[-<16hex>].db` family and its sidecars;
+/// unrelated user files with the same prefix are never treated as cache entries.
+fn lite_reference_base_name(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    const PREFIX: &[u8] = b"lite-reference-";
+    if bytes.len() <= PREFIX.len() || &bytes[..PREFIX.len()] != PREFIX {
+        return None;
+    }
+    let rest = std::str::from_utf8(&bytes[PREFIX.len()..]).ok()?;
+    let db_at = rest.find(".db")?;
+    let id = &rest[..db_at];
+    let tail = &rest[db_at + 3..];
+    if !matches!(tail, "" | "-wal" | "-shm" | ".lock" | ".usearch" | ".usearch.json") {
+        return None;
+    }
+    let valid_id = match id.split_once('-') {
+        Some((fingerprint, profile)) => {
+            is_lite_reference_hex_part(fingerprint) && is_lite_reference_hex_part(profile)
+        }
+        None => is_lite_reference_hex_part(id),
+    };
+    valid_id.then(|| format!("lite-reference-{id}.db"))
+}
+
+/// Acquire this lite reference DB's shared lock and remove stale lite-reference files that
+/// no live session holds. Shared locks let several sessions share one DB while an exclusive
+/// try-lock in the cleaner proves no session is using a stale candidate.
+fn prepare_lite_reference_storage(current: &Path) -> Option<Arc<std::fs::File>> {
+    use std::fs::OpenOptions;
+    let dir = current.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let lock_path = lite_reference_lock_path(current);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let current_present = current.exists()
+        || ["-wal", "-shm", ".usearch", ".usearch.json"].iter().any(|suffix| {
+            let mut name = current.file_name().map(std::ffi::OsString::from).unwrap_or_default();
+            name.push(suffix);
+            current.with_file_name(name).exists()
+        });
+    if !current_present && lock.try_lock().is_ok() {
+        let current_name = current.file_name()?.to_string_lossy().into_owned();
+        let mut stale_bases = std::collections::BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(base) = lite_reference_base_name(&name) {
+                    if base != current_name {
+                        stale_bases.insert(entry.path().with_file_name(base));
+                    }
+                }
+            }
+        }
+        for base in stale_bases {
+            for suffix in ["", "-wal", "-shm", ".usearch", ".usearch.json", ".lock"] {
+                let mut stale_name =
+                    base.file_name().map(std::ffi::OsString::from).unwrap_or_default();
+                stale_name.push(suffix);
+                let _ = std::fs::remove_file(base.with_file_name(stale_name));
+            }
+        }
+        lock.unlock().ok()?;
+    }
+    lock.lock_shared().ok()?;
+    Some(Arc::new(lock))
 }
 
 /// Why a workspace could not be brought up.
@@ -706,6 +897,10 @@ impl SharedState {
     /// one configured.
     pub fn workspace(source_dir: PathBuf) -> Result<Self, WorkspaceInitError> {
         let root = source_dir.canonicalize().map_err(WorkspaceInitError::Cache)?;
+        // Cover the workspace before the first project read: a pause signal may already
+        // exist when the daemon starts, and project::at must wait for it like every reader.
+        stdx::read_gate::register(&root);
+        stdx::read_gate::wait_until_open(&root, &|| false);
         let project = crate::project::at(&root)?;
         let cache = crate::cache::WorkspaceCacheLayout::for_project_in_current_dir(
             &project,
@@ -750,6 +945,8 @@ impl SharedState {
         frozen_prefixes: Option<super::types::EmbeddingPrefixes>,
         disk_only: bool,
     ) -> Result<Self, WorkspaceInitError> {
+        stdx::read_gate::register(&source_dir);
+        stdx::read_gate::wait_until_open(&source_dir, &|| false);
         let project = crate::project::at(&source_dir)?;
         cache.verify_project(&project).map_err(WorkspaceInitError::Cache)?;
         if cache.origin() == crate::cache::CacheOrigin::Explicit {
@@ -1181,6 +1378,8 @@ impl SharedState {
         transport_stop: tokio_util::sync::CancellationToken,
         disk_updates: Option<DiagnosticsState>,
     ) {
+        #[cfg(test)]
+        crate::lite_probe::SCOPE_GUARDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let thread_owners = owners.clone();
         let spawn =
             std::thread::Builder::new().name("workspace-cache-scope".to_owned()).spawn(move || {
@@ -1290,6 +1489,8 @@ impl SharedState {
         search_consumer: Arc<Mutex<super::ConsumerPhase>>,
         embedding_prefixes: super::types::EmbeddingPrefixes,
     ) {
+        #[cfg(test)]
+        crate::lite_probe::WORKSPACE_SEARCH_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let initializing_for_thread = Arc::clone(&initializing);
         // Every way out of the init that does not start the consumer abandons it — a thread
         // that never started included: its cursor is released and nothing will feed the index.
@@ -1620,12 +1821,123 @@ impl SharedState {
 
     pub fn reference(project_root: Option<PathBuf>) -> Self {
         let reference_search = ReferenceSearchState::new(project_root.as_deref());
-        reference_search.ensure_loading();
+        Self::from_prepared_reference(
+            reference_search,
+            DiagnosticsState::disabled(),
+            None,
+            None,
+            super::StandaloneNotice::default(),
+        )
+    }
 
+    /// Construct the lite profile over a canonical project root: a resident diagnostics
+    /// database plus its own help index, with no graph, project code index, watcher, cache
+    /// layout, lease or 1C connection.
+    pub fn lite(source_dir: PathBuf) -> Result<Self, WorkspaceInitError> {
+        let root = source_dir.canonicalize().map_err(WorkspaceInitError::Cache)?;
+        if !root.is_dir() {
+            return Err(WorkspaceInitError::Cache(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lite source-dir must be a directory",
+            )));
+        }
+        let project = crate::project::at(&root)?;
+        let placement_exclusions: Vec<PathBuf> =
+            crate::cache::service_directories(&project.root).collect();
+        let mut exclusions = placement_exclusions.clone();
+        let legacy_build = project.root.join(".build");
+        exclusions.push(legacy_build.clone());
+        if let Ok(canonical_build) = std::fs::canonicalize(&legacy_build) {
+            if !exclusions.contains(&canonical_build) {
+                exclusions.push(canonical_build);
+            }
+        }
+        let mut watch_roots = project.source_roots();
+        watch_roots.extend(project.semantic_dependency_roots());
+        let watched: Vec<PathBuf> =
+            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
+                .into_iter()
+                .map(|target| target.path)
+                .collect();
+        if let Some((hole, scan_root)) =
+            project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
+        {
+            let is_service =
+                crate::cache::WorkspaceCacheLayout::is_service_directory(&project.root, &hole);
+            return Err(if is_service {
+                WorkspaceInitError::ScanRootInsideServiceDirectory {
+                    service: hole,
+                    root: scan_root,
+                }
+            } else {
+                WorkspaceInitError::CacheCoversScanRoot { cache: hole, root: scan_root }
+            });
+        }
+        let source_root = project.configuration_path().map(Path::to_path_buf);
+        let diagnostics = DiagnosticsState::for_workspace(root.clone())
+            .with_excluded(exclusions)
+            .with_project(project.clone())
+            .with_lite_fresh_read();
+        let embedding_prefixes = Self::lite_embedding_prefixes(&project, &root);
+        let db_path = Self::lite_reference_search_db_path(
+            Self::lite_embedding_profile_suffix_for(&embedding_prefixes).as_deref(),
+        );
+        let storage_message = match db_path.as_deref() {
+            Some(path) => reference_storage_overlap(&root, Some(path)),
+            None => Some("reference cache path is unavailable".to_owned()),
+        };
+        let (db_path, db_lock, lifecycle) = if let Some(message) = storage_message {
+            tracing::warn!(error = %message, "lite reference cache is unavailable; MCP startup continues");
+            (
+                db_path,
+                None,
+                ReferenceSearchLifecycle::Failed {
+                    message,
+                    reason_code: "baseline_unavailable".to_owned(),
+                },
+            )
+        } else {
+            match db_path.as_deref().and_then(prepare_lite_reference_storage) {
+                Some(lock) => (db_path, Some(lock), ReferenceSearchLifecycle::Uninitialized),
+                None => (
+                    None,
+                    None,
+                    ReferenceSearchLifecycle::Failed {
+                        message: "lite reference cache lock is unavailable".to_owned(),
+                        reason_code: "baseline_unavailable".to_owned(),
+                    },
+                ),
+            }
+        };
+        let reference_search = ReferenceSearchState::new_lite(
+            embedding_prefixes,
+            db_path.as_deref(),
+            db_lock,
+            lifecycle,
+        );
+        let notice = super::StandaloneNotice::tracked(super::standalone_notice_of(&project));
+        Ok(Self::from_prepared_reference(
+            reference_search,
+            diagnostics,
+            Some(root),
+            source_root,
+            notice,
+        ))
+    }
+
+    fn from_prepared_reference(
+        reference_search: ReferenceSearchState,
+        diagnostics: DiagnosticsState,
+        workspace_root: Option<PathBuf>,
+        source_root: Option<PathBuf>,
+        standalone_notice: super::StandaloneNotice,
+    ) -> Self {
+        reference_search.ensure_loading();
+        reference_search.announce_terminal_lifecycle();
         Self {
-            workspace_root: None,
-            source_root: None,
-            standalone_notice: Arc::new(Mutex::new(super::StandaloneNotice::default())),
+            workspace_root,
+            source_root,
+            standalone_notice: Arc::new(Mutex::new(standalone_notice)),
             onec_client: None,
             onec_connections: Default::default(),
             debug_session: Arc::new(Mutex::new(None)),
@@ -1639,7 +1951,7 @@ impl SharedState {
             baseline: reference_search.baseline.clone(),
             reference_search,
             graph: GraphState::disabled(),
-            diagnostics: DiagnosticsState::disabled(),
+            diagnostics,
             change_hub: None,
             workspace_lease: crate::workspace_lease::WorkspaceLease::unmanaged(),
             overlay_retry: Arc::new(Mutex::new(None)),
@@ -2173,6 +2485,8 @@ impl SharedState {
         stop: &super::OwnerStop,
         embedding_prefixes: &super::types::EmbeddingPrefixes,
     ) -> Result<Option<OpenedSearchEngine>, bsl_search::SearchError> {
+        #[cfg(test)]
+        crate::lite_probe::CODE_INDEX_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let token_profile_requested = embedding_prefixes.token_profile.is_some();
         let mut semantic_failure = None;
         let embedding = match Self::embedding_config_with_prefixes(Some(embedding_prefixes)) {
@@ -2229,6 +2543,8 @@ impl SharedState {
         stop: &super::OwnerStop,
         embedding_prefixes: &super::types::EmbeddingPrefixes,
     ) -> Result<Option<OpenedSearchEngine>, bsl_search::SearchError> {
+        #[cfg(test)]
+        crate::lite_probe::CODE_INDEX_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let token_profile_requested = embedding_prefixes.token_profile.is_some();
         let mut semantic_failure = None;
         let embedding = match Self::embedding_config_with_prefixes(Some(embedding_prefixes)) {
@@ -2388,6 +2704,8 @@ impl SharedState {
         embedding_prefixes: &super::types::EmbeddingPrefixes,
         graph_retry_budget: std::time::Duration,
     ) -> Result<Option<WorkspaceSearchInit>, bsl_search::SearchError> {
+        #[cfg(test)]
+        crate::lite_probe::CODE_INDEX_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The graph carries the resolved cache layout, so this pass reads the tree
         // through the same holes the watch does — the cache and the service directories
         // of the workspace root — instead of re-deriving where the cache is.
@@ -2937,27 +3255,12 @@ impl SharedState {
         .flatten()
     }
 
-    fn init_reference_search_engine(
-        progress: &Arc<IndexProgress>,
-        external_baseline: Option<Arc<ExternalBaselineService>>,
-        embedding_prefixes: &super::types::EmbeddingPrefixes,
-    ) -> Result<(SearchEngine, Option<EmbeddingFailure>), ReferenceInitError> {
-        let db_path = Self::reference_search_db_path().ok_or_else(|| {
-            ("reference cache path is unavailable".to_owned(), "storage_error".to_owned(), None)
-        })?;
-        Self::init_reference_search_engine_at(
-            &db_path,
-            progress,
-            external_baseline,
-            Some(embedding_prefixes),
-        )
-    }
-
     fn init_reference_search_engine_at(
         db_path: &Path,
         progress: &Arc<IndexProgress>,
         external_baseline: Option<Arc<ExternalBaselineService>>,
         prefixes: Option<&super::types::EmbeddingPrefixes>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(SearchEngine, Option<EmbeddingFailure>), ReferenceInitError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
@@ -3024,7 +3327,7 @@ impl SharedState {
             );
             requested_token_failure
         } else {
-            Self::index_platform_docs(&mut engine, progress)
+            Self::index_platform_docs(&mut engine, progress, cancelled)
                 .map_err(search_failure)?
                 .or(requested_token_failure)
         };
@@ -3080,8 +3383,9 @@ impl SharedState {
     fn index_platform_docs(
         engine: &mut SearchEngine,
         progress: &Arc<IndexProgress>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<EmbeddingFailure>, SearchError> {
-        Self::index_platform_docs_from(engine, progress, PlatformDataInner::instance())
+        Self::index_platform_docs_from(engine, progress, PlatformDataInner::instance(), cancelled)
     }
 
     /// Keeps the local `platform://docs` document in step with `platform`: the
@@ -3090,6 +3394,7 @@ impl SharedState {
         engine: &mut SearchEngine,
         progress: &Arc<IndexProgress>,
         platform: &PlatformDataInner,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<EmbeddingFailure>, SearchError> {
         if platform.help_origin().is_none() {
             // Only the local help document goes: the same collection may hold an
@@ -3115,12 +3420,13 @@ impl SharedState {
             "indexing platform reference documentation"
         );
 
-        let outcome = engine.replace_reference_collection_if_stale(
+        let outcome = engine.replace_reference_collection_if_stale_cancellable(
             "platform",
             "platform://docs",
             &fingerprint,
             &documents,
             Some(progress),
+            cancelled,
         )?;
         if outcome.written {
             tracing::info!(count = documents.len(), "platform docs indexed");
@@ -3128,6 +3434,59 @@ impl SharedState {
             tracing::info!("platform docs unchanged, skipped");
         }
         Ok(outcome.embedding_failure)
+    }
+
+    fn lite_embedding_prefixes(
+        project: &project_model::Project,
+        root: &Path,
+    ) -> super::types::EmbeddingPrefixes {
+        let token_profile = token_profile_for_bootstrap(Some(&project.config), Some(root));
+        let embedding = &project.config.search.baseline.embedding;
+        super::types::EmbeddingPrefixes {
+            query: embedding
+                .resolve_query_prefix(env::var("EMBEDDING_QUERY_PREFIX").ok().as_deref()),
+            document: embedding
+                .resolve_document_prefix(env::var("EMBEDDING_DOCUMENT_PREFIX").ok().as_deref()),
+            token_profile,
+        }
+    }
+
+    fn lite_embedding_profile_suffix_for(
+        prefixes: &super::types::EmbeddingPrefixes,
+    ) -> Option<String> {
+        let config = Self::embedding_config_with_prefixes(Some(prefixes)).ok().flatten()?;
+        let embedder = bsl_search::Embedder::new(config.embedder);
+        let identity = format!("{}:{}", embedder.storage_identity(), embedder.dimension());
+        Some(blake3::hash(identity.as_bytes()).to_hex()[..16].to_owned())
+    }
+
+    #[cfg(test)]
+    fn lite_embedding_profile_suffix(
+        project: &project_model::Project,
+        root: &Path,
+    ) -> Option<String> {
+        let prefixes = Self::lite_embedding_prefixes(project, root);
+        Self::lite_embedding_profile_suffix_for(&prefixes)
+    }
+
+    fn lite_reference_cache_base() -> Option<PathBuf> {
+        if let Some(base) = env::var_os("XDG_CACHE_HOME") {
+            let base = PathBuf::from(base);
+            if base.is_absolute() {
+                return Some(base.join("bsl-analyzer"));
+            }
+        }
+        Self::reference_search_db_path().and_then(|path| path.parent().map(Path::to_path_buf))
+    }
+
+    fn lite_reference_search_db_path(profile_suffix: Option<&str>) -> Option<PathBuf> {
+        let base = Self::lite_reference_cache_base()?;
+        let fingerprint = bsl_platform::PlatformDataInner::instance().snapshot_fingerprint();
+        let name = match profile_suffix {
+            Some(suffix) => format!("lite-reference-{fingerprint:016x}-{suffix}.db"),
+            None => format!("lite-reference-{fingerprint:016x}.db"),
+        };
+        Some(base.join(name))
     }
 
     fn reference_search_db_path() -> Option<PathBuf> {
@@ -3297,8 +3656,13 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference.db");
         let state = super::ReferenceSearchState::new(None);
-        let initialization =
-            SharedState::init_reference_search_engine_at(&db_path, &state.progress, None, None);
+        let initialization = SharedState::init_reference_search_engine_at(
+            &db_path,
+            &state.progress,
+            None,
+            None,
+            None,
+        );
         assert!(!db_path.exists(), "invalid configuration must fail before storage opens");
         state.finish_initialization(initialization);
         assert!(
@@ -3354,6 +3718,7 @@ mod tests {
             &state.progress,
             None,
             Some(&prefixes),
+            None,
         );
         assert!(db_path.exists(), "invalid requested token policy keeps reference FTS available");
         state.finish_initialization(initialization);
@@ -5189,7 +5554,7 @@ mod tests {
                 digest: None,
             },
         ));
-        SharedState::index_platform_docs_from(&mut engine, &IndexProgress::new(), &platform)
+        SharedState::index_platform_docs_from(&mut engine, &IndexProgress::new(), &platform, None)
             .unwrap();
         assert!(!engine.text_search("ФункцияБезТипов", 10, Some("platform")).unwrap().is_empty());
     }
@@ -5220,6 +5585,7 @@ mod tests {
             &mut engine,
             &progress,
             &fixture_platform("КорпусАльфа"),
+            None,
         )
         .unwrap();
         assert!(found(&engine, "КорпусАльфа"));
@@ -5228,6 +5594,7 @@ mod tests {
             &mut engine,
             &progress,
             &fixture_platform("КорпусБета"),
+            None,
         )
         .unwrap();
         assert!(!found(&engine, "КорпусАльфа"), "the previous corpus document must go");
@@ -5253,11 +5620,11 @@ mod tests {
                 bsl_platform::PlatformHelpRequest::None,
                 "disabled",
             ));
-        SharedState::index_platform_docs_from(&mut engine, &progress, &missing).unwrap();
+        SharedState::index_platform_docs_from(&mut engine, &progress, &missing, None).unwrap();
         assert!(!found(&engine, "КорпусБета"), "no corpus, no local platform docs");
         assert!(found(&engine, "ВнешнийСнимокДокумент"), "other documents stay");
         // Idempotent with nothing left to remove.
-        SharedState::index_platform_docs_from(&mut engine, &progress, &missing).unwrap();
+        SharedState::index_platform_docs_from(&mut engine, &progress, &missing, None).unwrap();
         assert!(found(&engine, "ВнешнийСнимокДокумент"));
     }
 
@@ -7911,5 +8278,685 @@ mod tests {
             "the reference loader must resolve the patched PostgreSQL target without a root"
         );
         state.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod lite_tests {
+    use super::*;
+    use crate::diagnostics_state::test_support as diag_support;
+    use crate::state::ReferenceSearchLifecycle;
+
+    fn isolate_corpus_env(command: &mut std::process::Command) {
+        if !cfg!(corpus_contract) {
+            command.env_remove("BSL_PLATFORM_HELP_CORPUS");
+        }
+    }
+
+    fn join_help_ready(state: &SharedState) {
+        state.reference_search.join_worker();
+        match state.reference_lifecycle() {
+            ReferenceSearchLifecycle::Ready => {}
+            ReferenceSearchLifecycle::Failed { message, reason_code } => {
+                panic!("lite help failed: {message} ({reason_code})")
+            }
+            other => panic!("lite help ended without a verdict: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lite_never_starts_heavy_owners_and_reuses_its_resident() {
+        const CHILD: &str = "BSL_LITE_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Process-wide entry counters must not see another parallel test's work:
+            // run this probe alone in a dedicated copy of the test binary. Hold the env lock
+            // and pin TMPDIR so a concurrent test's temporary environment cannot leak into
+            // the child and outlive its parent fixture.
+            let _env = crate::state::test_support::env_lock();
+            let cache_home = stdx::test_temp::tempdir().unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "state::bootstrap::lite_tests::lite_never_starts_heavy_owners_and_reuses_its_resident",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_CACHE_HOME", cache_home.path())
+                .env("TMPDIR", cache_home.path())
+                .env("TEMP", cache_home.path())
+                .env("TMP", cache_home.path())
+                .env_remove("EMBEDDING_URL")
+                .env_remove("EMBEDDING_MODEL")
+                .env_remove("EMBEDDING_DIM")
+                .env_remove("BSL_TEST_EMBEDDING");
+            isolate_corpus_env(&mut command);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let _env = crate::state::test_support::env_lock();
+        let (_dir, workspace, _extension) = diag_support::workspace_with_an_outside_extension();
+        let module = workspace.join(diag_support::SHARED_MODULE_REL);
+        let before = crate::lite_probe::snapshot();
+
+        let state = SharedState::lite(workspace.clone()).expect("lite state");
+        join_help_ready(&state);
+        diag_support::join_load(state.diagnostics());
+        let handle = state.workspace_handle();
+        assert!(
+            state.search_engine().lock().unwrap().is_some(),
+            "the lite help index must actually publish its engine"
+        );
+        let help = crate::tools::search::find_docs(
+            &state.search_engine().clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            "Массив",
+            5,
+            usize::MAX,
+        )
+        .expect("lite help search answers");
+        assert_ne!(help.is_error, Some(true));
+
+        let read = || match state.diagnostics().read(|resident, generation| {
+            let fid = resident.file_id_for(&module).expect("module file id");
+            (fid, resident.analysis().file_text(fid).to_string(), generation)
+        }) {
+            crate::diagnostics_state::ResidentOutcome::Ready(value, freshness) => {
+                (value.0, value.1, value.2, freshness.revision)
+            }
+            _ => panic!("lite resident expected Ready"),
+        };
+        let (fid_a, text_a, gen_a, rev_a) = read();
+        let (fid_b, text_b, gen_b, rev_b) = read();
+        assert_eq!(fid_a, fid_b, "repeat reuses the same file id");
+        assert_eq!(text_a, text_b);
+        assert_eq!((gen_a, rev_a), (gen_b, rev_b), "repeat does not rebuild the resident");
+        let (first_parse, first_tree, scans_before) =
+            match state.diagnostics().read(|resident, _| {
+                use hir::DefDatabase;
+                let fid = resident.file_id_for(&module).expect("module file id");
+                let analysis = resident.analysis();
+                let parse = analysis.parse(fid);
+                let tree = resident.db().item_tree(fid);
+                (parse.green().clone(), tree, state.diagnostics().scan_count())
+            }) {
+                crate::diagnostics_state::ResidentOutcome::Ready(value, _) => value,
+                _ => panic!("lite resident expected Ready"),
+            };
+        let (second_parse, second_tree) = match state.diagnostics().read(|resident, _| {
+            use hir::DefDatabase;
+            let fid = resident.file_id_for(&module).expect("module file id");
+            let analysis = resident.analysis();
+            let parse = analysis.parse(fid);
+            let tree = resident.db().item_tree(fid);
+            (parse.green().clone(), tree)
+        }) {
+            crate::diagnostics_state::ResidentOutcome::Ready(value, _) => value,
+            _ => panic!("lite resident expected Ready"),
+        };
+        assert!(
+            state.diagnostics().scan_count() > scans_before,
+            "the second lite read must run its own walk between the memoized reads"
+        );
+        assert!(
+            std::ptr::eq(&*first_parse, &*second_parse),
+            "two separate reads must reuse the memoized Parse green tree"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&first_tree, &second_tree),
+            "two separate reads must reuse the memoized Arc<ItemTree>"
+        );
+        assert!(text_a.contains("CONFIGURATION_SYMBOL") || text_a.contains("Функция"));
+
+        // A saved edit is observed at once and moves the resident generation without a rebuild
+        // of metadata or any project index.
+        std::fs::write(
+            &module,
+            "&НаСервере\nФункция ФункцияКонфигурации() Экспорт Возврат 2; КонецФункции\n",
+        )
+        .unwrap();
+        let (fid_c, text_c, gen_c, _) = read();
+        assert_eq!(fid_c, fid_a);
+        assert!(text_c.contains("Возврат 2"));
+        assert!(gen_c > gen_a, "the edit moves the lite generation");
+
+        drop(handle);
+        state.shutdown();
+        let after_lite = crate::lite_probe::snapshot();
+        assert_eq!(after_lite, before, "lite must not enter graph/search/scope owners");
+        let probe_dir = stdx::test_temp::tempdir().unwrap();
+        let probe_db = probe_dir.path().join("bsl-search.db");
+        let opened = SharedState::open_search_engine_fenced(
+            &probe_db,
+            &crate::workspace_lease::WorkspaceLease::unmanaged(),
+            &crate::state::OwnerStop::default(),
+            &super::super::types::EmbeddingPrefixes::default(),
+        )
+        .unwrap();
+        assert!(opened.is_some() && probe_db.is_file());
+        let after_probe = crate::lite_probe::snapshot();
+        assert!(
+            after_probe.code_index_opens > after_lite.code_index_opens,
+            "the probe must observe a code-index open: {after_lite:?} -> {after_probe:?}"
+        );
+
+        // Control: a real workspace boot registers the heavy owners the probe counts.
+        let project = crate::project::at(&workspace).expect("valid project");
+        let cache_dir = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(cache_dir.path()),
+            &workspace,
+            None,
+        )
+        .unwrap();
+        let control_before = crate::lite_probe::snapshot();
+        let workspace_state =
+            SharedState::workspace_with_cache(workspace.clone(), cache).expect("control workspace");
+        let control_after = crate::lite_probe::snapshot();
+        assert!(
+            control_after.graph_watcher_starts > control_before.graph_watcher_starts,
+            "the control workspace starts its graph watcher: {control_before:?} -> {control_after:?}"
+        );
+        assert!(
+            control_after.workspace_search_inits > control_before.workspace_search_inits,
+            "the control workspace starts its search init: {control_before:?} -> {control_after:?}"
+        );
+        workspace_state.shutdown();
+    }
+
+    #[test]
+    fn lite_reference_cache_is_separated_by_embedding_profile_and_cleans_stale_files() {
+        let _env = crate::state::test_support::env_lock();
+        let cache_home = stdx::test_temp::tempdir().unwrap();
+        let cache_home_s = cache_home.path().to_string_lossy().into_owned();
+        let _xdg = crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &cache_home_s);
+        let dir = stdx::test_temp::tempdir().unwrap();
+        diag_support::sample_workspace(dir.path());
+        let project = crate::project::at(dir.path()).expect("project");
+        let _test_embedding =
+            crate::state::test_support::EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _dim = crate::state::test_support::EnvVarGuard::set("EMBEDDING_DIM", "3");
+        let _model_a = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "model-a");
+        let suffix_a = SharedState::lite_embedding_profile_suffix(&project, dir.path())
+            .expect("profile A identity");
+        let path_a = SharedState::lite_reference_search_db_path(Some(&suffix_a)).unwrap();
+        assert!(path_a.starts_with(cache_home.path()), "{}", path_a.display());
+        let _model_b = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "model-b");
+        let suffix_b = SharedState::lite_embedding_profile_suffix(&project, dir.path())
+            .expect("profile B identity");
+        let path_b = SharedState::lite_reference_search_db_path(Some(&suffix_b)).unwrap();
+        assert_ne!(path_a, path_b, "incompatible embedding profiles must not share a file");
+
+        std::fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+        std::fs::write(&path_a, b"stale").unwrap();
+        for suffix in ["-wal", ".usearch", ".usearch.json", ".lock"] {
+            std::fs::write(
+                path_a.with_file_name(format!(
+                    "{}{suffix}",
+                    path_a.file_name().unwrap().to_string_lossy()
+                )),
+                b"stale-sidecar",
+            )
+            .unwrap();
+        }
+        let _lock = prepare_lite_reference_storage(&path_b).expect("current lock");
+        assert!(!path_a.exists(), "unlocked stale lite reference db is removed");
+        for suffix in ["-wal", ".usearch", ".usearch.json", ".lock"] {
+            assert!(
+                !path_a
+                    .with_file_name(format!(
+                        "{}{suffix}",
+                        path_a.file_name().unwrap().to_string_lossy()
+                    ))
+                    .exists(),
+                "stale sidecar {suffix} is removed with its db"
+            );
+        }
+        assert!(lite_reference_lock_path(&path_b).exists());
+        drop(_lock);
+        // Every session holds a shared lock; dropping one must not make the db stale
+        // while another session still uses it.
+        let shared_a = path_a.parent().unwrap().join("lite-reference-1111111111111111.db");
+        let live1 = prepare_lite_reference_storage(&shared_a).unwrap();
+        std::fs::write(&shared_a, b"live").unwrap();
+        let live2 = prepare_lite_reference_storage(&shared_a).unwrap();
+        drop(live1);
+        let other = path_a.parent().unwrap().join("lite-reference-2222222222222222.db");
+        let other_lock = prepare_lite_reference_storage(&other).unwrap();
+        assert!(shared_a.exists(), "a live second session keeps the shared db");
+        drop(live2);
+        drop(other_lock);
+        let _again = prepare_lite_reference_storage(&other).unwrap();
+        assert!(!shared_a.exists(), "after the last session it becomes stale");
+    }
+
+    #[test]
+    fn lite_reference_cleanup_does_not_touch_a_cache_inside_sources_or_unrelated_names() {
+        let _env = crate::state::test_support::env_lock();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        diag_support::sample_workspace(root);
+        let cache_home = root.to_string_lossy().into_owned();
+        let _xdg = crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &cache_home);
+        let cache_dir = root.join("bsl-analyzer");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let unrelated = cache_dir.join("lite-reference-backup.db");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let victim_a = cache_dir.join("lite-reference-1111111111111111.db");
+        let victim_b = cache_dir.join("lite-reference-2222222222222222.db");
+        std::fs::write(&victim_a, b"keep-a").unwrap();
+        std::fs::write(&victim_b, b"keep-b").unwrap();
+
+        let state = SharedState::lite(root.to_path_buf()).expect("lite state");
+        state.shutdown();
+        assert!(unrelated.exists(), "unrelated user file must survive rejected cache overlap");
+        assert!(victim_a.exists(), "overlap gate must run before stale-file cleanup");
+        assert!(victim_b.exists(), "overlap gate must run before stale-file cleanup");
+        let lock_files: Vec<_> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".lock"))
+            .collect();
+        assert!(
+            lock_files.is_empty(),
+            "rejected cache must not get a lock file created: {lock_files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lite_never_resolves_a_configured_postgres_baseline_credential_helper() {
+        let _env = crate::state::test_support::env_lock();
+        let cache_home = stdx::test_temp::tempdir().unwrap();
+        let cache_home = cache_home.path().to_string_lossy().into_owned();
+        let _cache_home =
+            crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &cache_home);
+        let _no_test_embedding =
+            crate::state::test_support::EnvVarGuard::unset("BSL_TEST_EMBEDDING");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        diag_support::sample_workspace(root);
+        let counter = root.join("credential-helper-calls");
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            format!(
+                "[source]\nroot = \".\"\n\
+                 [platform_help]\nsource = \"none\"\n\
+                 [search.baseline]\nbackend = \"postgres\"\n\
+                 [search.baseline.postgres]\nhost = \"127.0.0.1\"\nport = 1\ndbname = \"synthetic\"\nschema = \"bsl_search\"\nvault_role_base = \"test/only\"\n\
+                 [search.baseline.postgres.credential_helper]\nprogram = \"sh\"\nargs = [\"-c\", {:?}]\n\
+                 [search.baseline.workspace_code]\nbranch = \"main\"\n\
+                 [search.baseline.workspace_code.policy]\npublish_branches = [\"main\"]\n",
+                format!("echo invoked > {}", counter.display())
+            ),
+        )
+        .unwrap();
+
+        let state = SharedState::lite(root.to_path_buf()).expect("lite state");
+        join_help_ready(&state);
+        diag_support::join_load(state.diagnostics());
+        let handle = state.workspace_handle();
+        assert!(!counter.exists(), "lite must not start the configured postgres credential helper");
+        assert!(state.baseline_view().configured.is_none());
+        assert!(state.reference_baseline_view().configured.is_none());
+        drop(handle);
+        state.shutdown();
+        assert!(!counter.exists(), "shutdown must not start the helper either");
+    }
+
+    fn snapshot_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        if !root.exists() {
+            return files;
+        }
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let path = entry.path().to_path_buf();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                files.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn inventory_summary(family: &std::path::Path) -> Vec<(String, bool, u64, u64)> {
+        let mut entries: Vec<_> =
+            crate::cache_inventory::read_family(family, &[], std::time::SystemTime::now())
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.sweep_would_remove, entry.files, entry.size_bytes))
+                .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn lite_leaves_a_populated_workspace_cache_inventory_and_lease_untouched() {
+        const CHILD: &str = "BSL_LITE_FILLED_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = stdx::test_temp::tempdir().unwrap();
+            let root = isolated.path();
+            let xdg = root.join("xdg");
+            std::fs::create_dir_all(&xdg).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "state::bootstrap::lite_tests::lite_leaves_a_populated_workspace_cache_inventory_and_lease_untouched",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_CACHE_HOME", &xdg)
+                .env("TMPDIR", root)
+                .env("TEMP", root)
+                .env("TMP", root)
+                .env_remove("BSL_CACHE_DIR")
+                .env_remove("EMBEDDING_URL")
+                .env_remove("EMBEDDING_MODEL")
+                .env_remove("EMBEDDING_DIM")
+                .env_remove("BSL_TEST_EMBEDDING");
+            isolate_corpus_env(&mut command);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        diag_support::sample_workspace(&root);
+        let project = crate::project::at(&root).expect("project");
+        let layout =
+            crate::cache::WorkspaceCacheLayout::for_project(&project, None, &root, None).unwrap();
+        assert_eq!(layout.origin(), crate::cache::CacheOrigin::Default);
+        let selected =
+            crate::cache::WorkspaceCacheLayout::for_project(&project, None, &root, None).unwrap();
+        assert_eq!(selected.root(), layout.root());
+        layout.ensure().expect("populate workspace cache layout");
+        let lease = crate::workspace_lease::WorkspaceLease::claim_cache(&layout);
+        assert!(lease.owns_caches(), "the fixture owns its populated workspace cache");
+        for db in [layout.graph_db_path(), layout.search_db_path()] {
+            std::fs::write(&db, b"SENTINEL-WORKSPACE-PROJECT-DB").expect("populate project db");
+        }
+        std::fs::write(layout.graph_candidate_path(), b"pending-graph").unwrap();
+
+        let before = snapshot_tree(layout.root());
+        assert!(!before.is_empty(), "workspace must populate its cache");
+        let family = crate::cache::family_in_base(layout.base());
+        let inventory_before = inventory_summary(&family);
+        assert!(
+            inventory_before.iter().any(|(_, sweep, _, _)| !sweep),
+            "the populated workspace cache must be visible to read_family: {inventory_before:?}"
+        );
+
+        let probes_before = crate::lite_probe::snapshot();
+        let lite = SharedState::lite(root).expect("lite state");
+        join_help_ready(&lite);
+        diag_support::join_load(lite.diagnostics());
+        assert_eq!(
+            crate::lite_probe::snapshot(),
+            probes_before,
+            "lite must not attempt graph/code/workspace-cache owners even with a populated cache"
+        );
+        assert_eq!(
+            snapshot_tree(layout.root()),
+            before,
+            "a live lite session must not modify the populated project cache"
+        );
+        lite.shutdown();
+        assert_eq!(
+            snapshot_tree(layout.root()),
+            before,
+            "closing lite must leave the project cache byte-identical"
+        );
+        assert_eq!(
+            inventory_summary(&family),
+            inventory_before,
+            "read_family and sweep_would_remove must not move under lite"
+        );
+        drop(lease);
+    }
+
+    #[test]
+    fn lite_does_not_sweep_abandoned_default_cache_neighbors() {
+        const CHILD: &str = "BSL_LITE_ABANDONED_CACHE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = stdx::test_temp::tempdir().unwrap();
+            let root = isolated.path();
+            let xdg = root.join("xdg");
+            std::fs::create_dir_all(&xdg).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "state::bootstrap::lite_tests::lite_does_not_sweep_abandoned_default_cache_neighbors",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_CACHE_HOME", &xdg)
+                .env("TMPDIR", root)
+                .env("TEMP", root)
+                .env("TMP", root)
+                .env_remove("BSL_CACHE_DIR")
+                .env_remove("EMBEDDING_URL")
+                .env_remove("EMBEDDING_MODEL")
+                .env_remove("EMBEDDING_DIM")
+                .env_remove("BSL_TEST_EMBEDDING");
+            isolate_corpus_env(&mut command);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let isolated = stdx::test_temp::tempdir().unwrap();
+        let workspace = isolated.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        diag_support::sample_workspace(&workspace);
+        let project = crate::project::at(&workspace).expect("project");
+        let layout =
+            crate::cache::WorkspaceCacheLayout::for_project(&project, None, &workspace, None)
+                .unwrap();
+        assert_eq!(layout.origin(), crate::cache::CacheOrigin::Default);
+        let family = crate::cache::family_in_base(layout.base());
+        std::fs::create_dir_all(&family).unwrap();
+        let abandoned = family.join("abandoned-neighbor");
+        std::fs::create_dir_all(&abandoned).unwrap();
+        let gone = isolated.path().join("gone-workspace");
+        std::fs::write(
+            abandoned.join(crate::cache::WORKSPACE_MARKER_FILE),
+            gone.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        let before =
+            crate::cache_inventory::read_family(&family, &[], std::time::SystemTime::now())
+                .unwrap();
+        assert!(
+            before
+                .entries
+                .iter()
+                .any(|entry| entry.name == "abandoned-neighbor" && entry.sweep_would_remove),
+            "the abandoned neighbor must be sweep-eligible: {before:?}"
+        );
+
+        let lite = SharedState::lite(workspace.clone()).expect("lite state");
+        join_help_ready(&lite);
+        diag_support::join_load(lite.diagnostics());
+        lite.shutdown();
+        assert!(abandoned.exists(), "lite must not sweep the default workspace cache family");
+        let after = crate::cache_inventory::read_family(&family, &[], std::time::SystemTime::now())
+            .unwrap();
+        assert!(after
+            .entries
+            .iter()
+            .any(|entry| entry.name == "abandoned-neighbor" && entry.sweep_would_remove));
+
+        layout.sweep_family_for_test();
+        assert!(!abandoned.exists(), "control: the default sweep removes the abandoned neighbor");
+    }
+
+    #[test]
+    fn lite_stays_live_when_a_workspace_session_over_the_same_tree_starts_and_stops() {
+        let _env = crate::state::test_support::env_lock();
+        let xdg = stdx::test_temp::tempdir().unwrap();
+        let xdg_s = xdg.path().to_string_lossy().into_owned();
+        let _xdg = crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &xdg_s);
+        let _no_embed = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_URL");
+        let _no_model = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_MODEL");
+        let _no_test = crate::state::test_support::EnvVarGuard::unset("BSL_TEST_EMBEDDING");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        diag_support::sample_workspace(root);
+        let module = diag_support::module_path(root, "Сервер");
+        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        join_help_ready(&lite);
+        diag_support::join_load(lite.diagnostics());
+        let handle = lite.workspace_handle();
+        let lite_read = || match lite.diagnostics().read(|resident, generation| {
+            let fid = resident.file_id_for(&module).expect("module id");
+            (fid, resident.analysis().file_text(fid).to_string(), generation)
+        }) {
+            crate::diagnostics_state::ResidentOutcome::Ready(value, freshness) => {
+                (value.0, value.1, value.2, freshness)
+            }
+            _ => panic!("lite resident expected Ready"),
+        };
+        let (fid, text, generation, freshness) = lite_read();
+        assert!(!freshness.stale);
+
+        let project = crate::project::at(root).expect("project");
+        let cache_base = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(cache_base.path()),
+            root,
+            None,
+        )
+        .unwrap();
+        let workspace = SharedState::workspace_with_cache(root.to_path_buf(), cache)
+            .expect("workspace session");
+        workspace.ensure_workspace_services();
+        diag_support::join_load(workspace.diagnostics());
+        workspace.shutdown();
+
+        let (fid_after, text_after, generation_after, freshness_after) = lite_read();
+        assert_eq!(fid_after, fid);
+        assert_eq!(text_after, text);
+        assert_eq!(generation_after, generation, "stopping workspace must not rebuild lite");
+        assert!(!freshness_after.stale);
+        assert!(
+            lite.search_engine().lock().unwrap().is_some(),
+            "lite help engine must stay published after workspace stops"
+        );
+        let help = crate::tools::search::find_docs(
+            &lite.search_engine().clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            "Массив",
+            5,
+            usize::MAX,
+        )
+        .expect("lite help still answers");
+        assert_ne!(help.is_error, Some(true));
+        drop(handle);
+        lite.shutdown();
+    }
+
+    #[test]
+    fn lite_cleanup_never_unlinks_a_lock_with_a_waiting_holder() {
+        let d = stdx::test_temp::tempdir().unwrap();
+        let db = |n: u64| d.path().join(format!("lite-reference-{n:016x}.db"));
+        let a = db(1);
+        let fd = std::fs::File::create(lite_reference_lock_path(&a)).unwrap();
+        // B has opened the lock file for the old base but has not taken shared yet.
+        let _b = prepare_lite_reference_storage(&db(2)).unwrap();
+        fd.lock_shared().unwrap();
+        std::fs::write(&a, b"live").unwrap();
+        let _c = prepare_lite_reference_storage(&db(3)).unwrap();
+        assert!(
+            a.exists(),
+            "the cleaner must observe the shared lock on the same inode and keep the live db"
+        );
+        drop(_b);
+        drop(_c);
+    }
+
+    #[test]
+    fn lite_embedding_failure_still_serves_lexical_help_and_the_resident() {
+        let _env = crate::state::test_support::env_lock();
+        let xdg = stdx::test_temp::tempdir().unwrap();
+        let xdg_s = xdg.path().to_string_lossy().into_owned();
+        let _xdg = crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &xdg_s);
+        let _test_embedding =
+            crate::state::test_support::EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _model = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _dim = crate::state::test_support::EnvVarGuard::set("EMBEDDING_DIM", "3");
+        let _bytes =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_MAX_REQUEST_BYTES", "1");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        diag_support::sample_workspace(root);
+        let module = diag_support::module_path(root, "Сервер");
+        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        join_help_ready(&lite);
+        diag_support::join_load(lite.diagnostics());
+        assert!(
+            lite.reference_semantic_runtime()
+                .lock()
+                .unwrap()
+                .embedding_failure()
+                .is_some_and(|failure| failure.code
+                    == bsl_search::EmbeddingFailureCode::EmbeddingInputTooLarge),
+            "the refused embedding must stay structured and visible"
+        );
+        let help = crate::tools::search::find_docs(
+            &lite.search_engine().clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+            None,
+            "Массив",
+            5,
+            usize::MAX,
+        )
+        .expect("lexical help still answers after the embedding failure");
+        assert_ne!(help.is_error, Some(true));
+        match lite.diagnostics().read(|resident, _| {
+            let fid = resident.file_id_for(&module)?;
+            Some(resident.analysis().file_text(fid).to_string())
+        }) {
+            crate::diagnostics_state::ResidentOutcome::Ready(Some(text), freshness) => {
+                assert!(text.contains("Считать"), "{text}");
+                assert!(!freshness.stale);
+            }
+            _ => panic!("lite resident expected Ready"),
+        }
+        lite.shutdown();
     }
 }

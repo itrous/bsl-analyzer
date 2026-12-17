@@ -1343,6 +1343,7 @@ fn a_chain_resolves_the_owning_extension_first_and_lists_each_name_once() {
     // Slot 0 is the dependency, slot 1 the borrower whose closure names it. No base
     // slot: this is the extension-only shape, where the chain is all there is.
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -7044,6 +7045,7 @@ fn effective_metadata_members_keep_topological_winner_and_source() {
         (Some("Нечитаемое".to_string()), roots[4].into()),
     ];
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7204,6 +7206,7 @@ fn effective_module_exports_cover_composition_matrix_for_all_module_roles() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7345,6 +7348,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7469,6 +7473,7 @@ fn ba021_module_exports_follow_the_callers_extension_visibility_chain() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -8175,6 +8180,7 @@ fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
     db.set_file_source_root(FileId(1), base_db::METADATA_SOURCE_ROOT);
     db.set_file_text(FileId(1), xml);
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         paths: vec![(Some("АРМ".into()), root.clone())],
         canonical_paths: vec![root.clone()],
         kinds: vec![RootKind::External(ExternalObjectKind::DataProcessor)],
@@ -8629,6 +8635,7 @@ fn extension_metadata_dependency_chain_composes_only_visible_overlays() {
         (Some("Зависимое".to_string()), dependent.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -8718,6 +8725,7 @@ fn extension_metadata_dependency_chain_composes_in_substrate() {
         (Some("Зависимое".to_string()), dependent.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -9333,6 +9341,7 @@ fn an_external_root_binds_its_files_through_the_snapshot_not_the_disk() {
         (Some("EPF".to_owned()), epf.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None, Some(bsl_metadata::ExtensionScope::InfoBase), None],
@@ -9398,6 +9407,7 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
     let mut db = RootDatabaseImpl::new();
     let paths = vec![(Some("EPF".to_owned()), epf_link.clone())];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
@@ -9423,6 +9433,7 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
     std::fs::create_dir_all(cf_real.join("CommonModules/Foo/Ext")).unwrap();
     std::os::unix::fs::symlink(&cf_real, &cf_link).unwrap();
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
@@ -9520,6 +9531,7 @@ fn borrowed_form_db_with_registered_modules(
         .map(|(label, path, _)| (label.map(str::to_string), path.to_path_buf()))
         .collect();
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: roots

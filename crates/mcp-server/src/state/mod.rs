@@ -46,6 +46,14 @@ pub(crate) struct ReferenceSearchState {
     /// Credentials are resolved only when this reference search is activated. Shared
     /// workspace construction leaves this plan untouched for LSP-only sessions.
     baseline_resolution: Arc<Mutex<Option<BaselineCredentialPlan>>>,
+    /// SQLite file this search state owns; reference and lite keep separate files.
+    db_path: Option<PathBuf>,
+    /// Held for the lite reference index lifetime so stale-file cleanup skips a live DB.
+    #[allow(
+        dead_code,
+        reason = "the file handle is kept alive by the state for its advisory lock lifetime"
+    )]
+    db_lock: Option<Arc<std::fs::File>>,
     embedding_prefixes: types::EmbeddingPrefixes,
     lifecycle: Arc<Mutex<ReferenceSearchLifecycle>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -53,6 +61,9 @@ pub(crate) struct ReferenceSearchState {
     /// an engine acquisition that has to be callable off.
     stop: OwnerStop,
     worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    worker_started: Arc<std::sync::atomic::AtomicBool>,
+    worker_done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    terminal_announced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The "analyzed without its main configuration" advisory, and whether anybody still keeps it
@@ -96,6 +107,41 @@ impl StandaloneNotice {
 
 /// Every "analyzed without its main configuration" advisory `project` carries, joined for
 /// one status line.
+fn roots_inside_service_directory(
+    workspace_root: &std::path::Path,
+    roots: Vec<PathBuf>,
+) -> Result<(), (PathBuf, PathBuf)> {
+    let placement: Vec<PathBuf> = crate::cache::service_directories(workspace_root).collect();
+    let watched: Vec<PathBuf> = crate::change_hub::watch_targets_for(workspace_root, &roots)
+        .into_iter()
+        .map(|target| target.path)
+        .collect();
+    if let Some((hole, root)) =
+        project_model::PathScope::new(&watched, &placement).hole_covering_a_root()
+    {
+        return Err((hole, root));
+    }
+    Ok(())
+}
+
+/// Reject project roots placed inside a service directory such as `.git`, `target`
+/// or `node_modules` (mirrors the boot-time placement gate on live topology changes).
+pub(crate) fn project_service_root_placement(
+    project: &project_model::Project,
+) -> Result<(), (PathBuf, PathBuf)> {
+    let mut roots = project.source_roots();
+    roots.extend(project.semantic_dependency_roots());
+    roots_inside_service_directory(&project.root, roots)
+}
+
+pub(crate) fn snapshot_service_root_placement(
+    snapshot: &crate::graph::input::ProjectSnapshot,
+) -> Result<(), (PathBuf, PathBuf)> {
+    let mut roots = snapshot.scan_roots.clone();
+    roots.extend(snapshot.semantic_dependency_roots());
+    roots_inside_service_directory(&snapshot.workspace_root, roots)
+}
+
 pub(crate) fn standalone_notice_of(project: &project_model::Project) -> Option<String> {
     let notices: Vec<String> =
         [project.standalone_extension_notice(), project.standalone_external_notice()]
@@ -1380,6 +1426,24 @@ impl SharedState {
 
     pub(crate) fn ensure_reference_loading(&self) {
         self.reference_search.ensure_loading();
+    }
+
+    /// Wait until the first diagnostics build and any already-started reference/help
+    /// initialization have published. Deterministic readiness seam for tests and callers
+    /// that need a settled resident instead of polling the status envelope.
+    #[doc(hidden)]
+    pub fn wait_for_initialization(&self) {
+        let loader = self.diagnostics.ensure_loading();
+        self.diagnostics.wait_until_settled();
+        if matches!(
+            self.diagnostics.status(),
+            crate::diagnostics_state::DiagnosticsStatus::Ready { .. }
+        ) {
+            if let Some(loader) = loader {
+                loader.join().expect("diagnostics initial load panicked");
+            }
+        }
+        self.reference_search.join_worker();
     }
 
     pub(crate) fn reference_search_engine(&self) -> SharedSearchEngine {

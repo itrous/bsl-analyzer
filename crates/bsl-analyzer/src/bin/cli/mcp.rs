@@ -150,7 +150,11 @@ pub struct McpServeArgs {
     #[arg(long = "profile", value_enum)]
     runtime_profile: McpProfileCli,
 
-    #[arg(short = 's', long = "source-dir", required_if_eq("runtime_profile", "workspace"))]
+    #[arg(
+        short = 's',
+        long = "source-dir",
+        required_if_eq_any([("runtime_profile", "workspace"), ("runtime_profile", "lite")])
+    )]
     source_dir: Option<PathBuf>,
 
     /// Serve an opt-in tool of this profile, repeatable. Names come from the
@@ -177,7 +181,8 @@ pub struct McpServeArgs {
     baseline_config: Option<PathBuf>,
 
     /// Connection mode. Without this flag, the workspace profile defaults to `broker`
-    /// unless `BSL_MCP_BROKER=0`; the reference profile defaults to direct `stdio`.
+    /// unless `BSL_MCP_BROKER=0`; the reference and lite profiles default to direct
+    /// `stdio`, and `BSL_MCP_BROKER` never changes that for lite.
     /// Explicit `stdio` serves one client directly. `broker`
     /// connects to a shared per-project backend (launching it if absent) and relays
     /// — so many clients/reviews reuse one heavy process. The backend stays warm across
@@ -315,6 +320,8 @@ impl McpCommand {
         // Project parsing and cache resolution cannot disagree with the later
         // server launch.
         let source_dir = args.source_dir.as_deref()?.canonicalize().ok()?;
+        stdx::read_gate::register(&source_dir);
+        stdx::read_gate::wait_until_open(&source_dir, &|| false);
         install_source_set(args, &source_dir).ok()?;
         let project = mcp_server::project::at(&source_dir).ok()?;
         let layout = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -470,6 +477,7 @@ pub enum InstallPresetCli {
 pub enum McpProfileCli {
     Workspace,
     Reference,
+    Lite,
 }
 
 pub fn run(command: McpCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -481,6 +489,11 @@ pub fn run(command: McpCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     let http_options = validate_serve_args(&args)?;
+    // The source root is known before any project read below: cover it with the pause gate
+    // so a signal already on disk holds even the first configuration read.
+    if let Some(dir) = args.source_dir.as_deref() {
+        stdx::read_gate::register(dir);
+    }
     if let Some(ref options) = http_options {
         warn_on_wildcard_allowlist(&options.allowed_hosts);
     }
@@ -508,17 +521,16 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
         resolve_onec_password(&args.onec_password, env::var("BSL_ONEC_PASSWORD").ok());
     let password = decode_password(&raw_password);
     let profile = profile_of(args.runtime_profile);
-    if matches!(profile, mcp_server::McpProfile::Workspace) {
-        let source = args
-            .source_dir
-            .as_deref()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "workspace profile requires --source-dir",
-                )
-            })?
-            .canonicalize()?;
+    if matches!(profile, mcp_server::McpProfile::Workspace | mcp_server::McpProfile::Lite) {
+        let source_arg = args.source_dir.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "this profile requires --source-dir")
+        })?;
+        let source = source_arg.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to canonicalize --source-dir {}: {error}", source_arg.display()),
+            )
+        })?;
         install_source_set(&args, &source)?;
     }
     let (source_dir, workspace_cache) =
@@ -678,6 +690,7 @@ fn profile_of(profile: McpProfileCli) -> mcp_server::McpProfile {
     match profile {
         McpProfileCli::Workspace => mcp_server::McpProfile::Workspace,
         McpProfileCli::Reference => mcp_server::McpProfile::Reference,
+        McpProfileCli::Lite => mcp_server::McpProfile::Lite,
     }
 }
 
@@ -743,24 +756,34 @@ fn validate_serve_args(args: &McpServeArgs) -> Result<Option<HttpServeOptions>, 
     )
     .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
 
-    if matches!(args.runtime_profile, McpProfileCli::Reference) && args.cache_dir.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reference profile does not accept --cache-dir",
-        ));
+    if args.cache_dir.is_some() {
+        let message = if matches!(args.runtime_profile, McpProfileCli::Reference) {
+            "reference profile does not accept --cache-dir"
+        } else if matches!(args.runtime_profile, McpProfileCli::Lite) {
+            "lite profile does not accept --cache-dir"
+        } else {
+            ""
+        };
+        if !message.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
     }
     // An unset shell variable expands to an empty argument, which resolves to the current
     // directory — the multi-gigabyte databases would land wherever the client was started.
     if args.cache_dir.as_deref().is_some_and(|dir| dir.as_os_str().is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "--cache-dir must not be empty"));
     }
-    if matches!(args.runtime_profile, McpProfileCli::Reference)
-        && (args.onec_url.is_some() || !args.onec_user.is_empty() || !args.onec_password.is_empty())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reference profile does not accept --onec-url/--onec-user/--onec-password",
-        ));
+    if args.onec_url.is_some() || !args.onec_user.is_empty() || !args.onec_password.is_empty() {
+        let message = if matches!(args.runtime_profile, McpProfileCli::Reference) {
+            "reference profile does not accept --onec-url/--onec-user/--onec-password"
+        } else if matches!(args.runtime_profile, McpProfileCli::Lite) {
+            "lite profile does not accept --onec-url/--onec-user/--onec-password"
+        } else {
+            ""
+        };
+        if !message.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
     }
 
     // The reference profile has no workspace to describe, and relative flag paths
@@ -776,6 +799,12 @@ fn validate_serve_args(args: &McpServeArgs) -> Result<Option<HttpServeOptions>, 
     // Ahead of the per-mode blocks below: a flag belonging to one mode has to be rejected in
     // every other mode, http included, and a check living inside one mode's block cannot do it.
     let mode = resolve_serve_mode(args.mode, profile_of(args.runtime_profile))?;
+    if matches!(args.runtime_profile, McpProfileCli::Lite) && !matches!(mode, McpServeMode::Stdio) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lite profile serves only direct stdio",
+        ));
+    }
     validate_backend_pid(mode, args.backend_pid, mcp_server::broker::peer_pid_available())?;
     // Validated against the credential the process will actually use — resolved from either of
     // its two ways in and decoded, exactly as the serving path does. A check reading the raw
@@ -857,6 +886,8 @@ fn resolve_workspace_inputs(
             format!("failed to canonicalize --source-dir {}: {error}", source_dir.display()),
         )
     })?;
+    stdx::read_gate::register(&canonical_source);
+    stdx::read_gate::wait_until_open(&canonical_source, &|| false);
     let project = mcp_server::project::at(&canonical_source)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -1106,12 +1137,17 @@ fn run_mcp_broker(
     let cache =
         workspace_cache.ok_or_else(|| io::Error::other("workspace broker requires cache"))?;
     shared::prepare_platform_identity(&source)?;
+    if let Err(error) =
+        mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
+    {
+        tracing::warn!(%error, "refreshing the backend build identity failed; using the cached one");
+    }
     let identity = shared::identity(&source, &cache)?;
     let prefixes = resolve_embedding_prefixes(Some(&source))?;
     let pool_max =
         super::baseline_config::pool_max().map_err(|error| anyhow::anyhow!("{error}"))?;
     let command = daemon_command(
-        &env::current_exe()?,
+        &mcp_server::broker::current_exe_path()?,
         &source,
         &cache,
         args,
@@ -1182,6 +1218,11 @@ fn run_mcp_broker_required(
         .backend_pid
         .ok_or_else(|| io::Error::other("required broker requires --backend-pid"))?;
     shared::prepare_platform_identity(&source)?;
+    if let Err(error) =
+        mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
+    {
+        tracing::warn!(%error, "refreshing the backend build identity failed; using the cached one");
+    }
     let identity = shared::identity(&source, &cache)?;
     let context = serde_json::to_vec(&shared::McpContext {
         enable_tools: args.enable_tools.clone(),
@@ -1262,6 +1303,18 @@ fn broker_idle_ttl() -> Duration {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(300);
+    Duration::from_secs(secs)
+}
+
+/// How long the clients of a SUPERSEDED backend (one whose executable has since been replaced
+/// by a newer build) must send nothing, with no request in flight, before the backend leaves
+/// with them still attached. It measures quiet traffic on a superseded backend only; a backend
+/// of the current build keeps [`broker_idle_ttl`] and [`broker_orphan_grace`], counted from
+/// the absence of connections. Default 1800s (30min); override via
+/// `BSL_MCP_SUPERSEDED_QUIET_SECS`.
+fn broker_superseded_quiet() -> Duration {
+    let secs =
+        env::var("BSL_MCP_SUPERSEDED_QUIET_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(1800);
     Duration::from_secs(secs)
 }
 
@@ -1534,6 +1587,8 @@ fn run_mcp_server(
     };
     let server = build_server(profile, inputs)?;
     let shutdown_guard = server.clone();
+    let lite_handle = matches!(profile, mcp_server::McpProfile::Lite)
+        .then(|| server.shared_state().workspace_handle());
 
     let serve_result = rt.block_on(async {
         tokio::select! {
@@ -1542,6 +1597,7 @@ fn run_mcp_server(
         }
     });
 
+    drop(lite_handle);
     shutdown_guard.shutdown();
     drop(shutdown_guard);
     // Tokio stdin uses an uncancellable blocking read, so an open MCP client's stdin
@@ -1744,6 +1800,8 @@ fn build_server(
             let workspace_cache = match workspace_cache {
                 Some(cache) => cache,
                 None => {
+                    stdx::read_gate::register(&source_dir);
+                    stdx::read_gate::wait_until_open(&source_dir, &|| false);
                     let project = mcp_server::project::at(&source_dir)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(
@@ -1769,6 +1827,14 @@ fn build_server(
             state
         }
         mcp_server::McpProfile::Reference => mcp_server::SharedState::reference(source_dir),
+        mcp_server::McpProfile::Lite => {
+            let source_dir = source_dir.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "lite profile requires --source-dir")
+            })?;
+            let source_dir = source_dir.canonicalize().unwrap_or(source_dir);
+            mcp_server::SharedState::lite(source_dir)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        }
     };
 
     Ok(mcp_server::McpServer::with_gate(

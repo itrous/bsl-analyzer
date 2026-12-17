@@ -305,7 +305,12 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The opt-in shared-bootstrap test gate expires at its fixed watchdog deadline.
     ("diagnostics_state/lifecycle.rs", "hold_shared_test_gate", "thread::sleep", Waiting::Bounded),
     // Private LSP control channels close with their transport; data EOF ends the writer select.
-    ("broker/transport.rs", "new", ".recv(", Waiting::OwnProtocol),
+    // The digest lock serializes starting a cache with its removal; the holder finishes
+    // its rename/removal and releases, so this lock wait is bounded by the holder.
+    ("cache.rs", "acquire_digest_lock", "thread::sleep", Waiting::Bounded),
+    // Reaps a launched backend child until the backend leaves on its own lifetime.
+    ("broker/proxy.rs", "detach_reaper", ".wait(", Waiting::OwnProtocol),
+    ("broker/transport.rs", "observed", ".recv(", Waiting::OwnProtocol),
     ("broker/transport.rs", "recv_control", ".recv(", Waiting::OwnProtocol),
     // The external baseline service: its own `shutdown`, called before the owners stop.
     ("baseline.rs", "serve", ".recv(", Waiting::OwnProtocol),
@@ -333,6 +338,9 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
         ".wait_timeout_while(",
         Waiting::OwnProtocol,
     ),
+    // Waits for a diagnostics build attempt to publish; notified by that attempt's end and by
+    // eviction, both of which are part of diagnostics' own protocol.
+    ("diagnostics_state/lifecycle.rs", "wait_until_settled", ".wait(", Waiting::OwnProtocol),
     (
         "diagnostics_state/session.rs",
         "read_retrying_a_stale_miss",
@@ -365,6 +373,8 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("state/bootstrap.rs", "finish_initialization", "acquire_for_owner(", Waiting::Owner),
     // The one uncancellable hold, taken only by the reference profile's own shutdown.
     ("state/bootstrap.rs", "shutdown", "take_for_shutdown(", Waiting::OwnProtocol),
+    // Waits for the reference worker's own completion event, notified when that worker ends.
+    ("state/bootstrap.rs", "join_worker", ".wait(", Waiting::OwnProtocol),
     ("state/embed.rs", "kick_context_reembed", "acquire_for_owner(", Waiting::Owner),
     (
         "state/embed.rs",

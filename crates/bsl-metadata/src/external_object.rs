@@ -114,7 +114,7 @@ pub fn load_external_object(root: &Path) -> Option<MetadataObject> {
 /// [`load_external_object`] reading through `tree`.
 pub(crate) fn load_external_object_in(root: &Path, tree: &dyn DirTree) -> Option<MetadataObject> {
     let main = external_object_xml(root, tree)?;
-    let text = match std::fs::read_to_string(&main) {
+    let text = match stdx::read_gate::read_to_string(&main) {
         Ok(text) => text,
         Err(error) => {
             tracing::warn!(path = %main.display(), %error, "cannot read external object");

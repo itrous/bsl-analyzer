@@ -11,13 +11,14 @@
 //! its rule, so the two cannot drift. Selection for removal is a separate, broader rule: see
 //! [`select`].
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cache::{
-    is_abandoned, tree_is_gone, LEASE_FILE, SWEEP_ENTRY_LIMIT, SWEPT_DIR_PREFIX,
-    WORKSPACE_MARKER_FILE,
+    forget_registration, is_abandoned, tree_is_gone, LEASE_FILE, SCOPE_REGISTRATION_SUFFIX,
+    SCOPE_REGISTRATION_TTL, SWEEP_ENTRY_LIMIT, SWEPT_DIR_PREFIX, WORKSPACE_MARKER_FILE,
 };
 use crate::workspace_lease::{inspect_lease_dir, LeaseSnapshot};
 
@@ -96,6 +97,10 @@ pub enum PruneReason {
     Unidentified,
     /// A `.swept-` name an interrupted automatic sweep claimed and did not finish.
     SweepLeftover,
+    /// The workspace exists and another digest of it is registered by a live backend, while
+    /// nobody has registered this one, nothing holds its lease, and nothing has written to it,
+    /// for [`SCOPE_REGISTRATION_TTL`]. The cache of a previous digest of a tree still in use.
+    Superseded,
     /// Named on the command line, which is the only thing that overrides a tree that still
     /// exists.
     NamedExplicitly,
@@ -110,6 +115,10 @@ impl PruneReason {
             Self::WorkspaceGone => "the workspace it was built for no longer exists",
             Self::Unidentified => "nothing in it records which workspace it serves",
             Self::SweepLeftover => "leftover of an interrupted automatic sweep",
+            Self::Superseded => {
+                "its workspace is registered under another live digest, and nobody has registered \
+                 this one or written to it for 7 days"
+            }
             Self::NamedExplicitly => "named on the command line with --dir",
             Self::NamedIdentityUnreadable => {
                 "it records a workspace that could not be read or decoded, and was named with \
@@ -123,6 +132,7 @@ impl PruneReason {
             Self::WorkspaceGone => "workspace-gone",
             Self::Unidentified => "unidentified",
             Self::SweepLeftover => "sweep-leftover",
+            Self::Superseded => "superseded",
             Self::NamedExplicitly => "named",
             Self::NamedIdentityUnreadable => "named-identity-unreadable",
         }
@@ -134,6 +144,10 @@ impl PruneReason {
 pub enum KeepReason {
     /// A fresh lease: a process is writing here.
     LiveWriter,
+    /// A backend registered this digest as a scope it serves within the last 7 days. Several
+    /// builds of one workspace legitimately coexist, each under its own digest, so a live
+    /// registration protects its directory even when another digest of the tree is also live.
+    RegisteredScope,
     /// The recorded tree still exists. This may be the cache that tree uses now, and nothing in
     /// the directory says whether it is - the very ambiguity the automatic sweep refuses.
     WorkspacePresent,
@@ -156,6 +170,10 @@ impl KeepReason {
     pub fn explain(self) -> &'static str {
         match self {
             Self::LiveWriter => "a live writer holds its lease",
+            Self::RegisteredScope => {
+                "a backend registered this digest as a scope it serves within the last 7 days; \
+                 name it with --dir to remove it anyway"
+            }
             Self::WorkspacePresent => {
                 "the workspace it records still exists, and nothing proves whether this is the \
                  cache that workspace uses now; name it with --dir to remove it anyway"
@@ -180,6 +198,7 @@ impl KeepReason {
     pub fn label(self) -> &'static str {
         match self {
             Self::LiveWriter => "live-writer",
+            Self::RegisteredScope => "registered-scope",
             Self::WorkspacePresent => "workspace-present",
             Self::WorkspaceUnknown => "workspace-unknown",
             Self::WrittenRecently => "written-recently",
@@ -242,6 +261,11 @@ pub struct CacheEntry {
     /// finishes before it asks anything about the contents.
     pub sweep_would_remove: bool,
     pub selection: Selection,
+    /// The moment the inventory judged this entry; removal re-applies the selection rule at
+    /// the same moment against fresh registrations.
+    plan_now: SystemTime,
+    /// Whether the walk that produced `modified` saw every entry and timestamp.
+    measure_complete: bool,
 }
 
 impl CacheEntry {
@@ -304,6 +328,7 @@ pub fn read_family(
             format!("cannot read the workspace cache family {}: {error}", family.display()),
         )
     })?;
+    let registrations = read_registrations(family);
     let mut entries = Vec::new();
     let mut truncated = false;
     for entry in read.flatten() {
@@ -315,7 +340,7 @@ pub fn read_family(
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        entries.push(describe(&entry.path(), named, now));
+        entries.push(describe(&entry.path(), named, now, &registrations));
     }
     entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name)));
     let unknown_names = named
@@ -326,10 +351,181 @@ pub fn read_family(
     Ok(FamilyInventory { family: family.to_path_buf(), entries, truncated, unknown_names })
 }
 
-fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
+/// What the backends that started in this family said about the scopes they serve:
+/// digest -> (workspace, epoch seconds of the latest start).
+pub(crate) type Registrations = HashMap<String, (PathBuf, u64)>;
+
+pub(crate) fn try_read_registrations(family: &Path) -> io::Result<Registrations> {
+    let mut found = Registrations::new();
+    let read = std::fs::read_dir(family)?;
+    for entry in read {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(digest) = name.strip_suffix(SCOPE_REGISTRATION_SUFFIX) else { continue };
+        let digest_is_directory =
+            family.join(digest).symlink_metadata().is_ok_and(|metadata| metadata.is_dir());
+        let Ok(kind) = entry.file_type() else {
+            // A broken registration still protects its own digest from supersession.
+            if digest_is_directory {
+                found.insert(digest.to_owned(), (PathBuf::new(), u64::MAX));
+            }
+            continue;
+        };
+        if !kind.is_file() {
+            // A non-regular entry at `<digest>.scope` is still a registration for its
+            // own digest; a broken one protects that digest from supersession.
+            if digest_is_directory {
+                found.insert(digest.to_owned(), (PathBuf::new(), u64::MAX));
+            }
+            continue;
+        }
+        // An orphaned file naming a digest whose directory is gone proves nothing about which
+        // digest of the tree is current: never let it justify removing a neighbour. A symlink
+        // standing where the directory used to be is not a directory either.
+        if !digest_is_directory {
+            continue;
+        }
+        // A broken registration protects its own digest but cannot prove another one current:
+        // an empty workspace with a far-future timestamp is kept live and never supersedes.
+        let broken = (PathBuf::new(), u64::MAX);
+        // gate-exempt: cache family bookkeeping, not a configuration source
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            found.insert(digest.to_owned(), broken);
+            continue;
+        };
+        let Some((secs, workspace)) = text.split_once('\n') else {
+            found.insert(digest.to_owned(), broken);
+            continue;
+        };
+        let Ok(secs) = secs.trim().parse::<u64>() else {
+            found.insert(digest.to_owned(), broken);
+            continue;
+        };
+        if workspace.is_empty() {
+            found.insert(digest.to_owned(), broken);
+            continue;
+        }
+        found.insert(digest.to_owned(), (PathBuf::from(workspace), secs));
+    }
+    Ok(found)
+}
+
+/// Best-effort view of the registrations for reports and selection rules where a missing
+/// entry only means a directory is kept. Safety checks that remove on an empty map use
+/// [`try_read_registrations`] and treat a read error as protecting the directory.
+pub(crate) fn read_registrations(family: &Path) -> Registrations {
+    try_read_registrations(family).unwrap_or_default()
+}
+
+/// Where a directory stands against the registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// A backend started under this digest within the registration window.
+    Registered,
+    /// Not registered, the workspace is registered under another live digest, and nothing has
+    /// written here for as long as a registration lives.
+    Superseded,
+    /// Neither: no registration exists for the workspace (a program that never registers wrote
+    /// it, or nobody has started since), so nothing says which digest is current.
+    Unknown,
+}
+
+/// The rule by which a directory of a living tree is provably not the current one, shared by
+/// `cache prune` (as `Superseded`) and the automatic sweep so the two cannot drift: the tree is
+/// there, nobody holds the lease, its identity reads, and [`standing`] found it superseded.
+fn supersedes_by_rule(
+    lease: &LeaseState,
+    tree: Option<TreeExistence>,
+    scope: Standing,
+    identity_unreadable: bool,
+) -> bool {
+    *lease != LeaseState::Live
+        && !identity_unreadable
+        && tree == Some(TreeExistence::Present)
+        && scope == Standing::Superseded
+}
+
+/// Whether the automatic sweep may remove `dir` as a superseded digest of a living tree.
+/// Reads only what the rule needs, cheapest first: a family with no registration cannot
+/// supersede anything, and nothing is measured for a directory that fails an earlier check.
+pub(crate) fn sweep_supersedes(dir: &Path, now: SystemTime, registrations: &Registrations) -> bool {
+    if registrations.is_empty() {
+        return false;
+    }
+    let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if name.starts_with(SWEPT_DIR_PREFIX) {
+        return false;
+    }
+    let lease = lease_state(dir);
+    if lease == LeaseState::Live {
+        return false;
+    }
+    let marker = read_marker(dir);
+    let named_tree = marker.clone().or_else(|| match &lease {
+        LeaseState::Stale { workspace } => workspace.clone(),
+        _ => None,
+    });
+    let identity_unreadable = named_tree.is_none()
+        && (dir.join(WORKSPACE_MARKER_FILE).exists()
+            || (dir.join(LEASE_FILE).exists() && matches!(&lease, LeaseState::Absent)));
+    let tree = named_tree.as_deref().map(TreeExistence::of);
+    if tree != Some(TreeExistence::Present) {
+        return false;
+    }
+    let (_, _, modified, complete) = measure(dir);
+    let scope = standing(&name, named_tree.as_deref(), modified, now, complete, registrations);
+    supersedes_by_rule(&lease, tree, scope, identity_unreadable)
+}
+
+fn registration_is_live(registered_secs: u64, now: SystemTime) -> bool {
+    let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    // A registration dated in the future is not evidence of anything: it counts as live, the
+    // side on which a directory is kept.
+    now_secs.saturating_sub(registered_secs) < SCOPE_REGISTRATION_TTL.as_secs()
+}
+
+/// Whether a registration proves a backend started within the window, with a timestamp that is
+/// not in the future: only this can justify removing another digest of the same tree.
+fn registration_proves_live_start(registered_secs: u64, now: SystemTime) -> bool {
+    let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    registered_secs <= now_secs && now_secs - registered_secs < SCOPE_REGISTRATION_TTL.as_secs()
+}
+
+fn standing(
+    name: &str,
+    workspace: Option<&Path>,
+    modified: Option<SystemTime>,
+    now: SystemTime,
+    measure_complete: bool,
+    registrations: &Registrations,
+) -> Standing {
+    if registrations.get(name).is_some_and(|(_, secs)| registration_is_live(*secs, now)) {
+        return Standing::Registered;
+    }
+    let Some(workspace) = workspace else { return Standing::Unknown };
+    let unwritten = measure_complete
+        && modified
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SCOPE_REGISTRATION_TTL);
+    let another_is_current = registrations.iter().any(|(digest, (tree, secs))| {
+        digest != name && tree == workspace && registration_proves_live_start(*secs, now)
+    });
+    if unwritten && another_is_current {
+        Standing::Superseded
+    } else {
+        Standing::Unknown
+    }
+}
+
+fn describe(
+    path: &Path,
+    named: &[String],
+    now: SystemTime,
+    registrations: &Registrations,
+) -> CacheEntry {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let claimed = name.starts_with(SWEPT_DIR_PREFIX);
-    let (size_bytes, files, modified) = measure(path);
+    let (size_bytes, files, modified, measure_complete) = measure(path);
     let marker = read_marker(path);
     let lease = lease_state(path);
     let named_tree = marker.clone().or_else(|| match &lease {
@@ -344,19 +540,44 @@ fn describe(path: &Path, named: &[String], now: SystemTime) -> CacheEntry {
         && (path.join(WORKSPACE_MARKER_FILE).exists()
             || (path.join(LEASE_FILE).exists() && matches!(&lease, LeaseState::Absent)));
     let age = age_at(modified, now);
-    let selection = select(claimed, &lease, tree, age, identity_unreadable, &name, named);
+    let scope = standing(
+        &name,
+        marker.as_deref().or(match &lease {
+            LeaseState::Stale { workspace } => workspace.as_deref(),
+            _ => None,
+        }),
+        modified,
+        now,
+        measure_complete,
+        registrations,
+    );
+    let selection = select(claimed, &lease, tree, age, identity_unreadable, scope, &name, named);
+    let sweep_would_remove = claimed
+        || is_abandoned(path)
+        || supersedes_by_rule(&lease, tree, scope, identity_unreadable);
     CacheEntry {
         path: path.to_path_buf(),
-        name,
+        name: name.clone(),
         size_bytes,
         files,
         modified,
         marker,
         tree,
         lease,
-        sweep_would_remove: claimed || is_abandoned(path),
+        sweep_would_remove,
         selection,
+        plan_now: now,
+        measure_complete,
     }
+}
+
+/// Whether a digest has a live scope registration at `now` among `registrations`.
+pub(crate) fn digest_is_live_in(
+    registrations: &Registrations,
+    name: &str,
+    now: SystemTime,
+) -> bool {
+    registrations.get(name).is_some_and(|(_, secs)| registration_is_live(*secs, now))
 }
 
 fn lease_state(path: &Path) -> LeaseState {
@@ -396,12 +617,16 @@ enum Age {
 /// exists, one whose existence cannot be checked, an identity that cannot be read, and a
 /// directory whose age cannot be measured are kept unless named by hand: each is an ambiguity a
 /// person can resolve and the tool cannot.
+// Every fact the selection rule refuses on is an explicit argument: bundling them would hide
+// which refusal takes precedence and let a caller pass a stale pair together.
+#[allow(clippy::too_many_arguments)]
 fn select(
     claimed: bool,
     lease: &LeaseState,
     tree: Option<TreeExistence>,
     age: Age,
     identity_unreadable: bool,
+    scope: Standing,
     name: &str,
     named: &[String],
 ) -> Selection {
@@ -435,40 +660,78 @@ fn select(
         };
     }
     match tree {
+        None if was_named && scope == Standing::Registered => {
+            Selection::Prune(PruneReason::NamedExplicitly)
+        }
+        None if scope == Standing::Registered => Selection::Keep(KeepReason::RegisteredScope),
         None => Selection::Prune(PruneReason::Unidentified),
         Some(TreeExistence::Gone) => Selection::Prune(PruneReason::WorkspaceGone),
         _ if was_named => Selection::Prune(PruneReason::NamedExplicitly),
-        Some(TreeExistence::Present) => Selection::Keep(KeepReason::WorkspacePresent),
+        Some(TreeExistence::Present) => match scope {
+            Standing::Registered => Selection::Keep(KeepReason::RegisteredScope),
+            // Past the live-lease and unreadable-identity refusals above, this is exactly
+            // `supersedes_by_rule`, which the automatic sweep applies to the same directory.
+            Standing::Superseded => Selection::Prune(PruneReason::Superseded),
+            Standing::Unknown => Selection::Keep(KeepReason::WorkspacePresent),
+        },
+        Some(TreeExistence::Unknown) if scope == Standing::Registered => {
+            Selection::Keep(KeepReason::RegisteredScope)
+        }
         Some(TreeExistence::Unknown) => Selection::Keep(KeepReason::WorkspaceUnknown),
     }
 }
 
 fn read_marker(dir: &Path) -> Option<PathBuf> {
+    // gate-exempt: cache family bookkeeping, not a configuration source
     let bytes = std::fs::read(dir.join(WORKSPACE_MARKER_FILE)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
-/// Bytes, file count and the newest modification time inside `dir`. Symlinks are counted as
-/// entries and never followed, so a link out of the family is neither measured nor removed
-/// through it.
-fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>) {
+/// Bytes, file count, the newest modification time inside `dir`, and whether every entry
+/// and timestamp could be read. Symlinks are counted as entries and never followed, so a
+/// link out of the family is neither measured nor removed through it. An incomplete walk
+/// cannot prove that nothing was written.
+fn measure(dir: &Path) -> (u64, u64, Option<SystemTime>, bool) {
     let mut bytes = 0;
     let mut files = 0;
-    let mut newest = std::fs::metadata(dir).and_then(|meta| meta.modified()).ok();
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
+    let mut complete = true;
+    let mut newest = match std::fs::metadata(dir).and_then(|meta| meta.modified()) {
+        Ok(modified) => Some(modified),
+        Err(_) => {
+            complete = false;
+            None
+        }
+    };
+    for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
         if !meta.is_dir() {
             bytes += meta.len();
             files += 1;
         }
-        if let Ok(modified) = meta.modified() {
-            if newest.is_none_or(|current| modified > current) {
-                newest = Some(modified);
+        match meta.modified() {
+            Ok(modified) => {
+                if newest.is_none_or(|current| modified > current) {
+                    newest = Some(modified);
+                }
             }
+            Err(_) => complete = false,
         }
     }
-    (bytes, files, newest)
+    (bytes, files, newest, complete)
 }
 
 /// Remove one selected entry, the way the automatic sweep does: claim it by a rename first, then
@@ -501,7 +764,28 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
             ),
         ));
     }
-    refuse_if_in_use(entry)?;
+    refuse_if_in_use(family, entry)?;
+    let digest = entry.name.strip_prefix(crate::cache::SWEPT_DIR_PREFIX).unwrap_or(&entry.name);
+    let lock_path = crate::cache::digest_lock_path(family, digest);
+    let _lock = match crate::workspace_lease::ExclusiveFileLock::try_acquire(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is being registered or removed concurrently", entry.name),
+            ))
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "cannot lock {} for removal: {error}",
+                entry.name
+            )))
+        }
+    };
+    // Re-check under the digest lock: a backend that registered after the first check either
+    // finished before this lock was taken (and is seen now) or cannot write its registration
+    // until this removal is over.
+    refuse_if_in_use(family, entry)?;
     let claimed = if entry.name.starts_with(SWEPT_DIR_PREFIX) {
         entry.path.clone()
     } else {
@@ -515,24 +799,98 @@ pub fn remove_entry(family: &Path, entry: &CacheEntry) -> io::Result<()> {
         std::fs::rename(&entry.path, &claimed)?;
         claimed
     };
-    std::fs::remove_dir_all(&claimed)
+    std::fs::remove_dir_all(&claimed)?;
+    forget_registration(family, &entry.name);
+    Ok(())
 }
 
 /// Re-read the two conditions the plan cannot be trusted for: a directory that was stale when
 /// the family was read can be claimed by a starting run, or written into, before its turn to be
 /// removed comes. The newest write is compared with the one the plan recorded, so the check
 /// needs no second clock reading and cannot disagree with the age the plan itself used.
-fn refuse_if_in_use(entry: &CacheEntry) -> io::Result<()> {
+fn refuse_if_in_use(family: &Path, entry: &CacheEntry) -> io::Result<()> {
+    // Only the selection rules that consulted the registrations at plan time are rechecked
+    // against them: a WorkspaceGone/Unidentified plan is not altered by a late registration
+    // in the same way, and a named removal overrides a live registration by contract.
+    let recheck_registration = matches!(
+        entry.selection,
+        Selection::Prune(PruneReason::Superseded) | Selection::Prune(PruneReason::Unidentified)
+    );
+    if recheck_registration {
+        let registrations = try_read_registrations(family).map_err(|error| {
+            io::Error::other(format!("cannot read scope registrations for {}: {error}", entry.name))
+        })?;
+        if entry.selection == Selection::Prune(PruneReason::Unidentified)
+            && registrations
+                .get(&entry.name)
+                .is_some_and(|(_, secs)| registration_is_live(*secs, entry.plan_now))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} now has a live scope registration", entry.name),
+            ));
+        }
+        if entry.selection == Selection::Prune(PruneReason::Superseded) {
+            if registrations
+                .get(&entry.name)
+                .is_some_and(|(_, secs)| registration_is_live(*secs, entry.plan_now))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} now has a live scope registration", entry.name),
+                ));
+            }
+            let workspace = entry.marker.clone().or_else(|| match &entry.lease {
+                LeaseState::Stale { workspace } => workspace.clone(),
+                _ => None,
+            });
+            let scope = standing(
+                &entry.name,
+                workspace.as_deref(),
+                entry.modified,
+                entry.plan_now,
+                entry.measure_complete,
+                &registrations,
+            );
+            if scope != Standing::Superseded {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is no longer superseded by the scope registrations", entry.name),
+                ));
+            }
+        }
+    }
+    if matches!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone)) {
+        let workspace = entry.marker.clone().or_else(|| match &entry.lease {
+            LeaseState::Stale { workspace } => workspace.clone(),
+            _ => None,
+        });
+        if !workspace.as_deref().is_some_and(crate::cache::tree_is_gone) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} workspace is no longer gone", entry.name),
+            ));
+        }
+    }
     if lease_state(&entry.path) == LeaseState::Live {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} now holds a live writer lease", entry.name),
         ));
     }
-    if matches!(
-        (measure(&entry.path).2, entry.modified),
-        (Some(now), Some(when_read)) if now > when_read
-    ) {
+    let (_, _, newest, complete) = measure(&entry.path);
+    if !complete {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} could not be measured for removal", entry.name),
+        ));
+    }
+    let written_since_plan = match (newest, entry.modified) {
+        (Some(now), Some(when_read)) => now > when_read,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if written_since_plan {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} was written to while the plan was being made", entry.name),
@@ -572,6 +930,10 @@ mod tests {
             read_family(self.path(), &[], later()).unwrap()
         }
 
+        fn read_at(&self, now: SystemTime) -> FamilyInventory {
+            read_family(self.path(), &[], now).unwrap()
+        }
+
         fn read_named(&self, named: &[&str]) -> FamilyInventory {
             let named: Vec<String> = named.iter().map(|name| (*name).to_owned()).collect();
             read_family(self.path(), &named, later()).unwrap()
@@ -597,6 +959,7 @@ mod tests {
             let mut names: Vec<String> = std::fs::read_dir(self.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.ends_with(crate::cache::DIGEST_LOCK_SUFFIX))
                 .collect();
             names.sort();
             names
@@ -949,5 +1312,431 @@ mod tests {
             inventory.total_size(),
             inventory.reclaimable()
         );
+    }
+
+    /// A reading taken past the registration window, so a directory written by the fixture
+    /// just now is already as old as the rule needs.
+    fn after_the_window() -> SystemTime {
+        SystemTime::now() + SCOPE_REGISTRATION_TTL + Duration::from_secs(24 * 60 * 60)
+    }
+
+    fn secs_of(time: SystemTime) -> u64 {
+        time.duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// A directory of a tree that exists, the way the cache writes one: a marker, and a stale
+    /// lease naming the tree.
+    fn of_tree(family: &Family, name: &str, tree: &Path) -> PathBuf {
+        let dir = family.entry(name);
+        std::fs::write(dir.join("workspace.path"), tree.to_string_lossy().as_bytes()).unwrap();
+        write_lease(&dir, 1, Some(tree));
+        dir
+    }
+
+    /// What a backend leaves in the family when it starts under `digest`.
+    fn register(family: &Family, digest: &str, tree: &Path, at: SystemTime) {
+        std::fs::write(
+            family.path().join(format!("{digest}.scope")),
+            format!("{}\n{}", secs_of(at), tree.display()),
+        )
+        .unwrap();
+    }
+
+    fn selection_of(inventory: &FamilyInventory, name: &str) -> Selection {
+        inventory.entries.iter().find(|entry| entry.name == name).unwrap().selection
+    }
+
+    #[test]
+    fn a_previous_digest_of_a_living_tree_is_swept_once_another_is_registered_live() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        of_tree(&family, "current", tree.path());
+        register(&family, "current", tree.path(), now - Duration::from_secs(60));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Prune(PruneReason::Superseded));
+        // Control: the one registered by a backend that started a minute ago stays.
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+    }
+
+    #[test]
+    fn two_live_digests_of_one_tree_both_stay() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "release", tree.path());
+        of_tree(&family, "dev", tree.path());
+        register(&family, "release", tree.path(), now - Duration::from_secs(3600));
+        register(&family, "dev", tree.path(), now - Duration::from_secs(60));
+        let inventory = family.read_at(now);
+        assert_eq!(
+            selection_of(&inventory, "release"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+        assert_eq!(selection_of(&inventory, "dev"), Selection::Keep(KeepReason::RegisteredScope));
+    }
+
+    #[test]
+    fn a_digest_nobody_registered_stays_while_no_other_digest_of_its_tree_is_live() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "only", tree.path());
+        // A registration that has run out proves nothing about which digest is current.
+        register(&family, "only", tree.path(), now - SCOPE_REGISTRATION_TTL * 2);
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "only"), Selection::Keep(KeepReason::WorkspacePresent));
+    }
+
+    #[test]
+    fn a_live_registration_of_another_tree_does_not_supersede() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        of_tree(&family, "other", elsewhere.path());
+        register(&family, "other", elsewhere.path(), now);
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
+    }
+
+    #[test]
+    fn a_digest_written_inside_the_window_is_not_superseded_even_beside_a_live_one() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        // Three days on: older than the young-directory refusal, younger than the window.
+        let now = SystemTime::now() + Duration::from_secs(3 * 24 * 60 * 60);
+        of_tree(&family, "old", tree.path());
+        of_tree(&family, "current", tree.path());
+        register(&family, "current", tree.path(), now);
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
+    }
+
+    #[test]
+    fn a_superseded_digest_with_a_live_lease_is_refused() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        let old = of_tree(&family, "old", tree.path());
+        of_tree(&family, "current", tree.path());
+        register(&family, "current", tree.path(), now);
+        // The lease is judged against the real clock, as everywhere else.
+        write_lease(&old, now_secs(), Some(tree.path()));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::LiveWriter));
+    }
+
+    #[test]
+    fn naming_a_digest_still_overrides_the_registrations() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "current", tree.path());
+        register(&family, "current", tree.path(), now);
+        let named = vec!["current".to_owned()];
+        let inventory = read_family(family.path(), &named, now).unwrap();
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Prune(PruneReason::NamedExplicitly)
+        );
+    }
+
+    #[test]
+    fn a_dry_read_with_registrations_changes_nothing_and_removal_forgets_the_registration() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        of_tree(&family, "current", tree.path());
+        register(&family, "old", tree.path(), now - SCOPE_REGISTRATION_TTL * 2);
+        register(&family, "current", tree.path(), now);
+        let before = family.snapshot();
+        let inventory = family.read_at(now);
+        assert_eq!(family.snapshot(), before, "a read must leave every file as it was");
+        let old = inventory.entries.iter().find(|entry| entry.name == "old").unwrap();
+        assert_eq!(old.selection, Selection::Prune(PruneReason::Superseded));
+        remove_entry(family.path(), old).unwrap();
+        let names = family.names();
+        assert!(!names.contains(&"old".to_owned()), "{names:?}");
+        assert!(!names.contains(&"old.scope".to_owned()), "its registration goes with it");
+        assert!(names.contains(&"current.scope".to_owned()), "the live one is untouched");
+    }
+
+    #[test]
+    fn what_a_backend_writes_is_what_the_inventory_reads() {
+        let family = stdx::test_temp::tempdir().unwrap();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let root = family.path().join("abc");
+        // `from_root` uses its root as both the family and the digest directory; the digest
+        // directory of that name is the one a reader would find beside `<digest>.scope`.
+        std::fs::create_dir_all(root.join("abc")).unwrap();
+        let layout = crate::cache::WorkspaceCacheLayout::from_root(root.clone())
+            .with_workspace(tree.path().to_path_buf());
+        layout.register_live_scope();
+        let found = read_registrations(&root);
+        let (workspace, secs) = found.get("abc").expect("the digest is registered");
+        assert_eq!(workspace, tree.path());
+        assert!(registration_is_live(*secs, SystemTime::now()));
+        assert!(!registration_is_live(*secs, after_the_window()), "and it runs out");
+    }
+
+    /// A layout whose family is `family`, so the automatic sweep can be run on a fixture.
+    fn sweeper(family: &Family) -> crate::cache::WorkspaceCacheLayout {
+        crate::cache::WorkspaceCacheLayout::from_root(family.path().to_path_buf())
+    }
+
+    /// The fixture of the coordinator's measurement: `current` registered now, `old` not.
+    fn superseded_pair(family: &Family, tree: &Path, now: SystemTime) {
+        of_tree(family, "old", tree);
+        of_tree(family, "current", tree);
+        register(family, "current", tree, now);
+    }
+
+    #[test]
+    fn the_sweep_removes_a_superseded_digest_and_keeps_the_registered_one() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        superseded_pair(&family, tree.path(), now);
+        let inventory = family.read_at(now);
+        let old = inventory.entries.iter().find(|entry| entry.name == "old").unwrap();
+        let current = inventory.entries.iter().find(|entry| entry.name == "current").unwrap();
+        assert!(old.sweep_would_remove, "the report says the sweep takes it");
+        assert!(!current.sweep_would_remove, "and not the registered sibling");
+
+        sweeper(&family).sweep_family_at(now);
+        let names = family.names();
+        assert!(!names.contains(&"old".to_owned()), "{names:?}");
+        assert!(names.contains(&"current".to_owned()), "the live registration survives: {names:?}");
+        assert!(names.contains(&"current.scope".to_owned()));
+    }
+
+    #[test]
+    fn control_without_the_live_registration_the_sweep_keeps_both() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        superseded_pair(&family, tree.path(), now);
+        std::fs::remove_file(family.path().join("current.scope")).unwrap();
+        let inventory = family.read_at(now);
+        assert!(inventory.entries.iter().all(|entry| !entry.sweep_would_remove));
+        sweeper(&family).sweep_family_at(now);
+        let names = family.names();
+        assert!(names.contains(&"old".to_owned()) && names.contains(&"current".to_owned()));
+    }
+
+    #[test]
+    fn a_live_lease_wins_over_supersession_in_the_sweep() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        superseded_pair(&family, tree.path(), now);
+        write_lease(&family.path().join("old"), now_secs(), Some(tree.path()));
+        assert!(!family.read_at(now).entries.iter().any(|entry| entry.sweep_would_remove));
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_digest_does_not_supersede_a_live_neighbour() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let elsewhere = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        std::os::unix::fs::symlink(elsewhere.path(), family.path().join("current")).unwrap();
+        register(&family, "current", tree.path(), now - Duration::from_secs(60));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[test]
+    fn an_orphaned_registration_does_not_supersede_a_live_tree_digest() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        register(&family, "current", tree.path(), now - Duration::from_secs(60));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[test]
+    fn a_live_registration_survives_without_marker_or_lease() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        family.entry("current");
+        register(&family, "current", tree.path(), now);
+        let inventory = family.read_at(now);
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+    }
+
+    #[test]
+    fn finishing_a_removal_keeps_a_recreated_digest_registration() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        let old = of_tree(&family, "old", tree.path());
+        register(&family, "old", tree.path(), now - Duration::from_secs(60));
+        std::fs::rename(&old, family.path().join(".swept-old")).unwrap();
+        of_tree(&family, "old", tree.path());
+        register(&family, "old", tree.path(), now);
+        crate::cache::forget_registration(family.path(), "old");
+        assert!(family.path().join("old.scope").is_file());
+    }
+
+    #[test]
+    fn a_recreated_gone_workspace_refuses_a_stale_plan() {
+        let family = Family::new();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let now = later();
+        of_tree(&family, "a", &workspace);
+        let plan = family.read_at(now);
+        assert_eq!(only(&plan).selection, Selection::Prune(PruneReason::WorkspaceGone));
+        std::fs::create_dir(&workspace).unwrap();
+        register(&family, "a", &workspace, now);
+        assert_eq!(
+            only(&family.read_at(now)).selection,
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+        assert!(remove_entry(family.path(), only(&plan)).is_err());
+        assert!(family.path().join("a").is_dir());
+    }
+
+    #[test]
+    fn a_gone_workspace_is_removed_even_with_a_live_registration() {
+        let family = Family::new();
+        let gone = family.path().join("missing");
+        let now = later();
+        of_tree(&family, "a", &gone);
+        register(&family, "a", &gone, now);
+        let named = family.read_named(&["a"]);
+        let entry = only(&named);
+        assert_eq!(entry.selection, Selection::Prune(PruneReason::WorkspaceGone));
+        remove_entry(family.path(), entry).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_removes_a_gone_workspace_even_with_a_live_registration() {
+        let family = Family::new();
+        let gone = family.path().join("missing");
+        let now = later();
+        let dir = of_tree(&family, "a", &gone);
+        register(&family, "a", &gone, now);
+        assert!(only(&family.read_at(now)).sweep_would_remove);
+        sweeper(&family).sweep_family_at(now);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_named_registered_digest_without_marker_is_pruned_by_name() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        family.entry("current");
+        register(&family, "current", tree.path(), now);
+        let named = vec!["current".to_owned()];
+        let inventory = read_family(family.path(), &named, now).unwrap();
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Prune(PruneReason::NamedExplicitly)
+        );
+    }
+
+    #[test]
+    fn removal_rechecks_registration_for_an_unidentified_plan() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        family.entry("current");
+        let plan = family.read_at(now);
+        assert_eq!(selection_of(&plan, "current"), Selection::Prune(PruneReason::Unidentified));
+        register(&family, "current", tree.path(), now);
+        assert_eq!(
+            selection_of(&family.read_at(now), "current"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+        assert!(remove_entry(family.path(), only(&plan)).is_err());
+    }
+
+    #[test]
+    fn a_broken_registration_does_not_hide_other_live_registrations() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        family.entry("current");
+        register(&family, "current", tree.path(), now);
+        family.entry("broken");
+        std::fs::write(family.path().join("broken.scope"), "").unwrap();
+        let inventory = family.read_at(now);
+        assert_eq!(
+            selection_of(&inventory, "current"),
+            Selection::Keep(KeepReason::RegisteredScope)
+        );
+    }
+
+    #[test]
+    fn a_future_registration_does_not_supersede_its_neighbours() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "old", tree.path());
+        of_tree(&family, "current", tree.path());
+        register(&family, "current", tree.path(), now + Duration::from_secs(365 * 86_400));
+        let inventory = family.read_at(now);
+        assert_eq!(selection_of(&inventory, "old"), Selection::Keep(KeepReason::WorkspacePresent));
+    }
+
+    #[test]
+    fn removal_rechecks_a_registration_added_while_the_plan_was_made() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        superseded_pair(&family, tree.path(), now);
+        let snapshot = family.read_at(now);
+        let old = snapshot.entries.iter().find(|entry| entry.name == "old").unwrap();
+        assert_eq!(old.selection, Selection::Prune(PruneReason::Superseded));
+        register(&family, "old", tree.path(), now);
+        assert!(remove_entry(family.path(), old).is_err());
+        assert!(family.names().contains(&"old".to_owned()));
+    }
+
+    #[test]
+    fn clearing_a_swept_leftover_keeps_the_new_digest_registration() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = after_the_window();
+        of_tree(&family, "a", tree.path());
+        register(&family, "a", tree.path(), now - Duration::from_secs(60));
+        std::fs::create_dir(family.path().join(".swept-a")).unwrap();
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"a".to_owned()));
+        assert!(family.path().join("a.scope").is_file());
+    }
+
+    #[test]
+    fn the_sweep_keeps_a_digest_written_inside_the_window() {
+        let family = Family::new();
+        let tree = stdx::test_temp::tempdir().unwrap();
+        let now = SystemTime::now() + Duration::from_secs(3 * 24 * 60 * 60);
+        superseded_pair(&family, tree.path(), now);
+        sweeper(&family).sweep_family_at(now);
+        assert!(family.names().contains(&"old".to_owned()));
     }
 }

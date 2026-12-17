@@ -1271,6 +1271,9 @@ impl Scope {
 
     /// Whether a change to `path` may be recorded for consumers.
     fn may_record(&self, path: &Path) -> bool {
+        if is_pause_signal_file(path) {
+            return false;
+        }
         !self.is_excluded(path) && (self.may_walk(path) || self.is_project_config(path))
     }
 
@@ -1771,7 +1774,7 @@ fn collect_subtree_noting(
                 continue;
             }
         };
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || is_pause_signal_file(entry.path()) {
             continue;
         }
         let file = entry.path();
@@ -1797,6 +1800,14 @@ fn collect_subtree_noting(
         };
         records.push((canonical, file.to_path_buf(), ChangeKind::MaybeChanged));
     }
+}
+
+/// The pause signal file itself is service state, not source drift; other files
+/// (including sources) under a `.bsl-analyzer` directory remain observable.
+fn is_pause_signal_file(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new(stdx::read_gate::SIGNAL_FILE))
+        && path.parent().and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR))
 }
 
 /// Re-derive what happened to `path` from its current on-disk state. Returns the
@@ -3860,11 +3871,11 @@ struct Poller {
     hashes: HashMap<PathBuf, blake3::Hash>,
     verify_next: usize,
     /// A file whose reading a tick's budget cut short, resumed where it stopped.
-    partial: Option<PartialRead>,
+    partial: HashMap<PathBuf, PartialRead>,
     /// The same for the first reading of a root that has just turned blind. Kept apart, because
     /// that reading and the ordinary rotation take turns, and one slot would throw the other's
     /// progress away on every turn.
-    baseline_partial: Option<PartialRead>,
+    baseline_partial: HashMap<PathBuf, PartialRead>,
     /// Whose turn the next content check is while a first reading is under way.
     baseline_turn: bool,
     /// The first picture is taken. A file first read after it may have changed since the
@@ -3879,11 +3890,12 @@ struct Poller {
     /// Bytes the content check read in the last poll.
     #[cfg(test)]
     last_read: u64,
+    /// Stop of the thread this poller belongs to; a wait on the source pause ends when raised.
+    stop: Option<Arc<StopFlag>>,
 }
 
 /// How far the content check has read one file, and the hash so far.
 struct PartialRead {
-    key: PathBuf,
     stamp: (Option<SystemTime>, u64),
     offset: u64,
     hasher: blake3::Hasher,
@@ -3991,6 +4003,8 @@ impl Poller {
         }
         self.hashes.retain(|key, _| now.contains_key(key));
         self.unpictured.retain(|key| now.contains_key(key));
+        self.partial.retain(|key, _| now.contains_key(key));
+        self.baseline_partial.retain(|key, _| now.contains_key(key));
         self.files = now;
         self.verify(budget, &mut records);
         if map_only {
@@ -4058,24 +4072,29 @@ impl Poller {
             let file = &self.files[key];
             (file.raw.clone(), file.stamp)
         };
-        let slot = if baseline { &mut self.baseline_partial } else { &mut self.partial };
-        let mut reading = match slot.take() {
-            Some(partial) if partial.key == *key && partial.stamp == stamp => partial,
-            _ => PartialRead { key: key.clone(), stamp, offset: 0, hasher: blake3::Hasher::new() },
+        let slots = if baseline { &mut self.baseline_partial } else { &mut self.partial };
+        let mut reading = match slots.remove(key) {
+            Some(partial) if partial.stamp == stamp => partial,
+            _ => PartialRead { stamp, offset: 0, hasher: blake3::Hasher::new() },
         };
-        match Self::read_some(&raw, &mut reading, left) {
+        match Self::read_some(&raw, &mut reading, left, self.stop.as_deref()) {
             // Unreadable now: nothing to compare, and the stat walk still sees it. Nor is there
             // a baseline to take, so the reading that does succeed later is news, not one.
-            None => {
+            ReadStep::Unreadable => {
                 self.unpictured.remove(key);
                 true
             }
-            Some(false) => {
-                *(if baseline { &mut self.baseline_partial } else { &mut self.partial }) =
-                    Some(reading);
+            // A pause on this path stops only this path, not the verification of every other
+            // root: keep its partial progress and let the caller move on to the next key.
+            ReadStep::Paused => {
+                slots.insert(key.clone(), reading);
+                true
+            }
+            ReadStep::Partial => {
+                slots.insert(key.clone(), reading);
                 false
             }
-            Some(true) => {
+            ReadStep::Done => {
                 let hash = reading.hasher.finalize();
                 let already = records.iter().any(|(recorded, _, _)| recorded == key);
                 let changed = match self.hashes.insert(key.clone(), hash) {
@@ -4100,21 +4119,46 @@ impl Poller {
         !self.files.keys().any(|key| self.unpictured.contains(key))
     }
 
-    /// Read on from `reading.offset`, at most `left` bytes, into its hash. `Some(true)`: the
-    /// file is read to its end; `Some(false)`: the budget ran out first; `None`: unreadable.
-    fn read_some(path: &Path, reading: &mut PartialRead, left: &mut u64) -> Option<bool> {
+    /// Read on from `reading.offset`, at most `left` bytes, into its hash.
+    fn read_some(
+        path: &Path,
+        reading: &mut PartialRead,
+        left: &mut u64,
+        stop: Option<&StopFlag>,
+    ) -> ReadStep {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        file.seek(SeekFrom::Start(reading.offset)).ok()?;
+        let cancelled = || stop.is_some_and(StopFlag::is_raised);
+        if cancelled() {
+            return ReadStep::Unreadable;
+        }
+        // Never wait for a source pause under the poller lock: the caller skips this key for
+        // now so the other roots keep being verified.
+        let mut file = match stdx::read_gate::open_unless_paused(path) {
+            Ok(Some(file)) => file,
+            Ok(None) => return ReadStep::Paused,
+            Err(_) => return ReadStep::Unreadable,
+        };
+        let Ok(mut seek) = file.seek(SeekFrom::Start(reading.offset)) else {
+            return ReadStep::Unreadable;
+        };
+        let _ = &mut seek;
         let mut buffer = vec![0u8; VERIFY_CHUNK];
         loop {
+            if cancelled() {
+                return ReadStep::Unreadable;
+            }
             if *left == 0 {
-                return Some(reading.offset >= reading.stamp.1 && file.read(&mut [0u8]).ok()? == 0);
+                let at_end = reading.offset >= reading.stamp.1
+                    && file.read(&mut [0u8]).is_ok_and(|read| read == 0);
+                return if at_end { ReadStep::Done } else { ReadStep::Partial };
             }
             let want = buffer.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-            let read = file.read(&mut buffer[..want]).ok()?;
+            let read = match file.read(&mut buffer[..want]) {
+                Ok(read) => read,
+                Err(_) => return ReadStep::Unreadable,
+            };
             if read == 0 {
-                return Some(true);
+                return ReadStep::Done;
             }
             reading.hasher.update(&buffer[..read]);
             reading.offset += read as u64;
@@ -4125,6 +4169,13 @@ impl Poller {
     fn bytes(&self) -> u64 {
         self.files.values().map(|file| file.stamp.1).sum()
     }
+}
+
+enum ReadStep {
+    Done,
+    Partial,
+    Paused,
+    Unreadable,
 }
 
 /// A raised-once stop with a wait on it, shared by a thread and whoever stops it.
@@ -4512,6 +4563,10 @@ impl BlindPoll {
         stop: &Arc<StopFlag>,
         period: Duration,
     ) {
+        if let Some(inner) = inner.upgrade() {
+            let mut state = inner.blind_poll.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.poller.stop = Some(Arc::clone(stop));
+        }
         while !stop.wait(period) {
             let Some(inner) = inner.upgrade() else { return };
             let Ok(_disk_read) = inner.disk_gate.try_read() else { continue };
@@ -4615,7 +4670,7 @@ fn run_polling(
     // From here an observation is owed. Until the first walk lands, "never polled" must read
     // as overdue rather than as fresh.
     inner.expect_poll_from(Some(Instant::now()));
-    let mut poller = Poller::default();
+    let mut poller = Poller { stop: Some(Arc::clone(&inner.blind_poll.stop)), ..Poller::default() };
     let map = |poller: &mut Poller, declared: &[WatchTarget], reason: DegradeReason| {
         let Ok(_disk_read) = inner.disk_gate.try_read() else {
             inner.defer_disk_classification();
@@ -4667,7 +4722,10 @@ fn run_polling(
                 let resolved = ResolvedTargets::here(targets);
                 if !same_declaration(resolved.as_slice(), declared.as_slice()) {
                     declared = repoint_polling(inner, resolved);
-                    poller = Poller::default();
+                    poller = Poller {
+                        stop: Some(Arc::clone(&inner.blind_poll.stop)),
+                        ..Poller::default()
+                    };
                     map(&mut poller, &declared, DegradeReason::Rearmed);
                 }
                 // Never "covered": polling is what the hub does when it could not watch.
@@ -4691,7 +4749,8 @@ fn run_polling(
                 *inner.user_excluded.write().unwrap_or_else(PoisonError::into_inner) =
                     user_excluded;
                 declared = repoint_polling(inner, ResolvedTargets::here(declared));
-                poller = Poller::default();
+                poller =
+                    Poller { stop: Some(Arc::clone(&inner.blind_poll.stop)), ..Poller::default() };
                 map(&mut poller, &declared, DegradeReason::Rearmed);
                 let _ = ack.try_send(false);
             }

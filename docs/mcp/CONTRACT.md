@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.7",
+  "contract_version": "3.8",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -57,7 +57,8 @@ uri: bsl-analyzer://contract
           }
         ]
       },
-      "reference": { "tools": [], "opt_in_tools": [] }
+      "reference": { "tools": [], "opt_in_tools": [] },
+      "lite": { "tools": [], "opt_in_tools": [] }
     }
   },
   "transports": {
@@ -140,6 +141,18 @@ uri: bsl-analyzer://contract
   `graph` `output_schema_version`/`schema_version` `36`→`37`, `diagnostics` `20`→`21`,
   `search_code` `8`→`9` (вместе с `outputSchema` `search` в workspace `9`→`10`).
   Документационные действия `reference`-профиля конверта не несут и остались на `6`.
+
+- В контракте `3.8` добавлен профиль `lite`: положительный список из `diagnostics`
+  (`catalog`/`schema`/`status`/`file`/`snippet`), `search`
+  (`find_docs`/`search_docs`/`status`/`list_platform`) и `syntax_help`, `opt_in_tools`
+  пуст. Версии форм: `diagnostics` `21`, `search` `7` (ответы docs-действий остаются
+  `6`, `status` `4`, `list_platform` `1`), `syntax_help` `2`. В lite-проекции
+  `search` нет ветвей `search_code`, а `status.profile` допускает только `lite`;
+  вход `diagnostics` не принимает `max_files` и требует `path` у `file` и `code` у
+  `snippet`. Ресурс `bsl-analyzer://platform-help` доступен только в lite и отдаёт
+  `{source, version, path, digest, reason}` активной справки. Поверхность и версии
+  прежних профилей не изменились. `document()` остаётся общим, а `tools/list`,
+  инструкции и ресурсы — сессионными.
 
 - `tools` — то, что сервер отдаёт в `tools/list` при обычном запуске;
   `opt_in_tools` — то, что эта же сборка умеет, но отдаёт только по явному

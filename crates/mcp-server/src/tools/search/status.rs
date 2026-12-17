@@ -206,13 +206,15 @@ pub(crate) fn index_initialization(
                 EmptyIndex::Idle
             }
         }
-        crate::McpProfile::Reference => match state.reference_lifecycle() {
-            ReferenceSearchLifecycle::Uninitialized | ReferenceSearchLifecycle::Loading => {
-                EmptyIndex::Initializing
+        crate::McpProfile::Reference | crate::McpProfile::Lite => {
+            match state.reference_lifecycle() {
+                ReferenceSearchLifecycle::Uninitialized | ReferenceSearchLifecycle::Loading => {
+                    EmptyIndex::Initializing
+                }
+                ReferenceSearchLifecycle::Failed { .. } => EmptyIndex::Failed,
+                ReferenceSearchLifecycle::Ready => EmptyIndex::Idle,
             }
-            ReferenceSearchLifecycle::Failed { .. } => EmptyIndex::Failed,
-            ReferenceSearchLifecycle::Ready => EmptyIndex::Idle,
-        },
+        }
     }
 }
 
@@ -238,12 +240,6 @@ pub(super) fn search_status_with_cap(
 ) -> Result<CallToolResult, McpError> {
     let mut out = String::new();
 
-    let semantic_runtime = semantic_runtime
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("semantic runtime lock error: {e}"), None))?
-        .clone();
-    let semantic_failure =
-        overlay_warmup.embedding_failure().or_else(|| semantic_runtime.embedding_failure());
     // One non-blocking probe feeds every baseline-derived line below (summary wording, source
     // labels, the External baseline section). Status makes NO network round-trips of its own:
     // the probe serves the last completed background probe and re-kicks one when stale.
@@ -264,6 +260,15 @@ pub(super) fn search_status_with_cap(
     };
     // Measure how long the engine lock is held across the status build so a future stall is
     // diagnosable from `BSL_LOG=debug` alone (the release binary cannot be stack-traced).
+    // Read the runtime under the engine guard: the publisher sets the engine and its
+    // semantic result together, so sampling before the guard would pair a stale runtime
+    // snapshot with the newly visible engine.
+    let semantic_runtime = semantic_runtime
+        .lock()
+        .map_err(|e| McpError::internal_error(format!("semantic runtime lock error: {e}"), None))?
+        .clone();
+    let semantic_failure =
+        overlay_warmup.embedding_failure().or_else(|| semantic_runtime.embedding_failure());
     let guard_held_start = std::time::Instant::now();
     let engine_busy = guard.is_none();
     // Drive the summary's lexical-availability claim off the real engine state: "ready" only when
@@ -291,6 +296,7 @@ pub(super) fn search_status_with_cap(
     // workspace mode, the overlay warmup outcome, the engine readiness, and whether a published
     // baseline is present.
     write_summary_block(
+        profile,
         &mut out,
         &semantic_runtime,
         &workspace_search_mode,
@@ -300,6 +306,7 @@ pub(super) fn search_status_with_cap(
         baseline_probe.as_ref(),
         engine_state,
         index_terminal,
+        initialization == EmptyIndex::Initializing,
     );
 
     // Which roots are indexed at all. Without it an empty search over an extension reads
@@ -396,12 +403,17 @@ pub(super) fn search_status_with_cap(
             "search.status: engine counts (file/chunk/vector/semantic)"
         );
 
-        let embed_code_start = std::time::Instant::now();
-        let code_vectors = engine.embedding_count_by_collection("code").unwrap_or(0);
-        tracing::debug!(
-            elapsed_ms = embed_code_start.elapsed().as_millis() as u64,
-            "search.status: embedding_count_by_collection code"
-        );
+        let code_vectors = if matches!(profile, crate::McpProfile::Lite) {
+            0
+        } else {
+            let embed_code_start = std::time::Instant::now();
+            let count = engine.embedding_count_by_collection("code").unwrap_or(0);
+            tracing::debug!(
+                elapsed_ms = embed_code_start.elapsed().as_millis() as u64,
+                "search.status: embedding_count_by_collection code"
+            );
+            count
+        };
         let embed_platform_start = std::time::Instant::now();
         let platform_vectors = engine.embedding_count_by_collection("platform").unwrap_or(0);
         tracing::debug!(
@@ -409,80 +421,136 @@ pub(super) fn search_status_with_cap(
             "search.status: embedding_count_by_collection platform"
         );
 
-        let search_state = match &semantic_runtime {
-            SemanticRuntimeStatus::Failed(_) | SemanticRuntimeStatus::EmbeddingFailed(_) => {
-                "ready (semantic runtime failed)"
+        let search_state = if matches!(profile, crate::McpProfile::Lite) {
+            match &semantic_runtime {
+                SemanticRuntimeStatus::Failed(_) | SemanticRuntimeStatus::EmbeddingFailed(_) => {
+                    "ready (semantic runtime failed)"
+                }
+                SemanticRuntimeStatus::OverlaySyncing | SemanticRuntimeStatus::Indexing => {
+                    "ready (lexical) — documentation semantic index building in background"
+                }
+                SemanticRuntimeStatus::Stopped => {
+                    "ready (lexical) — semantic indexing stopped with the daemon"
+                }
+                _ => "ready",
             }
-            // Honest about the window the watcher/overlay sync briefly holds the engine lock:
-            // a concurrent search_code now queues behind that hold (it blocks on the engine
-            // mutex rather than failing) and returns real results once the sync frees the lock,
-            // so the agent should expect a brief wait, not a "warming up" error.
-            SemanticRuntimeStatus::OverlaySyncing => {
-                "ready — overlay syncing (a concurrent search_code briefly queues behind the sync, then returns results)"
+        } else {
+            match &semantic_runtime {
+                SemanticRuntimeStatus::Failed(_) | SemanticRuntimeStatus::EmbeddingFailed(_) => {
+                    "ready (semantic runtime failed)"
+                }
+                // Honest about the window the watcher/overlay sync briefly holds the engine lock:
+                // a concurrent search_code now queues behind that hold (it blocks on the engine
+                // mutex rather than failing) and returns real results once the sync frees the lock,
+                // so the agent should expect a brief wait, not a "warming up" error.
+                SemanticRuntimeStatus::OverlaySyncing => {
+                    "ready — overlay syncing (a concurrent search_code briefly queues behind the sync, then returns results)"
+                }
+                SemanticRuntimeStatus::Indexing => {
+                    "ready (lexical) — semantic index building in background"
+                }
+                SemanticRuntimeStatus::Stopped => {
+                    "ready (lexical) — semantic indexing stopped with the daemon"
+                }
+                _ => "ready",
             }
-            SemanticRuntimeStatus::Indexing => {
-                "ready (lexical) — semantic index building in background"
-            }
-            SemanticRuntimeStatus::Stopped => {
-                "ready (lexical) — semantic indexing stopped with the daemon"
-            }
-            _ => "ready",
         };
         let _ = writeln!(out, "Search index: {search_state}");
         let _ = writeln!(out, "  Files:    {files}");
         let _ = writeln!(out, "  Chunks:   {chunks}");
-        let _ = writeln!(
-            out,
-            "  Vectors:  {vectors} (code: {code_vectors}, platform: {platform_vectors})"
-        );
-        let semantic_status = match &semantic_runtime {
-            SemanticRuntimeStatus::Disabled => {
-                if semantic {
-                    "available".to_owned()
-                } else {
-                    "not configured (set EMBEDDING_URL)".to_owned()
-                }
-            }
-            SemanticRuntimeStatus::OverlaySyncing => match workspace_search_mode {
-                WorkspaceSearchMode::PostgresRemoteOverlay => {
-                    "syncing local overlay embeddings against remote baseline".to_owned()
-                }
-                WorkspaceSearchMode::SqliteLocal => "syncing local semantic index".to_owned(),
-            },
-            SemanticRuntimeStatus::Indexing => {
-                "building local semantic index in background".to_owned()
-            }
-            SemanticRuntimeStatus::Ready => match workspace_search_mode {
-                WorkspaceSearchMode::PostgresRemoteOverlay => {
+        if matches!(profile, crate::McpProfile::Lite) {
+            let _ = writeln!(out, "  Vectors:  {vectors} (platform: {platform_vectors})");
+        } else {
+            let _ = writeln!(
+                out,
+                "  Vectors:  {vectors} (code: {code_vectors}, platform: {platform_vectors})"
+            );
+        }
+        let semantic_status = if matches!(profile, crate::McpProfile::Lite) {
+            match &semantic_runtime {
+                SemanticRuntimeStatus::Disabled => {
                     if semantic {
-                        "available (remote baseline semantic + local overlay only)".to_owned()
+                        "available".to_owned()
                     } else {
                         "not configured (set EMBEDDING_URL)".to_owned()
                     }
                 }
-                WorkspaceSearchMode::SqliteLocal => {
+                SemanticRuntimeStatus::OverlaySyncing | SemanticRuntimeStatus::Indexing => {
+                    "building local documentation semantic index in background".to_owned()
+                }
+                SemanticRuntimeStatus::Ready => {
                     if semantic {
-                        "available (local sqlite + local overlay)".to_owned()
+                        "available (local platform documentation index)".to_owned()
                     } else {
                         "not configured (set EMBEDDING_URL)".to_owned()
                     }
                 }
-            },
-            SemanticRuntimeStatus::Failed(_) => "failed (inspect status)".to_owned(),
-            SemanticRuntimeStatus::Stopped => "stopped with the daemon".to_owned(),
-            SemanticRuntimeStatus::EmbeddingFailed(failure) => format!("failed ({failure})"),
+                SemanticRuntimeStatus::Failed(_) => "failed (inspect status)".to_owned(),
+                SemanticRuntimeStatus::Stopped => "stopped with the daemon".to_owned(),
+                SemanticRuntimeStatus::EmbeddingFailed(failure) => {
+                    format!("failed ({failure})")
+                }
+            }
+        } else {
+            match &semantic_runtime {
+                SemanticRuntimeStatus::Disabled => {
+                    if semantic {
+                        "available".to_owned()
+                    } else {
+                        "not configured (set EMBEDDING_URL)".to_owned()
+                    }
+                }
+                SemanticRuntimeStatus::OverlaySyncing => match workspace_search_mode {
+                    WorkspaceSearchMode::PostgresRemoteOverlay => {
+                        "syncing local overlay embeddings against remote baseline".to_owned()
+                    }
+                    WorkspaceSearchMode::SqliteLocal => "syncing local semantic index".to_owned(),
+                },
+                SemanticRuntimeStatus::Indexing => {
+                    "building local semantic index in background".to_owned()
+                }
+                SemanticRuntimeStatus::Ready => match workspace_search_mode {
+                    WorkspaceSearchMode::PostgresRemoteOverlay => {
+                        if semantic {
+                            "available (remote baseline semantic + local overlay only)".to_owned()
+                        } else {
+                            "not configured (set EMBEDDING_URL)".to_owned()
+                        }
+                    }
+                    WorkspaceSearchMode::SqliteLocal => {
+                        if semantic {
+                            "available (local sqlite + local overlay)".to_owned()
+                        } else {
+                            "not configured (set EMBEDDING_URL)".to_owned()
+                        }
+                    }
+                },
+                SemanticRuntimeStatus::Failed(_) => "failed (inspect status)".to_owned(),
+                SemanticRuntimeStatus::Stopped => "stopped with the daemon".to_owned(),
+                SemanticRuntimeStatus::EmbeddingFailed(failure) => format!("failed ({failure})"),
+            }
         };
         let _ = writeln!(out, "  Semantic: {semantic_status}");
         let _ = writeln!(out, "  FTS:      {}", if chunks > 0 { "available" } else { "empty" });
-        let _ = writeln!(out, "  Collections: code, platform");
-        let overlay_stats_start = std::time::Instant::now();
-        let workspace_overlay = engine
-            .workspace_overlay_stats_read_only()
-            .map_err(|e| McpError::internal_error(format!("overlay status error: {e}"), None))?;
-        tracing::debug!(
-            elapsed_ms = overlay_stats_start.elapsed().as_millis() as u64,
-            "search.status: workspace_overlay_stats"
-        );
+        if matches!(profile, crate::McpProfile::Lite) {
+            let _ = writeln!(out, "  Collections: platform");
+        } else {
+            let _ = writeln!(out, "  Collections: code, platform");
+        }
+        // Lite answers only platform documentation: it has no workspace overlay to inspect.
+        let workspace_overlay = if matches!(profile, crate::McpProfile::Lite) {
+            None
+        } else {
+            let overlay_stats_start = std::time::Instant::now();
+            let overlay = engine.workspace_overlay_stats_read_only().map_err(|e| {
+                McpError::internal_error(format!("overlay status error: {e}"), None)
+            })?;
+            tracing::debug!(
+                elapsed_ms = overlay_stats_start.elapsed().as_millis() as u64,
+                "search.status: workspace_overlay_stats"
+            );
+            overlay
+        };
         if let Some(source) = external_baseline.as_ref() {
             match source.corpus() {
                 bsl_search::CorpusId::WorkspaceCode => {
@@ -637,7 +705,14 @@ pub(super) fn search_status_with_cap(
             let _ = writeln!(out, "  Pending dirty paths: {}", overlay.pending_dirty_paths);
         }
     } else if engine_busy {
-        let _ = writeln!(out, "Local index: busy (overlay syncing)");
+        if matches!(profile, crate::McpProfile::Lite) {
+            let _ = writeln!(
+                out,
+                "Local documentation index: busy (a background operation holds the index)"
+            );
+        } else {
+            let _ = writeln!(out, "Local index: busy (overlay syncing)");
+        }
     } else if index_terminal {
         let _ = writeln!(
             out,
@@ -758,12 +833,14 @@ pub(super) fn search_status_with_cap(
         }
     }
 
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Note: code snippets are secret-redacted (credential-like values shown as ***); \
-         treat snippet text as sanitized, not byte-exact."
-    );
+    if !matches!(profile, crate::McpProfile::Lite) {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Note: code snippets are secret-redacted (credential-like values shown as ***); \
+             treat snippet text as sanitized, not byte-exact."
+        );
+    }
 
     let state = match engine_state {
         SummaryEngineState::Busy => "busy",
@@ -841,6 +918,7 @@ fn baseline_probe_unreachable(baseline_probe: Option<&BaselineStatusProbe>) -> b
 
 #[allow(clippy::too_many_arguments, reason = "distinct status inputs, mirrors search_status")]
 fn write_summary_block(
+    profile: crate::McpProfile,
     out: &mut String,
     semantic_runtime: &SemanticRuntimeStatus,
     workspace_search_mode: &WorkspaceSearchMode,
@@ -850,11 +928,12 @@ fn write_summary_block(
     baseline_probe: Option<&BaselineStatusProbe>,
     engine_state: SummaryEngineState,
     index_terminal: bool,
+    index_initializing: bool,
 ) {
-    // Reference profile = an external docs baseline (no local workspace code overlay). Its wording
-    // differs: it indexes reference docs, not a working tree, and has no local overlay to (re)build.
-    let is_reference = external_baseline
-        .is_some_and(|source| matches!(source.corpus(), bsl_search::CorpusId::Reference));
+    // Documentation profiles have no working tree/code overlay; lite always answers docs.
+    let is_docs = matches!(profile, crate::McpProfile::Lite)
+        || external_baseline
+            .is_some_and(|source| matches!(source.corpus(), bsl_search::CorpusId::Reference));
     let has_baseline = external_baseline.is_some();
     let is_overlay_mode =
         matches!(workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay);
@@ -872,8 +951,12 @@ fn write_summary_block(
             "unavailable - search index initialization failed; waiting will not publish it."
         }
         SummaryEngineState::Building => "index still building; not ready yet.",
-        SummaryEngineState::Ready if is_reference => {
-            "reference docs index (platform documentation)."
+        SummaryEngineState::Ready if is_docs => {
+            if matches!(profile, crate::McpProfile::Lite) {
+                "platform documentation index (lite profile)."
+            } else {
+                "reference docs index (platform documentation)."
+            }
         }
         SummaryEngineState::Ready => {
             "reflects the current working tree (baseline committed code + live local edits via the file watcher)."
@@ -883,40 +966,71 @@ fn write_summary_block(
 
     let baseline_selection =
         configured_baseline.map(|b| b.selection.as_str()).unwrap_or("configured");
-    let semantic_line = match (semantic_runtime, workspace_search_mode) {
-        (SemanticRuntimeStatus::Disabled, _) => "not configured (set EMBEDDING_URL).".to_owned(),
-        (SemanticRuntimeStatus::Failed(_), _) => {
-            if baseline_probe_unreachable(baseline_probe) {
-                "semantic runtime reported a failure and the shared baseline is not currently reachable (see below).".to_owned()
-            } else {
-                "baseline available; semantic runtime reported a failure (see below).".to_owned()
+    let semantic_line = if matches!(profile, crate::McpProfile::Lite) {
+        match semantic_runtime {
+            SemanticRuntimeStatus::Disabled => {
+                if index_initializing {
+                    "initialization in progress (embedding configuration pending).".to_owned()
+                } else {
+                    "not configured (set EMBEDDING_URL).".to_owned()
+                }
+            }
+            SemanticRuntimeStatus::Failed(_) => {
+                "semantic runtime reported a failure (see below).".to_owned()
+            }
+            SemanticRuntimeStatus::Stopped => {
+                "semantic indexing stopped with the daemon; nothing further will be embedded."
+                    .to_owned()
+            }
+            SemanticRuntimeStatus::EmbeddingFailed(failure) => {
+                format!("embedding failed ({failure}).")
+            }
+            SemanticRuntimeStatus::OverlaySyncing | SemanticRuntimeStatus::Indexing => {
+                "local documentation semantic index building in background.".to_owned()
+            }
+            SemanticRuntimeStatus::Ready => {
+                "local platform documentation semantic index.".to_owned()
             }
         }
-        (SemanticRuntimeStatus::Stopped, _) => {
-            "semantic indexing stopped with the daemon; nothing further will be embedded."
-                .to_owned()
-        }
-        (SemanticRuntimeStatus::EmbeddingFailed(failure), _) => {
-            format!("embedding failed ({failure}).")
-        }
-        (SemanticRuntimeStatus::OverlaySyncing, _) => {
-            if baseline_probe_unreachable(baseline_probe) {
-                "local overlay still syncing; the shared baseline is not currently reachable (see the External baseline section).".to_owned()
-            } else {
-                "baseline available; local overlay still syncing.".to_owned()
+    } else {
+        match (semantic_runtime, workspace_search_mode) {
+            (SemanticRuntimeStatus::Disabled, _) => {
+                "not configured (set EMBEDDING_URL).".to_owned()
             }
-        }
-        (SemanticRuntimeStatus::Indexing, _) => {
-            "local semantic index building in background.".to_owned()
-        }
-        (SemanticRuntimeStatus::Ready, WorkspaceSearchMode::PostgresRemoteOverlay) => {
-            baseline_semantic_summary(baseline_selection, baseline_probe)
-        }
-        (SemanticRuntimeStatus::Ready, WorkspaceSearchMode::SqliteLocal) => {
-            if has_baseline {
+            (SemanticRuntimeStatus::Failed(_), _) => {
+                if baseline_probe_unreachable(baseline_probe) {
+                    "semantic runtime reported a failure and the shared baseline is not currently reachable (see below).".to_owned()
+                } else {
+                    "baseline available; semantic runtime reported a failure (see below)."
+                        .to_owned()
+                }
+            }
+            (SemanticRuntimeStatus::Stopped, _) => {
+                "semantic indexing stopped with the daemon; nothing further will be embedded."
+                    .to_owned()
+            }
+            (SemanticRuntimeStatus::EmbeddingFailed(failure), _) => {
+                format!("embedding failed ({failure}).")
+            }
+            (SemanticRuntimeStatus::OverlaySyncing, _) => {
+                if baseline_probe_unreachable(baseline_probe) {
+                    "local overlay still syncing; the shared baseline is not currently reachable (see the External baseline section).".to_owned()
+                } else {
+                    "baseline available; local overlay still syncing.".to_owned()
+                }
+            }
+            (SemanticRuntimeStatus::Indexing, _) => {
+                "local semantic index building in background.".to_owned()
+            }
+            (SemanticRuntimeStatus::Ready, WorkspaceSearchMode::PostgresRemoteOverlay) => {
                 baseline_semantic_summary(baseline_selection, baseline_probe)
-            } else {
-                "local semantic index.".to_owned()
+            }
+            (SemanticRuntimeStatus::Ready, WorkspaceSearchMode::SqliteLocal) => {
+                if has_baseline {
+                    baseline_semantic_summary(baseline_selection, baseline_probe)
+                } else {
+                    "local semantic index.".to_owned()
+                }
             }
         }
     };
@@ -2063,6 +2177,7 @@ mod overlay_line_tests {
     fn summary(runtime: SemanticRuntimeStatus, warmup: OverlayWarmupState) -> String {
         let mut out = String::new();
         write_summary_block(
+            crate::McpProfile::Workspace,
             &mut out,
             &runtime,
             &WorkspaceSearchMode::PostgresRemoteOverlay,
@@ -2071,6 +2186,7 @@ mod overlay_line_tests {
             None,
             None,
             SummaryEngineState::Ready,
+            false,
             false,
         );
         out

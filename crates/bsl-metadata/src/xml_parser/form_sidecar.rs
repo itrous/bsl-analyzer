@@ -139,7 +139,7 @@ pub fn read_ordinary_form_sidecar(
     sidecar_path: &Path,
     form_name: &str,
 ) -> std::result::Result<Form, SidecarRejection> {
-    let json = std::fs::read_to_string(sidecar_path)
+    let json = stdx::read_gate::read_to_string(sidecar_path)
         .map_err(|e| SidecarRejection::Unreadable(e.to_string()))?;
     let source: serde_json::Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))
         .map_err(|e| SidecarRejection::Malformed(e.to_string()))?;

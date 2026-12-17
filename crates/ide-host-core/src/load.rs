@@ -8,10 +8,11 @@
 //! LSP server, the MCP diagnostics resident, and the CLI `analyze` pass all use, so
 //! it lives here once.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use base_db::{content_revision, read_disk_text, SourceDatabase, SourceRoot};
+use base_db::{content_revision, read_disk_text_aliased, SourceDatabase, SourceRoot};
 use ide::RootDatabaseImpl;
 use vfs::file_set::FileSet;
 use vfs::{FileId, VfsPath};
@@ -299,9 +300,20 @@ pub fn register_files_disk_backed(
     source_root_id: base_db::SourceRootId,
     files: &[(FileId, PathBuf)],
 ) -> Vec<(PathBuf, std::io::Error)> {
+    register_files_disk_backed_aliased(db, source_root_id, files, &HashMap::new())
+}
+
+/// [`register_files_disk_backed`] that gates each read by the walked spelling too.
+pub fn register_files_disk_backed_aliased(
+    db: &mut RootDatabaseImpl,
+    source_root_id: base_db::SourceRootId,
+    files: &[(FileId, PathBuf)],
+    aliases: &HashMap<PathBuf, PathBuf>,
+) -> Vec<(PathBuf, std::io::Error)> {
     let mut unreadable = Vec::new();
     let changes = files.iter().map(|(file_id, path)| {
-        let source = match read_disk_text(path) {
+        let walked = aliases.get(path).map_or(path.as_path(), PathBuf::as_path);
+        let source = match read_disk_text_aliased(path, walked) {
             Ok(text) => BatchTextSource::DiskOwned(text),
             Err(error) => {
                 tracing::warn!(path = %path.display(), "resident load: read failed: {error}");

@@ -136,6 +136,7 @@ fn setup(external_sees_extension: bool) -> Fixture {
         (Some("АРМ".to_string()), external.clone()),
     ];
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None, Some(bsl_metadata::ExtensionScope::InfoBase), None],
@@ -295,6 +296,7 @@ fn extension_metadata_external_dependency_selects_only_named_extension_metadata(
         (Some("АРМ".to_string()), external.clone()),
     ];
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![

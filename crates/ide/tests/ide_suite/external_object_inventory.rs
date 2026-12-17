@@ -61,6 +61,7 @@ fn two_roots() -> (RootDatabaseImpl, tempfile::TempDir) {
 
     let paths = vec![(None, base.clone()), (Some("АРМ".to_string()), epf.clone())];
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None, None],

@@ -96,7 +96,6 @@ impl BrokerChild {
         self.poll(0)
     }
 
-    #[cfg(test)]
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
         self.poll(windows_sys::Win32::System::Threading::INFINITE)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))

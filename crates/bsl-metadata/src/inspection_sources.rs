@@ -240,7 +240,7 @@ pub fn is_binary_fingerprint(path: &Path) -> bool {
 /// Capture content identity and legacy sidecar freshness once in the input owner.
 pub fn binary_fingerprint(path: &Path) -> std::io::Result<BinaryFingerprint> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path)?;
+    let bytes = stdx::read_gate::read(path)?;
     let sha256 = format!("{:x}", Sha256::digest(bytes));
     let mut stale = None;
     if path.file_name().is_some_and(|name| {

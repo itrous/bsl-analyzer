@@ -1147,11 +1147,13 @@ mod tests {
         let state = DiagnosticsState::for_workspace(root.to_path_buf());
         *lock_recover(&state.scan) = Some(crate::diagnostics_state::drift::ScanCache {
             dependency_fingerprint: None,
+            dependency_incomplete: false,
             at: Instant::now() + Duration::from_secs(3600),
             stats: Vec::new(),
             config_fp: 0,
             baseline_epoch: 0,
             verdict: crate::graph::universe::ScanVerdict::for_test(0, 0),
+            metadata_targets: std::collections::HashMap::new(),
         });
         state
     }

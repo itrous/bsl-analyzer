@@ -485,7 +485,7 @@ impl ModuleIndex {
 }
 
 fn read_object_uuid(xml_path: &Path) -> Result<Option<String>, DebugError> {
-    let content = fs::read(xml_path)?;
+    let content = stdx::read_gate::read(xml_path)?;
     let mut reader = Reader::from_reader(content.as_slice());
 
     let mut depth = 0u32;
@@ -514,7 +514,7 @@ fn read_object_uuid(xml_path: &Path) -> Result<Option<String>, DebugError> {
 }
 
 fn read_command_uuids(xml_path: &Path) -> Result<HashMap<String, String>, DebugError> {
-    let content = fs::read(xml_path)?;
+    let content = stdx::read_gate::read(xml_path)?;
     let mut reader = Reader::from_reader(content.as_slice());
 
     let mut result = HashMap::new();
@@ -719,5 +719,55 @@ mod case_parity_tests {
                 .is_some(),
             "командная цепочка в индексе"
         );
+    }
+}
+
+#[cfg(test)]
+mod gated_reader_tests {
+    //! The descriptor readers wait out a source pause (`stdx::read_gate`) and read at once
+    //! without one.
+
+    use super::*;
+
+    #[test]
+    fn the_descriptor_readers_wait_out_a_pause_and_read_without_one() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let object = dir.path().join("Obj.xml");
+        std::fs::write(
+            &object,
+            "<MetaDataObject><Document uuid=\"11111111-1111-1111-1111-111111111111\"><Properties/>\
+             </Document></MetaDataObject>",
+        )
+        .unwrap();
+        let commands = dir.path().join("Cmd.xml");
+        std::fs::write(
+            &commands,
+            "<MetaDataObject><Command uuid=\"22222222-2222-2222-2222-222222222222\"><Name>Go</Name>\
+             </Command></MetaDataObject>",
+        )
+        .unwrap();
+
+        let path = object.clone();
+        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+            read_object_uuid(&path).ok().flatten()
+        });
+        assert_eq!(plain.as_deref(), Some("11111111-1111-1111-1111-111111111111"));
+        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+            read_object_uuid(&object).ok().flatten()
+        });
+        assert_eq!(held, plain);
+
+        let path = commands.clone();
+        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+            read_command_uuids(&path).unwrap_or_default()
+        });
+        assert_eq!(
+            plain.get("Go").map(String::as_str),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+            read_command_uuids(&commands).unwrap_or_default()
+        });
+        assert_eq!(held, plain);
     }
 }

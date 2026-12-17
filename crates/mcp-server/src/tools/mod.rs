@@ -18,4 +18,5 @@ pub mod references;
 pub mod resident;
 pub mod response;
 pub mod search;
+pub mod source_pause;
 pub mod symbol_info;

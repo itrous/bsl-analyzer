@@ -254,6 +254,9 @@ pub(crate) use ide_host_core::build_source_root;
 pub(crate) struct GraphBatchSnapshot {
     source_root: SourceRoot,
     file_content: Arc<FrozenFileContentSnapshot>,
+    /// The walked spelling of each scanned canonical path, kept so a batch read honours
+    /// a pause covering the root the scan reached the link through.
+    walked: FxHashMap<PathBuf, PathBuf>,
 }
 
 impl GraphBatchSnapshot {
@@ -305,13 +308,21 @@ impl GraphBatchSnapshot {
             }
         }
 
+        let walked: FxHashMap<PathBuf, PathBuf> = universe
+            .stats
+            .iter()
+            .filter(|stat| stat.canonical != stat.walked)
+            .map(|stat| (stat.canonical.clone(), stat.walked.clone()))
+            .collect();
         if !missing.is_empty() {
             let fetched: Vec<_> = missing
                 .par_iter()
                 .map(|(file_id, path)| {
+                    let alias = walked.get(*path).map_or(*path, PathBuf::as_path);
                     (
                         *file_id,
-                        base_db::read_disk_text(path).map(|text| base_db::content_revision(&text)),
+                        base_db::read_disk_text_aliased(path, alias)
+                            .map(|text| base_db::content_revision(&text)),
                     )
                 })
                 .collect();
@@ -330,9 +341,10 @@ impl GraphBatchSnapshot {
                 Arc::new(revisions),
                 Arc::new(FxHashMap::<FileId, Arc<str>>::default()),
             )
-            .with_unreadable_files(unreadable),
+            .with_unreadable_files(unreadable)
+            .with_disk_aliases(walked.clone()),
         );
-        Self { source_root: build_source_root(&universe.files), file_content }
+        Self { source_root: build_source_root(&universe.files), file_content, walked }
     }
 
     #[cfg(test)]
@@ -357,7 +369,7 @@ impl GraphBatchSnapshot {
             )
             .with_unreadable_files(unreadable),
         );
-        Self { source_root: build_source_root(files), file_content }
+        Self { source_root: build_source_root(files), file_content, walked: FxHashMap::default() }
     }
 
     fn install(&self, db: &mut RootDatabaseImpl) {
@@ -407,13 +419,25 @@ pub(crate) struct BatchLoad {
 /// also resolve an exact FileId from that root without registering its text or
 /// revision. Registering every file here would re-pay a whole-config-sized loop
 /// for every batch database.
+#[cfg(test)]
 pub(crate) fn db_for_files(
     source_root: &SourceRoot,
     batch_files: &[(FileId, PathBuf)],
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
-    db_for_files_inner(source_root, batch_files, configs, config_cache, None)
+    db_for_files_inner(source_root, batch_files, configs, config_cache, None, None)
+}
+
+/// [`db_for_files`] that honours the walked spelling of each canonical path for the gate.
+pub(crate) fn db_for_files_aliased(
+    source_root: &SourceRoot,
+    batch_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> BatchLoad {
+    db_for_files_inner(source_root, batch_files, configs, config_cache, None, Some(aliases))
 }
 
 /// Open one lowering batch against the build's shared immutable source snapshot.
@@ -423,7 +447,14 @@ pub(crate) fn db_for_files_in_snapshot(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
-    db_for_files_inner(&snapshot.source_root, batch_files, configs, config_cache, Some(snapshot))
+    db_for_files_inner(
+        &snapshot.source_root,
+        batch_files,
+        configs,
+        config_cache,
+        Some(snapshot),
+        None,
+    )
 }
 
 fn db_for_files_inner(
@@ -432,6 +463,7 @@ fn db_for_files_inner(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
     snapshot: Option<&GraphBatchSnapshot>,
+    aliases: Option<&std::collections::HashMap<PathBuf, PathBuf>>,
 ) -> BatchLoad {
     let mut db = RootDatabaseImpl::default();
     if let Some(cache) = config_cache {
@@ -441,12 +473,27 @@ fn db_for_files_inner(
         snapshot.install(&mut db);
     } else {
         db.set_source_root(GRAPH_SOURCE_ROOT, source_root.clone());
+        if let Some(aliases) = aliases.filter(|aliases| !aliases.is_empty()) {
+            db.set_frozen_file_content(Arc::new(
+                FrozenFileContentSnapshot::new(Default::default(), Default::default())
+                    .with_disk_aliases(aliases.clone()),
+            ));
+        }
     }
     // The reads (and their UTF-8 checks) are independent, so they go to the pool;
     // the database inputs are then set in `batch_files` order as before.
     let texts: Vec<std::io::Result<String>> = {
         use rayon::prelude::*;
-        batch_files.par_iter().map(|(_, path)| base_db::read_disk_text(path)).collect()
+        batch_files
+            .par_iter()
+            .map(|(_, path)| {
+                let alias = snapshot
+                    .and_then(|snapshot| snapshot.walked.get(path))
+                    .or_else(|| aliases.and_then(|aliases| aliases.get(path)))
+                    .map_or(path.as_path(), PathBuf::as_path);
+                base_db::read_disk_text_aliased(path, alias)
+            })
+            .collect()
     };
     let mut unread = Vec::new();
     for ((file_id, path), text) in batch_files.iter().zip(texts) {
@@ -484,21 +531,53 @@ fn db_for_files_inner(
 /// derives the on-disk path through it, so a lazily-read file must have it. An
 /// unreadable file falls back to an empty overlay so a later query yields `""`
 /// instead of panicking on the disk re-read.
+#[allow(
+    dead_code,
+    reason = "compatibility entry point for crate tests that load without path aliases"
+)]
 pub(crate) fn db_for_files_lazy(
     source_root: &SourceRoot,
     all_files: &[(FileId, PathBuf)],
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
+    db_for_files_lazy_with_aliases(
+        source_root,
+        all_files,
+        configs,
+        config_cache,
+        &std::collections::HashMap::new(),
+    )
+}
+
+pub(crate) fn db_for_files_lazy_with_aliases(
+    source_root: &SourceRoot,
+    all_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> BatchLoad {
     let mut db = RootDatabaseImpl::default();
     if let Some(cache) = config_cache {
         db.set_graph_config_cache(Arc::clone(cache));
     }
     db.set_source_root(GRAPH_SOURCE_ROOT, source_root.clone());
-    let unread = ide_host_core::register_files_disk_backed(&mut db, GRAPH_SOURCE_ROOT, all_files)
-        .into_iter()
-        .map(|(path, _err)| path)
-        .collect();
+    let unread = ide_host_core::register_files_disk_backed_aliased(
+        &mut db,
+        GRAPH_SOURCE_ROOT,
+        all_files,
+        aliases,
+    )
+    .into_iter()
+    .map(|(path, _err)| path)
+    .collect();
+    db.set_frozen_file_content(Arc::new(
+        FrozenFileContentSnapshot::new(
+            Arc::new(FxHashMap::default()),
+            Arc::new(FxHashMap::<FileId, Arc<str>>::default()),
+        )
+        .with_disk_aliases(aliases.clone()),
+    ));
     db.set_workspace_configs_snapshot(configs.clone());
     BatchLoad { db, unread }
 }

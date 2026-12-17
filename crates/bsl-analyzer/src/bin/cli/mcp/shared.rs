@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use super::{broker_idle_ttl, broker_orphan_grace, resolve_embedding_prefixes, ServerInputs};
+use super::{
+    broker_idle_ttl, broker_orphan_grace, broker_superseded_quiet, resolve_embedding_prefixes,
+    ServerInputs,
+};
 
 pub(crate) const AUTO_DAEMON_ENV: &str = "BSL_SHARED_AUTO_DAEMON";
 
@@ -44,6 +47,27 @@ pub(crate) fn identity(
     source: &Path,
     cache: &mcp_server::WorkspaceCacheLayout,
 ) -> Result<SharedBackendIdentity> {
+    identity_with_platform(source, cache, false)
+}
+
+pub(crate) fn identity_variants(
+    source: &Path,
+    cache: &mcp_server::WorkspaceCacheLayout,
+) -> Result<Vec<SharedBackendIdentity>> {
+    let newer = identity_with_platform(source, cache, false)?;
+    let legacy = identity_with_platform(source, cache, true)?;
+    let mut out = vec![newer];
+    if out[0] != legacy {
+        out.push(legacy);
+    }
+    Ok(out)
+}
+
+fn identity_with_platform(
+    source: &Path,
+    cache: &mcp_server::WorkspaceCacheLayout,
+    include_bundled_version: bool,
+) -> Result<SharedBackendIdentity> {
     let project = mcp_server::project::at(source)?;
     cache.verify_project(&project)?;
     let config = &project.config;
@@ -71,6 +95,7 @@ pub(crate) fn identity(
     fingerprint_requested_platform_source(
         &mut platform_hash,
         platform_help::requested_source(Some(config), source),
+        include_bundled_version,
     );
     let platform = platform_hash.finalize();
     let stamp = cache.scope_stamp();
@@ -129,9 +154,10 @@ fn safe_config_fingerprint(config: &project_model::ProjectConfig) -> Vec<u8> {
 fn fingerprint_requested_platform_source(
     hasher: &mut blake3::Hasher,
     request: Result<bsl_platform::PlatformHelpRequest, String>,
+    include_bundled_version: bool,
 ) {
     match request {
-        Ok(request) => fingerprint_platform_source(hasher, &request),
+        Ok(request) => fingerprint_platform_source(hasher, &request, include_bundled_version),
         Err(reason) => {
             hasher.update(b"invalid\0");
             hasher.update(reason.as_bytes());
@@ -142,6 +168,7 @@ fn fingerprint_requested_platform_source(
 fn fingerprint_platform_source(
     hasher: &mut blake3::Hasher,
     request: &bsl_platform::PlatformHelpRequest,
+    include_bundled_version: bool,
 ) {
     use bsl_platform::PlatformHelpRequest as Request;
     use platform_help::installed::{self, LoadContext};
@@ -171,7 +198,7 @@ fn fingerprint_platform_source(
             } else {
                 let snapshot = installed::AutoSnapshot::new(&context);
                 stamp_slot_snapshot(hasher, snapshot.location());
-                if !snapshot.location().exists() {
+                if include_bundled_version && !snapshot.location().exists() {
                     hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
                 }
             }
@@ -191,7 +218,9 @@ fn fingerprint_platform_source(
         }
         Request::Bundled => {
             hasher.update(b"bundled\0");
-            hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
+            if include_bundled_version {
+                hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
+            }
         }
         Request::None => {
             hasher.update(b"none\0");
@@ -441,6 +470,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
     let signal = super::shutdown_signal()?;
     SharedBackendIdentity::prefetch_build_fingerprint();
     let source = inputs.source_dir.clone().context("workspace daemon requires source")?;
+    let source_for_policy = source.clone();
     let cache = inputs.workspace_cache.clone().context("workspace daemon requires cache")?;
     prepare_platform_identity(&source)?;
     // The launching client waits for its `initialize` answer through the whole daemon
@@ -567,13 +597,19 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
             };
             match session {
                 SharedSession::Mcp(stream) => {
-                    let server = match startup::wait_for_mcp_owner(
-                        &mcp_readiness,
-                        initialized,
-                        stop.clone(),
-                    )
-                    .await
-                    {
+                    let ready = {
+                        let wait =
+                            startup::wait_for_mcp_owner(&mcp_readiness, initialized, stop.clone());
+                        tokio::pin!(wait);
+                        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+                        loop {
+                            tokio::select! {
+                                result = &mut wait => break result,
+                                _ = tick.tick() => stream.touch(),
+                            }
+                        }
+                    };
+                    let server = match ready {
                         Ok(Some(server)) => server,
                         Ok(None) => return Ok(()),
                         Err(failure) => {
@@ -629,7 +665,24 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
             Err(error) => tracing::warn!(%error, "waiting for a stop signal failed"),
         }
     });
-    daemon::run_shared(
+    // Without a readable executable there is nothing to compare: the backend keeps today's
+    // lifetime rather than guess.
+    let supersede = match mcp_server::broker::supersede::ExeWatch::for_current_exe() {
+        Ok(watch) => Some(mcp_server::broker::supersede::SupersedePolicy {
+            quiet: broker_superseded_quiet(),
+            superseded: Box::new(move || {
+                if stdx::read_gate::is_paused_tree(&source_for_policy) {
+                    return false;
+                }
+                mcp_server::project::at(&source_for_policy).is_ok() && watch.superseded()
+            }),
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "executable not readable; a newer build will not retire this backend");
+            None
+        }
+    };
+    daemon::run_shared_with_supersede(
         key,
         on_session,
         retired,
@@ -646,6 +699,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                 server.shutdown();
             }
         },
+        supersede,
     )
     .await
 }
@@ -1003,7 +1057,7 @@ mod tests {
     fn an_invalid_help_selection_is_an_identity_not_a_failure() {
         let fingerprint = |request| {
             let mut hasher = blake3::Hasher::new();
-            fingerprint_requested_platform_source(&mut hasher, request);
+            fingerprint_requested_platform_source(&mut hasher, request, true);
             hasher.finalize()
         };
         let invalid = fingerprint(Err("the value looks like a URL but was not parsed".to_owned()));
@@ -1090,10 +1144,10 @@ mod tests {
         std::fs::write(&manifest, "{\"platform_version\":\"8.3.1\",\"sha256\":\"one\"}").unwrap();
         let request = bsl_platform::PlatformHelpRequest::ExternalPath(package.path().to_path_buf());
         let mut first = blake3::Hasher::new();
-        fingerprint_platform_source(&mut first, &request);
+        fingerprint_platform_source(&mut first, &request, true);
         std::fs::write(&manifest, "{\"platform_version\":\"8.3.2\",\"sha256\":\"two\"}").unwrap();
         let mut second = blake3::Hasher::new();
-        fingerprint_platform_source(&mut second, &request);
+        fingerprint_platform_source(&mut second, &request, true);
 
         assert_ne!(first.finalize(), second.finalize());
     }
