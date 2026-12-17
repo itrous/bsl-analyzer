@@ -392,6 +392,10 @@ where
             }
             // Let reader tasks register bytes that arrived while the build was checked.
             tokio::task::yield_now().await;
+            let Some(held) = reserve_for_idle_exit(&listener) else {
+                quiet_candidate = false;
+                continue;
+            };
             let gate = traffic.gate();
             if handshakes.available_permits() == MAX_SHARED_HANDSHAKES
                 && traffic.in_flight() == 0
@@ -407,12 +411,14 @@ where
                     && traffic.quiet_for() >= quiet_period
                 {
                     traffic.close_accepting();
+                    reservation = Some(held);
                     drop(gate);
                     quiet_left = true;
                     break;
                 }
             }
             drop(gate);
+            drop(held);
             quiet_candidate = false;
             continue;
         }
@@ -2347,7 +2353,19 @@ mod idle_boundary_tests {
         tokio::time::sleep(QUIET + Duration::from_secs(30)).await;
         join(shared.daemon).await;
         assert!(left_for_quiet(&lines), "the log names the reason: {:?}", lines.lock().unwrap());
-        assert_eq!(pipe.count(&ASKED_TO_RESERVE), 0, "a forced exit, not an idle one");
+        assert_eq!(
+            pipe.events().iter().filter(|(e, _)| *e == Event::Reserved).count(),
+            1,
+            "a quiet exit reserves the instance before closing the listener"
+        );
+        assert_eq!(
+            pipe.events()
+                .iter()
+                .filter(|(e, _)| matches!(e, Event::ReserveBusy | Event::ReserveFailed))
+                .count(),
+            0,
+            "the listener was free at the final decision"
+        );
         assert_eq!(pipe.count(&[Event::ListenerDropped]), 1, "events: {:?}", pipe.events());
         // The client was closed, not left hanging.
         tokio::time::timeout(Duration::from_secs(30), client.waiting()).await.expect("closed").ok();
