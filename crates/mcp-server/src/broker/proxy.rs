@@ -115,8 +115,8 @@ pub async fn connect_existing_stream(key: &SharedBackendKey) -> anyhow::Result<T
     let stream = connect_endpoint(shared_backend_name(key)?, HANDSHAKE_TIMEOUT).await?;
     #[cfg(windows)]
     {
-        return verify_or_drop_peer(stream)
-            .ok_or_else(|| anyhow::anyhow!("untrusted shared backend endpoint"));
+        verify_or_drop_peer(stream)
+            .ok_or_else(|| anyhow::anyhow!("untrusted shared backend endpoint"))
     }
     #[cfg(unix)]
     {
