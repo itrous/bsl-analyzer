@@ -547,7 +547,6 @@ async fn relay_lsp(
                                 "workspace retired during initialization or shutdown"
                             ));
                         }
-                        awaiting_rebind_ready = false;
                         // Only a replayed document can confirm the rebound session: with none
                         // open there is nothing to confirm, and nothing a later rebind could lose.
                         awaiting_rebind_ready = !documents.is_empty();
