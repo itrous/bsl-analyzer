@@ -9,6 +9,18 @@ msrv = "1.95"
 # banned for the same reason: otherwise killed workers leave `.tmp*` entries in the system temp dir.
 disallowed-methods = [
     { path = "std::env::temp_dir", reason = "test scratch belongs under stdx::test_temp::root(); production reads allow this lint with a reason" },
+    { path = "tempfile::env::temp_dir", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
     { path = "tempfile::tempdir", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
     { path = "tempfile::TempDir::new", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::TempDir::with_prefix", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::TempDir::with_suffix", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::tempfile", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::NamedTempFile::new", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::NamedTempFile::with_prefix", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::NamedTempFile::with_suffix", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::spooled_tempfile", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::SpooledTempFile::new", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::Builder::tempdir", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::Builder::tempfile", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
+    { path = "tempfile::Builder::make", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
 ]

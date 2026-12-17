@@ -177,7 +177,7 @@ impl OwnedDaemonCleanup {
         let executable = tempfile::Builder::new()
             .prefix("bp-")
             .rand_bytes(6)
-            .tempdir()
+            .tempdir_in(stdx::test_temp::root())
             .expect("private server executable directory");
         // A unique short name also identifies Linux comm without its fifteen-byte truncation.
         let name = executable.path().file_name().expect("private executable name");
