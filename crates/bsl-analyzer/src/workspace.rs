@@ -137,6 +137,17 @@ impl GlobalState {
             || project.configuration_path().is_some_and(stdx::read_gate::is_paused)
     }
 
+    /// A config reload would block on a paused root, existing parent, or a parent
+    /// newly named by an edit to the workspace config.
+    pub(crate) fn config_reload_paused(&self) -> bool {
+        self.project_roots_paused()
+            || self
+                .workspace_root
+                .as_deref()
+                .is_some_and(project_model::workspace_config_extends_paused)
+            || self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree)
+    }
+
     /// Re-apply diagnostics/features configuration unless a source pause covers the roots;
     /// in that case defer to the event loop so the main thread never waits out the pause.
     pub(crate) fn apply_view_configs_or_defer(&mut self) {
@@ -490,7 +501,7 @@ impl GlobalState {
         if config_file_changed {
             if suppress_metadata_bump {
                 tracing::debug!("suppressing project reload during initial sync");
-            } else if self.project_roots_paused() {
+            } else if self.config_reload_paused() {
                 self.pending_paused_config_reload = true;
                 config_file_changed = false;
             } else if self.reload_project_config() {

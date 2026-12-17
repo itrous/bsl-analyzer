@@ -10,26 +10,69 @@ use vfs::{FileId, VfsPath};
 use crate::input::{content_revision, FileIdInput, SourceRootInput};
 use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDatabase};
 
-/// Nesting count of active resident reads that must not block on a source pause.
-/// Process-wide so lazy reads executed on helper/Rayon threads inherit the mode.
-static DEFER_ON_PAUSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Nesting count of thread-local deferred reads (test/tooling hook).
+thread_local! {
+    static DEFER_ON_PAUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Active deferred reads keyed by Salsa storage identity, so a resident read defers
+/// only its own database (including Rayon workers running queries on that database),
+/// not unrelated Salsa databases in the same process.
+static DEFER_BY_DATABASE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn database_identity(db: &dyn salsa::Database) -> usize {
+    db.zalsa() as *const salsa::plumbing::Zalsa as usize
+}
 
 /// Suppresses blocking disk waits for lazy file reads while alive; see [`DEFER_ON_PAUSE`].
-pub struct DeferReadsOnPauseGuard(());
+pub struct DeferReadsOnPauseGuard {
+    database: Option<usize>,
+}
 
 pub fn defer_reads_on_pause() -> DeferReadsOnPauseGuard {
-    DEFER_ON_PAUSE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    DeferReadsOnPauseGuard(())
+    DEFER_ON_PAUSE.with(|count| count.set(count.get() + 1));
+    DeferReadsOnPauseGuard { database: None }
+}
+
+/// Defers lazy disk waits only for queries of `db`'s Salsa storage (all threads).
+pub fn defer_reads_on_pause_for(db: &dyn salsa::Database) -> DeferReadsOnPauseGuard {
+    let id = database_identity(db);
+    *DEFER_BY_DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(id)
+        .or_insert(0) += 1;
+    DeferReadsOnPauseGuard { database: Some(id) }
 }
 
 impl Drop for DeferReadsOnPauseGuard {
     fn drop(&mut self) {
-        DEFER_ON_PAUSE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        match self.database {
+            Some(id) => {
+                let mut map =
+                    DEFER_BY_DATABASE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(count) = map.get_mut(&id) {
+                    if *count <= 1 {
+                        map.remove(&id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            None => DEFER_ON_PAUSE.with(|count| count.set(count.get().saturating_sub(1))),
+        }
     }
 }
 
-fn defer_on_pause_active() -> bool {
-    DEFER_ON_PAUSE.load(std::sync::atomic::Ordering::SeqCst) > 0
+fn defer_on_pause_active(db: &dyn salsa::Database) -> bool {
+    if DEFER_ON_PAUSE.with(std::cell::Cell::get) > 0 {
+        return true;
+    }
+    DEFER_BY_DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&database_identity(db))
 }
 
 /// Read a file's text from disk verbatim — no BOM stripping, no normalization.
@@ -351,7 +394,7 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
         Cancelled,
         Failed(std::io::Error),
     }
-    let outcome = if defer_on_pause_active() {
+    let outcome = if defer_on_pause_active(db) {
         match stdx::read_gate::read_to_string_unless_paused_aliased(&path, walked) {
             Ok(Some(text)) => DiskRead::Text(text),
             Ok(None) => DiskRead::Paused,

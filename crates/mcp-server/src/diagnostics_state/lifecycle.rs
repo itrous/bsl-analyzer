@@ -1108,7 +1108,10 @@ impl DiagnosticsState {
             &self.change_hub,
             Some(hub) if matches!(hub.health_for(cursor), Health::Healthy)
         );
-        let scan = if matches!(self.status(), DiagnosticsStatus::Ready { .. }) && !hub_healthy {
+        let scan = if matches!(self.status(), DiagnosticsStatus::Ready { .. })
+            && !hub_healthy
+            && !self.drift_deferred.load(Ordering::SeqCst)
+        {
             self.workspace_root.as_deref().and_then(|root| self.throttled_scan(root))
         } else {
             None
@@ -1125,7 +1128,7 @@ impl DiagnosticsState {
                 }
                 match inner.resident.as_mut() {
                     Some(resident) => {
-                        let _defer = base_db::defer_reads_on_pause();
+                        let _defer = base_db::defer_reads_on_pause_for(resident.db.database());
                         let result = f(resident, generation);
                         drop(_defer);
                         // After the read: its database clone is gone, so the trim never
@@ -1959,6 +1962,12 @@ impl DiagnosticsState {
         let Some(since) = inner.loading_since else {
             return false;
         };
+        if self.workspace_root.as_deref().is_some_and(stdx::read_gate::is_paused_tree) {
+            // A source pause legitimately stalls configuration reads; keep the build
+            // alive and restart its budget so a long pause is not reported as a hang.
+            inner.loading_since = Some(Instant::now());
+            return false;
+        }
         if since.elapsed() < inner.pacing.build_timeout {
             return false;
         }

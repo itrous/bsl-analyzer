@@ -641,6 +641,7 @@ fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Resu
         flush_paused_metadata_substrate(state);
         flush_paused_config_reload(state)?;
         flush_paused_view_config(state);
+        flush_paused_metadata_rename_completion(state)?;
         flush_paused_metadata_rename_rescan(state)?;
         let task_receiver = if state.metadata_rename.committing() {
             crossbeam_channel::never()
@@ -954,6 +955,17 @@ pub(crate) fn finish_metadata_rename(
     state: &mut GlobalState,
     completion: crate::metadata_rename::runtime::Completion,
 ) -> Result<()> {
+    if state.config_reload_paused() {
+        state.pending_paused_metadata_rename_completion = Some(completion);
+        return Ok(());
+    }
+    finish_metadata_rename_now(state, completion)
+}
+
+fn finish_metadata_rename_now(
+    state: &mut GlobalState,
+    completion: crate::metadata_rename::runtime::Completion,
+) -> Result<()> {
     crate::metadata_rename::runtime::finish(state, completion)?;
     if std::mem::take(&mut state.metadata_rename.needs_rescan) {
         if state.project_roots_paused() {
@@ -962,6 +974,16 @@ pub(crate) fn finish_metadata_rename(
             state.set_workspace_root(root)?;
             state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
         }
+    }
+    Ok(())
+}
+
+fn flush_paused_metadata_rename_completion(state: &mut GlobalState) -> Result<()> {
+    if state.pending_paused_metadata_rename_completion.is_none() || state.config_reload_paused() {
+        return Ok(());
+    }
+    if let Some(completion) = state.pending_paused_metadata_rename_completion.take() {
+        finish_metadata_rename_now(state, completion)?;
     }
     Ok(())
 }
@@ -1123,9 +1145,7 @@ fn defer_loader_event<'a>(
     // loader batches keep streaming while a paused batch waits for the finalize flush.
     paths.iter().any(|path| {
         let path: &std::path::Path = path.as_ref();
-        let overlaps = |other: &std::path::Path| {
-            path.starts_with(other) || other.starts_with(path)
-        };
+        let overlaps = |other: &std::path::Path| path.starts_with(other) || other.starts_with(path);
         state.pending_vfs_events.iter().any(|event| match event {
             crate::global_state::PendingVfsEvent::Removed(old) => {
                 old.iter().any(|old| overlaps(old.as_ref()))
@@ -1351,7 +1371,7 @@ fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
     if !state.pending_paused_config_reload {
         return Ok(());
     }
-    if state.project_roots_paused() {
+    if state.config_reload_paused() {
         return Ok(());
     }
     state.pending_paused_config_reload = false;
@@ -1530,9 +1550,10 @@ fn paused_work_pending(state: &GlobalState) -> bool {
         || state.pending_paused_view_config
         || state.pending_paused_load_finish.is_some()
         || state.pending_paused_metadata_rename_rescan
+        || state.pending_paused_metadata_rename_completion.is_some()
         || !state.pending_vfs_events.is_empty()
         || !state.pending_paused_metadata_substrate.is_empty()
-        || (state.scope_build_queued && state.project_roots_paused())
+        || (state.scope_build_queued && (state.project_roots_paused() || state.scope_build_paused))
 }
 
 fn invalidate_diagnostics(state: &mut GlobalState, uris: &[lsp_types::Url]) {
@@ -2779,6 +2800,14 @@ fn handle_vfs_msg(
     let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
     for (path, contents) in files {
         let std_path: &std::path::Path = path.as_ref();
+        // A document closed during a pause left its overlay as the fallback for a file
+        // that was never saved: a loader deletion report must not remove it or mark it
+        // skipped. A real disk content (Some) still re-keys normally.
+        if contents.is_none()
+            && state.pending_closed_rekeys.iter().any(|(_, pending)| pending == std_path)
+        {
+            continue;
+        }
         // Decided by the current exclusions, not by the configuration the loader was
         // running under when it produced the batch: a reload may have narrowed it since.
         if state.is_source_excluded(std_path, &mut resolved) {

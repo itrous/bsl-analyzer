@@ -128,6 +128,7 @@ pub(crate) mod heap_estimate {
                 .map(|(label, root)| label.as_ref().map_or(0, String::capacity) + root.capacity())
                 .sum::<usize>()
             + stdx::heap::vec_bytes::<std::path::PathBuf>(snapshot.canonical_paths.len())
+            + stdx::heap::vec_bytes::<std::path::PathBuf>(snapshot.walked_paths.len())
             + snapshot.canonical_paths.iter().map(|p| p.capacity()).sum::<usize>()
             + stdx::heap::vec_bytes::<super::RootKind>(snapshot.kinds.len())
             + stdx::heap::vec_bytes::<Option<bsl_metadata::ExtensionScope>>(
@@ -478,6 +479,10 @@ pub struct WorkspaceConfigsSnapshot {
     /// Canonicalized counterpart of `paths` (same order) — what per-file
     /// longest-prefix matching uses, so a symlinked workspace still matches.
     pub canonical_paths: Vec<PathBuf>,
+    /// Original configured root spelling when `paths` was canonicalized; disk loaders
+    /// use it so a pause covering the declared spelling still gates reads through a
+    /// symlinked root. Empty means `paths` itself is the walked spelling.
+    pub walked_paths: Vec<PathBuf>,
     /// Per entry: ordered transitive dependency chain (indices into `paths`,
     /// dependencies first, the entry itself excluded). Empty for the base and
     /// for independent extensions — which keeps the pre-dependency semantics:
@@ -504,6 +509,7 @@ impl WorkspaceConfigsSnapshot {
     /// Legacy shape: bare roots, no dependency edges. Every extension is
     /// independent, exactly the pre-`dependsOn` visibility.
     pub fn from_paths(paths: Vec<(Option<String>, PathBuf)>) -> Self {
+        let walked_paths = paths.iter().map(|(_, p)| p.clone()).collect();
         let canonical_paths = paths
             .iter()
             .map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
@@ -519,6 +525,7 @@ impl WorkspaceConfigsSnapshot {
             kinds,
             extension_scopes,
             canonical_paths,
+            walked_paths,
             closures,
             topological_order,
             fingerprint: None,
@@ -575,6 +582,7 @@ impl WorkspaceConfigsSnapshot {
             .into_iter()
             .chain(topology.topological_order().iter().map(|id| id.index() + offset))
             .collect();
+        let walked_paths = paths.iter().map(|(_, path)| path.clone()).collect();
         let snapshot = Self {
             paths,
             external_owners,
@@ -589,6 +597,7 @@ impl WorkspaceConfigsSnapshot {
             kinds,
             extension_scopes,
             canonical_paths,
+            walked_paths,
             closures,
             topological_order,
             fingerprint: Some(project.compilation_fingerprint()),
@@ -610,6 +619,9 @@ impl WorkspaceConfigsSnapshot {
     /// path, so the registered roots must be canonical too or the reverse
     /// lookup misses on a symlinked workspace.
     pub fn canonicalized(mut self) -> Self {
+        if self.walked_paths.is_empty() {
+            self.walked_paths = self.paths.iter().map(|(_, path)| path.clone()).collect();
+        }
         for (_, owner) in &mut self.external_owners {
             match owner {
                 project_model::ExternalConfigurationOwner::Selected(root)
@@ -809,6 +821,18 @@ pub fn load_configuration_for_inspection<'db>(
     load_configuration_from_disk(db, path_input, true)
 }
 
+pub(crate) fn with_db_cancel_hook<R>(db: &dyn salsa::Database, f: impl FnOnce() -> R) -> R {
+    let db_ptr: *const dyn salsa::Database = db;
+    let _cancel = stdx::read_gate::with_thread_cancel(move || {
+        // SAFETY: `db` outlives this guard, and the hook is consulted only on this
+        // thread while waiting inside this scope; it never escapes the call.
+        let db = unsafe { &*db_ptr };
+        db.unwind_if_revision_cancelled();
+        false
+    });
+    f()
+}
+
 fn load_configuration_from_disk<'db>(
     db: &'db dyn salsa::Database,
     path_input: ConfigurationPathInput<'db>,
@@ -827,7 +851,14 @@ fn load_configuration_from_disk<'db>(
                     .any(|root| {
                         canonicalize_configuration_path(&root.to_string_lossy()) == *path_str
                     })
-                    .then(|| configured.clone())
+                    .then(|| {
+                        snapshot
+                            .walked_paths
+                            .get(index)
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| configured.clone())
+                    })
             })
         })
         .unwrap_or_else(|| PathBuf::from(path_str));
@@ -837,28 +868,41 @@ fn load_configuration_from_disk<'db>(
     let excluded = source_exclusions_for(db, path_input);
     // A configuration load waits on the source pause gate. The wait consults a
     // thread-local cancellation hook that unwinds this Salsa query, so a write that
-    // needs the snapshot released does not block until the pause ends.
-    let result = {
-        let db_ptr: *const dyn salsa::Database = db;
-        let _cancel = stdx::read_gate::with_thread_cancel(move || {
-            // SAFETY: `db` outlives this guard, and the hook is consulted only on this
-            // thread while waiting inside this scope; it never escapes the call.
-            let db = unsafe { &*db_ptr };
-            db.unwind_if_revision_cancelled();
-            false
-        });
-        let result = if include_inspection {
-            bsl_metadata::load_from_directory_scoped_with_origins(
-                &path,
-                &excluded,
-                &|main| inspection_origin_for_path(snapshot.as_deref(), main),
-            )
-        } else {
-            bsl_metadata::load_from_directory_semantic(&path, &excluded)
+    // needs the snapshot released does not block until the pause ends. A dedicated
+    // pool keeps the loader off the caller's (possibly global Rayon) pool and gives
+    // its workers a cancellation hook bound to this database token, without
+    // affecting unrelated readers in the process.
+    let token = db.cancellation_token();
+    let result = with_db_cancel_hook(db, || {
+        let threads = rayon::current_num_threads().max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .thread_name(|index| format!("metadata-worker-{index}"))
+            .num_threads(threads)
+            .start_handler({
+                let token = token.clone();
+                move |_| {
+                    let token = token.clone();
+                    let guard = stdx::read_gate::with_thread_cancel(move || token.is_cancelled());
+                    std::mem::forget(guard);
+                }
+            })
+            .build();
+        let load = || {
+            if include_inspection {
+                bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
+                    inspection_origin_for_path(snapshot.as_deref(), main)
+                })
+            } else {
+                bsl_metadata::load_from_directory_semantic(&path, &excluded)
+            }
+        };
+        let result = match pool {
+            Ok(pool) => pool.install(load),
+            Err(_) => load(),
         };
         db.unwind_if_revision_cancelled();
         result
-    };
+    });
     let config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")

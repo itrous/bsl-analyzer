@@ -133,6 +133,11 @@ impl DiagnosticsState {
                 return false;
             }
             self.force_rescan_after_drift();
+            // Editor hints must reach every hub consumer even when the disk walk is
+            // deferred; the hub's ingress classifies the path when the pause lifts.
+            if let Some(hub) = self.change_hub.as_ref() {
+                let _ = hub.notify_path_changed(&path);
+            }
             return true;
         }
         let frozen = self.freeze_if_invalid_or_frozen();
@@ -176,9 +181,10 @@ impl DiagnosticsState {
         // refresh to the owner's normal change path instead (checked before any freeze probe
         // or other read of the project configuration).
         if root.as_deref().is_some_and(|root| {
-            resolved.as_ref().is_some_and(|(_, path, walked)| {
-                self.save_path_pause_active(root, &[path, walked])
-            }) || self.save_path_pause_active(root, &[])
+            resolved
+                .as_ref()
+                .is_some_and(|(_, path, walked)| self.save_path_pause_active(root, &[path, walked]))
+                || self.save_path_pause_active(root, &[])
         }) {
             return WorkspaceRead::Busy;
         }
@@ -1747,6 +1753,11 @@ impl DiagnosticsState {
         let _walk = lock_recover(&self.scan_walk);
         if let Some(scan) = cached() {
             return Some(scan);
+        }
+        // Never walk (or cache) a tree version that appeared during a source pause:
+        // the pause may be mid-dump and resume makes the stale snapshot look fresh.
+        if stdx::read_gate::is_paused(root) {
+            return None;
         }
         // Decided here, where "this call walked" is a fact rather than an inference: the scan
         // counter is shared, so a caller that compared it around this call could be reading

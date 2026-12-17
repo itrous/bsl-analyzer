@@ -394,10 +394,7 @@ pub fn gates_for(path: &Path) -> Vec<Arc<PauseGate>> {
     // Resolve roots again while a pause is active, when the path is outside every
     // registered root, or when resolving a link: a wrapped root may have been retargeted
     // since registration.
-    if matched.is_empty()
-        || link_target
-        || gates.iter().any(|gate| gate.deadline().is_some())
-    {
+    if matched.is_empty() || link_target || gates.iter().any(|gate| gate.deadline().is_some()) {
         for gate in &gates {
             gate.refresh_resolved();
         }
@@ -1405,6 +1402,11 @@ fn parse_use_tree(
                 prefix.truncate(initial_len);
                 return;
             }
+            "self" if tokens.get(*at + 1).is_some_and(|token| token.text == "::") => {
+                prefix.push("self".to_owned());
+                *at += 2;
+                continue;
+            }
             "self" => {
                 *at += 1;
                 let alias = if tokens.get(*at).is_some_and(|token| token.text == "as") {
@@ -1492,7 +1494,10 @@ fn collect_imports(
     // the crate-wide fallback.
     let module_candidates = |path: &[String]| -> Vec<String> {
         let mut parts = path;
-        while parts.first().is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self")) {
+        while parts
+            .first()
+            .is_some_and(|first| matches!(first.as_str(), "super" | "crate" | "self"))
+        {
             parts = &parts[1..];
         }
         if parts.len() < 2 {
@@ -1508,7 +1513,9 @@ fn collect_imports(
         }
         out
     };
-    let lookup = |map: &HashMap<String, HashSet<String>>, candidates: &[String]| -> Option<HashSet<String>> {
+    let lookup = |map: &HashMap<String, HashSet<String>>,
+                  candidates: &[String]|
+     -> Option<HashSet<String>> {
         candidates.iter().find_map(|candidate| map.get(candidate).cloned())
     };
     loop {
@@ -1555,16 +1562,12 @@ fn collect_imports(
                 }
             }
             if last != "*" && !candidates.is_empty() {
-                if lookup(&global.module_read, &candidates)
-                    .is_some_and(|set| set.contains(last))
-                {
+                if lookup(&global.module_read, &candidates).is_some_and(|set| set.contains(last)) {
                     changed |=
                         read_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
                     continue;
                 }
-                if lookup(&global.module_file, &candidates)
-                    .is_some_and(|set| set.contains(last))
-                {
+                if lookup(&global.module_file, &candidates).is_some_and(|set| set.contains(last)) {
                     changed |=
                         file_aliases.insert(alias.clone().unwrap_or_else(|| last.to_owned()));
                     continue;
@@ -1682,6 +1685,7 @@ fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> V
         let previous_segment = (at >= 2).then(|| tokens[at - 2].text).filter(|_| qualified_path);
         let module_exported_read = previous_segment.is_some_and(|module| {
             global.module_read.get(module).is_some_and(|set| set.contains(token.text))
+                || global.read_aliases.contains(token.text)
         });
         let module_exported_open = token.text == "open"
             && previous_segment.is_some_and(|module| {
@@ -1950,63 +1954,14 @@ impl Drop for AccessWatch {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct AccessWatch {
-    _handles: Vec<std::fs::File>,
+    entries: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl AccessWatch {
     fn watch(root: &Path) -> Option<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut handles = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else { return None };
-                if kind.is_dir() {
-                    stack.push(path);
-                } else {
-                    // A read-only file rejects a write-desired open; a read-desired
-                    // no-sharing open still blocks concurrent access.
-                    let file = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .share_mode(0)
-                        .open(&path)
-                        .or_else(|_| {
-                            std::fs::OpenOptions::new()
-                                .read(true)
-                                .share_mode(0)
-                                .open(&path)
-                        })
-                        .ok()?;
-                    handles.push(file);
-                }
-            }
-        }
-        Some(Self { _handles: handles })
-    }
-
-    fn touched(&self) -> bool {
-        false
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct AccessWatch {
-    entries: Vec<(std::path::PathBuf, std::fs::Permissions)>,
-}
-
-#[cfg(target_os = "macos")]
-impl AccessWatch {
-    fn watch(root: &Path) -> Option<Self> {
-        use std::os::unix::fs::PermissionsExt;
         let mut entries = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -2020,34 +1975,26 @@ impl AccessWatch {
                 if kind.is_dir() {
                     stack.push(path);
                 } else {
-                    let metadata = entry.metadata().ok()?;
-                    let original = metadata.permissions();
-                    if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-                        .is_err()
-                    {
-                        for (restore_path, restore_permissions) in entries {
-                            let _ = std::fs::set_permissions(restore_path, restore_permissions);
-                        }
-                        return None;
-                    }
-                    entries.push((path, original));
+                    let accessed = entry.metadata().ok()?.accessed().ok();
+                    entries.push((path, accessed));
                 }
             }
         }
         Some(Self { entries })
     }
 
+    /// Access time is the portable observation available on Windows/macOS: a denied
+    /// open proves nothing, while a successful read moves atime (when the filesystem
+    /// records it). The paused reader must not touch the tree at all, so any change
+    /// means it ran before reaching the gate.
     fn touched(&self) -> bool {
-        false
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for AccessWatch {
-    fn drop(&mut self) {
-        for (path, permissions) in &self.entries {
-            let _ = std::fs::set_permissions(path, permissions.clone());
-        }
+        self.entries.iter().any(|(path, before)| {
+            let now = std::fs::metadata(path).ok().and_then(|meta| meta.accessed().ok());
+            match (before, now) {
+                (Some(before), Some(now)) => now != *before,
+                _ => true,
+            }
+        })
     }
 }
 
@@ -2621,6 +2568,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unmarked_raw_reads(&dir2.0, &[]).len(), 1);
+        let dir3 = Dir::new("gate-self-use");
+        std::fs::write(dir3.0.join("io.rs"), "pub use std::fs::read as load;\n").unwrap();
+        std::fs::write(
+            dir3.0.join("lib.rs"),
+            "mod io; use self::io::load as fetch; pub fn f(p:&str){let _=fetch(p);}\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir3.0, &[]).len(), 1);
+        let dir4 = Dir::new("gate-inline-export");
+        std::fs::write(
+            dir4.0.join("lib.rs"),
+            "mod io { pub use std::fs::read as load; }\npub fn f(p:&str){let _=io::load(p);}\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir4.0, &[]).len(), 1);
     }
 
     #[test]

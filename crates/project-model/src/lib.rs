@@ -3070,6 +3070,45 @@ fn merge_toml_tables(mut base: toml::Table, overlay: toml::Table) -> toml::Table
 /// nearest first, followed as far as they can be read. For watching rather than
 /// loading: a parent that is missing or broken is still listed (its appearance or
 /// repair must trigger a reload), and nothing here is an error.
+/// Non-blocking counterpart of [`workspace_config_extends_paths`] for callers that
+/// must not wait on a source pause: true when reading the config chain or any
+/// parent it names would block on a pause.
+pub fn workspace_config_extends_paused(root: &Path) -> bool {
+    let file = root.join(CONFIG_FILE_NAMES[0]);
+    if !file.is_file() {
+        return stdx::read_gate::is_paused(root);
+    }
+    let mut current = std::path::absolute(&file).unwrap_or(file);
+    let mut visited = vec![config_file_identity(&current)];
+    loop {
+        let content = match stdx::read_gate::read_unless_paused(&current) {
+            Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        let Some(target) = content
+            .and_then(|content| toml::from_str::<toml::Table>(&content).ok())
+            .and_then(|table| table.get(EXTENDS_KEY).and_then(|v| v.as_str()).map(str::to_owned))
+            .filter(|target| !target.trim().is_empty())
+        else {
+            return false;
+        };
+        let parent = extends_target(&current, &target);
+        if parent.is_dir() {
+            return false;
+        }
+        if stdx::read_gate::is_paused(&parent) {
+            return true;
+        }
+        let identity = config_file_identity(&parent);
+        if visited.contains(&identity) {
+            return false;
+        }
+        visited.push(identity);
+        current = parent;
+    }
+}
+
 pub fn workspace_config_extends_paths(root: &Path) -> Vec<PathBuf> {
     let file = root.join(CONFIG_FILE_NAMES[0]);
     let mut paths = Vec::new();

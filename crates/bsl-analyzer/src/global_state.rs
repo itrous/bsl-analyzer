@@ -511,6 +511,9 @@ pub struct GlobalState {
     /// A scope rebuild was requested (save / external change / config reload)
     /// and waits for a free worker; coalesces bursts into one build.
     pub(crate) scope_build_queued: bool,
+    /// The queued scope build was held back by a source pause and must run as soon
+    /// as the pause lifts, even though the pause itself no longer shows as active.
+    pub(crate) scope_build_paused: bool,
     /// Open documents edited since their last save: their buffer differs from
     /// the disk state the scope was diffed against, so they conservatively
     /// count as whole-file in scope until saved or closed.
@@ -663,6 +666,10 @@ pub struct GlobalState {
     pub(crate) pending_paused_load_finish: Option<bool>,
     /// A metadata-rename rescan deferred because a source pause covers the workspace.
     pub(crate) pending_paused_metadata_rename_rescan: bool,
+    /// A completed metadata-rename transaction waiting for the source pause to lift
+    /// before it publishes receipts and terminal state.
+    pub(crate) pending_paused_metadata_rename_completion:
+        Option<crate::metadata_rename::runtime::Completion>,
     /// Loader Loaded/Changed/RemovedRecursive events held in arrival order while a source
     /// pause or a deferred load finish is in force.
     pub(crate) pending_vfs_events: Vec<PendingVfsEvent>,
@@ -826,6 +833,7 @@ impl GlobalState {
             analysis_scope: crate::analysis_scope::ScopeState::default(),
             scope_generation: 0,
             scope_build_queued: false,
+            scope_build_paused: false,
             scope_dirty_docs: std::collections::HashSet::new(),
             scope_ref_identity: None,
             scope_warning_shown: None,
@@ -871,6 +879,7 @@ impl GlobalState {
             pending_paused_view_config: false,
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,
+            pending_paused_metadata_rename_completion: None,
             pending_vfs_events: Vec::new(),
             pending_paused_metadata_substrate: Vec::new(),
             boot_peak_rss_bytes: 0,

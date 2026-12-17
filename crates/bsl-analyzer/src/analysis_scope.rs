@@ -84,6 +84,7 @@ impl GlobalState {
         let Some(base) = self.scope_diff_base() else {
             // The base was removed from the config: drop the filter.
             self.scope_build_queued = false;
+            self.scope_build_paused = false;
             if !matches!(self.analysis_scope, ScopeState::Disabled) {
                 self.analysis_scope = ScopeState::Disabled;
                 self.apply_scope_to_config();
@@ -93,11 +94,13 @@ impl GlobalState {
         };
         let Some(root) = self.workspace_root.clone() else {
             self.scope_build_queued = false;
+            self.scope_build_paused = false;
             return;
         };
         // A workdir diff makes libgit2 open tracked working files; do not start it while
         // an external tool has asked the sources to stay untouched.
         if self.project_roots_paused() {
+            self.scope_build_paused = true;
             return;
         }
         if !self.task_pool.pool.has_capacity() {
@@ -162,6 +165,7 @@ impl GlobalState {
         match spawned {
             Ok(()) => {
                 self.scope_build_queued = false;
+                self.scope_build_paused = false;
                 self.analysis_scope = ScopeState::Loading { generation };
             }
             Err(_) => {
