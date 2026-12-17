@@ -165,8 +165,11 @@ fn workdir_candidate_paths(
         let path = match std::str::from_utf8(&entry.path) {
             Ok(path) => path.to_owned(),
             Err(_) => {
-                let is_bsl = entry.path.len() >= 4
-                    && entry.path[entry.path.len() - 4..].eq_ignore_ascii_case(b".bsl");
+                let suffix_len = bsl_conventions::BSL_EXTENSION.len() + 1;
+                let is_bsl = entry.path.len() >= suffix_len
+                    && entry.path[entry.path.len() - suffix_len] == b'.'
+                    && entry.path[entry.path.len() - suffix_len + 1..]
+                        .eq_ignore_ascii_case(bsl_conventions::BSL_EXTENSION.as_bytes());
                 if !bsl_only || is_bsl {
                     return Err(anyhow!(
                         "git index contains a non-UTF-8 path: {}",

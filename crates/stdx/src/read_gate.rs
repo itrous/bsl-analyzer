@@ -2277,6 +2277,11 @@ impl AccessWatch {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+impl Drop for AccessWatch {
+    fn drop(&mut self) {}
+}
+
 /// The control of [`assert_waits_for_pause`]: with no pause the same reader returns at once.
 pub fn assert_reads_unpaused<T: Send + 'static>(
     root: &Path,
