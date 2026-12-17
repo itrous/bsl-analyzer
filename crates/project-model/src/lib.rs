@@ -3070,6 +3070,46 @@ fn merge_toml_tables(mut base: toml::Table, overlay: toml::Table) -> toml::Table
 /// nearest first, followed as far as they can be read. For watching rather than
 /// loading: a parent that is missing or broken is still listed (its appearance or
 /// repair must trigger a reload), and nothing here is an error.
+/// Non-blocking variant of [`workspace_config_extends_paths`]; returns `None` when any
+/// config file in the chain is paused (instead of waiting for it).
+pub fn workspace_config_extends_paths_unless_paused(root: &Path) -> Option<Vec<PathBuf>> {
+    let file = root.join(CONFIG_FILE_NAMES[0]);
+    let mut paths = Vec::new();
+    if !file.is_file() {
+        return Some(paths);
+    }
+    let mut current = std::path::absolute(&file).unwrap_or(file);
+    let mut visited = vec![config_file_identity(&current)];
+    loop {
+        let content = match stdx::read_gate::read_unless_paused(&current) {
+            Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+            Ok(None) => return None,
+            Err(_) => return Some(paths),
+        };
+        let Some(target) = content
+            .and_then(|content| toml::from_str::<toml::Table>(&content).ok())
+            .and_then(|table| table.get(EXTENDS_KEY).and_then(|v| v.as_str()).map(str::to_owned))
+            .filter(|target| !target.trim().is_empty())
+        else {
+            return Some(paths);
+        };
+        let parent = extends_target(&current, &target);
+        if parent.is_dir() {
+            return Some(paths);
+        }
+        if stdx::read_gate::is_paused(&parent) {
+            return None;
+        }
+        let identity = config_file_identity(&parent);
+        if visited.contains(&identity) {
+            return Some(paths);
+        }
+        visited.push(identity);
+        paths.push(parent.clone());
+        current = parent;
+    }
+}
+
 /// Non-blocking counterpart of [`workspace_config_extends_paths`] for callers that
 /// must not wait on a source pause: true when reading the config chain or any
 /// parent it names would block on a pause.

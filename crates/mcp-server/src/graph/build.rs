@@ -240,20 +240,37 @@ impl GraphState {
         let forced_through = ticket.and_then(|ticket| ticket.forced_through);
 
         let source_path = source_path.to_path_buf();
-        let mut sink = FusedChunkWriter::new(engine, source_path, self.lease.clone());
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_and_publish_graph_file(&workspace_root, generation, self, Some(&mut sink))
-        }));
-        let observation_outcome = match &outcome {
-            Ok(Ok(_)) => bsl_search::lifecycle::Outcome::Completed,
-            Ok(Err(failure)) => sink.failure.as_ref().unwrap_or(failure).lifecycle_outcome(),
-            Err(_) => bsl_search::lifecycle::Outcome::Interrupted,
-        };
-        sink.finish(observation_outcome);
-        let built = match outcome {
-            Ok(Ok(v)) => v,
-            Ok(Err(failure)) => return Err(sink.failure.take().unwrap_or(failure)),
-            Err(_) => return Err(LoadFailure::operation("fused graph build panicked")),
+        let built = loop {
+            let mut sink = FusedChunkWriter::new(engine, source_path.clone(), self.lease.clone());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_and_publish_graph_file(&workspace_root, generation, self, Some(&mut sink))
+            }));
+            let paused = sink.paused;
+            let observation_outcome = if paused {
+                bsl_search::lifecycle::Outcome::Interrupted
+            } else {
+                match &outcome {
+                    Ok(Ok(_)) => bsl_search::lifecycle::Outcome::Completed,
+                    Ok(Err(failure)) => {
+                        sink.failure.as_ref().unwrap_or(failure).lifecycle_outcome()
+                    }
+                    Err(_) => bsl_search::lifecycle::Outcome::Interrupted,
+                }
+            };
+            sink.finish(observation_outcome);
+            match outcome {
+                Ok(Ok(_)) if paused => {
+                    stdx::read_gate::wait_until_open_tree(&workspace_root, &|| false);
+                    continue;
+                }
+                Ok(Ok(value)) => break value,
+                Ok(Err(_)) if paused => {
+                    stdx::read_gate::wait_until_open_tree(&workspace_root, &|| false);
+                    continue;
+                }
+                Ok(Err(failure)) => return Err(sink.failure.take().unwrap_or(failure)),
+                Err(_) => return Err(LoadFailure::operation("fused graph build panicked")),
+            }
         };
         let publication_id = built.prepared.publication_id();
         let files = built.files;
@@ -4136,6 +4153,9 @@ struct FusedChunkWriter<'e> {
     source_root: PathBuf,
     canonical_source_root: Option<PathBuf>,
     failure: Option<LoadFailure>,
+    /// A source pause skipped at least one module; the caller must discard this
+    /// build's publication and rebuild after the pause lifts.
+    paused: bool,
     observation: Option<bsl_search::lifecycle::Batch>,
 }
 
@@ -4158,6 +4178,7 @@ impl<'e> FusedChunkWriter<'e> {
             source_root: source_path,
             canonical_source_root,
             failure: None,
+            paused: false,
             observation,
         }
     }
@@ -4238,6 +4259,32 @@ impl ide::FusedChunkSink for FusedChunkWriter<'_> {
                 {
                     ctxs.fill(None);
                 }
+                // Check the pause against both the canonical path and the declared root
+                // spelling (the row is canonical for a symlinked configuration root), and
+                // mark the build for a fresh attempt rather than publishing a partial index.
+                let walked_path = self
+                    .roots
+                    .as_ref()
+                    .and_then(|roots| roots.resolve_walked(&key))
+                    .unwrap_or_else(|| disk_path.clone());
+                let bytes =
+                    match stdx::read_gate::read_unless_paused_aliased(&disk_path, &walked_path) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            self.paused = true;
+                            continue;
+                        }
+                        Err(_) => {
+                            bsl_search::lifecycle::decision(
+                                self.engine.store().db_path(),
+                                &key,
+                                bsl_search::lifecycle::Reason::ReadError,
+                                None,
+                                None,
+                            );
+                            continue; // unreadable now → leave for the standalone indexer
+                        }
+                    };
                 // The fused writer is one of the index-write paths, so the spelling it reached
                 // this module through is recorded beside the key: a removal arriving as that
                 // path finds it even when re-attribution cannot (github#192). Best effort —
@@ -4248,23 +4295,6 @@ impl ide::FusedChunkSink for FusedChunkWriter<'_> {
                         "failed to record the fused writer's path spelling: {error}"
                     );
                 }
-                // Do not block on a source pause with rows already extracted from the
-                // previous bytes: leave this file for the standalone indexer and retry on the
-                // next build, so old chunks never get paired with a newer file hash.
-                let bytes = match stdx::read_gate::read_unless_paused(&disk_path) {
-                    Ok(Some(b)) => b,
-                    Ok(None) => continue,
-                    Err(_) => {
-                        bsl_search::lifecycle::decision(
-                            self.engine.store().db_path(),
-                            &key,
-                            bsl_search::lifecycle::Reason::ReadError,
-                            None,
-                            None,
-                        );
-                        continue; // unreadable now → leave for the standalone indexer
-                    }
-                };
                 let hash = bsl_search::content_blake3(&bytes);
                 // Skip a file whose content is byte-identical to what is already stored: its
                 // chunks and (paid-for) embeddings are kept. Re-ingesting would DELETE+reinsert

@@ -372,6 +372,11 @@ pub(crate) fn try_read_registrations(family: &Path) -> io::Result<Registrations>
             continue;
         };
         if !kind.is_file() {
+            // A non-regular entry at `<digest>.scope` is still a registration for its
+            // own digest; a broken one protects that digest from supersession.
+            if digest_is_directory {
+                found.insert(digest.to_owned(), (PathBuf::new(), u64::MAX));
+            }
             continue;
         }
         // An orphaned file naming a digest whose directory is gone proves nothing about which

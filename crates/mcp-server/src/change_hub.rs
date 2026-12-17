@@ -1271,9 +1271,10 @@ impl Scope {
 
     /// Whether a change to `path` may be recorded for consumers.
     fn may_record(&self, path: &Path) -> bool {
-        if path.components().any(|component| {
-            component.as_os_str() == std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR)
-        }) {
+        if self
+            .paths
+            .has_component_below_roots(path, std::ffi::OsStr::new(stdx::read_gate::SIGNAL_DIR))
+        {
             return false;
         }
         !self.is_excluded(path) && (self.may_walk(path) || self.is_project_config(path))

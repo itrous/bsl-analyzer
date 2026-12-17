@@ -653,7 +653,11 @@ pub struct GlobalState {
     pub(crate) open_file_uri_ids: HashMap<Url, vfs::FileId>,
     /// Closed editor documents whose disk re-key was deferred by a source pause; flushed once
     /// the pause covering their path ends, even when the reloaded bytes match the VFS copy.
-    pub(crate) pending_closed_rekeys: Vec<(vfs::FileId, PathBuf)>,
+    pub(crate) pending_closed_rekeys: Vec<(vfs::FileId, PathBuf, bool)>,
+    /// Open documents whose path already had VFS content when they were opened. A
+    /// document not in this set is an unsaved overlay whose fallback must survive a
+    /// missing/deleted disk file after close.
+    pub(crate) open_disk_existing: std::collections::HashSet<vfs::FileId>,
     /// WatchOnly events deferred because a source pause covered one of their paths.
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
@@ -874,6 +878,7 @@ impl GlobalState {
             open_files: FxHashSet::default(),
             open_file_uri_ids: HashMap::new(),
             pending_closed_rekeys: Vec::new(),
+            open_disk_existing: std::collections::HashSet::new(),
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
             pending_paused_view_config: false,

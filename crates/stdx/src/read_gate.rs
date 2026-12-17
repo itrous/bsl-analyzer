@@ -306,6 +306,60 @@ pub fn set_thread_path_alias(canonical: std::path::PathBuf, walked: std::path::P
     THREAD_PATH_ALIASES.with(|aliases| aliases.borrow_mut().push((canonical, walked)));
 }
 
+thread_local! {
+    static REFUSE_PAUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAUSE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct RefusePauseGuard {
+    previous: bool,
+}
+
+impl Drop for RefusePauseGuard {
+    fn drop(&mut self) {
+        REFUSE_PAUSE.with(|flag| flag.set(self.previous));
+    }
+}
+
+/// On this thread, turn a blocking pause wait into `Interrupted` and remember that a
+/// pause was refused, so a synchronous LSP path can check [`take_pause_refusal`] and
+/// defer instead of waiting out the lease.
+pub fn refuse_pause_on_this_thread() -> RefusePauseGuard {
+    let previous = REFUSE_PAUSE.with(|flag| flag.replace(true));
+    PAUSE_REFUSED.with(|flag| flag.set(false));
+    RefusePauseGuard { previous }
+}
+
+pub fn take_pause_refusal() -> bool {
+    PAUSE_REFUSED.with(|flag| flag.replace(false))
+}
+
+pub fn pause_refused_on_this_thread() -> bool {
+    PAUSE_REFUSED.with(std::cell::Cell::get)
+}
+
+fn refuse_pause_requested(path: &Path) -> bool {
+    if !REFUSE_PAUSE.with(std::cell::Cell::get) {
+        return false;
+    }
+    if is_paused(path) {
+        PAUSE_REFUSED.with(|flag| flag.set(true));
+        true
+    } else {
+        false
+    }
+}
+
+pub fn note_pause_refusal() {
+    if REFUSE_PAUSE.with(std::cell::Cell::get) {
+        PAUSE_REFUSED.with(|flag| flag.set(true));
+    }
+}
+
+pub fn pause_refusal_mode_active() -> bool {
+    REFUSE_PAUSE.with(std::cell::Cell::get)
+}
+
 /// Distinguishes concurrent staging files written by one process.
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -513,6 +567,11 @@ pub fn is_paused(path: &Path) -> bool {
     pause_deadline(path).is_some()
 }
 
+/// Like [`is_paused`], but reads each covering signal file now instead of trusting its TTL.
+pub fn is_paused_fresh(path: &Path) -> bool {
+    gates_for(path).iter().any(|gate| gate.deadline_fresh().is_some())
+}
+
 /// How a [`wait_until_open`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
@@ -664,14 +723,23 @@ pub fn read_aliased(path: impl AsRef<Path>, walked: impl AsRef<Path>) -> io::Res
     let path = path.as_ref();
     let walked = walked.as_ref();
     loop {
+        if refuse_pause_requested(path) || refuse_pause_requested(walked) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+        }
         if wait_until_open(path, &|| false) == Wait::Cancelled
             || wait_until_open(walked, &|| false) == Wait::Cancelled
             || cancel_requested()
         {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
         }
-        if let Some(file) = open_watched(path, &[path, walked])? {
-            return read_file(file);
+        match open_watched(path, &[path, walked]) {
+            Ok(Some(file)) => return read_file(file),
+            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+                note_pause_refusal();
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -715,11 +783,20 @@ pub fn read_to_string_unless_paused_aliased(
 /// [`wait_until_open`].
 fn open_settled(path: &Path) -> io::Result<std::fs::File> {
     loop {
+        if refuse_pause_requested(path) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+        }
         if wait_until_open(path, &|| false) == Wait::Cancelled || cancel_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
         }
-        if let Some(file) = open_unless_paused(path)? {
-            return Ok(file);
+        match open_unless_paused(path) {
+            Ok(Some(file)) => return Ok(file),
+            Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
+                note_pause_refusal();
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
         }
     }
 }
@@ -880,6 +957,114 @@ fn file_tokens(text: &str) -> (String, Vec<usize>) {
     (masked, line_offsets)
 }
 
+fn inline_module_blocks_from(tokens: &[Token<'_>]) -> Vec<(String, usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut index = 0usize;
+    while index + 2 < tokens.len() {
+        if tokens[index].text == "mod"
+            && tokens[index + 1].text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && tokens[index + 2].text == "{"
+        {
+            let name = tokens[index + 1].text.to_owned();
+            let mut depth = 1usize;
+            let mut end = index + 3;
+            while end < tokens.len() && depth > 0 {
+                match tokens[end].text {
+                    "{" => depth += 1,
+                    "}" => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if depth == 0 {
+                let end = end - 1;
+                blocks.push((name, index + 3, end));
+            }
+        }
+        index += 1;
+    }
+    blocks
+}
+
+fn collect_type_aliases(
+    tokens: &[Token<'_>],
+    file_aliases: &mut HashSet<String>,
+    global: &GlobalImports,
+) {
+    let mut index = 0usize;
+    while index + 2 < tokens.len() {
+        if tokens[index].text != "type" {
+            index += 1;
+            continue;
+        }
+        let Some(name) = tokens
+            .get(index + 1)
+            .map(|token| token.text)
+            .filter(|name| name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
+        else {
+            index += 1;
+            continue;
+        };
+        let mut cursor = index + 2;
+        while cursor < tokens.len() && tokens[cursor].text != "=" && tokens[cursor].text != ";" {
+            cursor += 1;
+        }
+        if tokens.get(cursor).is_none_or(|token| token.text != "=") {
+            index += 1;
+            continue;
+        }
+        cursor += 1;
+        let mut last_field = None;
+        while cursor < tokens.len() && tokens[cursor].text != ";" {
+            let text = tokens[cursor].text;
+            if text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') {
+                last_field = Some(text);
+            }
+            cursor += 1;
+        }
+        if let Some(field) = last_field {
+            if field == "File"
+                || file_aliases.contains(field)
+                || global.file_aliases.contains(field)
+            {
+                file_aliases.insert(name.to_owned());
+            }
+        }
+        index = cursor.saturating_add(1);
+    }
+}
+
+fn qualified_file_open(tokens: &[Token<'_>], at: usize, global: &GlobalImports) -> bool {
+    if at < 4 || tokens[at - 1].text != "::" || tokens[at - 2].text != ">" {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut cursor = at - 3;
+    let mut last_field = None;
+    loop {
+        match tokens[cursor].text {
+            ">" => depth += 1,
+            "<" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            text if last_field.is_none()
+                && text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') =>
+            {
+                last_field = Some(text);
+            }
+            _ => {}
+        }
+        if cursor == 0 {
+            break;
+        }
+        cursor -= 1;
+    }
+    last_field.is_some_and(|field| field == "File" || global.file_aliases.contains(field))
+}
+
 fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
     let mut global = GlobalImports::default();
     let mut parsed = Vec::new();
@@ -890,9 +1075,18 @@ fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
     }
     // Re-exports and `use super::*` can move an alias through several files, so grow the
     // crate-wide alias set until a pass finds nothing new.
+    let module_map_len = |global: &GlobalImports| {
+        global.module_fs.values().map(HashSet::len).sum::<usize>()
+            + global.module_read.values().map(HashSet::len).sum::<usize>()
+            + global.module_file.values().map(HashSet::len).sum::<usize>()
+    };
     for _ in 0..16 {
-        let before =
-            (global.fs_aliases.len(), global.read_aliases.len(), global.file_aliases.len());
+        let before = (
+            global.fs_aliases.len(),
+            global.read_aliases.len(),
+            global.file_aliases.len(),
+            module_map_len(&global),
+        );
         for (modules, masked, line_offsets) in &parsed {
             let tokens = tokenize(masked, line_offsets);
             let mut fs_aliases = HashSet::new();
@@ -905,6 +1099,22 @@ fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
                 &mut file_aliases,
                 &global,
             );
+            collect_type_aliases(&tokens, &mut file_aliases, &global);
+            for (inline_name, inline_start, inline_end) in inline_module_blocks_from(&tokens) {
+                let mut inline_fs = HashSet::new();
+                let mut inline_read = HashSet::new();
+                let mut inline_file = HashSet::new();
+                collect_imports(
+                    &tokens[inline_start..inline_end],
+                    &mut inline_fs,
+                    &mut inline_read,
+                    &mut inline_file,
+                    &global,
+                );
+                global.module_fs.entry(inline_name.clone()).or_default().extend(inline_fs);
+                global.module_read.entry(inline_name.clone()).or_default().extend(inline_read);
+                global.module_file.entry(inline_name).or_default().extend(inline_file);
+            }
             for module in modules {
                 global
                     .module_fs
@@ -926,7 +1136,12 @@ fn collect_global_imports(src_dir: &Path, files: &[PathBuf]) -> GlobalImports {
             global.read_aliases.extend(read_aliases);
             global.file_aliases.extend(file_aliases);
         }
-        let after = (global.fs_aliases.len(), global.read_aliases.len(), global.file_aliases.len());
+        let after = (
+            global.fs_aliases.len(),
+            global.read_aliases.len(),
+            global.file_aliases.len(),
+            module_map_len(&global),
+        );
         if after == before {
             break;
         }
@@ -1719,7 +1934,6 @@ fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> V
         let previous_segment = (at >= 2).then(|| tokens[at - 2].text).filter(|_| qualified_path);
         let module_exported_read = previous_segment.is_some_and(|module| {
             global.module_read.get(module).is_some_and(|set| set.contains(token.text))
-                || global.read_aliases.contains(token.text)
         });
         let module_exported_open = token.text == "open"
             && previous_segment.is_some_and(|module| {
@@ -1731,7 +1945,8 @@ fn read_calls(masked: &str, line_offsets: &[usize], global: &GlobalImports) -> V
                     || global.module_fs.values().any(|set| set.contains(s))
             });
         let alias_module_file = token.text == "open"
-            && previous_segment.is_some_and(|s| global.file_aliases.contains(s));
+            && (previous_segment.is_some_and(|s| global.file_aliases.contains(s))
+                || qualified_file_open(&tokens, at, global));
         let captured_read = qualified_path
             && path_has_capture_root(&tokens, at)
             && (read_aliases.contains(token.text) || global.read_aliases.contains(token.text));
@@ -1988,54 +2203,10 @@ impl Drop for AccessWatch {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-struct AccessWatch {
-    entries: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-impl AccessWatch {
-    fn watch(root: &Path) -> Option<Self> {
-        let mut entries = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            if dir.file_name().is_some_and(|name| name == ".bsl-analyzer") {
-                continue;
-            }
-            let Ok(read) = std::fs::read_dir(&dir) else { return None };
-            for entry in read.flatten() {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else { return None };
-                if kind.is_dir() {
-                    stack.push(path);
-                } else {
-                    let accessed = entry.metadata().ok()?.accessed().ok();
-                    entries.push((path, accessed));
-                }
-            }
-        }
-        Some(Self { entries })
-    }
-
-    /// Access time is the portable observation available on Windows/macOS: a denied
-    /// open proves nothing, while a successful read moves atime (when the filesystem
-    /// records it). The paused reader must not touch the tree at all, so any change
-    /// means it ran before reaching the gate.
-    fn touched(&self) -> bool {
-        self.entries.iter().any(|(path, before)| {
-            let now = std::fs::metadata(path).ok().and_then(|meta| meta.accessed().ok());
-            match (before, now) {
-                (Some(before), Some(now)) => now != *before,
-                _ => true,
-            }
-        })
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 struct AccessWatch;
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 impl AccessWatch {
     fn watch(_root: &Path) -> Option<Self> {
         None
@@ -2617,6 +2788,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unmarked_raw_reads(&dir4.0, &[]).len(), 1);
+        let dir5 = Dir::new("gate-type-alias");
+        std::fs::write(
+            dir5.0.join("lib.rs"),
+            "type Input = std::fs::File;\npub fn load(p: &str) -> std::io::Result<Input> { Input::open(p) }\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir5.0, &[]).len(), 1);
+        let dir6 = Dir::new("gate-read-gate-alias");
+        std::fs::write(
+            dir6.0.join("lib.rs"),
+            "fn a(p:&str){ use std::fs::read;\n// gate-exempt: our private cache file\nlet _=read(p); }\nfn b(p:&str){let _=stdx::read_gate::read(p);}\n",
+        )
+        .unwrap();
+        assert_eq!(unmarked_raw_reads(&dir6.0, &[]), Vec::<String>::new());
     }
 
     #[test]

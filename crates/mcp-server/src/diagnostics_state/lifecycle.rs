@@ -707,13 +707,16 @@ impl DiagnosticsState {
         // bsl-analyzer.toml stays untouched, and only a fresh derivation sees that. The verdict
         // and the identity come from that one derivation, so a valid project costs one per call.
         let (identity_before, valid_before) = config_identity_probe(root);
-        if valid_before {
+        if stdx::read_gate::pause_refused_on_this_thread() || valid_before {
             return false;
         }
         // Do not latch an error based on a config that was being repaired while it was
         // parsed. The fingerprint is deliberately cheap and does not load source files.
         let (identity_after, valid_after) = config_identity_probe(root);
-        if valid_after || identity_after != identity_before {
+        if stdx::read_gate::pause_refused_on_this_thread()
+            || valid_after
+            || identity_after != identity_before
+        {
             return false;
         }
 

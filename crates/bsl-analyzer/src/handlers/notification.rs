@@ -468,7 +468,12 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
     };
 
     let file_id = state.vfs_file_for_url(&uri)?;
-    state.pending_closed_rekeys.retain(|(id, _)| *id != file_id);
+    if state.vfs.read().exists(file_id) {
+        state.open_disk_existing.insert(file_id);
+    } else {
+        state.open_disk_existing.remove(&file_id);
+    }
+    state.pending_closed_rekeys.retain(|(id, _, _)| *id != file_id);
     if state.analysis_host.is_shared() {
         open_shared_document(state, &uri, file_id, &text);
         return Ok(());
@@ -719,6 +724,7 @@ fn close_client_named_excluded(state: &mut GlobalState, uri: &Url) {
             }
         } else {
             state.open_files.remove(&file_id);
+            state.open_disk_existing.remove(&file_id);
             if let Some(view) = state.analysis_host.view_mut() {
                 view.close(file_id);
             }
@@ -883,6 +889,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                 token.cancel();
             }
             state.open_files.remove(&file_id);
+            let existed_on_disk = state.open_disk_existing.remove(&file_id);
             // The file is no longer open: drop its editor-buffer overlay and
             // re-key on the on-disk content so its text becomes LRU-evictable
             // (discarding any unsaved edits, which the client also discards).
@@ -895,7 +902,11 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                 // close produces no watcher event of its own. Ask the loader to re-read the
                 // path (it defers until the pause ends), and remember the closed file so its
                 // overlay is dropped on resume even when the disk bytes equal the buffer's.
-                state.pending_closed_rekeys.push((file_id, vfs_path.as_path().to_path_buf()));
+                state.pending_closed_rekeys.push((
+                    file_id,
+                    vfs_path.as_path().to_path_buf(),
+                    !existed_on_disk,
+                ));
                 if let Some(abs_path) =
                     paths::Utf8PathBuf::from_path_buf(vfs_path.as_path().to_path_buf())
                         .ok()

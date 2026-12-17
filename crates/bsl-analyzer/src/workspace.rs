@@ -1281,12 +1281,12 @@ impl GlobalState {
         let pending = std::mem::take(&mut self.pending_closed_rekeys);
         let mut retry = Vec::new();
         let mut rekeyed = 0usize;
-        for (file_id, path) in pending {
+        for (file_id, path, preserve_on_missing) in pending {
             if touched.contains(&file_id) || self.open_files.contains(&file_id) {
                 continue;
             }
             if stdx::read_gate::is_paused(&path) {
-                retry.push((file_id, path));
+                retry.push((file_id, path, preserve_on_missing));
                 continue;
             }
             match stdx::read_gate::read_unless_paused(&path) {
@@ -1308,11 +1308,13 @@ impl GlobalState {
                         );
                         rekeyed += 1;
                     } else {
-                        retry.push((file_id, path));
+                        retry.push((file_id, path, preserve_on_missing));
                     }
                 }
-                Ok(None) => retry.push((file_id, path)),
-                Err(_) => retry.push((file_id, path)),
+                Ok(None) => retry.push((file_id, path, preserve_on_missing)),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && !preserve_on_missing => {}
+                Err(_) => retry.push((file_id, path, preserve_on_missing)),
             }
         }
         if !retry.is_empty() {

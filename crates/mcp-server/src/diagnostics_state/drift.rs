@@ -95,8 +95,8 @@ impl DiagnosticsState {
     /// including a parent named by `extends` (whose chain is already stored on the
     /// resident project and must not be re-discovered by reading the paused tree).
     fn save_path_pause_active(&self, root: &Path, paths: &[&Path]) -> bool {
-        if stdx::read_gate::is_paused(root)
-            || paths.iter().any(|path| stdx::read_gate::is_paused(path))
+        if stdx::read_gate::is_paused_fresh(root)
+            || paths.iter().any(|path| stdx::read_gate::is_paused_fresh(path))
         {
             return true;
         }
@@ -107,7 +107,7 @@ impl DiagnosticsState {
                 .config
                 .extends_chain()
                 .iter()
-                .any(|parent| stdx::read_gate::is_paused(parent))
+                .any(|parent| stdx::read_gate::is_paused_fresh(parent))
         })
     }
 
@@ -127,7 +127,7 @@ impl DiagnosticsState {
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(&path);
         // Under a pause, avoid the on-disk project validation (which reads config files):
         // admit the hint from the ready resident and defer the disk walk.
-        if self.save_path_pause_active(root, &[&path, &canonical]) {
+        let admit_paused = || {
             let frozen = self.had_invalid_configuration();
             if !self.changed_path_admitted(root, &path, &canonical, frozen) {
                 return false;
@@ -138,9 +138,21 @@ impl DiagnosticsState {
             if let Some(hub) = self.change_hub.as_ref() {
                 let _ = hub.notify_path_changed(&path);
             }
-            return true;
+            true
+        };
+        if self.save_path_pause_active(root, &[&path, &canonical]) {
+            return admit_paused();
         }
-        let frozen = self.freeze_if_invalid_or_frozen();
+        let frozen = {
+            let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+            let frozen = self.freeze_if_invalid_or_frozen();
+            let refused = stdx::read_gate::take_pause_refusal();
+            drop(_refuse);
+            if refused || self.save_path_pause_active(root, &[&path, &canonical]) {
+                return admit_paused();
+            }
+            frozen
+        };
         if !self.changed_path_admitted(root, &path, &canonical, frozen) {
             return false;
         }
@@ -188,7 +200,23 @@ impl DiagnosticsState {
         }) {
             return WorkspaceRead::Busy;
         }
-        if self.freeze_if_invalid_or_frozen() {
+        let frozen = {
+            let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+            let frozen = self.freeze_if_invalid_or_frozen();
+            let refused = stdx::read_gate::take_pause_refusal();
+            drop(_refuse);
+            if refused
+                || root.as_deref().is_some_and(|root| {
+                    resolved.as_ref().is_some_and(|(_, path, walked)| {
+                        self.save_path_pause_active(root, &[path, walked])
+                    }) || self.save_path_pause_active(root, &[])
+                })
+            {
+                return WorkspaceRead::Busy;
+            }
+            frozen
+        };
+        if frozen {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
         }
         self.mark_in_use();
@@ -301,13 +329,21 @@ impl DiagnosticsState {
         if paused_now() {
             return WorkspaceRead::Busy;
         }
-        if self.freeze_if_invalid_or_frozen() {
+        let (frozen, identity_now) = {
+            let _refuse = stdx::read_gate::refuse_pause_on_this_thread();
+            let frozen = self.freeze_if_invalid_or_frozen();
+            let identity = (!frozen).then(|| config_identity_now(&root));
+            let refused = stdx::read_gate::take_pause_refusal();
+            drop(_refuse);
+            if refused || paused_now() {
+                return WorkspaceRead::Busy;
+            }
+            (frozen, identity)
+        };
+        if frozen {
             return WorkspaceRead::Failed(super::lifecycle::LAST_GOOD_INVALID_PROJECT.to_owned());
         }
-        if paused_now() {
-            return WorkspaceRead::Busy;
-        }
-        if config_identity_now(&root) != config_fp {
+        if identity_now != Some(config_fp) {
             return WorkspaceRead::Failed("saved_path_scope_changed".to_owned());
         }
         let listed_body = project_model::is_substrate_listed_body_path(&path);
@@ -2100,7 +2136,17 @@ pub(super) fn config_files_fingerprint(root: &Path) -> u64 {
     let mut entries: Vec<(String, u64, u128)> = Vec::new();
     // Parents named by `extends` shape the effective config as much as the file at
     // the root; they are keyed by their full path.
-    let parents = project_model::workspace_config_extends_paths(root);
+    let parents = if stdx::read_gate::pause_refusal_mode_active() {
+        match project_model::workspace_config_extends_paths_unless_paused(root) {
+            Some(parents) => parents,
+            None => {
+                stdx::read_gate::note_pause_refusal();
+                Vec::new()
+            }
+        }
+    } else {
+        project_model::workspace_config_extends_paths(root)
+    };
     let named = project_model::PROJECT_INPUT_FILE_NAMES
         .iter()
         .map(|name| (name.to_string(), root.join(name)))

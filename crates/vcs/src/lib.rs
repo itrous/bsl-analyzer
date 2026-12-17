@@ -117,7 +117,7 @@ pub fn generate_workdir_diff_report(
             let Some(path_text) = path.to_str() else {
                 return Err(anyhow!("diff contains a non-UTF-8 path: {}", path.display()));
             };
-            let mut diff_opts = diff_options(bsl_only);
+            let mut diff_opts = diff_options(false);
             diff_opts.include_untracked(true).recurse_untracked_dirs(true);
             diff_opts.pathspec(path_text);
             let diff = repo
@@ -161,7 +161,17 @@ fn workdir_candidate_paths(
         .statuses(Some(&mut status_opts))
         .map_err(|error| anyhow!("failed to list workdir status: {error}"))?;
     for entry in statuses.iter() {
-        let Some(path) = entry.path().map(Path::new) else { continue };
+        let Some(path) = entry.path().map(Path::new) else {
+            let bytes = entry.path_bytes();
+            let is_bsl = bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".bsl");
+            if !bsl_only || is_bsl {
+                return Err(anyhow!(
+                    "workdir status contains a non-UTF-8 path: {}",
+                    String::from_utf8_lossy(bytes)
+                ));
+            }
+            continue;
+        };
         if !bsl_only || is_bsl_path(path) {
             paths.insert(path.to_path_buf());
         }

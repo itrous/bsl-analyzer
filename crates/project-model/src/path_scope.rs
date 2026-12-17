@@ -169,6 +169,19 @@ impl PathScope {
         self.roots.iter().any(|root| root.covers(path))
     }
 
+    /// Whether `path` lies under a declared root and has a component named `name`
+    /// strictly below that root (a service directory inside the tree, not an ancestor
+    /// of the workspace that happens to share the name).
+    pub fn has_component_below_roots(&self, path: &Path, name: &std::ffi::OsStr) -> bool {
+        self.roots.iter().any(|root| {
+            path.strip_prefix(&root.declared)
+                .or_else(|_| path.strip_prefix(&root.canonical))
+                .is_ok_and(|relative| {
+                    relative.components().any(|component| component.as_os_str() == name)
+                })
+        })
+    }
+
     /// Whether `path` lies in a hole — that is, in a subtree the caller declared out of
     /// scope and did not then declare a root inside — or in a directory the user
     /// excluded, whatever is declared inside it.

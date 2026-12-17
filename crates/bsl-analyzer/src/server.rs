@@ -1016,6 +1016,9 @@ pub(crate) fn handle_loader_msg(
                         return Ok(());
                     }
                     finalize_vfs_load(state)?;
+                    // Deferred batches must be refreshed while the transaction's
+                    // rescan_version is still live, before publication finishes.
+                    flush_paused_vfs_events(state)?;
                 }
                 LoadingProgress::Scanning => {
                     tracing::info!("VFS scanning workspace...");
@@ -1391,10 +1394,10 @@ fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
     }
     let transaction_scan_finished = state.pending_paused_load_finish.take().unwrap_or(false);
     finalize_vfs_load(state)?;
+    flush_paused_vfs_events(state)?;
     if transaction_scan_finished {
         finish_metadata_rename_scan(state)?;
     }
-    flush_paused_vfs_events(state)?;
     Ok(())
 }
 
@@ -2798,15 +2801,22 @@ fn handle_vfs_msg(
 
     let mut accepted = Vec::with_capacity(files.len());
     let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
+    let mut had_bytes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (path, contents) in files {
         let std_path: &std::path::Path = path.as_ref();
-        // A document closed during a pause left its overlay as the fallback for a file
-        // that was never saved: a loader deletion report must not remove it or mark it
-        // skipped. A real disk content (Some) still re-keys normally.
+        // A never-saved document closed during a pause left its overlay as fallback: a
+        // loader deletion report must not remove it. Real disk-backed closings are not
+        // suppressed, so a genuine watcher deletion still tombstones the file.
         if contents.is_none()
-            && state.pending_closed_rekeys.iter().any(|(_, pending)| pending == std_path)
+            && state
+                .pending_closed_rekeys
+                .iter()
+                .any(|(_, pending, preserve)| *preserve && pending == std_path)
         {
             continue;
+        }
+        if contents.is_some() {
+            had_bytes.insert(std_path.to_path_buf());
         }
         // Decided by the current exclusions, not by the configuration the loader was
         // running under when it produced the batch: a reload may have narrowed it since.
@@ -2829,8 +2839,12 @@ fn handle_vfs_msg(
     let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
     for ((path, vfs_path, is_bsl), contents_str) in decoded {
         let decoded_path: &std::path::Path = path.as_ref();
+        // Unreadable bytes for a closed document preserve its overlay, as an ordinary
+        // didClose does; an actual deletion (no bytes) is only suppressed above for an
+        // unsaved overlay.
         if contents_str.is_none()
-            && state.pending_closed_rekeys.iter().any(|(_, pending)| pending == decoded_path)
+            && had_bytes.contains(decoded_path)
+            && state.pending_closed_rekeys.iter().any(|(_, pending, _)| pending == decoded_path)
         {
             continue;
         }
