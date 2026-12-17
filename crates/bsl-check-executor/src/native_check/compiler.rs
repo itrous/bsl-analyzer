@@ -1275,7 +1275,7 @@ mod tests {
     /// scratch so a fallback socket root on a `noexec` mount cannot block their launch.
     #[cfg(target_os = "linux")]
     fn short_test_roots() -> (tempfile::TempDir, tempfile::TempDir) {
-        let sockets = stdx::test_temp::socket_tempdir().unwrap();
+        let sockets = stdx::test_temp::short_socket_tempdir().unwrap();
         let jobs = stdx::test_temp::tempdir().unwrap();
         (sockets, jobs)
     }

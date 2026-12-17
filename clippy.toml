@@ -9,6 +9,7 @@ msrv = "1.95"
 # banned for the same reason: otherwise killed workers leave `.tmp*` entries in the system temp dir.
 disallowed-methods = [
     { path = "std::env::temp_dir", reason = "test scratch belongs under stdx::test_temp::root(); production reads allow this lint with a reason" },
+    { path = "tempfile::env::temp_dir", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
     { path = "tempfile::tempdir", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
     { path = "tempfile::TempDir::new", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },
     { path = "tempfile::TempDir::with_prefix", reason = "test scratch belongs under stdx::test_temp::root(); production call sites allow this lint with a reason" },

@@ -61,22 +61,43 @@ pub fn named_tempfile() -> std::io::Result<tempfile::NamedTempFile> {
 pub fn socket_tempdir() -> io::Result<tempfile::TempDir> {
     #[cfg(unix)]
     {
-        // Static storage keeps the run root until the age-based sweep even if a test is killed.
         static SOCKET_ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
-        let root = match SOCKET_ROOT.get() {
-            Some(root) => root,
-            None => {
-                let uid = unsafe { libc::geteuid() };
-                let namespace = socket_namespace(&absolute_system_temp()?, uid);
-                let candidate = socket_run_root(&namespace, uid)?;
-                // A failed attempt leaves the cell empty; a concurrent loser drops its guard.
-                SOCKET_ROOT.get_or_init(|| candidate)
-            }
-        };
-        private_socket_dir(root.path(), SOCKET_DIR_PREFIX)
+        socket_tempdir_with(&SOCKET_ROOT, SOCKET_BROKER_RESERVE)
     }
     #[cfg(not(unix))]
     tempdir()
+}
+
+/// Test scratch for pathname sockets with a short leaf under the returned directory, such as
+/// `.X11-unix/X<display>`. On Unix, use the configured temp directory if the resulting socket
+/// path fits `sockaddr_un::sun_path`, otherwise `/tmp`. Other platforms use [`tempdir`].
+pub fn short_socket_tempdir() -> io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        static SHORT_SOCKET_ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        socket_tempdir_with(&SHORT_SOCKET_ROOT, SOCKET_SHORT_RESERVE)
+    }
+    #[cfg(not(unix))]
+    tempdir()
+}
+
+#[cfg(unix)]
+fn socket_tempdir_with(
+    cache: &'static OnceLock<tempfile::TempDir>,
+    reserve: usize,
+) -> io::Result<tempfile::TempDir> {
+    // Static storage keeps the run root until the age-based sweep even if a test is killed.
+    let root = match cache.get() {
+        Some(root) => root,
+        None => {
+            let uid = unsafe { libc::geteuid() };
+            let namespace = socket_namespace_reserving(&absolute_system_temp()?, uid, reserve);
+            let candidate = socket_run_root(&namespace, uid)?;
+            // A failed attempt leaves the cell empty; a concurrent loser drops its guard.
+            cache.get_or_init(|| candidate)
+        }
+    };
+    private_socket_dir(root.path(), SOCKET_DIR_PREFIX)
 }
 
 #[cfg(unix)]
@@ -85,17 +106,32 @@ const SOCKET_RUN_PREFIX: &str = "r";
 const SOCKET_DIR_PREFIX: &str = "s";
 #[cfg(unix)]
 const SOCKET_RANDOM_BYTES: usize = 6;
+// `sockaddr_un::sun_path` holds 108 bytes on Linux, 104 elsewhere, including the NUL.
+#[cfg(unix)]
+const SOCKET_SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
 // Leave 60 bytes for `/state/runtime/bsl-mcp/<32 hex digits>.sock` and one for the NUL.
 #[cfg(unix)]
-const SOCKET_SCRATCH_MAX: usize = if cfg!(target_os = "linux") { 108 - 61 } else { 104 - 61 };
+const SOCKET_BROKER_RESERVE: usize = 61;
+// Leave room for `/x11/.X11-unix/X<display>` and the terminating NUL.
+#[cfg(unix)]
+const SOCKET_SHORT_RESERVE: usize = 32;
+#[cfg(all(test, unix))]
+const SOCKET_SCRATCH_MAX: usize = SOCKET_SUN_PATH_MAX - SOCKET_BROKER_RESERVE;
+
+#[cfg(all(test, unix))]
+fn socket_namespace(configured: &Path, uid: u32) -> PathBuf {
+    socket_namespace_reserving(configured, uid, SOCKET_BROKER_RESERVE)
+}
 
 #[cfg(unix)]
-fn socket_namespace(configured: &Path, uid: u32) -> PathBuf {
+fn socket_namespace_reserving(configured: &Path, uid: u32, reserve: usize) -> PathBuf {
     let leaf = format!("bsl{uid:x}");
     let preferred = configured.join(&leaf);
     let run_and_child =
         2 * (1 + SOCKET_RANDOM_BYTES) + SOCKET_RUN_PREFIX.len() + SOCKET_DIR_PREFIX.len();
-    if preferred.as_os_str().as_encoded_bytes().len() + run_and_child <= SOCKET_SCRATCH_MAX {
+    if preferred.as_os_str().as_encoded_bytes().len() + run_and_child + reserve
+        <= SOCKET_SUN_PATH_MAX
+    {
         preferred
     } else {
         Path::new("/tmp").join(leaf)
@@ -266,6 +302,12 @@ mod tests {
         assert_eq!(socket_namespace(configured, 1000).parent(), Some(configured));
         let long = Path::new("/tmp").join("x".repeat(48));
         assert_eq!(socket_namespace(&long, u32::MAX).parent(), Some(Path::new("/tmp")));
+        let medium = Path::new("/var/tmp/ci-native-check-scratch");
+        assert_eq!(socket_namespace(medium, 1000).parent(), Some(Path::new("/tmp")));
+        assert_eq!(
+            socket_namespace_reserving(medium, 1000, SOCKET_SHORT_RESERVE).parent(),
+            Some(medium)
+        );
     }
 
     #[cfg(unix)]

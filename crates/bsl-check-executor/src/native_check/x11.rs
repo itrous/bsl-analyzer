@@ -611,7 +611,7 @@ mod tests {
     }
 
     fn private_test_root() -> tempfile::TempDir {
-        let temp = stdx::test_temp::socket_tempdir().unwrap();
+        let temp = stdx::test_temp::short_socket_tempdir().unwrap();
         let socket_path = temp.path().join(".X11-unix/X381");
         assert!(socket_path.as_os_str().len() < 100, "AF_UNIX pathname must stay bounded");
         temp
