@@ -31,17 +31,28 @@ is_crlf() { tr -d '\r' < "$1" | sed 's/$/\r/' | cmp -s - "$1"; } # CR LF on ever
 
 converted=()
 restore() {
-    local f
-    for f in ${converted[@]+"${converted[@]}"}; do
-        # sed would add a CR to a final line that has no newline; those files are refused below
-        sed -i 's/$/\r/' "$f"
-    done
+    local f status=0
+    local pending=(${converted[@]+"${converted[@]}"})
     converted=()
+    if [ "${#pending[@]}" -gt 0 ]; then
+        for f in "${pending[@]}"; do
+            # sed would add a CR to a final line that has no newline; those files are refused below
+            if ! sed -i 's/$/\r/' "$f"; then
+                echo "error: failed to restore CRLF in $f" >&2
+                status=1
+            fi
+        done
+    fi
+    return "$status"
 }
 trap restore EXIT
 
 for f in "${files[@]}"; do
     [ -f "$f" ] || { echo "no such file: $f" >&2; exit 2; }
+    if [ -L "$f" ]; then
+        echo "refusing $f: symlink, pass the file it points to" >&2
+        exit 2
+    fi
     if has_cr "$f"; then
         if [ -n "$(tail -c1 "$f")" ]; then
             echo "refusing $f: no newline at end of file" >&2
@@ -64,7 +75,7 @@ export CARGO_WORKSPACE_DIR="$root"
 
 status=0
 UPDATE_EXPECT=1 cargo test "$@" || status=$?
-restore
+restore || status=1
 trap - EXIT
 
 for f in "${files[@]}"; do

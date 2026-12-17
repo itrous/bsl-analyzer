@@ -2,6 +2,7 @@
 edition = "2021"
 max_width = 100
 use_small_heuristics = "Max"
-# Keep each file in the line endings its checkout has (CRLF with autocrlf on Windows, LF on
-# Linux); the default `Auto` rewrote a CRLF file to LF as soon as rustfmt changed it.
-newline_style = "Native"
+# Pin Rust sources to LF in .gitattributes and format with Unix newlines. `Auto` and
+# `Native` follow the platform, so on Windows they rewrite an LF checkout to CRLF and on
+# Linux a CRLF checkout to LF as soon as rustfmt changes a file.
+newline_style = "Unix"

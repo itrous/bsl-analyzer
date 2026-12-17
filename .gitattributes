@@ -34,6 +34,11 @@ crates/ide-diagnostics/tests/fixtures/derived_table_outer_alias/** -text
 # dump and the recorded trivia ranges. A CRLF checkout shifts every offset by one per line.
 crates/hir/tests/fixtures/cfg_contract/** -text
 crates/parser/tests/fixtures/** -text
-# Run by bash on every platform; a CRLF checkout would break it.
+# Run by bash on every platform; a CRLF checkout would break them.
 scripts/clippy-windows.sh text eol=lf
+scripts/pre-commit text eol=lf
+scripts/setup-hooks.sh text eol=lf
 scripts/update-expect.sh text eol=lf
+# rustfmt is pinned to Unix newlines below; pin Rust sources too so every checkout,
+# whatever its core.autocrlf setting, matches what formatting writes.
+*.rs text eol=lf
