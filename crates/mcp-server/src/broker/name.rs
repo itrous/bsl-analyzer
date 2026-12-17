@@ -790,9 +790,6 @@ fn launch_exe_path() -> Option<PathBuf> {
     if !std::fs::metadata(&found).is_ok_and(|meta| meta.is_file()) {
         return None;
     }
-    if std::fs::symlink_metadata(&found).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Some(found);
-    }
     let running = std::fs::canonicalize(running_exe_path().ok()?).ok()?;
     let launch = std::fs::canonicalize(&found).ok()?;
     (launch == running).then_some(found)

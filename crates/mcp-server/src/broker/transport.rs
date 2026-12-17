@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use super::name::{SharedBackendIdentity, SharedBackendKey, SHARED_PROTOCOL_VERSION};
 
 pub const MAX_HANDSHAKE_BYTES: usize = 4 * 1024;
-pub const MAX_SESSION_CONTEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_SESSION_CONTEXT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DATA_CHUNK: usize = 16 * 1024;
 const MAX_CONTROL_BYTES: usize = 4 * 1024;

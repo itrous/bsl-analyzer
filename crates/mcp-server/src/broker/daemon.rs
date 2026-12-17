@@ -420,13 +420,20 @@ where
                     // Only a superseded backend gains this exit: a current build keeps the
                     // connection-less timers below, byte for byte. Cheap facts first; the
                     // executable is read last.
+                    let superseded_build = match &supersede {
+                        Some(policy) => {
+                            traffic.in_flight() == 0
+                                && traffic.quiet_for() >= policy.quiet
+                                && (policy.superseded)()
+                        }
+                        None => false,
+                    };
+                    if superseded_build {
+                        // Let a reader task register bytes that arrived while the build was checked.
+                        tokio::task::yield_now().await;
+                    }
                     if let Some(policy) = &supersede {
-                        let quiet_before_check = traffic.in_flight() == 0
-                            && traffic.quiet_for() >= policy.quiet;
-                        // Hashing a replacement takes time: traffic can arrive while it runs,
-                        // so the quiet condition is checked again after the verdict.
-                        if quiet_before_check
-                            && (policy.superseded)()
+                        if superseded_build
                             && traffic.in_flight() == 0
                             && traffic.quiet_for() >= policy.quiet
                         {

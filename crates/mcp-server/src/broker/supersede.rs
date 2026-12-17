@@ -103,14 +103,12 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
     }
     #[cfg(not(unix))]
     return false;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    if bytes.starts_with(b"\x7fELF") {
+        return elf_complete(file, bytes, len);
+    }
+    #[cfg(target_os = "macos")]
     {
-        if bytes.starts_with(b"#!") {
-            return bytes.contains(&b'\n');
-        }
-        if bytes.starts_with(b"\x7fELF") {
-            return elf_complete(file, bytes, len);
-        }
         const FAT_MACH_O: [&[u8]; 4] = [
             &[0xCA, 0xFE, 0xBA, 0xBE],
             &[0xBE, 0xBA, 0xFE, 0xCA],
@@ -128,10 +126,12 @@ fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
         if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
             return mach_o_complete(file, bytes, len, false);
         }
-        false
     }
+    let _ = (file, len);
+    false
 }
 
+#[cfg(target_os = "linux")]
 fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let le = |bytes: &[u8]| -> u64 {
@@ -145,6 +145,17 @@ fn elf_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
         return false;
     };
     if phnum == 0 || phentsize == 0 {
+        return false;
+    }
+    let e_type = le(&header[16..18]);
+    let e_machine = le(&header[18..20]);
+    #[cfg(target_arch = "x86_64")]
+    let expected_machine = 62;
+    #[cfg(target_arch = "aarch64")]
+    let expected_machine = 183;
+    #[cfg(all(unix, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let expected_machine = e_machine;
+    if !matches!(e_type, 2 | 3) || e_machine != expected_machine {
         return false;
     }
     let Some(table_end) = phoff.checked_add(phnum.saturating_mul(phentsize)) else {
@@ -274,6 +285,7 @@ fn executable_ready(_path: &std::path::Path) -> bool {
     true
 }
 
+#[cfg(target_os = "macos")]
 fn fat_macho_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     if header.len() < 8 {
@@ -327,6 +339,7 @@ fn fat_macho_complete(file: &mut std::fs::File, header: &[u8], len: u64) -> bool
     true
 }
 
+#[cfg(target_os = "macos")]
 fn mach_o_complete(file: &mut std::fs::File, header: &[u8], len: u64, is_64: bool) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let header_len = if is_64 { 32u64 } else { 28u64 };
