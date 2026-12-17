@@ -38,11 +38,21 @@ pub(crate) struct Traffic {
     base: Instant,
     last_ms: AtomicU64,
     in_flight: AtomicU64,
+    gate: Mutex<()>,
 }
 
 impl Traffic {
     pub(crate) fn new() -> Self {
-        Self { base: Instant::now(), last_ms: AtomicU64::new(0), in_flight: AtomicU64::new(0) }
+        Self {
+            base: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            gate: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn now_ms(&self) -> u64 {
@@ -350,7 +360,15 @@ impl HeadScanner {
     fn finish_scalar(&mut self, capture: Capture, scalar: Scalar) {
         if let Some(JsonFrame::Object { kind, head }) = self.frames.last_mut() {
             match capture {
-                Capture::Id => head.id = scalar.id_key(),
+                Capture::Id => {
+                    let id = match scalar {
+                        Scalar::Number(Some(raw)) if self.framing == Framing::ContentLength => {
+                            raw.parse::<i64>().ok().map(|value| value.to_string())
+                        }
+                        other => other.id_key(),
+                    };
+                    head.id = id;
+                }
                 Capture::Method if *kind == ObjectKind::Tracked => {
                     if !scalar.is_null() {
                         head.has_method = true;
@@ -1199,6 +1217,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TrafficProbe<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        let gate_traffic = Arc::clone(&this.session.traffic);
+        let _gate = gate_traffic.gate();
         this.observe_retirement(cx);
         if this.retirement_seen {
             if this.send_farewell(cx).is_pending() {

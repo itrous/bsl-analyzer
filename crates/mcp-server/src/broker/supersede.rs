@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::name::{current_exe_path, hash_file, SharedBackendIdentity};
+#[cfg(test)]
+use super::name::hash_file;
+use super::name::{current_exe_path, SharedBackendIdentity};
 
 /// What a backend needs to leave when superseded: how long its clients must be quiet, and
 /// the verdict. The verdict is a seam: production reads the executable, a test feeds it.
@@ -75,12 +77,11 @@ fn is_executable(_path: &std::path::Path) -> bool {
 
 /// A replacement is ready only when the file at the path is a complete executable: a
 /// script with its first line, or an image whose headers and segments fit.
-fn complete_executable(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    // gate-exempt: the candidate replacement executable header, not a source file
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let Ok(meta) = file.metadata() else { return false };
-    let len = meta.len();
+fn complete_executable_file(file: &mut std::fs::File, len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
     let mut header = [0u8; 64];
     let read = file.read(&mut header).unwrap_or(0);
     if read == 0 {
@@ -91,18 +92,18 @@ fn complete_executable(path: &std::path::Path) -> bool {
         return bytes.contains(&b'\n');
     }
     if bytes.starts_with(b"\x7fELF") {
-        return elf_complete(&mut file, bytes, len);
+        return elf_complete(file, bytes, len);
     }
     if bytes.starts_with(b"MZ") {
-        return pe_complete(&mut file, bytes, len);
+        return pe_complete(file, bytes, len);
     }
     const MACH_O_64: [&[u8]; 2] = [&[0xCF, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCF]];
     const MACH_O_32: [&[u8]; 2] = [&[0xCE, 0xFA, 0xED, 0xFE], &[0xFE, 0xED, 0xFA, 0xCE]];
     if MACH_O_64.iter().any(|magic| bytes.starts_with(magic)) {
-        return mach_o_complete(&mut file, bytes, len, true);
+        return mach_o_complete(file, bytes, len, true);
     }
     if MACH_O_32.iter().any(|magic| bytes.starts_with(magic)) {
-        return mach_o_complete(&mut file, bytes, len, false);
+        return mach_o_complete(file, bytes, len, false);
     }
     false
 }
@@ -327,14 +328,25 @@ impl ExeWatch {
         }
     }
 
+    fn verified_build(&self, stamp: ChangeStamp) -> Option<[u8; 32]> {
+        // gate-exempt: the candidate replacement executable, not a source file
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if change_stamp(&metadata)? != stamp {
+            return None;
+        }
+        if self.running_executable
+            && (!is_executable(&self.path) || !complete_executable_file(&mut file, metadata.len()))
+        {
+            return None;
+        }
+        crate::broker::name::hash_open_file(&file, metadata.len()).ok()
+    }
+
     pub fn superseded(&self) -> bool {
         let Ok(metadata) = std::fs::metadata(&self.path) else { return false };
         let Some(stamp) = change_stamp(&metadata) else { return false };
-        if stamp.len == 0
-            || !exe_supersedes(self.running_mtime, stamp.modified)
-            || (self.running_executable
-                && (!is_executable(&self.path) || !complete_executable(&self.path)))
-        {
+        if stamp.len == 0 || !exe_supersedes(self.running_mtime, stamp.modified) {
             return false;
         }
         if !self.settled(stamp) {
@@ -353,7 +365,7 @@ impl ExeWatch {
         }
         // A file still being written hashes differently on the next tick; only a read that
         // succeeds is judged.
-        let Ok(build) = hash_file(&self.path) else { return false };
+        let Some(build) = self.verified_build(stamp) else { return false };
         let verdict = build != self.running_build;
         if cacheable {
             *judged = Some((stamp, verdict));

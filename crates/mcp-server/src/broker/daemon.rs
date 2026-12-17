@@ -454,13 +454,24 @@ where
         // A request that began after the decision is answered first, and any traffic that
         // arrived in the meantime restarts the quiet period: leaving never cuts one.
         let quiet = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
-        while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet) && !stop.is_cancelled() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        loop {
+            while (traffic.in_flight() != 0 || traffic.quiet_for() < quiet) && !stop.is_cancelled()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            let gate = traffic.gate();
+            if traffic.in_flight() == 0 && traffic.quiet_for() >= quiet {
+                // LSP clients rebind to the current build and replay their documents; MCP
+                // sessions are told why they end.
+                quiet_exit.cancel();
+                session_retirement.cancel();
+                drop(gate);
+                break;
+            }
         }
-        // LSP clients rebind to the current build and replay their documents; MCP sessions are
-        // told why they end.
-        quiet_exit.cancel();
-        session_retirement.cancel();
     }
     // Sessions hear of a retirement only now: their client reconnects at once, and a connection
     // waiting in the backlog of a listener about to close would be reset instead of launching the

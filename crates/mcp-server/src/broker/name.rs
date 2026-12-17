@@ -784,8 +784,12 @@ fn launch_exe_path() -> Option<PathBuf> {
     } else {
         path
     };
-    std::fs::metadata(&found).ok()?;
-    Some(found)
+    if !std::fs::metadata(&found).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let running = std::fs::canonicalize(running_exe_path().ok()?).ok()?;
+    let launch = std::fs::canonicalize(&found).ok()?;
+    (launch == running).then_some(found)
 }
 
 /// The executable this process is actually running, which is not the launcher's path after a
@@ -850,6 +854,7 @@ fn file_fingerprint_and_modified(path: &Path) -> io::Result<([u8; 32], BuildStam
 /// daemon it launched agree. Without the test counter of the launch's own reads: a caller
 /// that hashes a file of its own must not count against the "read the executable once"
 /// contract.
+#[cfg(test)]
 pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     // gate-exempt: the daemon executable hashed for its identity, not a source
     let file = std::fs::File::open(path)?;
@@ -857,7 +862,7 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
     hash_open_file(&file, len)
 }
 
-fn hash_open_file(file: &std::fs::File, len: u64) -> io::Result<[u8; 32]> {
+pub(crate) fn hash_open_file(file: &std::fs::File, len: u64) -> io::Result<[u8; 32]> {
     const CHUNK: u64 = 4 << 20;
     let chunks = len.div_ceil(CHUNK).max(1) as usize;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(chunks);
