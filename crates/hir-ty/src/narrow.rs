@@ -13,7 +13,7 @@ use bsl_types::kind::{TypeId, TypeKind};
 
 use crate::lower::builtin_names::bare_name_to_typeid;
 use la_arena::{Idx, RawIdx};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use vfs::FileId;
@@ -219,11 +219,18 @@ enum ArmSource {
 pub(crate) struct NarrowingTransfer<'db> {
     db: &'db dyn TypeKernelDb,
     base_types: FxHashMap<Name, TypeId>,
+    /// Assignment targets the inference resolved to a property of the global context.
+    global_targets: FxHashSet<ExprIdx>,
 }
 
 impl<'db> NarrowingTransfer<'db> {
     pub(crate) fn new(db: &'db dyn TypeKernelDb, base_types: FxHashMap<Name, TypeId>) -> Self {
-        Self { db, base_types }
+        Self { db, base_types, global_targets: FxHashSet::default() }
+    }
+
+    fn with_global_targets(mut self, global_targets: FxHashSet<ExprIdx>) -> Self {
+        self.global_targets = global_targets;
+        self
     }
 
     fn forget_property_outputs(body: &Body, expr: ExprIdx, state: &mut NarrowState) {
@@ -396,6 +403,8 @@ impl<'db> NarrowingTransfer<'db> {
 }
 
 impl Transfer<NarrowState> for NarrowingTransfer<'_> {
+    /// The narrowing follows a local: an assignment to a name the body does not bind writes to a
+    /// property of the global context and rebinds nothing, so the narrowing must not follow it.
     fn transfer_stmt(&self, stmt_id: RawIdx, state: &NarrowState, body: &Body) -> NarrowState {
         let mut new_state = state.clone();
         let stmt_idx: StmtIdx = Idx::from_raw(stmt_id);
@@ -404,6 +413,9 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         });
         if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
             if let Expr::Path(name) = body.expr_idx(*target) {
+                if self.global_targets.contains(target) {
+                    return new_state;
+                }
                 let new_arms = self.infer_rhs_type(*value, &new_state, body);
                 let folded = fold_name(name);
                 let copies_unknown = matches!(
@@ -708,9 +720,14 @@ pub fn narrow_query(
     let body_clone_ns = body_clone_start.elapsed().as_nanos();
 
     let solve_start = Instant::now();
-    let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
-    let mut solver =
-        dataflow::DataflowSolver::new(cfg, body_owned, NarrowingTransfer::new(db, base_types));
+    let global_targets = global_property_targets(&infer_routed);
+    let fold_transfer =
+        NarrowingTransfer::new(db, base_types.clone()).with_global_targets(global_targets.clone());
+    let mut solver = dataflow::DataflowSolver::new(
+        cfg,
+        body_owned,
+        NarrowingTransfer::new(db, base_types).with_global_targets(global_targets),
+    );
     solver.set_bottom_factory(NarrowState::new);
     let solved = solver.solve().map(|result| NarrowSolution::new(&fold_transfer, body, result));
     let solve_ns = solve_start.elapsed().as_nanos();
@@ -753,6 +770,24 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
         solve_us = to_us(stages.solve_ns),
         "narrow_query stages",
     );
+}
+
+/// The assignment targets the inference refused as writes to a property of the global context.
+///
+/// The write diagnostic is the inference's own verdict on the statement (the one that also keeps
+/// hover on the collection), so the narrowing and the type shown for the name agree on whether
+/// the name is rebound.
+fn global_property_targets(inferred: &crate::infer::InferOwnerResult) -> FxHashSet<ExprIdx> {
+    inferred
+        .diagnostics()
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            crate::infer::InferenceDiagnostic::GlobalPropertyNotWritable { lhs, .. } => {
+                Some(lhs.to_idx())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The first typed occurrence of each name: a flow-insensitive bootstrap the flow state overrides.

@@ -716,3 +716,34 @@ fn a_read_before_an_assignment_in_the_same_block_sees_the_checked_type() {
     let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
     assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
 }
+
+/// The kind of the expression `name` that starts at `marker` plus `shift`.
+fn kind_of_named_expr_at(text: &str, name: &str, marker: &str, shift: usize) -> hir::TypeKind {
+    let (db, file_id) = setup(text);
+    let start = text.find(marker).expect("marker is in the source") + shift;
+    let node = db
+        .parse(file_id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == name
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("the name is an expression at the marker");
+    let id = hir::Semantics::new(&db).type_of_expr(file_id, &node);
+    hir::Type::from_id(&db, file_id, id).kind().clone()
+}
+
+/// An assignment to a name of the global context writes to a property of it, declares no local
+/// and rebinds nothing, so a later read in the same block does not carry the assigned type.
+#[test]
+fn a_read_after_an_assignment_to_a_global_context_name_keeps_the_collection() {
+    if !has_platform_data() {
+        return;
+    }
+    let text =
+        "\nПроцедура Тест() Экспорт\n    Документы = 1;\n    А = Документы;\nКонецПроцедуры\n";
+    let kind = kind_of_named_expr_at(text, "Документы", "А = Документы;", "А = ".len());
+    assert!(!matches!(kind, hir::TypeKind::Number(_)), "the assigned type leaked: {kind:?}");
+}
