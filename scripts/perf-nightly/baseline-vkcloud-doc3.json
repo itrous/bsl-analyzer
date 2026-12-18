@@ -1,0 +1,140 @@
+{
+  "schema": 1,
+  "profile": {
+    "config_sha256": "d2c662e11e01e0506de221fbf3796a4ffb08fe198edf370aafcd127dafdaf8ae",
+    "cpu_model": "Intel Xeon Processor (Icelake)",
+    "gate_schema": 1,
+    "harness_schema": 1,
+    "kernel": "6.8.0-134-generic",
+    "mem_total": "31 GiB",
+    "nproc": 16,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "source_commit": "117b7afbf27a5afb83583b6c0637aa7552e81752"
+  },
+  "protocol": {
+    "build": "release",
+    "call_timeout_s": 1800.0,
+    "corpus": "doc3",
+    "extra_resolve": [
+      "ЗначениеРеквизитаОбъекта",
+      "ЗначениеРеквизит",
+      "ОбщегоНазначения"
+    ],
+    "extra_top": 50,
+    "mode": "full",
+    "module": "src/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl",
+    "pauses_s": [
+      5.0,
+      10.0,
+      5.0
+    ],
+    "role": "candidate",
+    "runs": 3,
+    "scenario": "mcp-graph",
+    "series": "A",
+    "sweep_max_files": 5000,
+    "symbols": [
+      "ОбщегоНазначения.ОбщийМодуль",
+      "ОбщегоНазначения.ЗначениеРеквизитаОбъекта"
+    ],
+    "temp": "cold",
+    "variant": "builtin"
+  },
+  "metrics": {
+    "graph_ready_s": {
+      "value": 20.85384745800002,
+      "unit": "s",
+      "aggregate": "median_A",
+      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
+      "measured_at": "2026-12-17T00:06:48+00:00",
+      "evidence": {
+        "kind": "initial",
+        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "role": "candidate",
+        "series": "A",
+        "runs": [
+          "doc3/A-c1",
+          "doc3/A-c2",
+          "doc3/A-c3"
+        ],
+        "confirmation": null
+      }
+    },
+    "graph_resolve_s": {
+      "value": 2.315966213000138,
+      "unit": "s",
+      "aggregate": "median_A",
+      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
+      "measured_at": "2026-12-17T00:06:48+00:00",
+      "evidence": {
+        "kind": "initial",
+        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "role": "candidate",
+        "series": "A",
+        "runs": [
+          "doc3/A-c1",
+          "doc3/A-c2",
+          "doc3/A-c3"
+        ],
+        "confirmation": null
+      }
+    },
+    "diagnostics_workspace_s": {
+      "value": 34.61812405599994,
+      "unit": "s",
+      "aggregate": "median_A",
+      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
+      "measured_at": "2026-12-17T00:06:48+00:00",
+      "evidence": {
+        "kind": "initial",
+        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "role": "candidate",
+        "series": "A",
+        "runs": [
+          "doc3/A-c1",
+          "doc3/A-c2",
+          "doc3/A-c3"
+        ],
+        "confirmation": null
+      }
+    },
+    "graph_ready_cpu_s": {
+      "value": 123.44,
+      "unit": "s",
+      "aggregate": "median_A",
+      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
+      "measured_at": "2026-12-17T00:06:48+00:00",
+      "evidence": {
+        "kind": "initial",
+        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "role": "candidate",
+        "series": "A",
+        "runs": [
+          "doc3/A-c1",
+          "doc3/A-c2",
+          "doc3/A-c3"
+        ],
+        "confirmation": null
+      }
+    },
+    "hwm_kb": {
+      "value": 2383452,
+      "unit": "KB",
+      "aggregate": "max_A",
+      "record_sha": "d8399442a8780dfbd22529cb5d509b34cf5a5a15",
+      "measured_at": "2026-12-17T00:06:48+00:00",
+      "evidence": {
+        "kind": "initial",
+        "summary": "remote/control-3c-20261216T224352Z/summary.json",
+        "role": "candidate",
+        "series": "A",
+        "runs": [
+          "doc3/A-c1",
+          "doc3/A-c2",
+          "doc3/A-c3"
+        ],
+        "confirmation": null
+      }
+    }
+  }
+}
