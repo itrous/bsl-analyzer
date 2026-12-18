@@ -16,7 +16,6 @@ use stdx::case::{eq_ignore_case, CaseExt};
 
 use bsl_types::builders::Builders;
 use bsl_types::facet::StructureFacet;
-use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{
     Projection, ProjectionField, ProjectionFieldSource, ProjectionOrigin, TypeId, TypeOrigin,
 };
@@ -452,18 +451,6 @@ pub(crate) fn materialize(
     })
 }
 
-/// Materialise a `Новый Структура(...)` constructor's own literal keys, without consulting any
-/// prior binding or parameter documentation of the variable it is assigned to.
-pub(crate) fn materialize_constructor(
-    db: &dyn TypeKernelDb,
-    body: &Body,
-    expr: ExprId,
-) -> Option<TypeId> {
-    let shape = constructor_shape_of(body, expr, 0)?;
-    let projection = shape_to_projection(db, &shape, 0)?;
-    Some(db.structure_typed(projection, TypeOrigin::BslLiteral))
-}
-
 /// The value type of a structure field (`facet.fields`), matched case-insensitively. `None` if the
 /// structure is untyped or has no such key — callers stay permissive (no diagnostic).
 pub(crate) fn structure_projection_field(facet: &StructureFacet, field: &str) -> Option<TypeId> {
@@ -479,7 +466,7 @@ pub(crate) fn structure_projection_fields(facet: &StructureFacet) -> Option<Arc<
 /// Build a shape's typed projection, or `None` if it has no keys (or the depth cap is hit). Shared
 /// by Stage-1 local materialisation and the Stage-2 summary's per-param projections.
 pub(crate) fn shape_to_projection(
-    db: &dyn TypeKernelDb,
+    db: &dyn HirDatabase,
     shape: &StructureShape,
     depth: usize,
 ) -> Option<Arc<Projection>> {
@@ -511,7 +498,7 @@ pub(crate) fn shape_to_projection(
     Some(Arc::new(Projection::new(fields.into(), ProjectionOrigin::StructureLiteral, None)))
 }
 
-pub(crate) fn scalar_type(db: &dyn TypeKernelDb, kind: ScalarKind) -> TypeId {
+pub(crate) fn scalar_type(db: &dyn HirDatabase, kind: ScalarKind) -> TypeId {
     match kind {
         ScalarKind::String => db.string(None, false),
         ScalarKind::Number => db.number(None, None),

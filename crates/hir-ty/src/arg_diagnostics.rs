@@ -246,6 +246,9 @@ fn narrow_arg(
         |callee: &Name| crate::narrow::is_guard_callee_shadowed(shadowed_guards, callee);
     match narrow {
         Some((result, index)) => {
+            if index.is_unreachable(result, expr_id.to_idx()) {
+                return base;
+            }
             let flow =
                 index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
             index.refine_by_expr_guards(

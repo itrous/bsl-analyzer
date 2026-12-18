@@ -668,3 +668,55 @@ fn local_var_in_preproc_branch_shadows_module_var_for_lazy_argument_check() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1, db.undefined());
 }
+
+#[test]
+fn common_module_dead_by_val_overload_does_not_mask_live_by_ref_overload() {
+    use hir::HirDatabase;
+
+    let text = format!(
+        "{MODULE}\n\
+#Если Сервер И Не Сервер Тогда\n\
+Процедура Сменить(Знач П) Экспорт\n\
+КонецПроцедуры\n\
+#КонецЕсли\n\
+Процедура Сменить(П) Экспорт\n\
+    П = Новый Массив;\n\
+КонецПроцедуры\n\
+//- /test.bsl\n\
+Процедура Тест(Х)\n\
+    Если ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+        Для Н = 1 По 2 Цикл\n\
+            Если Н = 2 Тогда\n\
+                А = Х.ВГраница();\n\
+            КонецЕсли;\n\
+            ПервыйОбщийМодуль.Сменить(Х);\n\
+        КонецЦикла;\n\
+    КонецЕсли;\n\
+КонецПроцедуры\n"
+    );
+    let (db, id) = setup(&text);
+    assert!(
+        !db.infer(id).diagnostics.iter().any(|(_, d)| matches!(
+            d,
+            hir::InferenceDiagnostic::UnresolvedMethodCall { method_name, .. }
+                if method_name.as_str() == "ВГраница"
+        )),
+        "dead #Если Сервер И Не Сервер Знач overload in a common module must not mask live by-ref overload"
+    );
+}
+
+#[test]
+fn unreachable_nested_server_mode_does_not_emit_lazy_operand_type_mismatch() {
+    let statements = format!(
+        "#Если Сервер Тогда\n\
+         #Если Не Сервер Тогда\n\
+         \tЕсли Индекс = Неопределено И {USE} Тогда\n\
+         \tКонецЕсли;\n\
+         #КонецЕсли\n\
+         #КонецЕсли\n"
+    );
+    assert!(
+        plain_mismatches(&statements).is_empty(),
+        "lazy operand inside unreachable #Если Сервер / #Если Не Сервер must not report TypeMismatch"
+    );
+}

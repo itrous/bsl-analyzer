@@ -698,16 +698,33 @@ impl<'db> NarrowingTransfer<'db> {
             return;
         };
         if holds {
-            let confirmed = self
-                .current_arms(state, var)
-                .map(|(current, _)| confirmed_arms(self.db, &current, matched))
-                .unwrap_or_default();
-            let arms = if confirmed.is_empty() {
-                arm_set_from_type_id(self.db, matched)
+            if let Some((current, source)) = self.current_arms(state, var) {
+                let confirmed = confirmed_arms(self.db, &current, matched);
+                let preserve_literal_projection = source == ArmSource::Opaque
+                    && confirmed.len() == current.len()
+                    && self.base_types.get(&fold_name(var)).is_some_and(|&base| {
+                        matches!(
+                            self.db.lookup_type(base),
+                            TypeKind::Structure(f)
+                                if f.fields.is_some()
+                                    && f.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral)
+                        )
+                    });
+                if preserve_literal_projection {
+                    // The opaque value's runtime type already satisfies the check and inference's
+                    // own base type carries a `structure_keys` literal projection (including any
+                    // `.Вставить` mutations); keep `Opaque` so narrowing does not downgrade it.
+                    return;
+                }
+                let arms = if confirmed.is_empty() {
+                    arm_set_from_type_id(self.db, matched)
+                } else {
+                    confirmed
+                };
+                insert_if_informative(state, var, arms);
             } else {
-                confirmed
-            };
-            insert_if_informative(state, var, arms);
+                insert_if_informative(state, var, arm_set_from_type_id(self.db, matched));
+            }
         } else if let Some(val) = self.complement_of(state, var, matched) {
             state.narrowed.insert(fold_name(var), val);
         }
@@ -784,18 +801,6 @@ impl<'db> NarrowingTransfer<'db> {
                 } else {
                     NarrowValue::Opaque(Box::new([]))
                 }
-            }
-            Expr::New { .. } => {
-                let id = crate::structure_keys::materialize_constructor(
-                    self.db,
-                    body,
-                    ExprId::from_idx(value),
-                )
-                .or_else(|| {
-                    self.expr_types.and_then(|map| map.get(&ExprId::from_idx(value)).copied())
-                });
-                let arms = id.map(|tid| arm_set_from_type_id(self.db, tid)).unwrap_or_default();
-                NarrowValue::Opaque(arms)
             }
             _ => {
                 let arms = self
@@ -3316,6 +3321,14 @@ impl NarrowExprIndex {
 
     fn site_of(&self, expr: ExprIdx) -> Option<VertexSite> {
         self.expr_to_vertex.get(&expr).copied()
+    }
+
+    /// Whether `expr_idx` sits in a CFG vertex proven unreachable in every compilation class.
+    pub(crate) fn is_unreachable(&self, result: &NarrowSolution, expr_idx: ExprIdx) -> bool {
+        let Some((node, _, _)) = self.site_of(expr_idx) else {
+            return false;
+        };
+        result.result.block_in(node).is_some_and(|state| state.unreachable)
     }
 
     /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the

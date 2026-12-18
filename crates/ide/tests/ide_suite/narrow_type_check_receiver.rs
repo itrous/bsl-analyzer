@@ -2323,3 +2323,123 @@ fn write_inside_impossible_nested_server_mode_does_not_cancel_live_checked_recei
         "a call inside #Если Сервер / #Если Не Сервер cannot run and must not cancel live narrowing"
     );
 }
+
+#[test]
+fn confirming_structure_type_check_preserves_keys_added_by_insert() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Новый Структура("Ключ", 1);
+    Х.Вставить("Ключ", "текст");
+    Х.Вставить("Имя", "А");
+    Б = Х;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    for marker in ["Б = Х;", "А = Х;"] {
+        let hir::TypeKind::Structure(f) = kind_of_name_at(text, marker, "А = ".len()) else {
+            panic!("expected Structure at {marker}");
+        };
+        assert_eq!(
+            f.fields.expect("expected structure fields").fields.len(),
+            2,
+            "confirming ТипЗнч must keep both keys collected by structure_keys at {marker}"
+        );
+    }
+}
+
+#[test]
+fn shared_call_still_reports_arity_mismatch_when_server_overload_requires_an_argument() {
+    use hir::HirDatabase;
+
+    let (db, id) = setup(
+        "#Если Сервер Тогда\n\
+         Процедура Принять(П)\n\
+         КонецПроцедуры\n\
+         #Иначе\n\
+         Процедура Принять()\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n\
+         Процедура Тест() Экспорт\n\
+         \tПринять();\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db.arg_diagnostics(id).iter().any(|(_, d)| matches!(
+            d,
+            hir::InferenceDiagnostic::MismatchedArgCount { required_count: 1, found: 0, .. }
+        )),
+        "unconditional Принять() must still report MismatchedArgCount against the server declaration"
+    );
+}
+
+#[test]
+fn local_callee_accessibility_unions_all_reachable_preproc_declarations() {
+    use hir::HirDatabase;
+
+    let (db, id) = setup(
+        "#Если Сервер И Не Сервер Тогда\n\
+         Процедура Пинг()\n\
+         КонецПроцедуры\n\
+         #ИначеЕсли ВнешнееСоединение Тогда\n\
+         Процедура Пинг()\n\
+         КонецПроцедуры\n\
+         #Иначе\n\
+         Процедура Пинг()\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n\
+         Процедура Тест() Экспорт\n\
+         \tПинг();\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        !db.infer(id)
+            .diagnostics
+            .iter()
+            .any(|(_, d)| matches!(d, hir::InferenceDiagnostic::ModuleAccessibility { .. })),
+        "combined #ИначеЕсли ВнешнееСоединение + #Иначе declarations cover all environments"
+    );
+}
+
+#[test]
+fn method_inside_contradictory_nested_server_preproc_does_not_diagnose_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+#Если Сервер Тогда
+#Если Не Сервер Тогда
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+#КонецЕсли
+#КонецЕсли
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "a method wrapped in #Если Сервер / #Если Не Сервер is unreachable in every mode: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn distinct_final_sigma_assignment_does_not_hide_prior_reassignment_of_target_sigma() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = "Процедура Тест(ΟΣ, ος) Экспорт\n\
+                \tЕсли ТипЗнч(ΟΣ) = Тип(\"Структура\") Тогда\n\
+                \t\tΟΣ = Новый Массив;\n\
+                \t\tος = 1;\n\
+                \t\tА = ΟΣ.ВГраница();\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    assert!(
+        unresolved(text).is_empty(),
+        "ος = 1 colliding under fold_lower must not hide earlier ΟΣ = Новый Массив: {:?}",
+        unresolved(text)
+    );
+}

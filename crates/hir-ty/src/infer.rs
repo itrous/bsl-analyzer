@@ -2488,6 +2488,9 @@ impl<'db> InferenceContext<'db> {
                 }
             }
         };
+        let initial_dead_branch = possible_env.is_some_and(|possible| possible.is_empty());
+        let initial_dead_mode = initial_dead_branch
+            || (with_body_env && initial_st.is_empty() && initial_sf.is_empty());
         let mut scopes = BodyCompileScopes::default();
         collect_body_compile_scopes(
             body,
@@ -2497,8 +2500,8 @@ impl<'db> InferenceContext<'db> {
                 possible: possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
                 server_true: initial_st,
                 server_false: initial_sf,
-                in_dead_branch: possible_env.is_some_and(|possible| possible.is_empty()),
-                in_dead_mode: possible_env.is_some_and(|possible| possible.is_empty()),
+                in_dead_branch: initial_dead_branch,
+                in_dead_mode: initial_dead_mode,
             },
             &mut scopes,
         );
@@ -2605,8 +2608,8 @@ impl<'db> InferenceContext<'db> {
             possible_env: possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
             possible_server_true: initial_st,
             possible_server_false: initial_sf,
-            in_dead_branch: possible_env.is_some_and(|env| env.is_empty()),
-            in_dead_mode: possible_env.is_some_and(|env| env.is_empty()),
+            in_dead_branch: initial_dead_branch,
+            in_dead_mode: initial_dead_mode,
             uncompiled_stmts: Vec::new(),
             dead_stmts: Vec::new(),
             min_platform: db
@@ -3974,32 +3977,39 @@ impl<'db> InferenceContext<'db> {
     /// violation there: code compiled for the server cannot reach a method that
     /// exists only on the client. An object-family module has no remote call
     /// (see [`hir_def::execution_env::local_server_call_is_remote`]).
-    fn check_local_callee_env(
+    fn check_local_callee_envs(
         &mut self,
         expr: ExprId,
         name: &Name,
-        callee_local_id: hir_def::MethodKey,
+        callee_local_ids: &[hir_def::MethodKey],
     ) {
         use hir_def::execution_env::EnvFlags;
-        if self.body_env.is_empty() {
+        if self.body_env.is_empty() || callee_local_ids.is_empty() {
             return;
         }
-        let callee_env = match self.local_callee_env.get(&callee_local_id) {
-            Some(&env) => env,
-            None => {
-                let opts = self.db.env_options_for_file(self.context_file_id);
-                let env = crate::method_environment::effective_method_env(
-                    self.db,
-                    hir_def::MethodId {
-                        module: hir_def::ModuleId { file_id: self.context_file_id },
-                        local_id: callee_local_id,
-                    },
-                    &opts,
-                );
-                self.local_callee_env.insert(callee_local_id, env);
-                env
+        let mut callee_env = EnvFlags::EMPTY;
+        for &callee_local_id in callee_local_ids {
+            let env = match self.local_callee_env.get(&callee_local_id) {
+                Some(&env) => env,
+                None => {
+                    let opts = self.db.env_options_for_file(self.context_file_id);
+                    let env = crate::method_environment::effective_method_env(
+                        self.db,
+                        hir_def::MethodId {
+                            module: hir_def::ModuleId { file_id: self.context_file_id },
+                            local_id: callee_local_id,
+                        },
+                        &opts,
+                    );
+                    self.local_callee_env.insert(callee_local_id, env);
+                    env
+                }
+            };
+            if env.is_empty() {
+                return;
             }
-        };
+            callee_env = callee_env | env;
+        }
         if callee_env.is_empty() {
             return;
         }
@@ -5158,8 +5168,8 @@ impl<'db> InferenceContext<'db> {
             let id = match def.def_site {
                 DefSite::Assignment(stmt) => {
                     let stmt_id = StmtId::from_raw(stmt);
-                    if !is_fast_ident {
-                        let matches_target = match self.body.stmt(stmt_id) {
+                    let matches_target = is_fast_ident
+                        || match self.body.stmt(stmt_id) {
                             Stmt::Assign { target, .. } => {
                                 assignment_target_base(&self.body, ExprId::from_idx(*target))
                                     .is_some_and(|(_, lhs)| {
@@ -5168,31 +5178,29 @@ impl<'db> InferenceContext<'db> {
                             }
                             _ => false,
                         };
-                        if !matches_target {
+                    if matches_target {
+                        if !stmt_may_coexist(&self.body_stmt_scopes, stmt_id) {
                             continue;
                         }
-                    }
-                    if !stmt_may_coexist(&self.body_stmt_scopes, stmt_id) {
-                        continue;
-                    }
-                    if !region.stmt_can_precede_read(&cfg, stmt_id) {
-                        continue;
-                    }
-                    let is_direct_rebind = matches!(
-                        self.body.stmt(stmt_id),
-                        Stmt::Assign { target, .. }
-                            if matches!(self.body.expr_idx(*target), Expr::Path(_))
-                                && !self
-                                    .rejected_assignment_targets
-                                    .contains(&ExprId::from_idx(*target))
-                    );
-                    if is_direct_rebind {
-                        return true;
+                        if !region.stmt_can_precede_read(&cfg, stmt_id) {
+                            continue;
+                        }
+                        let is_direct_rebind = matches!(
+                            self.body.stmt(stmt_id),
+                            Stmt::Assign { target, .. }
+                                if matches!(self.body.expr_idx(*target), Expr::Path(_))
+                                    && !self
+                                        .rejected_assignment_targets
+                                        .contains(&ExprId::from_idx(*target))
+                        );
+                        if is_direct_rebind {
+                            return true;
+                        }
                     }
                     if visited_non_rebinds.insert(stmt_id) {
-                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
-                        // definitions of the base name in reaching definitions; walk through them
-                        // to inspect the definitions and call writes that reached this statement.
+                        // Indexed assignments (`Х[0] = 1`), rejected targets, and distinct names
+                        // colliding under `fold_lower` still kill prior definitions of `key` in
+                        // reaching definitions; walk through them to inspect earlier writes.
                         for key in &keys {
                             let Some(prior) = defs.defs_for_var_at_stmt(key, stmt_id) else {
                                 return true;
@@ -5207,7 +5215,7 @@ impl<'db> InferenceContext<'db> {
                     if !is_fast_ident
                         && NormName::intern(self.body.binding(binding).name.as_str()) != target_norm
                     {
-                        continue;
+                        return true;
                     }
                     let loop_stmt = self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
                         Stmt::For { var, .. } | Stmt::ForEach { var, .. }
@@ -9512,38 +9520,34 @@ impl<'db> InferenceContext<'db> {
         args: &[ExprId],
         callee: ExprId,
     ) -> Option<TypeId> {
-        let mut methods = self.find_reachable_local_methods(name);
-        if methods.is_empty() {
-            methods.push(self.find_local_method(name)?);
-        }
-        let primary = &methods[0];
+        let methods = self.find_reachable_local_methods(name);
+        let method = methods.first().cloned().or_else(|| self.find_local_method(name))?;
 
         // Weaving-base fallbacks resolve into another file whose item tree does
         // not match `context_file_id` — the local directive check only makes
         // sense for true siblings.
-        if primary.id.module.file_id == self.context_file_id {
-            let method_name = primary.name.clone();
-            let local_id = primary.id.local_id;
-            self.check_local_callee_env(callee, &method_name, local_id);
+        if method.id.module.file_id == self.context_file_id {
+            let method_name = method.name.clone();
+            let local_ids: Vec<hir_def::MethodKey> = if methods.is_empty() {
+                vec![method.id.local_id]
+            } else {
+                methods
+                    .iter()
+                    .filter(|m| m.id.module.file_id == self.context_file_id)
+                    .map(|m| m.id.local_id)
+                    .collect()
+            };
+            self.check_local_callee_envs(callee, &method_name, &local_ids);
         }
-        // Include every reachable `#Если` overload so call binding and by-ref
-        // rebinding see all declarations that can compile at this call site.
-        let resolved: Vec<(hir_def::MethodId, TypeId)> = methods
-            .iter()
-            .map(|method| {
-                // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
-                // body's return over the base-keyed query, so inserted code that consumes
-                // a changed sibling's result types correctly.
-                let effective_ret = self.effective_local_return(method.id);
-                let sig = crate::method_resolution::materialise_signature_enriched(
-                    self.db, method.id, method,
-                );
-                let return_ty =
-                    effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
-                (method.id, return_ty)
-            })
-            .collect();
-        let Ok(candidates) = crate::user_call_candidates::for_resolved_methods(self.db, &resolved)
+        // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
+        // body's return over the base-keyed query, so inserted code that consumes
+        // a changed sibling's result types correctly.
+        let effective_ret = self.effective_local_return(method.id);
+        let sig =
+            crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
+        let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
+        let Ok(candidates) =
+            crate::user_call_candidates::for_resolved_method(self.db, method.id, return_ty)
         else {
             return Some(self.db.unknown());
         };
@@ -10181,7 +10185,36 @@ fn user_param_passing(
 ) -> Option<bsl_platform::ParamPassing> {
     use bsl_platform::ParamPassing;
 
-    let decl = db.interface_method(hir_def::MethodId::from(method))?;
+    let method_id = hir_def::MethodId::from(method);
+    let mut passing: Option<ParamPassing> = None;
+    let mut saw_live = false;
+    let mut ordinal = 0u32;
+    while let Some(decl) = db.interface_method(hir_def::MethodId {
+        module: method_id.module,
+        local_id: hir_def::MethodKey { name: method_id.local_id.name, ordinal },
+    }) {
+        ordinal += 1;
+        if decl.preproc_contradiction {
+            continue;
+        }
+        saw_live = true;
+        let current = decl.params.get(position).map(|param| {
+            if param.is_val {
+                ParamPassing::ByVal
+            } else {
+                ParamPassing::ByRef
+            }
+        })?;
+        match passing {
+            None => passing = Some(current),
+            Some(prev) if prev == current => {}
+            Some(_) => return None,
+        }
+    }
+    if saw_live {
+        return passing;
+    }
+    let decl = db.interface_method(method_id)?;
     decl.params.get(position).map(|param| {
         if param.is_val {
             ParamPassing::ByVal
