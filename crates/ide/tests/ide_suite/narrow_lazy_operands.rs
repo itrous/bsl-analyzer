@@ -1,0 +1,429 @@
+//! A guard written in one operand of `И` / `ИЛИ` must narrow the operands that follow it.
+//!
+//! 1C evaluates logical expressions lazily, so the right operand of `А И Б` is reached only when
+//! `А` is true and the right operand of `А ИЛИ Б` only when `А` is false. The CFG does not branch
+//! inside an expression, so these tests pin the lexical refinement that covers the gap, next to
+//! the `Если`-in-`Если` form it must agree with, and next to the shapes that carry NO guarantee.
+
+use hir::{Builders, HirDatabase, InferenceDiagnostic, TypeId};
+use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+use ide_db::RootDatabaseImpl;
+use std::path::PathBuf;
+use test_fixture::Fixture;
+use vfs::FileId;
+
+fn designer_fixture_path() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"))
+}
+
+fn setup(fixture_text: &str) -> (RootDatabaseImpl, FileId) {
+    let fixture = Fixture::parse(fixture_text);
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = vfs::FileSet::default();
+    for (file_id, file) in &fixture.files {
+        file_set.insert(*file_id, file.path.clone());
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (file_id, file) in &fixture.files {
+        db.set_file_source_root(*file_id, SourceRootId(0));
+        db.set_file_text(*file_id, &file.content);
+    }
+    db.set_all_config_paths(vec![(None, designer_fixture_path())], None);
+    let test_file = fixture
+        .files
+        .iter()
+        .find(|(_, f)| f.path.as_path().to_string_lossy().ends_with("/test.bsl"))
+        .map(|(id, _)| *id)
+        .expect("fixture must contain /test.bsl");
+    (db, test_file)
+}
+
+fn mismatches(db: &RootDatabaseImpl, file_id: FileId) -> Vec<(TypeId, TypeId)> {
+    db.arg_diagnostics(file_id)
+        .iter()
+        .filter_map(|(_, d)| match d {
+            InferenceDiagnostic::TypeMismatch { expected, actual, .. } => {
+                Some((*expected, *actual))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// `Найти` is left undocumented: a union the documentation gave fits a slot of one
+// member, so only a computed `Число | Неопределено` keeps the unguarded use reporting.
+const MODULE: &str = r#"
+//- /CommonModules/ПервыйОбщийМодуль/Ext/Module.bsl
+Функция Найти(Условие = Ложь) Экспорт
+    Если Условие Тогда
+        Возврат 1;
+    КонецЕсли;
+    Возврат Неопределено;
+КонецФункции
+
+// Параметры:
+//   Индекс - Число - индекс
+Функция Удалить(Индекс) Экспорт
+    Возврат Индекс;
+КонецФункции
+
+// The parameter is taken by reference: the callee may put another value into the argument.
+Функция Сбросить(Индекс) Экспорт
+    Возврат Истина;
+КонецФункции
+
+Функция Сохранить(Знач Индекс) Экспорт
+    Возврат Истина;
+КонецФункции
+"#;
+
+/// `Индекс` is `Число | Неопределено`; `Удалить(Индекс)` is the use that wants a number.
+fn body(statements: &str) -> String {
+    format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Процедура Тест(Флаг)\n\
+    Индекс = ПервыйОбщийМодуль.Найти();\n\
+{statements}\
+КонецПроцедуры\n"
+    )
+}
+
+fn count(statements: &str) -> usize {
+    let (db, file_id) = setup(&body(statements));
+    mismatches(&db, file_id).len()
+}
+
+const USE: &str = "ПервыйОбщийМодуль.Удалить(Индекс) <> 0";
+
+// Runs 1 and 3 of the report: they were already silent and must stay so.
+
+#[test]
+fn run_1_negated_type_check_with_a_plain_comparison_is_silent() {
+    assert_eq!(
+        count("    Если ТипЗнч(Индекс) <> Тип(\"Число\") ИЛИ Индекс < 1 Тогда\n    КонецЕсли;\n"),
+        0
+    );
+}
+
+#[test]
+fn run_3_nested_statements_are_silent() {
+    let statements = format!(
+        "    Если ТипЗнч(Индекс) = Тип(\"Число\") Тогда\n        Если {USE} Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0);
+}
+
+// Run 2: the third operand of an `ИЛИ` chain whose first operand excludes the other type.
+
+#[test]
+fn run_2_third_operand_of_an_or_chain_sees_the_negated_type_check() {
+    let statements = format!(
+        "    Если ТипЗнч(Индекс) <> Тип(\"Число\") ИЛИ Индекс < 1 ИЛИ {USE} Тогда\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0, "the operand is reached only for a number");
+}
+
+#[test]
+fn second_operand_of_an_or_sees_the_negated_type_check() {
+    let statements =
+        format!("    Если ТипЗнч(Индекс) <> Тип(\"Число\") ИЛИ {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 0);
+}
+
+// Run 4: the same guarantee, positive check joined by `И`.
+
+#[test]
+fn run_4_right_operand_of_an_and_sees_the_positive_type_check() {
+    let statements =
+        format!("    Если ТипЗнч(Индекс) = Тип(\"Число\") И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 0, "the operand is reached only for a number");
+}
+
+#[test]
+fn third_operand_of_an_and_chain_sees_the_first_guard() {
+    let statements = format!(
+        "    Если ТипЗнч(Индекс) = Тип(\"Число\") И Индекс < 100 И {USE} Тогда\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0);
+}
+
+#[test]
+fn undefined_guards_reach_the_following_operands_too() {
+    assert_eq!(
+        count(&format!("    Если Индекс <> Неопределено И {USE} Тогда\n    КонецЕсли;\n")),
+        0
+    );
+    assert_eq!(
+        count(&format!("    Если Индекс = Неопределено ИЛИ {USE} Тогда\n    КонецЕсли;\n")),
+        0
+    );
+}
+
+#[test]
+fn a_guard_inside_a_nested_group_reaches_the_operand_after_it() {
+    // `И` binds tighter than `ИЛИ`: the use is the right operand of the `И`, which is itself
+    // the right operand of the `ИЛИ`, so it sees both `Индекс <> Неопределено` (the `Или` left
+    // side false) and the number check (the `И` left side true).
+    let statements = format!(
+        "    Если Индекс = Неопределено ИЛИ ТипЗнч(Индекс) = Тип(\"Число\") И {USE} Тогда\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0);
+}
+
+// Sensitivity: shapes that carry NO guarantee must keep reporting. Without these the tests
+// above would pass on a build that silences every operand after a guard.
+
+#[test]
+fn positive_check_joined_by_or_does_not_guard_the_right_operand() {
+    // Reached when the type did NOT match, i.e. exactly when the value is not a number.
+    let statements =
+        format!("    Если ТипЗнч(Индекс) = Тип(\"Число\") ИЛИ {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 1);
+}
+
+#[test]
+fn negated_check_joined_by_and_does_not_guard_the_right_operand() {
+    let statements =
+        format!("    Если ТипЗнч(Индекс) <> Тип(\"Число\") И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 1);
+}
+
+#[test]
+fn an_operand_before_the_guard_is_not_guarded_by_it() {
+    let statements =
+        format!("    Если {USE} И ТипЗнч(Индекс) = Тип(\"Число\") Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 1);
+}
+
+#[test]
+fn a_guard_under_a_false_and_proves_nothing_about_its_parts() {
+    // `Флаг И Индекс = Неопределено` being false says nothing about `Индекс`: the right operand
+    // of the `ИЛИ` is reached when `Флаг` is false just as well.
+    let statements =
+        format!("    Если Флаг И Индекс = Неопределено ИЛИ {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 1);
+}
+
+#[test]
+fn a_guard_on_another_variable_does_not_guard_the_use() {
+    let statements =
+        format!("    Если ТипЗнч(Флаг) = Тип(\"Число\") И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count(&statements), 1);
+}
+
+#[test]
+fn a_use_outside_any_logical_expression_still_reports() {
+    assert_eq!(count("    ПервыйОбщийМодуль.Удалить(Индекс);\n"), 1);
+}
+
+// A call between the guard and the use may have written the variable back, and then the guard
+// describes the value from before it.
+
+const WRITE: &str = "ПервыйОбщийМодуль.Сбросить(Индекс)";
+const COPY: &str = "ПервыйОбщийМодуль.Сохранить(Индекс)";
+const NUMBER: &str = "ТипЗнч(Индекс) = Тип(\"Число\")";
+const NOT_NUMBER: &str = "ТипЗнч(Индекс) <> Тип(\"Число\")";
+
+fn condition(text: &str) -> usize {
+    count(&format!("    Если {text} Тогда\n    КонецЕсли;\n"))
+}
+
+/// Finding 1 and 2: guard in the first operand, by-reference write in the middle one, use in
+/// the third.
+#[test]
+fn a_by_reference_call_in_the_middle_operand_of_an_and_chain_drops_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {WRITE} И {USE}")), 1);
+}
+
+/// The `ИЛИ` mirror of the chain above.
+#[test]
+fn a_by_reference_call_in_the_middle_operand_of_an_or_chain_drops_the_guard() {
+    assert_eq!(condition(&format!("{NOT_NUMBER} ИЛИ {WRITE} ИЛИ {USE}")), 1);
+}
+
+/// The same chain nested to the right: the write sits in the left part of an inner operator the
+/// outer guard also reaches.
+#[test]
+fn a_write_in_the_left_part_of_an_inner_operator_drops_the_outer_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({WRITE} И {USE})")), 1);
+}
+
+/// Finding 3 with the other operator inside: the outer check must not come back because the
+/// inner operator's own facts say nothing about the name.
+#[test]
+fn a_write_in_the_left_part_of_an_inner_or_drops_the_outer_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И (Не {WRITE} ИЛИ {USE})")), 1);
+}
+
+/// Control on the passing direction: a `Знач` parameter cannot write the argument back.
+#[test]
+fn a_by_value_call_in_the_middle_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {COPY} И {USE}")), 0);
+}
+
+/// Control: the call holding the use writes only after its arguments are read, so a guard
+/// before it stands even though the parameter is by reference.
+#[test]
+fn the_call_that_holds_the_use_is_not_a_write_before_it() {
+    assert_eq!(condition(&format!("{NUMBER} И {USE}")), 0);
+}
+
+/// Control: a write in an operand after the use cannot have happened before it.
+#[test]
+fn a_by_reference_call_after_the_use_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И {USE} И {WRITE}")), 0);
+}
+
+// The write is placed relative to the check, inside one compound left operand.
+
+/// A write standing BEFORE the check inside the same compound left operand does not touch what
+/// the check established.
+#[test]
+fn a_write_before_the_check_in_the_same_left_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("({WRITE} И {NUMBER}) И {USE}")), 0);
+}
+
+/// Pins the other side: a write AFTER the check in the same left operand drops it.
+#[test]
+fn a_write_after_the_check_in_the_same_left_operand_drops_the_guard() {
+    assert_eq!(condition(&format!("({NUMBER} И {WRITE}) И {USE}")), 1);
+}
+
+/// A write in the right operand, ahead of the read inside it, drops the guard of the left one.
+#[test]
+fn a_write_ahead_of_the_read_in_the_right_operand_drops_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({WRITE} = Истина) = ({USE})")), 1);
+}
+
+/// Control for the walk above: the same expression without the write keeps the guard.
+#[test]
+fn a_by_value_call_ahead_of_the_read_in_the_right_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({COPY} = Истина) = ({USE})")), 0);
+}
+
+/// A call after the read, inside the same right operand, has not happened yet.
+#[test]
+fn a_write_after_the_read_in_the_right_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({USE}) = ({WRITE} = Истина)")), 0);
+}
+
+// A guard that is not a type check fixes the type of a value that carries no union: in the branch
+// of `Индекс = Неопределено` the value IS `Неопределено`, whatever it was typed as before.
+
+/// `Индекс` is a plain `Число`, so nothing in it can lose an arm.
+fn plain_body(statements: &str) -> String {
+    format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Процедура Тест(Флаг)\n\
+    Индекс = 5;\n\
+{statements}\
+КонецПроцедуры\n"
+    )
+}
+
+fn plain_mismatches(statements: &str) -> Vec<(TypeId, TypeId)> {
+    let (db, file_id) = setup(&plain_body(statements));
+    mismatches(&db, file_id)
+}
+
+fn undefined_type() -> TypeId {
+    let (db, _) = setup(&plain_body(""));
+    db.undefined()
+}
+
+#[test]
+fn a_comparison_with_undefined_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!(
+        "    Если Индекс = Неопределено Тогда\n        Если {USE} Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    ));
+    assert_eq!(found.len(), 1, "the branch holds Неопределено, which a number slot rejects");
+    assert_eq!(found[0].1, undefined_type());
+}
+
+#[test]
+fn a_comparison_with_undefined_in_a_lazy_operand_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!(
+        "    Если Индекс = Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, undefined_type());
+}
+
+#[test]
+fn a_comparison_with_undefined_in_a_ternary_arm_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!("    Х = ?(Индекс = Неопределено, {USE}, Ложь);\n"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, undefined_type());
+}
+
+/// Control: a guard on ANOTHER variable changes nothing for a plain value.
+#[test]
+fn a_comparison_of_another_variable_leaves_a_plain_value_alone() {
+    assert!(plain_mismatches(&format!(
+        "    Если Флаг = Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ))
+    .is_empty());
+    assert!(plain_mismatches(&format!("    Х = ?(Флаг = Неопределено, {USE}, Ложь);\n")).is_empty());
+}
+
+/// Control: a plain value under `<> Неопределено` has no `Неопределено` to lose, and the type
+/// carried before the check is what stands, in a lazy operand and in a ternary alike.
+#[test]
+fn an_inequality_with_undefined_leaves_a_plain_value_alone() {
+    assert!(plain_mismatches(&format!(
+        "    Если Индекс <> Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ))
+    .is_empty());
+    assert!(
+        plain_mismatches(&format!("    Х = ?(Индекс <> Неопределено, {USE}, Ложь);\n")).is_empty()
+    );
+}
+
+// A module that declares its own `ТипЗнч` takes the name over from the platform: the call reads
+// like a guard but is that function's result, so the operand proves nothing about `Индекс`.
+
+const OWN_TYPE_OF: &str =
+    "Функция ТипЗнч(Знач Значение) Экспорт\n    Возврат Истина;\nКонецФункции\n\n";
+
+/// `body` with the module's own `ТипЗнч` ahead of the procedure, or the same module without it.
+fn count_with(own: &str, statements: &str) -> usize {
+    let text = body(statements).replace("//- /test.bsl\n", &format!("//- /test.bsl\n{own}"));
+    let (db, file_id) = setup(&text);
+    mismatches(&db, file_id).len()
+}
+
+#[test]
+fn a_module_type_of_function_in_a_lazy_operand_proves_nothing_about_the_value() {
+    let statements = format!("    Если {NUMBER} И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1, "the module's call narrowed");
+}
+
+/// Control: the same module without its own `ТипЗнч` narrows, so the fixture reaches the guard.
+#[test]
+fn the_same_lazy_operand_without_a_module_type_of_function_narrows_the_value() {
+    let statements = format!("    Если {NUMBER} И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with("", &statements), 0);
+}
+
+/// The `ИЛИ` mirror reaches the same code through the negated check.
+#[test]
+fn a_module_type_of_function_in_a_lazy_or_proves_nothing_about_the_value() {
+    let statements = format!("    Если {NOT_NUMBER} ИЛИ {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1);
+    assert_eq!(count_with("", &statements), 0);
+}
+
+#[test]
+fn a_module_type_of_function_in_a_ternary_condition_proves_nothing_about_the_value() {
+    let statements = format!("    Х = ?({NUMBER}, {USE}, Ложь);\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1, "the module's call narrowed");
+}
+
+/// Control: the same ternary without its own `ТипЗнч` narrows its arm.
+#[test]
+fn the_same_ternary_without_a_module_type_of_function_narrows_the_value() {
+    let statements = format!("    Х = ?({NUMBER}, {USE}, Ложь);\n");
+    assert_eq!(count_with("", &statements), 0);
+}

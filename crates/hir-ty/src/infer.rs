@@ -1416,6 +1416,9 @@ pub struct InferenceContext<'db> {
     /// platform surface gives; what is barred is any later verdict that the call
     /// is unresolved, which would be filed against the calling file.
     calls_with_unread_target: rustc_hash::FxHashSet<ExprId>,
+    /// Method-call receivers whose type an enclosing `ТипЗнч(Х) = Тип("Т")` branch fixed,
+    /// with the type it fixed them to (unknown when `Т` names nothing resolvable).
+    checked_receivers: FxHashMap<ExprId, TypeId>,
 
     call_arg_bindings: Vec<CallArgBinding>,
 
@@ -1945,6 +1948,20 @@ pub fn unshadowed_platform_global_calls<'db>(
         .unwrap_or_default()
 }
 
+/// The names among `names` that a declaration of the module, or of the global context, takes
+/// over from the platform: the inference's own answer, [`InferenceContext::is_call_name_shadowed`].
+pub(crate) fn shadowed_call_names(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    names: &[Name],
+) -> Vec<Name> {
+    let Some(mut context) = routed_inference_context(db, file_id, owner, None, None) else {
+        return Vec::new();
+    };
+    names.iter().filter(|name| context.is_call_name_shadowed(name)).cloned().collect()
+}
+
 /// Value flow through calls whose platform signature and receiver type are proved for this body.
 pub fn platform_call_effects<'db>(
     db: &'db dyn HirDatabase,
@@ -2295,6 +2312,7 @@ impl<'db> InferenceContext<'db> {
             assignment_target_resolutions: FxHashMap::default(),
             local_reads: FxHashSet::default(),
             calls_with_unread_target: rustc_hash::FxHashSet::default(),
+            checked_receivers: FxHashMap::default(),
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
             body_env,
@@ -2772,6 +2790,28 @@ impl<'db> InferenceContext<'db> {
 
     fn is_unknown(&self, id: TypeId) -> bool {
         id == self.db.unknown()
+    }
+
+    /// The arms of `inferred` that a check proving `checked` leaves standing, or `None` when
+    /// none is assignable to it. `Результат` of `Выполнить()` is a query result or
+    /// `Неопределено`, and `ТипЗнч(Результат) = Тип("РезультатЗапроса")` keeps the first arm
+    /// whole, columns included; a type nothing resolves proves nothing and confirms nothing.
+    fn confirmed_by_type_check(&self, inferred: TypeId, checked: TypeId) -> Option<TypeId> {
+        if self.is_unknown(inferred) || self.is_unknown(checked) {
+            return None;
+        }
+        // Assignability would confirm `Null`, `Never` and metadata references: the check proves
+        // the runtime type, which the platform name settles.
+        let arms: Vec<TypeId> = match self.db.lookup_type(inferred) {
+            TypeKind::Union(arms) => arms.iter().copied().collect(),
+            _ => vec![inferred],
+        };
+        let kept = crate::narrow::confirmed_arms(self.db, &arms, checked);
+        match *kept {
+            [] => None,
+            [only] => Some(only),
+            _ => Some(self.db.union(kept.to_vec())),
+        }
     }
 
     /// A write that gives the local `ty` from here on in walk order.
@@ -3390,6 +3430,10 @@ impl<'db> InferenceContext<'db> {
             [proved] if *proved == ty => Some(target),
             _ => None,
         }
+    }
+
+    fn any_call_name_shadowed(&mut self, names: &[Name]) -> bool {
+        names.iter().any(|name| self.is_call_name_shadowed(name))
     }
 
     fn is_call_name_shadowed(&mut self, name: &Name) -> bool {
@@ -4560,6 +4604,122 @@ impl<'db> InferenceContext<'db> {
         every_path_unprovable && wildcard_reaches
     }
 
+    /// The type an enclosing `Если ТипЗнч(Х) = Тип("Т")` fixes for the receiver `Х` of a call
+    /// inside its branch (or `<>` in the `Иначе`): exactly `Т`, whatever the definitions
+    /// reaching the call say.
+    ///
+    /// Sequential inference types `Х` by its textually last assignment, which can be one the
+    /// check rules out (`Х = ЭтотОбъект` before `Если ТипЗнч(Х) = Тип("ДанныеФормыСтруктура")`),
+    /// and a method looked up on that stale type is reported missing. A `Т` nothing resolves
+    /// is a gap in resolution, so the receiver is of no known type there rather than of the
+    /// type from before the check.
+    ///
+    /// The fact is about the value that flowed into the `Если`: a definition made inside it, or
+    /// one a call may have written unseen, is another value and leaves the receiver as typed.
+    fn type_checked_receiver(&mut self, receiver_expr: ExprId) -> Option<TypeId> {
+        use crate::narrow::{checked_type_by_name, guard_var};
+
+        if !self.db.type_narrowing_enabled() {
+            return None;
+        }
+        let Expr::Path(name) = self.body.expr(receiver_expr) else {
+            return None;
+        };
+        let name = name.clone();
+        let use_stmt = self.enclosing_stmt_of(receiver_expr)?;
+        // A guard whose callee a declaration takes over is that function's call, not a check.
+        let mut found = None;
+        for branch in crate::narrow::branch_guards_for_stmt(&self.body, use_stmt) {
+            if guard_var(&branch.guard).eq_ignore_case(&name)
+                && branch.exact_type_name().is_some()
+                && !self.any_call_name_shadowed(&branch.callees)
+            {
+                found = Some(branch);
+                break;
+            }
+        }
+        let branch = found?;
+        let name = &name;
+        let type_name = branch.exact_type_name()?;
+
+        if self.name_rewritten_within_branch(receiver_expr, name, use_stmt, branch.if_stmt) {
+            return None;
+        }
+        Some(checked_type_by_name(self.db, type_name).unwrap_or_else(|| self.db.unknown()))
+    }
+
+    /// Whether the value `name` holds at `read` may differ from the one the `Если` at `if_stmt`
+    /// tested: a definition made inside it reaches the read, or a call or `Выполнить` inside it
+    /// may have written the name back first, or a loop in its branch binds the name. Only what reaches THIS read counts, so a write in a
+    /// sibling branch or an unrelated loop leaves the fact standing; a write before the `Если`
+    /// is what the condition tested. Without a reaching-definitions solution an absence of
+    /// writes is unproven, so it answers true.
+    fn name_rewritten_within_branch(
+        &self,
+        read: ExprId,
+        name: &Name,
+        use_stmt: StmtId,
+        if_stmt: StmtIdx,
+    ) -> bool {
+        use dataflow::reaching_defs::DefSite;
+        use hir_def::body::events::EvalPoint;
+
+        if hir_def::body::events::hir_suppressed(&self.body) {
+            return true;
+        }
+        // A loop variable's definition carries a binding, not a statement, so reaching
+        // definitions cannot place it inside the branch.
+        if crate::narrow::loop_variable_rebinds_within(&self.body, if_stmt, use_stmt.to_idx(), name)
+        {
+            return true;
+        }
+        let key = name.as_str().fold_lower();
+        // A write inside the branch cancels the fact only when it reaches the read without the
+        // condition being tested again on the way.
+        let inside = |stmt: StmtId| {
+            crate::narrow::write_reaches_read_untested(
+                &self.body,
+                if_stmt,
+                use_stmt.to_idx(),
+                stmt.to_idx(),
+            )
+        };
+        let Some(defs) = self.executable_reaching_defs() else {
+            return true;
+        };
+        let Some(reaching) =
+            crate::possible_writes::defs_reaching_read(&self.body, &defs, &key, read, use_stmt)
+        else {
+            return true;
+        };
+        reaching.iter().any(|def| {
+            let id = match def.def_site {
+                DefSite::Assignment(stmt) => return inside(StmtId::from_raw(stmt)),
+                DefSite::MayWrite(id) => id,
+                _ => return false,
+            };
+            let rebinds = crate::possible_writes::rebinding(
+                self.db,
+                &self.body,
+                &self.call_arg_bindings,
+                &defs,
+                def,
+            )
+            .is_some_and(|rebinding| rebinding != crate::possible_writes::Rebinding::Cannot);
+            if !rebinds {
+                return false;
+            }
+            let Some(write) = defs.write(id) else {
+                return true;
+            };
+            let at = match write.point {
+                EvalPoint::Stmt(stmt) => Some(stmt),
+                EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
+            };
+            at.is_none_or(inside)
+        })
+    }
+
     /// True when the `Если` branch holding this call rules out every definition
     /// that reaches it.
     ///
@@ -4577,19 +4737,24 @@ impl<'db> InferenceContext<'db> {
     /// statement, not one assigned after it. A definition that establishes no
     /// type of its own — a BSL parameter, an element of an untyped collection —
     /// has nothing to survive with, so it does not hold the diagnostic open.
-    fn branch_guard_rules_out_every_reaching_def(&self, receiver_expr: ExprId) -> bool {
+    fn branch_guard_rules_out_every_reaching_def(&mut self, receiver_expr: ExprId) -> bool {
         use crate::narrow::{apply_branch_guard, branch_guards_for_stmt, guard_var, GuardVerdict};
 
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
             return false;
         };
+        let name = name.clone();
         let Some(use_stmt) = self.enclosing_stmt_of(receiver_expr) else {
             return false;
         };
-        let guards: Vec<_> = branch_guards_for_stmt(&self.body, use_stmt)
-            .into_iter()
-            .filter(|branch| guard_var(&branch.guard).eq_ignore_case(name))
-            .collect();
+        let mut guards = Vec::new();
+        for branch in branch_guards_for_stmt(&self.body, use_stmt) {
+            if guard_var(&branch.guard).eq_ignore_case(&name)
+                && !self.any_call_name_shadowed(&branch.callees)
+            {
+                guards.push(branch);
+            }
+        }
         if guards.is_empty() {
             return false;
         }
@@ -5018,6 +5183,10 @@ impl<'db> InferenceContext<'db> {
     /// when [`PathWalk::weigh_possible_writes`] is set, and is passed over otherwise.
     fn types_on_every_path(&self, expr: ExprId, walk: &mut PathWalk) -> Option<Vec<TypeId>> {
         const MAX_DEPTH: usize = 16;
+        // A branch that checked the type fixed it on every path reaching the use inside it.
+        if let Some(checked) = self.checked_receivers.get(&expr) {
+            return Some(vec![*checked]);
+        }
         let through_receiver = |receiver: &hir_def::hir::ExprIdx, walk: &mut PathWalk| {
             let receiver = ExprId::from_idx(*receiver);
             let walked = self.expr_types.get(&receiver).copied()?;
@@ -7423,6 +7592,15 @@ impl<'db> InferenceContext<'db> {
             let method_name = field.clone();
 
             let mut receiver_ty = self.infer_expr(base_id);
+            if let Some(checked) = self.type_checked_receiver(base_id) {
+                self.checked_receivers.insert(base_id, checked);
+                // A check proves only what it names, so it overrides inference only where it
+                // says something new. The part of the inferred type already assignable to the
+                // proven one is confirmed and kept: replacing it with the bare checked type
+                // would drop detail the check never spoke of (a query result's columns).
+                receiver_ty = self.confirmed_by_type_check(receiver_ty, checked).unwrap_or(checked);
+                self.expr_types.insert(base_id, receiver_ty);
+            }
 
             if !self.is_unknown(receiver_ty) {
                 self.report_self_qualified_manager_diagnostic(callee, base_id, receiver_ty);
@@ -7687,11 +7865,12 @@ impl<'db> InferenceContext<'db> {
                         self.expr_types.insert(callee, self.db.unknown());
                         return result;
                     }
-                    if self.method_resolves_on_alternate_assignment(
-                        base_id,
-                        receiver_ty,
-                        &method_name,
-                    ) || self.branch_guard_rules_out_every_reaching_def(base_id)
+                    if !self.checked_receivers.contains_key(&base_id)
+                        && (self.method_resolves_on_alternate_assignment(
+                            base_id,
+                            receiver_ty,
+                            &method_name,
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
                     {
                         // Inference is sequential, so at this use the variable
                         // carries the type of its textually-last assignment even
@@ -7705,6 +7884,10 @@ impl<'db> InferenceContext<'db> {
                         // that do reach this use may all be ruled out by the
                         // condition the branch settled, and then nothing about the
                         // receiver is established here either.
+                        //
+                        // Neither applies to a receiver whose type a type check
+                        // proved: that type is authoritative, whatever the reaching
+                        // definitions establish or fail to establish on their own.
                     } else if let Some(receiver_name) = receiver_display_name(self.db, receiver_ty)
                         .or_else(|| self.record_sets_miss_receiver_name(receiver_ty, &method_name))
                     {
