@@ -2047,3 +2047,179 @@ fn a_by_ref_call_on_final_sigma_parameter_does_not_invalidate_distinct_sigma_par
         "passing distinct parameter ος (U+03C2) by reference must not invalidate ΟΣ (U+03A3): got {kind:?}"
     );
 }
+
+#[test]
+fn copying_this_object_into_a_module_variable_preserves_type_in_later_branch() {
+    let text = r#"
+Перем Х;
+
+Процедура Тест(Флаг) Экспорт
+    Х = ЭтотОбъект;
+    Если Флаг Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::ThisObject { .. }),
+        "copying unmodified ЭтотОбъект into a module variable must keep ThisObject across blocks: got {kind:?}"
+    );
+}
+
+#[test]
+fn rechecking_structure_after_a_by_ref_call_does_not_restore_stale_documented_fields() {
+    let text = "Процедура Сменить(П)\n\
+                \tП = Новый Структура;\n\
+                КонецПроцедуры\n\n\
+                // Параметры:\n\
+                //   Х - Структура:\n\
+                //    * Адрес - Строка - адрес.\n\
+                Процедура Тест(Х) Экспорт\n\
+                \tСменить(Х);\n\
+                \tЕсли ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+                \t\tА = Х;\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Structure(ref f) if f.fields.is_none()),
+        "re-checking ТипЗнч(Х) = Тип(\"Структура\") after a by-ref call must not restore stale documented fields: got {kind:?}"
+    );
+}
+
+#[test]
+fn nested_mutually_exclusive_server_directives_suppress_checked_receiver_diagnostics() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+#Если Сервер Тогда
+#Если Не Сервер Тогда
+        Х.НесуществующийМетод();
+#КонецЕсли
+#КонецЕсли
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "nested #Если Не Сервер inside #Если Сервер is unreachable in every compilation mode: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn server_mode_selects_the_matching_local_overload_for_by_ref_invalidation() {
+    let text = r#"
+#Если Сервер Тогда
+Процедура Сменить(Знач П)
+КонецПроцедуры
+#Иначе
+Процедура Сменить(П)
+    П = Новый Массив;
+КонецПроцедуры
+#КонецЕсли
+
+Процедура Тест(Х) Экспорт
+#Если Не Сервер Тогда
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить(Х);
+        А = Х;
+    КонецЕсли;
+#КонецЕсли
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Unknown),
+        "under #Если Не Сервер, Сменить(Х) resolves to the by-ref overload and must cancel Структура: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_conditional_local_declaration_in_a_subset_of_envs_does_not_shield_module_var_after_endif() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х;
+
+Процедура Сменить()
+    Х = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+#Если ВнешнееСоединение Тогда
+    Перем Х;
+    Возврат;
+#КонецЕсли
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить();
+        А = Х.ВГраница();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "a conditional Перем Х only in ВнешнееСоединение must not shield module variable Х outside #Если: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn a_dead_by_val_declaration_does_not_mask_a_live_by_ref_overload_on_loop_back_edge() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+#Если Сервер И Не Сервер Тогда
+Процедура Сменить(Знач П)
+КонецПроцедуры
+#КонецЕсли
+
+Процедура Сменить(П)
+    П = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Для Н = 1 По 2 Цикл
+            Если Н = 2 Тогда
+                А = Х.ВГраница();
+            КонецЕсли;
+            Сменить(Х);
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "an unreachable Знач declaration must not mask the live by-ref overload on a loop back-edge: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn a_by_ref_call_on_final_sigma_parameter_does_not_cancel_checked_receiver_on_distinct_sigma() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = "Процедура Сменить(П)\n\
+                \tП = 1;\n\
+                КонецПроцедуры\n\
+                Процедура Тест(ΟΣ, ος) Экспорт\n\
+                \tЕсли ТипЗнч(ΟΣ) = Тип(\"Структура\") Тогда\n\
+                \t\tСменить(ος);\n\
+                \t\tΟΣ.НесуществующийМетод();\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "passing distinct parameter ος (U+03C2) by reference must not cancel checked receiver ΟΣ (U+03A3)"
+    );
+}

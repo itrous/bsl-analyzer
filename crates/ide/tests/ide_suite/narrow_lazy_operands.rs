@@ -628,3 +628,17 @@ fn a_local_shadowing_a_common_module_does_not_borrow_its_by_val_passing() {
         "a parameter shadowing a common module must not inherit the common module's Знач parameter passing"
     );
 }
+
+#[test]
+fn negated_mobile_app_preprocessor_branch_keeps_unmodified_mobile_path() {
+    let text = "    Индекс = Неопределено;\n\
+                #Если Не МобильноеПриложениеКлиент Тогда\n\
+                \tИндекс = 1;\n\
+                #КонецЕсли\n\
+                \tПервыйОбщийМодуль.Удалить(Индекс);\n";
+    assert_eq!(
+        plain_mismatches(text).len(),
+        1,
+        "in a config-less file, MobileAppClient skips #Если Не МобильноеПриложениеКлиент so Индекс can remain Неопределено"
+    );
+}

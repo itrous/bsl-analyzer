@@ -480,7 +480,14 @@ impl<'a> DocumentedValues<'a> {
                 return false;
             }
             match defs.write(id).map(|write| write.kind) {
-                Some(WriteEventKind::Argument { call, .. }) => {
+                Some(WriteEventKind::Argument { call, arg, .. }) => {
+                    if !is_fast_ident {
+                        if let Expr::Path(arg_name) = self.body.expr(arg) {
+                            if intern::NormName::intern(arg_name.as_str()) != target_norm {
+                                return false;
+                            }
+                        }
+                    }
                     crate::narrow::expr_covers_expr(self.body, within, call.to_idx())
                 }
                 Some(WriteEventKind::Execute) => false,

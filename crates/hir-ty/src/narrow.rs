@@ -230,13 +230,15 @@ enum NarrowValue {
     Narrowed(Box<[TypeId]>),
     /// Checked against an unresolvable type name; surfaced as `db.unknown()`.
     Unknown,
+    /// Unmodified entry type seeded from `base_types`: never surfaced as a narrowing on its own,
+    /// copied to `Narrowed(arms)` on direct assignment (`Х = Y`), and joined with one-sided writes
+    /// into `Opaque(base ∪ assigned)` so overwrites never collapse back to the stale base type.
+    Base(Box<[TypeId]>),
     /// Overwritten by an expression whose type narrowing does not project directly
-    /// (constructor, call, loop variable, by-ref call, property output, form property), or
-    /// seeded from a known `base_types` entry at method entry. Never surfaced by
-    /// `narrowed_type_at`, never copied as a narrowed type, and blocks fallback to the
-    /// flow-insensitive `base_types`; non-empty arms carry the known runtime arms so a
-    /// subsequent guard can confirm or subtract against them, and joining with a one-sided
-    /// assignment preserves both the entry arms and the assigned arms.
+    /// (constructor, call, loop variable, by-ref call, property output, form property).
+    /// Never surfaced by `narrowed_type_at`, never copied as a narrowed type, and blocks
+    /// fallback to the flow-insensitive `base_types`; non-empty arms carry the known runtime
+    /// arms so a subsequent guard can confirm or subtract against them.
     Opaque(Box<[TypeId]>),
 }
 
@@ -271,7 +273,7 @@ impl NarrowState {
         for (name, &tid) in base_types {
             let arms = arm_set_from_type_id(db, tid);
             if !arms.is_empty() {
-                state.narrowed.insert(name.clone(), NarrowValue::Opaque(arms));
+                state.narrowed.insert(name.clone(), NarrowValue::Base(arms));
             }
         }
         state
@@ -286,7 +288,10 @@ impl NarrowState {
     }
 
     pub fn len(&self) -> usize {
-        self.narrowed.values().filter(|v| !matches!(v, NarrowValue::Opaque(_))).count()
+        self.narrowed
+            .values()
+            .filter(|v| !matches!(v, NarrowValue::Opaque(_) | NarrowValue::Base(_)))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -298,7 +303,7 @@ fn narrow_value_arms(val: &NarrowValue) -> Option<&[TypeId]> {
     match val {
         NarrowValue::Narrowed(arms) => Some(&arms[..]),
         NarrowValue::Unknown => Some(&[]),
-        NarrowValue::Opaque(_) => None,
+        NarrowValue::Base(_) | NarrowValue::Opaque(_) => None,
     }
 }
 
@@ -325,21 +330,27 @@ fn merge_narrow_maps(
 fn join_narrow_values(a: Option<&NarrowValue>, b: Option<&NarrowValue>) -> Option<NarrowValue> {
     match (a, b) {
         (None, None) => None,
-        (Some(NarrowValue::Opaque(_)), None)
-        | (None, Some(NarrowValue::Opaque(_)))
-        | (Some(NarrowValue::Opaque(_)), Some(NarrowValue::Unknown))
-        | (Some(NarrowValue::Unknown), Some(NarrowValue::Opaque(_))) => {
+        (Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)), None)
+        | (None, Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)))
+        | (Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)), Some(NarrowValue::Unknown))
+        | (Some(NarrowValue::Unknown), Some(NarrowValue::Opaque(_) | NarrowValue::Base(_))) => {
             Some(NarrowValue::Opaque(Box::new([])))
         }
-        (Some(NarrowValue::Opaque(x)), Some(NarrowValue::Opaque(y))) => {
+        (Some(NarrowValue::Base(x)), Some(NarrowValue::Base(y))) => {
+            Some(NarrowValue::Base(merge_arm_sets(x, y)))
+        }
+        (
+            Some(NarrowValue::Opaque(x) | NarrowValue::Base(x)),
+            Some(NarrowValue::Opaque(y) | NarrowValue::Base(y)),
+        ) => {
             if x.is_empty() || y.is_empty() {
                 Some(NarrowValue::Opaque(Box::new([])))
             } else {
                 Some(NarrowValue::Opaque(merge_arm_sets(x, y)))
             }
         }
-        (Some(NarrowValue::Opaque(o)), Some(NarrowValue::Narrowed(n)))
-        | (Some(NarrowValue::Narrowed(n)), Some(NarrowValue::Opaque(o))) => {
+        (Some(NarrowValue::Opaque(o) | NarrowValue::Base(o)), Some(NarrowValue::Narrowed(n)))
+        | (Some(NarrowValue::Narrowed(n)), Some(NarrowValue::Opaque(o) | NarrowValue::Base(o))) => {
             if o.is_empty() {
                 Some(NarrowValue::Opaque(Box::new([])))
             } else {
@@ -710,6 +721,7 @@ impl<'db> NarrowingTransfer<'db> {
         match state.narrowed.get(&folded) {
             Some(NarrowValue::Narrowed(arms)) => Some((arms.clone(), ArmSource::Flow)),
             Some(NarrowValue::Unknown) => Some((unknown_arms(), ArmSource::Flow)),
+            Some(NarrowValue::Base(arms)) => Some((arms.clone(), ArmSource::Bootstrap)),
             Some(NarrowValue::Opaque(arms)) => {
                 (!arms.is_empty()).then(|| (arms.clone(), ArmSource::Opaque))
             }
@@ -758,7 +770,10 @@ impl<'db> NarrowingTransfer<'db> {
             Expr::Path(name) => {
                 let folded = fold_name(name);
                 if let Some(val) = state.narrowed.get(&folded) {
-                    val.clone()
+                    match val {
+                        NarrowValue::Base(arms) => NarrowValue::Narrowed(arms.clone()),
+                        other => other.clone(),
+                    }
                 } else if let Some(&base) = self.base_types.get(&folded) {
                     let arms = arm_set_from_type_id(self.db, base);
                     if arms.is_empty() {
@@ -875,7 +890,41 @@ impl<'db> NarrowingTransfer<'db> {
                         );
                         return;
                     }
-                    let next = self.infer_rhs_value(*value, state, body);
+                    let mut next = self.infer_rhs_value(*value, state, body);
+                    // `structure_keys` attaches literal constructor fields to reads of the local
+                    // rather than to the `Новый Структура(...)` expression itself; carry them onto
+                    // the freshly constructed `Opaque` arms so a confirming `ТипЗнч` check keeps
+                    // them while a subsequent by-ref call still drops them to `Opaque([])`.
+                    if matches!(body.expr_idx(*value), Expr::New { .. }) {
+                        if let NarrowValue::Opaque(ref arms) = next {
+                            if let [bare] = arms.as_ref() {
+                                if matches!(
+                                    self.db.lookup_type(*bare),
+                                    TypeKind::Structure(f) if f.fields.is_none()
+                                ) {
+                                    if let Some(&base) = self.base_types.get(&fold_name(name)) {
+                                        let refined: Vec<TypeId> =
+                                            arm_set_from_type_id(self.db, base)
+                                                .iter()
+                                                .copied()
+                                                .filter(|&a| {
+                                                    matches!(
+                                                        self.db.lookup_type(a),
+                                                        TypeKind::Structure(f)
+                                                            if f.fields.is_some()
+                                                    )
+                                                })
+                                                .collect();
+                                        if !refined.is_empty() {
+                                            next = NarrowValue::Opaque(normalize_arms(
+                                                self.db, refined,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
                 Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
@@ -886,7 +935,9 @@ impl<'db> NarrowingTransfer<'db> {
                             Expr::Path(base_name) => {
                                 state.narrowed.get(&fold_name(base_name)).is_some_and(|v| {
                                     let arms = match v {
-                                        NarrowValue::Narrowed(a) | NarrowValue::Opaque(a) => a,
+                                        NarrowValue::Narrowed(a)
+                                        | NarrowValue::Base(a)
+                                        | NarrowValue::Opaque(a) => a,
                                         NarrowValue::Unknown => return false,
                                     };
                                     !arms.is_empty()
@@ -1624,28 +1675,35 @@ fn preproc_decision_classes(
             seen.push(vec);
         }
     }
-    // In a config-less file (`possible_env == None`), mobile-app runtimes outside `EnvFlags`
-    // evaluate every `EnvFlags` symbol to `false` while non-contradiction mobile-app symbols
-    // stay undecided. Only include this when `server_false` is non-empty (not excluded by an
-    // enclosing module-level `#Если Сервер`).
-    if possible_env.is_none() && !server_false.is_empty() {
-        let unmodelled: Vec<Option<bool>> = conds
-            .iter()
-            .enumerate()
-            .map(|(i, (_, cond))| {
-                if cond.is_contradiction() {
-                    Some(false)
-                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
-                    Some(true)
-                } else if seen.iter().all(|row| row[i] == Some(false)) {
-                    None
-                } else {
-                    cond.eval_with(EnvFlags::EMPTY, Some(false))
-                }
-            })
-            .collect();
-        if !seen.contains(&unmodelled) {
-            seen.push(unmodelled);
+    // In a config-less file (`possible_env == None`), also evaluate mobile-application runtimes
+    // outside `EnvFlags` whenever a condition mentions one of those symbols.
+    if possible_env.is_none() && conds.iter().any(|(_, c)| c.mentions_mobile_app()) {
+        use hir_def::preproc_condition::PreprocSymbol;
+
+        let mut mobile_runtimes = Vec::new();
+        if !server_false.is_empty() {
+            mobile_runtimes.push(PreprocSymbol::MobileAppClient);
+        }
+        if !server_true.is_empty() {
+            mobile_runtimes.push(PreprocSymbol::MobileAppServer);
+            mobile_runtimes.push(PreprocSymbol::MobileStandaloneServer);
+        }
+        for runtime in mobile_runtimes {
+            let row: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, cond)| {
+                    if cond.is_contradiction() {
+                        Some(false)
+                    } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                        Some(true)
+                    } else {
+                        cond.eval_mobile_app(runtime)
+                    }
+                })
+                .collect();
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
         }
     }
     seen.into_iter()
@@ -3098,51 +3156,6 @@ pub fn apply_branch_guard(
     }
 }
 
-/// Preserves richer read-site refinements from `base` (such as `Структура` fields or `Запрос`
-/// columns) when `narrowed` only confirms the same bare runtime type.
-fn preserve_base_refinement<DB: TypeKernelDb + ?Sized>(
-    db: &DB,
-    narrowed: TypeId,
-    base: TypeId,
-) -> TypeId {
-    let base_arms = arm_set_from_type_id(db, base);
-    if base_arms.is_empty() {
-        return narrowed;
-    }
-    let narrowed_arms = arm_set_from_type_id(db, narrowed);
-    if narrowed_arms.is_empty() {
-        return narrowed;
-    }
-    let mut out = Vec::with_capacity(narrowed_arms.len());
-    let mut changed = false;
-    for &arm in narrowed_arms.iter() {
-        let is_unrefined = match db.lookup_type(arm) {
-            TypeKind::Structure(f) => f.fields.is_none(),
-            TypeKind::Query { projections } => projections.is_empty(),
-            TypeKind::PlatformObject(_) => true,
-            _ => false,
-        };
-        if is_unrefined {
-            let matching: Vec<TypeId> = base_arms
-                .iter()
-                .copied()
-                .filter(|&b| b != arm && is_same_runtime_type(db, b, arm))
-                .collect();
-            if !matching.is_empty() {
-                out.extend(matching);
-                changed = true;
-                continue;
-            }
-        }
-        out.push(arm);
-    }
-    if changed {
-        narrowed_arms_type(db, &normalize_arms(db, out))
-    } else {
-        narrowed
-    }
-}
-
 pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     db: &DB,
     file_id: FileId,
@@ -3160,8 +3173,7 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     let Some(result) = db.narrow(file_id, owner) else {
         return base;
     };
-    narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
-        .map_or(base, |narrowed| preserve_base_refinement(db, narrowed, base))
+    narrowed_type_at(db, &result, body, expr_id.to_idx(), name).unwrap_or(base)
 }
 
 /// [`narrow_or_base`] for callers that hold the body's dataflow result and
@@ -3177,9 +3189,7 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    index
-        .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
-        .map_or(base, |narrowed| preserve_base_refinement(db, narrowed, base))
+    index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base)
 }
 
 /// The vertex whose roots cover the expression, the statement of that vertex holding it when the
