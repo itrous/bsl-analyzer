@@ -1,6 +1,8 @@
 mod clauses;
 mod context;
 mod diagnostics;
+#[cfg(test)]
+mod document_journal_tests;
 mod expr;
 mod from_clause;
 mod join_clause;

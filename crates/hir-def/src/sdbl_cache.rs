@@ -51,6 +51,10 @@ impl QueryMetadataResolver for DbSdblResolver<'_> {
     fn resolve_register(&self, mdo_type: MdoType, name: &str) -> Option<Arc<Register>> {
         self.db.resolve_register(self.file_id, mdo_type, name)
     }
+
+    fn document_journal_exists(&self, name: &str) -> Option<bool> {
+        self.db.document_journal_exists(self.file_id, name)
+    }
 }
 
 pub type SdblInFile = Vec<(SdblExprId, syntax::SdblQueryInfo)>;

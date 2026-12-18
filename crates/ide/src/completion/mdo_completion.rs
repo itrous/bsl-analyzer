@@ -768,6 +768,7 @@ mod tests {
             &root.to_string_lossy(),
             MetadataListingData {
                 common_attributes: Vec::new(),
+                document_journals: Vec::new(),
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
