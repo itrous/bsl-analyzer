@@ -1643,7 +1643,7 @@ fn nested_blocks(stmt: &Stmt) -> Vec<&[StmtIdx]> {
     }
 }
 
-fn is_loop(stmt: &Stmt) -> bool {
+fn stmt_is_loop(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::While { .. } | Stmt::For { .. } | Stmt::ForEach { .. })
 }
 
@@ -1705,7 +1705,7 @@ pub fn write_reaches_read_untested(
         return true;
     }
     order.iter().any(|candidate| {
-        is_loop(body.stmt_idx(*candidate))
+        stmt_is_loop(body.stmt_idx(*candidate))
             && stmt_covers_stmt(body, *candidate, use_stmt)
             && stmt_covers_stmt(body, *candidate, target)
     })
