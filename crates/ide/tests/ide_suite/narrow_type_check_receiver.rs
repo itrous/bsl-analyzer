@@ -2545,3 +2545,46 @@ fn write_through_documented_catalog_object_parameter_cancels_export_module_var_n
         "CFG narrowing must also drop Структура after Объект.Х = ... on СправочникОбъект"
     );
 }
+
+#[test]
+fn confirming_query_type_check_preserves_query_text_projection() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Новый Запрос;
+    Х.Текст = "ВЫБРАТЬ 1 КАК Поле";
+    Б = Х;
+    Если ТипЗнч(Х) = Тип("Запрос") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    for marker in ["Б = Х;", "А = Х;"] {
+        assert!(
+            matches!(
+                kind_of_name_at(text, marker, "А = ".len()),
+                hir::TypeKind::Query { projections } if projections.iter().any(Option::is_some)
+            ),
+            "confirming ТипЗнч(Х) = Тип(\"Запрос\") must keep query projection at {marker}"
+        );
+    }
+}
+
+#[test]
+fn query_text_dataflow_handles_greek_final_sigma_variable_name() {
+    let text = "Процедура Тест()\n\
+                \tΟΣ = Новый Запрос;\n\
+                \tΟΣ.Текст = \"ВЫБРАТЬ 1 КАК Поле\";\n\
+                \tΟΣ.Выполнить();\n\
+                КонецПроцедуры\n";
+    let (db, id) = setup(text);
+    let iface = hir::DefDatabase::module_interface(&db, hir::ModuleId::new(id));
+    let method = iface.methods().find(|m| m.name.as_str() == "Тест").expect("method Тест");
+    assert_eq!(
+        hir::executed_query_texts(&db, method.id).len(),
+        1,
+        "reaching_defs per-char folding must stay aligned with query_text_dataflow for ΟΣ"
+    );
+}

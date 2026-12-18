@@ -742,3 +742,16 @@ fn method_wrapped_in_contradictory_server_preproc_does_not_emit_lazy_operand_typ
         "a method wrapped in #Если Сервер / #Если Не Сервер is unreachable in every mode"
     );
 }
+
+#[test]
+fn not_undefined_guard_after_by_ref_call_does_not_resurrect_pre_call_undefined() {
+    let own = "Функция Подготовить(П)\n    П = 1;\n    Возврат Истина;\nКонецФункции\n\n";
+    let statements = format!(
+        "    Индекс = Неопределено;\n    Если Подготовить(Индекс) И Индекс <> Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    );
+    assert_eq!(
+        count_with(own, &statements),
+        0,
+        "after Подготовить(Индекс) rebinds Индекс, Индекс <> Неопределено must not fall back to pre-call Неопределено"
+    );
+}

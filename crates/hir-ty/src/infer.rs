@@ -5985,9 +5985,11 @@ impl<'db> InferenceContext<'db> {
                             defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
                         let mut found = match point {
                             EvalPoint::Header(header) => {
-                                defs.defs_for_var_at_header(&key, header)?
+                                defs.defs_for_var_at_header(name.as_str(), header)?
                             }
-                            EvalPoint::Stmt(_) => defs.defs_for_var_at_stmt(&key, use_stmt)?,
+                            EvalPoint::Stmt(_) => {
+                                defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                            }
                         };
                         // A path that never assigns the local gives no value of its own: what
                         // the walk vouches for is the values the body gives it.
@@ -5997,13 +5999,15 @@ impl<'db> InferenceContext<'db> {
                             });
                         }
                         if walk.weigh_possible_writes {
-                            found.extend(defs.possible_writes_at(point, &key).into_iter().filter(
-                                |def| {
-                                    crate::possible_writes::may_write_before(
-                                        &self.body, &defs, def, expr,
-                                    )
-                                },
-                            ));
+                            found.extend(
+                                defs.possible_writes_at(point, name.as_str()).into_iter().filter(
+                                    |def| {
+                                        crate::possible_writes::may_write_before(
+                                            &self.body, &defs, def, expr,
+                                        )
+                                    },
+                                ),
+                            );
                             // A possible write can lead back to this read through the callee's
                             // receiver. A cycle supplies no proof that the write is harmless.
                             walk.active.push(expr);
@@ -6037,9 +6041,9 @@ impl<'db> InferenceContext<'db> {
                     }
                     None => {
                         let point = self.read_point(use_stmt)?;
-                        let mut defs = self.reaching_definitions_at(point, &key)?;
+                        let mut defs = self.reaching_definitions_at(point, name.as_str())?;
                         let interrupted =
-                            self.writes_reaching_through_a_handler(point, &key, &defs)?;
+                            self.writes_reaching_through_a_handler(point, name.as_str(), &defs)?;
                         defs.extend(interrupted);
                         self.reaching_defs_of(defs)
                     }
@@ -6047,11 +6051,13 @@ impl<'db> InferenceContext<'db> {
                 // A write the analysis cannot read leaves a value no definition accounts for:
                 // the executable reaching definitions carry it as a possible write at the place
                 // that may perform it, so it reaches a read ordered after it and no other.
-                if !walk.inferred_leaves && self.rebinding_write_may_reach(expr, &key, use_stmt) {
+                if !walk.inferred_leaves
+                    && self.rebinding_write_may_reach(expr, name.as_str(), use_stmt)
+                {
                     return None;
                 }
                 let use_stmt = use_stmt.to_idx();
-                let sources = self.loop_aware_definitions(&key, use_stmt, reaching)?;
+                let sources = self.loop_aware_definitions(name.as_str(), use_stmt, reaching)?;
                 walk.active.push(expr);
                 let types = self.types_of_definitions(&sources, walk);
                 walk.active.pop();
@@ -6140,7 +6146,10 @@ impl<'db> InferenceContext<'db> {
             .stmts_iter()
             .filter_map(|(id, stmt)| match stmt {
                 Stmt::For { var, .. } | Stmt::ForEach { var, .. }
-                    if self.body.binding_idx(*var).name.as_str().fold_lower() == var_key =>
+                    if stdx::case::eq_ignore_case(
+                        self.body.binding_idx(*var).name.as_str(),
+                        var_key,
+                    ) =>
                 {
                     Some(id.to_idx())
                 }

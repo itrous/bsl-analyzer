@@ -287,15 +287,15 @@ pub trait HirDatabase: DefDatabase {
 
 ## Path-sensitive анализ (narrowing)
 
-Narrowing типов через `Если ТипЗнч(Х) = Тип("…")`, `Если Х <> Неопределено`,
-`ЗначениеЗаполнено(Х)` и составные `И`/`ИЛИ`/`Не` — самостоятельный
-path-sensitive анализ поверх CFG (`hir_ty::narrow::NarrowingTransfer` и
-`NarrowSolution`, латтис `NarrowValue::{Narrowed, Unknown, Base, Opaque}` на
-основе `dataflow::DataflowSolver` с `cfg::EdgeKind` и объединением по классам
-`#Если`). Результат — оверлей `narrow_query(file_id, owner)`, который
+Narrowing типов через `Если ТипЗнч(Х) = Тип("…")`, `Если Х <> Неопределено`
+и `ЗначениеЗаполнено(Х)` — самостоятельный path-sensitive анализ поверх CFG
+(`hir_ty::narrow::NarrowingTransfer` и `NarrowSolution`, латтис
+`NarrowValue::{Narrowed, Unknown, Base, Opaque}` на основе
+`dataflow::DataflowSolver` с `cfg::EdgeKind` и объединением по классам `#Если`).
+Результат — оверлей `narrow_query(file_id, owner)`, который
 `Semantics::type_of_expr` и `arg_diagnostics` мерджат с базовым типом выражения
 (в `arg_diagnostics` дополнительно работает внутривыраженческое сужение через
-ленивые `И`/`ИЛИ` и тернарное `?(Усл, А, Б)`). Для диагностики получателя
+ленивые `И`/`ИЛИ`/`Не` и тернарное `?(Усл, А, Б)`). Для диагностики получателя
 (`Х.Метод()` внутри `Если ТипЗнч(Х) = Тип("…")`) `InferenceContext` использует
 общие парсеры гардов и `GuardToReadRegion` из `hir_ty::narrow` без вызова
 `db.narrow` (чтобы не создавать цикл Salsa).
@@ -383,9 +383,9 @@ Feature flag `type_narrowing` в `bsl-analyzer.toml` даёт off-switch
   (`SdblType`); миграция на общий `TypeRef` не входит в скоуп BSL
   type system.
 - Narrowing-ограничения из [`ADR-01`](adr/ADR-01-narrowing.md):
-  внутривыраженческие `И`/`ИЛИ`/`?` в IDE `type_of_expr`, тонкое разбиение по
-  `#Если` вне тела метода, narrowing через границы вызовов, `Х Есть Справочник`,
-  cast-via-assignment.
+  составные `И`/`ИЛИ`/`Не` на рёбрах CFG и внутривыраженческие `И`/`ИЛИ`/`?` в
+  IDE `type_of_expr`, тонкое разбиение по `#Если` вне тела метода, narrowing
+  через границы вызовов, `Х Есть Справочник`, cast-via-assignment.
 
 ## Чего нет в модели (в отличие от rust-analyzer)
 

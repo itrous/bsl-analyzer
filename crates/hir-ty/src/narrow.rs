@@ -2366,7 +2366,10 @@ pub(crate) fn refine_by_expr_guards(
             }
         }
     }
-    let mut refined = if invalidated_input { raw_base } else { flow_ty };
+    if invalidated_input && surviving.is_empty() {
+        return raw_base;
+    }
+    let mut refined = if invalidated_input { db.unknown() } else { flow_ty };
     for (guard, holds) in surviving.into_iter().rev() {
         refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
@@ -3169,27 +3172,30 @@ pub fn apply_branch_guard(
     }
 }
 
-/// A confirming `ТипЗнч(Х) = Тип("Структура")` narrows to bare `Структура` without keys;
-/// when inference already resolved `base` at this exact read to a literal `Структура` with
-/// `structure_keys` fields (including `.Вставить` mutations — soft when conditional, closed when
-/// whole-body proven), keep that projection instead of downgrading it, while leaving `DocComment`
-/// parameter types behind after rebinding.
+/// A confirming `ТипЗнч(Х) = Тип("Структура")` / `Тип("Запрос")` narrows to a bare container
+/// without keys or query projections; when inference already resolved `base` at this exact read
+/// to a literal `Структура` with `structure_keys` fields (soft when conditional, closed when
+/// whole-body proven) or a `Запрос` with `query_text_dataflow` projections, keep that projection
+/// instead of downgrading it, while leaving `DocComment` parameter types behind after rebinding.
 pub(crate) fn prefer_refined_base<DB: TypeKernelDb + ?Sized>(
     db: &DB,
     narrowed: TypeId,
     base: TypeId,
 ) -> TypeId {
-    if matches!(db.lookup_type(narrowed), TypeKind::Structure(nf) if nf.fields.is_none())
-        && matches!(
-            db.lookup_type(base),
-            TypeKind::Structure(bf)
-                if bf.fields.is_some()
-                    && bf.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral)
-        )
-    {
-        base
-    } else {
-        narrowed
+    match (db.lookup_type(narrowed), db.lookup_type(base)) {
+        (TypeKind::Structure(nf), TypeKind::Structure(bf))
+            if nf.fields.is_none()
+                && bf.fields.is_some()
+                && bf.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral) =>
+        {
+            base
+        }
+        (TypeKind::Query { projections: np }, TypeKind::Query { projections: bp })
+            if np.iter().all(Option::is_none) && bp.iter().any(Option::is_some) =>
+        {
+            base
+        }
+        _ => narrowed,
     }
 }
 
