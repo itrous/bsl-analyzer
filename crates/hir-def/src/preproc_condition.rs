@@ -272,6 +272,23 @@ impl PreprocCondition {
         mask
     }
 
+    /// Like [`Self::possible_branch`], evaluated under a fixed infobase mode
+    /// (`server = true` for file-mode server execution or `server = false`).
+    pub fn possible_branch_in_mode(&self, remaining: &mut EnvFlags, server: bool) -> EnvFlags {
+        let mut mask = EnvFlags::EMPTY;
+        for env in remaining.iter() {
+            match self.eval_with(env, Some(server)) {
+                Some(true) => {
+                    mask = mask | env;
+                    *remaining = remaining.without(env);
+                }
+                Some(false) => {}
+                None => mask = mask | env,
+            }
+        }
+        mask
+    }
+
     /// Rough heap bytes owned by this node's boxed children. The node
     /// itself is inline in its owner (a `PreprocIfStmt` field, a slice
     /// element, or a parent's `Box`) and is counted there.

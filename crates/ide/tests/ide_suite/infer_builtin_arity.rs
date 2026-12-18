@@ -256,3 +256,24 @@ fn undocumented_method_parameters_are_accepted() {
     found.sort_unstable();
     assert_eq!(found, vec![2, 3], "one argument too many still fires");
 }
+
+#[test]
+fn unreachable_local_method_does_not_override_builtin_arity() {
+    let fixture = r#"
+//- /test.bsl
+#Если Сервер И Не Сервер Тогда
+Функция СтрДлина(А, Б)
+    Возврат 0;
+КонецФункции
+#КонецЕсли
+Процедура Тест()
+    Р = СтрДлина("abc");
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    assert_eq!(
+        arg_count_diags(&db, file_id),
+        Vec::<(usize, usize, usize)>::new(),
+        "an unreachable preprocessor-contradiction function must not override platform СтрДлина"
+    );
+}

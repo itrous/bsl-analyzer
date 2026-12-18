@@ -1895,3 +1895,155 @@ fn greek_sigma_casing_variants_match_between_guard_and_assignment() {
         "assignment via οσ (U+03C3) must invalidate checked receiver ΟΣ (U+03A3)"
     );
 }
+
+#[test]
+fn a_returning_branch_assignment_does_not_mask_a_self_alias_write() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест(Флаг) Экспорт
+    О = ЭтотОбъект;
+    Если Флаг Тогда
+        О = Новый Структура("Х", 0);
+        Возврат;
+    КонецЕсли;
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        О.Х = Новый Массив;
+        А = Х;
+        Б = Х.ВГраница();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        Vec::<String>::new(),
+        "О holds ЭтотОбъект on the fallthrough path so О.Х = Новый Массив must cancel checked-receiver narrowing"
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must also drop Структура after О.Х = Новый Массив"
+    );
+}
+
+#[test]
+fn mutually_exclusive_server_and_not_server_blocks_do_not_cancel_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Сменить(П)
+    П = 1;
+КонецПроцедуры
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+#Если Не Сервер Тогда
+        Сменить(Х);
+#КонецЕсли
+#Если Сервер Тогда
+        Х.НесуществующийМетод();
+#КонецЕсли
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "a by-ref write in #Если Не Сервер must not cancel a checked receiver in #Если Сервер"
+    );
+}
+
+#[test]
+fn an_enclosing_module_server_directive_excludes_an_inner_not_server_block() {
+    let text = r#"
+#Если Сервер Тогда
+Процедура Тест() Экспорт
+    Х = 1;
+#Если Не Сервер Тогда
+    Х = Неопределено;
+#КонецЕсли
+    А = Х;
+КонецПроцедуры
+#КонецЕсли
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Number(_)),
+        "inner #Если Не Сервер inside #Если Сервер method cannot compile: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_conditional_local_declaration_preserves_narrowing_after_a_call_in_the_same_block() {
+    let text = r#"
+Перем Х;
+
+Процедура Сменить()
+    Х = 1;
+КонецПроцедуры
+
+Процедура Тест(П) Экспорт
+#Если Сервер Тогда
+    Перем Х;
+    Х = П;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить();
+        А = Х;
+    КонецЕсли;
+#КонецЕсли
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Structure(_)),
+        "a conditional local Перем Х active in #Если Сервер must keep its narrowing across an argumentless call in the same block: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_module_variable_under_a_contradiction_directive_does_not_cancel_local_narrowing() {
+    let text = r#"
+#Если Сервер И Не Сервер Тогда
+Перем Х;
+#КонецЕсли
+
+Процедура Действие()
+    Возврат;
+КонецПроцедуры
+
+Процедура Тест(П) Экспорт
+    Х = П;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Действие();
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Structure(_)),
+        "an unreachable module Перем under #Если Сервер И Не Сервер must not treat local Х as module state: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_by_ref_call_on_final_sigma_parameter_does_not_invalidate_distinct_sigma_parameter() {
+    let text = "Процедура Сменить(П)\n\
+                \tП = 1;\n\
+                КонецПроцедуры\n\
+                Процедура Тест(ΟΣ, ος) Экспорт\n\
+                \tЕсли ТипЗнч(ΟΣ) = Тип(\"Структура\") Тогда\n\
+                \t\tСменить(ος);\n\
+                \t\tА = ΟΣ;\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let kind = kind_of_ident_at(text, "ΟΣ", "А = ΟΣ;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Structure(_)),
+        "passing distinct parameter ος (U+03C2) by reference must not invalidate ΟΣ (U+03A3): got {kind:?}"
+    );
+}

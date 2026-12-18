@@ -327,25 +327,41 @@ enum BareNameVerdict {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileEnvScope {
-    // This compact projection records which environments compile a statement, not
-    // the identity of the preprocessor branch that selected them. Consequently,
-    // separate branches with the same environment mask may overlap here; retaining
-    // branch provenance would need a richer (and more expensive) scope key.
+    // This compact projection records which environments compile a statement, plus the
+    // consistent `(env, server_mode)` valuations that admit it.
     definite: hir_def::execution_env::EnvFlags,
     possible: Option<hir_def::execution_env::EnvFlags>,
+    server_true: hir_def::execution_env::EnvFlags,
+    server_false: hir_def::execution_env::EnvFlags,
 }
 
 impl CompileEnvScope {
     fn may_overlap(self, other: Self) -> bool {
-        self.definite.intersects(other.definite)
+        let envs_overlap = self.definite.intersects(other.definite)
             || match (self.possible, other.possible) {
                 (Some(left), Some(right)) => left.intersects(right),
                 _ => true,
-            }
+            };
+        if !envs_overlap {
+            return false;
+        }
+        let both_have_modes = !(self.server_true.is_empty() && self.server_false.is_empty())
+            && !(other.server_true.is_empty() && other.server_false.is_empty());
+        if both_have_modes {
+            self.server_true.intersects(other.server_true)
+                || self.server_false.intersects(other.server_false)
+        } else {
+            true
+        }
     }
 
     fn unknown() -> Self {
-        Self { definite: hir_def::execution_env::EnvFlags::EMPTY, possible: None }
+        Self {
+            definite: hir_def::execution_env::EnvFlags::EMPTY,
+            possible: None,
+            server_true: hir_def::execution_env::EnvFlags::EMPTY,
+            server_false: hir_def::execution_env::EnvFlags::EMPTY,
+        }
     }
 }
 
@@ -369,6 +385,8 @@ struct BodyCompileScopes {
 struct PreprocBranchState {
     definite: hir_def::execution_env::EnvFlags,
     possible: hir_def::execution_env::EnvFlags,
+    server_true: hir_def::execution_env::EnvFlags,
+    server_false: hir_def::execution_env::EnvFlags,
     in_dead_branch: bool,
 }
 
@@ -379,12 +397,16 @@ struct PreprocBranchCursor {
     parent_dead: bool,
     remaining_definite: hir_def::execution_env::EnvFlags,
     remaining_possible: hir_def::execution_env::EnvFlags,
+    remaining_server_true: hir_def::execution_env::EnvFlags,
+    remaining_server_false: hir_def::execution_env::EnvFlags,
 }
 
 impl PreprocBranchCursor {
     fn new(
         parent_definite: hir_def::execution_env::EnvFlags,
         parent_possible: hir_def::execution_env::EnvFlags,
+        parent_server_true: hir_def::execution_env::EnvFlags,
+        parent_server_false: hir_def::execution_env::EnvFlags,
         parent_dead: bool,
     ) -> Self {
         Self {
@@ -392,6 +414,8 @@ impl PreprocBranchCursor {
             parent_dead,
             remaining_definite: parent_definite,
             remaining_possible: parent_possible,
+            remaining_server_true: parent_server_true,
+            remaining_server_false: parent_server_false,
         }
     }
 
@@ -401,17 +425,25 @@ impl PreprocBranchCursor {
     ) -> PreprocBranchState {
         use hir_def::execution_env::EnvFlags;
 
-        let (definite, possible, contradiction) = match condition {
+        let (definite, possible, server_true, server_false, contradiction) = match condition {
             Some(cond) => (
                 cond.narrow_branch(&mut self.remaining_definite),
                 cond.possible_branch(&mut self.remaining_possible),
+                cond.possible_branch_in_mode(&mut self.remaining_server_true, true),
+                cond.possible_branch_in_mode(&mut self.remaining_server_false, false),
                 cond.is_contradiction(),
             ),
             // A branch without a lowered condition (broken alignment) poisons
             // the rest of the chain, including `#Иначе`.
             None => {
                 self.remaining_definite = EnvFlags::EMPTY;
-                (EnvFlags::EMPTY, self.remaining_possible, false)
+                (
+                    EnvFlags::EMPTY,
+                    self.remaining_possible,
+                    self.remaining_server_true,
+                    self.remaining_server_false,
+                    false,
+                )
             }
         };
         // `contradiction` covers a body whose environment is unknown: a
@@ -420,7 +452,7 @@ impl PreprocBranchCursor {
         let in_dead_branch = self.parent_dead
             || contradiction
             || (!self.parent_possible.is_empty() && possible.is_empty());
-        PreprocBranchState { definite, possible, in_dead_branch }
+        PreprocBranchState { definite, possible, server_true, server_false, in_dead_branch }
     }
 
     fn enter_else(&self) -> PreprocBranchState {
@@ -431,6 +463,8 @@ impl PreprocBranchCursor {
         PreprocBranchState {
             definite: self.remaining_definite,
             possible: self.remaining_possible,
+            server_true: self.remaining_server_true,
+            server_false: self.remaining_server_false,
             in_dead_branch,
         }
     }
@@ -439,17 +473,20 @@ impl PreprocBranchCursor {
 fn collect_body_compile_scopes(
     body: &Body,
     stmts: &[StmtIdx],
-    definite: hir_def::execution_env::EnvFlags,
-    possible: hir_def::execution_env::EnvFlags,
-    in_dead_branch: bool,
+    state: PreprocBranchState,
     scopes: &mut BodyCompileScopes,
 ) {
     for &stmt_idx in stmts {
         let stmt_id = StmtId::from_idx(stmt_idx);
-        if !in_dead_branch {
+        if !state.in_dead_branch {
             scopes.statements.insert(
                 stmt_id,
-                CompileEnvScope { definite, possible: (!possible.is_empty()).then_some(possible) },
+                CompileEnvScope {
+                    definite: state.definite,
+                    possible: (!state.possible.is_empty()).then_some(state.possible),
+                    server_true: state.server_true,
+                    server_false: state.server_false,
+                },
             );
         }
 
@@ -471,109 +508,45 @@ fn collect_body_compile_scopes(
                 }
             }
             Stmt::If(if_stmt) => {
-                collect_body_compile_scopes(
-                    body,
-                    &if_stmt.then_branch,
-                    definite,
-                    possible,
-                    in_dead_branch,
-                    scopes,
-                );
+                collect_body_compile_scopes(body, &if_stmt.then_branch, state, scopes);
                 for (_, branch) in if_stmt.elsif_branches.iter() {
-                    collect_body_compile_scopes(
-                        body,
-                        branch,
-                        definite,
-                        possible,
-                        in_dead_branch,
-                        scopes,
-                    );
+                    collect_body_compile_scopes(body, branch, state, scopes);
                 }
                 if let Some(branch) = &if_stmt.else_branch {
-                    collect_body_compile_scopes(
-                        body,
-                        branch,
-                        definite,
-                        possible,
-                        in_dead_branch,
-                        scopes,
-                    );
+                    collect_body_compile_scopes(body, branch, state, scopes);
                 }
             }
             Stmt::PreprocIf(preproc) => {
-                let mut cursor = PreprocBranchCursor::new(definite, possible, in_dead_branch);
-                let branch_state = cursor.enter_condition(Some(&preproc.condition));
-                collect_body_compile_scopes(
-                    body,
-                    &preproc.then_branch,
-                    branch_state.definite,
-                    branch_state.possible,
-                    branch_state.in_dead_branch,
-                    scopes,
+                let mut cursor = PreprocBranchCursor::new(
+                    state.definite,
+                    state.possible,
+                    state.server_true,
+                    state.server_false,
+                    state.in_dead_branch,
                 );
+                let branch_state = cursor.enter_condition(Some(&preproc.condition));
+                collect_body_compile_scopes(body, &preproc.then_branch, branch_state, scopes);
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
                     let branch_state = cursor.enter_condition(preproc.elsif_conditions.get(idx));
-                    collect_body_compile_scopes(
-                        body,
-                        branch,
-                        branch_state.definite,
-                        branch_state.possible,
-                        branch_state.in_dead_branch,
-                        scopes,
-                    );
+                    collect_body_compile_scopes(body, branch, branch_state, scopes);
                 }
                 if let Some(branch) = &preproc.else_branch {
                     let branch_state = cursor.enter_else();
-                    collect_body_compile_scopes(
-                        body,
-                        branch,
-                        branch_state.definite,
-                        branch_state.possible,
-                        branch_state.in_dead_branch,
-                        scopes,
-                    );
+                    collect_body_compile_scopes(body, branch, branch_state, scopes);
                 }
             }
             Stmt::While { body: nested, .. } => {
-                collect_body_compile_scopes(
-                    body,
-                    nested,
-                    definite,
-                    possible,
-                    in_dead_branch,
-                    scopes,
-                );
+                collect_body_compile_scopes(body, nested, state, scopes);
             }
             Stmt::For { var, body: nested, .. } | Stmt::ForEach { var, body: nested, .. } => {
                 let name = &body.binding_idx(*var).name;
                 scopes.bindings.entry(NormName::intern(name.as_str())).or_default().push(stmt_id);
-                collect_body_compile_scopes(
-                    body,
-                    nested,
-                    definite,
-                    possible,
-                    in_dead_branch,
-                    scopes,
-                );
+                collect_body_compile_scopes(body, nested, state, scopes);
             }
             Stmt::Try { body: protected, except } => {
                 scopes.has_try = true;
-                collect_body_compile_scopes(
-                    body,
-                    protected,
-                    definite,
-                    possible,
-                    in_dead_branch,
-                    scopes,
-                );
-                collect_body_compile_scopes(
-                    body,
-                    except,
-                    definite,
-                    possible,
-                    in_dead_branch,
-                    scopes,
-                );
+                collect_body_compile_scopes(body, protected, state, scopes);
+                collect_body_compile_scopes(body, except, state, scopes);
             }
             _ => {}
         }
@@ -2108,6 +2081,33 @@ pub(crate) fn active_local_bindings_for_preproc(
     locals
 }
 
+/// Possible execution environments of `owner` in `file_id`, along with the environments
+/// compatible with `Сервер = true` and `Сервер = false` respectively (constrained by any
+/// module-level `#Если` enclosing `owner`).
+pub(crate) fn owner_possible_env_modes(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+) -> (
+    Option<hir_def::execution_env::EnvFlags>,
+    hir_def::execution_env::EnvFlags,
+    hir_def::execution_env::EnvFlags,
+) {
+    use hir_def::execution_env::{initial_server_mode_envs, EnvFlags};
+
+    let possible = owner_possible_env(db, file_id, owner);
+    let base = possible.unwrap_or(EnvFlags::ALL);
+    let (mut st, mut sf) = initial_server_mode_envs(base);
+    if let DefWithBodyId::Method(local_id) = owner {
+        let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
+        if let Some(decl) = db.interface_method(method) {
+            st = st & decl.preproc_server_true;
+            sf = sf & decl.preproc_server_false;
+        }
+    }
+    (possible, st, sf)
+}
+
 /// Possible execution environments of `owner` in `file_id`, or `None` when the module's
 /// environment is unknown (such as a standalone file without configuration metadata).
 pub(crate) fn owner_possible_env(
@@ -2175,24 +2175,6 @@ pub(crate) fn module_variable_names(
         }
     }
     out
-}
-
-/// Whether `base` in an assignment `base.<field> = ...` could evaluate to the current module's
-/// self object (`ЭтотОбъект` / `ЭтаФорма`) and therefore mutate an exported module-level `Перем`.
-///
-/// Only concrete types that can never be the module object (primitives, `Structure`, `Array`,
-/// `Map`, `ValueTable`, `Query`, etc.) rule out aliasing `ЭтотОбъект`; untyped expressions
-/// (`Unknown`/`Any`), `ThisObject`/`ThisManager`, metadata/form objects, or an unvisited
-/// expression (`None`) are conservatively treated as possible self-writes.
-pub(crate) fn expr_may_be_module_self(
-    db: &dyn TypeKernelDb,
-    expr_types: Option<&FxHashMap<ExprId, TypeId>>,
-    base: ExprIdx,
-) -> bool {
-    match expr_types.and_then(|map| map.get(&ExprId::from_idx(base)).copied()) {
-        Some(ty) => type_may_be_module_self(db, ty),
-        None => true,
-    }
 }
 
 pub(crate) fn type_may_be_module_self(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
@@ -2432,8 +2414,14 @@ impl<'db> InferenceContext<'db> {
                 Some(NormName::intern(name.as_str()))
             })
             .collect();
-        let possible_env =
-            if !with_body_env { None } else { owner_possible_env(db, file_id, owner) };
+        let (possible_env, initial_st, initial_sf) = if !with_body_env {
+            let (st, sf) = hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            );
+            (None, st, sf)
+        } else {
+            owner_possible_env_modes(db, file_id, owner)
+        };
         let body_env = if !with_body_env {
             hir_def::execution_env::EnvFlags::EMPTY
         } else {
@@ -2456,9 +2444,13 @@ impl<'db> InferenceContext<'db> {
         collect_body_compile_scopes(
             body,
             body.body_stmts_typed(),
-            body_env,
-            possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
-            possible_env.is_some_and(|possible| possible.is_empty()),
+            PreprocBranchState {
+                definite: body_env,
+                possible: possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
+                server_true: initial_st,
+                server_false: initial_sf,
+                in_dead_branch: possible_env.is_some_and(|possible| possible.is_empty()),
+            },
             &mut scopes,
         );
         let BodyCompileScopes {
@@ -2809,27 +2801,52 @@ impl<'db> InferenceContext<'db> {
         )
     }
 
-    /// Whether `name` is a method of the current module (or, under weaving, its paired
-    /// base) — a same-module method takes precedence over the global context, so the
-    /// bare global-export path must defer to it. Mirrors the same-module lookup the
-    /// `TypeKind::Unknown` call arm performs.
-    fn bare_module_method_exists(&self, name: &Name) -> bool {
-        let declared = match &self.local_symbols {
-            Some(symbols) => {
-                symbols.find_method(name).is_some()
-                    || self
-                        .effective_extension
-                        .is_some_and(|ext| self.db.interface_method_named(ext, name).is_some())
+    /// Whether `decl` is not dropped by a preprocessor contradiction and can compile in at least
+    /// one environment reachable by this body.
+    fn is_method_reachable_here(&self, decl: &hir_def::module_interface::MethodDecl) -> bool {
+        !decl.preproc_contradiction
+            && (self.possible_env.is_empty()
+                || (decl.preproc_env | decl.preproc_undecided).intersects(self.possible_env))
+    }
+
+    /// The first declaration of `name` in this module (or its effective extension / weaving base)
+    /// that is reachable in this body's compilation environment.
+    fn find_reachable_local_method(
+        &self,
+        name: &Name,
+    ) -> Option<Arc<hir_def::module_interface::MethodDecl>> {
+        let key = NormName::intern(name.as_str());
+        let first_in_module = |module: hir_def::ModuleId| {
+            self.db.interface_method_named(module, name)?;
+            let mut ordinal = 0u32;
+            while let Some(decl) = self.db.interface_method(hir_def::MethodId {
+                module,
+                local_id: hir_def::MethodKey { name: key, ordinal },
+            }) {
+                if self.is_method_reachable_here(&decl) {
+                    return Some(decl);
+                }
+                ordinal += 1;
             }
-            None => {
-                let module_id = hir_def::ModuleId::new(self.context_file_id);
-                self.db.interface_method_named(module_id, name).is_some()
-            }
+            None
         };
-        if declared {
-            return true;
-        }
-        self.weaving_base.is_some_and(|base| self.db.interface_method_named(base, name).is_some())
+        let declared = match &self.local_symbols {
+            Some(symbols) => symbols
+                .find_methods(name)
+                .into_iter()
+                .find(|m| self.is_method_reachable_here(m))
+                .map(|m| Arc::new(m.clone()))
+                .or_else(|| self.effective_extension.and_then(first_in_module)),
+            None => first_in_module(hir_def::ModuleId::new(self.context_file_id)),
+        };
+        declared.or_else(|| self.weaving_base.and_then(first_in_module))
+    }
+
+    /// Whether `name` is a reachable method of the current module (or, under weaving, its paired
+    /// base) — a same-module method takes precedence over the global context, so the
+    /// bare global-export and builtin paths must defer to it.
+    fn bare_module_method_exists(&self, name: &Name) -> bool {
+        self.find_reachable_local_method(name).is_some()
     }
 
     /// Resolve a bare `Имя(...)` call against the exported methods of the visible global
@@ -3733,39 +3750,17 @@ impl<'db> InferenceContext<'db> {
         // `Перем СтрДлина` leaves `СтрДлина("abcd")` calling the platform function
         // (checked on 8.3.17 and 8.3.27).
         let key = NormName::intern(name.as_str());
-        let possible_env = self.possible_env;
-        let method_reachable_here = |decl: &hir_def::module_interface::MethodDecl| -> bool {
-            !decl.preproc_contradiction
-                && (possible_env.is_empty()
-                    || (decl.preproc_env | decl.preproc_undecided).intersects(possible_env))
-        };
-        // Not through `resolve_name`: it answers `Builtin` first, and every name
-        // worth asking about here — `Тип` above all — is precisely a builtin, so
-        // the module would never be consulted.
-        let resolver = self.get_resolver();
-        if let Some(first) = resolver.resolve_module_method(self.db, name) {
-            let mut modules = vec![first.module];
-            if let Some(base) = self.weaving_base {
-                if base != first.module {
-                    modules.push(base);
-                }
-            }
-            for module in modules {
-                let mut ordinal = 0u32;
-                while let Some(decl) = self.db.interface_method(hir_def::MethodId {
-                    module,
-                    local_id: hir_def::MethodKey { name: key, ordinal },
-                }) {
-                    if method_reachable_here(&decl) {
-                        return true;
-                    }
-                    ordinal += 1;
-                }
-            }
+        if self.bare_module_method_exists(name) {
+            return true;
         }
+        let possible_env = self.possible_env;
         self.global_export_map().get(&key).is_some_and(|export| {
             export.variants.iter().any(|v| {
-                self.db.interface_method(v.method).is_none_or(|decl| method_reachable_here(&decl))
+                self.db.interface_method(v.method).is_none_or(|decl| {
+                    !decl.preproc_contradiction
+                        && (possible_env.is_empty()
+                            || (decl.preproc_env | decl.preproc_undecided).intersects(possible_env))
+                })
             })
         })
     }
@@ -5184,10 +5179,52 @@ impl<'db> InferenceContext<'db> {
                     if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
                         if let Expr::Field { base, field } = self.body.expr_idx(*target) {
                             if NormName::intern(field.as_str()) == target_norm
-                                && expr_may_be_module_self(self.db, Some(&self.expr_types), *base)
                                 && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
                             {
-                                return true;
+                                let ruled_out = match self.body.expr_idx(*base) {
+                                    Expr::New { .. } | Expr::Literal(_) => true,
+                                    Expr::Path(base_name) => {
+                                        let base_key = base_name.as_str().fold_lower();
+                                        defs.defs_for_var_at_stmt(&base_key, stmt_events.stmt)
+                                            .is_some_and(|base_defs| {
+                                                !base_defs.is_empty()
+                                                    && base_defs.iter().all(|d| {
+                                                        let DefSite::Assignment(def_raw) =
+                                                            d.def_site
+                                                        else {
+                                                            return false;
+                                                        };
+                                                        let def_stmt = StmtId::from_raw(def_raw);
+                                                        match self.body.stmt(def_stmt) {
+                                                            Stmt::Assign {
+                                                                target: def_target,
+                                                                value,
+                                                            } if matches!(
+                                                                self.body.expr_idx(*def_target),
+                                                                Expr::Path(_)
+                                                            ) && !matches!(
+                                                                self.body.expr_idx(*value),
+                                                                Expr::Path(_)
+                                                            ) =>
+                                                            {
+                                                                self.expr_types
+                                                                    .get(&ExprId::from_idx(*value))
+                                                                    .is_some_and(|&ty| {
+                                                                        !type_may_be_module_self(
+                                                                            self.db, ty,
+                                                                        )
+                                                                    })
+                                                            }
+                                                            _ => false,
+                                                        }
+                                                    })
+                                            })
+                                    }
+                                    _ => false,
+                                };
+                                if !ruled_out {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -6786,7 +6823,20 @@ impl<'db> InferenceContext<'db> {
                 let parent_possible = self.possible_env;
                 let parent_uncompiled = self.in_uncompiled_branch;
                 let parent_dead = self.in_dead_branch;
-                let mut cursor = PreprocBranchCursor::new(parent, parent_possible, parent_dead);
+                let (parent_st, parent_sf) = hir_def::execution_env::initial_server_mode_envs(
+                    if parent_possible.is_empty() {
+                        hir_def::execution_env::EnvFlags::ALL
+                    } else {
+                        parent_possible
+                    },
+                );
+                let mut cursor = PreprocBranchCursor::new(
+                    parent,
+                    parent_possible,
+                    parent_st,
+                    parent_sf,
+                    parent_dead,
+                );
                 let enter = |this: &mut Self, state: PreprocBranchState| {
                     this.body_env = state.definite;
                     this.possible_env = state.possible;
@@ -9323,7 +9373,8 @@ impl<'db> InferenceContext<'db> {
         args: &[ExprId],
         callee: ExprId,
     ) -> Option<TypeId> {
-        let method = self.find_local_method(name)?;
+        let method =
+            self.find_reachable_local_method(name).or_else(|| self.find_local_method(name))?;
 
         // Weaving-base fallbacks resolve into another file whose item tree does
         // not match `context_file_id` — the local directive check only makes
