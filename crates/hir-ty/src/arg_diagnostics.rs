@@ -8,7 +8,7 @@ use hir_def::hir::{Expr, ExprIdx, Stmt};
 use hir_def::{
     BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, ModuleId, Name, StmtId,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::CaseExt;
 use vfs::FileId;
 
@@ -137,6 +137,8 @@ fn body_arg_diagnostics(
     // bare name as an argument — the only shape narrowing can refine.
     let mut narrow: Option<Option<(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
+    // The guard callees a declaration takes over from the platform, asked once per body.
+    let mut shadowed_guards: FxHashSet<Name> = FxHashSet::default();
     let mut out = Vec::new();
     for binding in bindings {
         // A branch no environment of this body compiles never reaches the
@@ -146,6 +148,7 @@ fn body_arg_diagnostics(
             continue;
         }
         if narrowing_enabled && narrow.is_none() {
+            shadowed_guards = crate::narrow::shadowed_guard_callees(db, file_id, owner, body);
             let any_path_arg =
                 binding.args.iter().any(|arg_id| matches!(body.expr(*arg_id), Expr::Path(_)));
             if any_path_arg {
@@ -162,7 +165,16 @@ fn body_arg_diagnostics(
             .iter()
             .map(|arg_id| {
                 let base = expr_types.get(arg_id).copied().unwrap_or_else(|| db.unknown());
-                narrow_arg(db, narrowing_enabled, narrow_pair, body, *arg_id, base, &mut values)
+                narrow_arg(
+                    db,
+                    narrowing_enabled,
+                    narrow_pair,
+                    body,
+                    *arg_id,
+                    base,
+                    &mut values,
+                    &shadowed_guards,
+                )
             })
             .collect();
 
@@ -188,6 +200,10 @@ fn body_arg_diagnostics(
     out
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two predicates are the caller's answers; grouping would only rename them"
+)]
 fn narrow_arg(
     db: &dyn HirDatabase,
     narrowing_enabled: bool,
@@ -196,6 +212,7 @@ fn narrow_arg(
     expr_id: ExprId,
     base: TypeId,
     values: &mut DocumentedValues<'_>,
+    shadowed_guards: &FxHashSet<Name>,
 ) -> TypeId {
     if !narrowing_enabled {
         return base;
@@ -204,11 +221,20 @@ fn narrow_arg(
         return base;
     };
     let mut rebound = |name: &Name, within: ExprIdx| values.rebound_within(expr_id, name, within);
+    let mut guard_shadowed =
+        |callee: &Name| crate::narrow::is_guard_callee_shadowed(shadowed_guards, callee);
     match narrow {
         Some((result, index)) => {
             let flow =
                 index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
-            let flow = index.refine_by_ternary_guard(db, body, expr_id.to_idx(), name, flow);
+            let flow = index.refine_by_ternary_guard(
+                db,
+                body,
+                expr_id.to_idx(),
+                name,
+                flow,
+                &mut guard_shadowed,
+            );
             index.refine_by_short_circuit_guard(
                 db,
                 body,
@@ -216,11 +242,27 @@ fn narrow_arg(
                 name,
                 flow,
                 &mut rebound,
+                &mut guard_shadowed,
             )
         }
         None => {
-            let flow = refine_by_ternary_guard(db, body, expr_id.to_idx(), name, base);
-            refine_by_short_circuit_guard(db, body, expr_id.to_idx(), name, flow, &mut rebound)
+            let flow = refine_by_ternary_guard(
+                db,
+                body,
+                expr_id.to_idx(),
+                name,
+                base,
+                &mut guard_shadowed,
+            );
+            refine_by_short_circuit_guard(
+                db,
+                body,
+                expr_id.to_idx(),
+                name,
+                flow,
+                &mut rebound,
+                &mut guard_shadowed,
+            )
         }
     }
 }

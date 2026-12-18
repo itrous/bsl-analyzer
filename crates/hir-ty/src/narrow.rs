@@ -78,6 +78,27 @@ pub fn recognize_guard_callees(expr: ExprIdx, body: &Body) -> Option<(Guard, Gua
     }
 }
 
+/// [`recognize_guard`] for a guard whose callees are still the platform's: `shadowed` answers,
+/// for a callee as it is written, whether a declaration takes the name over. Such a guard is
+/// no guard at all, the way the dataflow's own recognition treats it.
+fn recognize_unshadowed_guard(
+    expr: ExprIdx,
+    body: &Body,
+    shadowed: &mut dyn FnMut(&Name) -> bool,
+) -> Option<Guard> {
+    let (guard, callees) = recognize_guard_callees(expr, body)?;
+    if callees.iter().any(&mut *shadowed) {
+        return None;
+    }
+    Some(guard)
+}
+
+/// Whether `callee` is among the already folded `shadowed` names, as
+/// [`shadowed_guard_callees`] returns them.
+pub(crate) fn is_guard_callee_shadowed(shadowed: &FxHashSet<Name>, callee: &Name) -> bool {
+    shadowed.contains(&fold_name(callee))
+}
+
 fn is_value_filled_name(name: &Name) -> bool {
     name.eq_ignore_case(&Name::new("ЗначениеЗаполнено"))
         || name.eq_ignore_case(&Name::new("ValueIsFilled"))
@@ -875,7 +896,7 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
 ///
 /// The question is the inference's own, so the answer is the one it gives for every other call
 /// of the same name; a body calling none of the guard names does not start it.
-fn shadowed_guard_callees(
+pub(crate) fn shadowed_guard_callees(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
@@ -1066,6 +1087,7 @@ pub fn refine_by_ternary_guard(
     expr_idx: ExprIdx,
     name: &Name,
     base: TypeId,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) -> TypeId {
     let mut refined = base;
     for (_, expr) in body.exprs_iter() {
@@ -1079,7 +1101,7 @@ pub fn refine_by_ternary_guard(
         } else {
             continue;
         };
-        let Some(guard) = recognize_guard(*condition, body) else {
+        let Some(guard) = recognize_unshadowed_guard(*condition, body, guard_shadowed) else {
             continue;
         };
         if !guard_var(&guard).eq_ignore_case(name) {
@@ -1132,6 +1154,7 @@ pub fn refine_by_short_circuit_guard(
     name: &Name,
     base: TypeId,
     may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) -> TypeId {
     let ops: Vec<ShortCircuit> = body
         .exprs_iter()
@@ -1141,7 +1164,16 @@ pub fn refine_by_short_circuit_guard(
             _ => None,
         })
         .collect();
-    refine_through_short_circuits(db, body, &ops, expr_idx, name, base, may_have_been_rebound)
+    refine_through_short_circuits(
+        db,
+        body,
+        &ops,
+        expr_idx,
+        name,
+        base,
+        may_have_been_rebound,
+        guard_shadowed,
+    )
 }
 
 /// What the walk to a read meets, in the order the platform evaluates it.
@@ -1173,6 +1205,10 @@ enum LazyEvent {
 ///
 /// An operator whose left operand holds the read lends it nothing: that operand is evaluated
 /// before the operator decides anything.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two predicates are the caller's answers; grouping would only rename them"
+)]
 fn refine_through_short_circuits(
     db: &dyn TypeKernelDb,
     body: &Body,
@@ -1181,6 +1217,7 @@ fn refine_through_short_circuits(
     name: &Name,
     base: TypeId,
     may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) -> TypeId {
     // The outermost operator is the one with the longest way down to the read.
     let mut outermost: Option<(&ShortCircuit, Vec<ExprIdx>)> = None;
@@ -1198,7 +1235,7 @@ fn refine_through_short_circuits(
     };
 
     let mut events = Vec::new();
-    walk_lazy_operands(body, *lhs, *rhs, *is_and, &path, name, &mut events);
+    walk_lazy_operands(body, (*lhs, *rhs, *is_and), &path, name, &mut events, guard_shadowed);
 
     let Some(first_fact) = events.iter().position(|event| matches!(event, LazyEvent::Fact(..)))
     else {
@@ -1268,38 +1305,50 @@ fn push_hazard(body: &Body, node: ExprIdx, events: &mut Vec<LazyEvent>) {
 /// holds it.
 fn walk_lazy_operands(
     body: &Body,
-    lhs: ExprIdx,
-    rhs: ExprIdx,
-    is_and: bool,
+    (lhs, rhs, is_and): ShortCircuit,
     path: &[ExprIdx],
     name: &Name,
     events: &mut Vec<LazyEvent>,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) {
     if path[0] == rhs {
         // The right operand is reached only past the left one, which proved its facts.
-        operand_events(body, lhs, is_and, name, events);
+        operand_events(body, lhs, is_and, name, events, guard_shadowed);
     } else {
         debug_assert_eq!(path[0], lhs);
     }
-    walk_to_read(body, path, name, events);
+    walk_to_read(body, path, name, events, guard_shadowed);
 }
 
 /// Events of the expressions evaluated before the read inside `path[0]`, which holds it.
-fn walk_to_read(body: &Body, path: &[ExprIdx], name: &Name, events: &mut Vec<LazyEvent>) {
+fn walk_to_read(
+    body: &Body,
+    path: &[ExprIdx],
+    name: &Name,
+    events: &mut Vec<LazyEvent>,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+) {
     let [expr, next, ..] = path else {
         return;
     };
     if let Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } =
         body.expr_idx(*expr)
     {
-        walk_lazy_operands(body, *lhs, *rhs, *op == BinaryOp::And, &path[1..], name, events);
+        walk_lazy_operands(
+            body,
+            (*lhs, *rhs, *op == BinaryOp::And),
+            &path[1..],
+            name,
+            events,
+            guard_shadowed,
+        );
         return;
     }
     let mut children = Vec::new();
     for_each_expr_child(body, *expr, &mut |child| children.push(child));
     for child in children {
         if child == *next {
-            walk_to_read(body, &path[1..], name, events);
+            walk_to_read(body, &path[1..], name, events, guard_shadowed);
             return;
         }
         push_hazard(body, child, events);
@@ -1314,8 +1363,9 @@ fn operand_events(
     truth: bool,
     name: &Name,
     events: &mut Vec<LazyEvent>,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) {
-    if let Some(guard) = recognize_guard(cond, body) {
+    if let Some(guard) = recognize_unshadowed_guard(cond, body, guard_shadowed) {
         if guard_var(&guard).eq_ignore_case(name) {
             events.push(LazyEvent::Fact(guard, truth));
         }
@@ -1326,8 +1376,8 @@ fn operand_events(
     {
         let both = if *op == BinaryOp::And { truth } else { !truth };
         if both {
-            operand_events(body, *lhs, truth, name, events);
-            operand_events(body, *rhs, truth, name, events);
+            operand_events(body, *lhs, truth, name, events, guard_shadowed);
+            operand_events(body, *rhs, truth, name, events, guard_shadowed);
             return;
         }
     }
@@ -1933,6 +1983,10 @@ impl NarrowExprIndex {
     }
 
     /// Indexed equivalent of [`refine_by_short_circuit_guard`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the two predicates are the caller's answers; grouping would only rename them"
+    )]
     pub fn refine_by_short_circuit_guard(
         &self,
         db: &dyn TypeKernelDb,
@@ -1941,6 +1995,7 @@ impl NarrowExprIndex {
         name: &Name,
         base: TypeId,
         may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+        guard_shadowed: &mut dyn FnMut(&Name) -> bool,
     ) -> TypeId {
         if self.short_circuit_ops.is_empty() {
             return base;
@@ -1953,6 +2008,7 @@ impl NarrowExprIndex {
             name,
             base,
             may_have_been_rebound,
+            guard_shadowed,
         )
     }
 
@@ -1964,6 +2020,7 @@ impl NarrowExprIndex {
         expr_idx: ExprIdx,
         name: &Name,
         base: TypeId,
+        guard_shadowed: &mut dyn FnMut(&Name) -> bool,
     ) -> TypeId {
         if self.ternaries.is_empty() {
             return base;
@@ -1977,7 +2034,7 @@ impl NarrowExprIndex {
             } else {
                 continue;
             };
-            let Some(guard) = recognize_guard(condition, body) else {
+            let Some(guard) = recognize_unshadowed_guard(condition, body, guard_shadowed) else {
                 continue;
             };
             if !guard_var(&guard).eq_ignore_case(name) {
@@ -2810,7 +2867,15 @@ mod tests {
     }
 
     fn refined_use(db: &dyn TypeKernelDb, b: &ExprBuilder, x: ExprIdx, base: TypeId) -> TypeId {
-        refine_by_short_circuit_guard(db, &b.body, x, &Name::new("Х"), base, &mut |_, _| false)
+        refine_by_short_circuit_guard(
+            db,
+            &b.body,
+            x,
+            &Name::new("Х"),
+            base,
+            &mut |_, _| false,
+            &mut |_| false,
+        )
     }
 
     #[test]

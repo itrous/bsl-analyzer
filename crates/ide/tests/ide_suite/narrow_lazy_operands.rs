@@ -380,3 +380,50 @@ fn an_inequality_with_undefined_leaves_a_plain_value_alone() {
         plain_mismatches(&format!("    Х = ?(Индекс <> Неопределено, {USE}, Ложь);\n")).is_empty()
     );
 }
+
+// A module that declares its own `ТипЗнч` takes the name over from the platform: the call reads
+// like a guard but is that function's result, so the operand proves nothing about `Индекс`.
+
+const OWN_TYPE_OF: &str =
+    "Функция ТипЗнч(Знач Значение) Экспорт\n    Возврат Истина;\nКонецФункции\n\n";
+
+/// `body` with the module's own `ТипЗнч` ahead of the procedure, or the same module without it.
+fn count_with(own: &str, statements: &str) -> usize {
+    let text = body(statements).replace("//- /test.bsl\n", &format!("//- /test.bsl\n{own}"));
+    let (db, file_id) = setup(&text);
+    mismatches(&db, file_id).len()
+}
+
+#[test]
+fn a_module_type_of_function_in_a_lazy_operand_proves_nothing_about_the_value() {
+    let statements = format!("    Если {NUMBER} И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1, "the module's call narrowed");
+}
+
+/// Control: the same module without its own `ТипЗнч` narrows, so the fixture reaches the guard.
+#[test]
+fn the_same_lazy_operand_without_a_module_type_of_function_narrows_the_value() {
+    let statements = format!("    Если {NUMBER} И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with("", &statements), 0);
+}
+
+/// The `ИЛИ` mirror reaches the same code through the negated check.
+#[test]
+fn a_module_type_of_function_in_a_lazy_or_proves_nothing_about_the_value() {
+    let statements = format!("    Если {NOT_NUMBER} ИЛИ {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1);
+    assert_eq!(count_with("", &statements), 0);
+}
+
+#[test]
+fn a_module_type_of_function_in_a_ternary_condition_proves_nothing_about_the_value() {
+    let statements = format!("    Х = ?({NUMBER}, {USE}, Ложь);\n");
+    assert_eq!(count_with(OWN_TYPE_OF, &statements), 1, "the module's call narrowed");
+}
+
+/// Control: the same ternary without its own `ТипЗнч` narrows its arm.
+#[test]
+fn the_same_ternary_without_a_module_type_of_function_narrows_the_value() {
+    let statements = format!("    Х = ?({NUMBER}, {USE}, Ложь);\n");
+    assert_eq!(count_with("", &statements), 0);
+}
