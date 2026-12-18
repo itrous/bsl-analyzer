@@ -76,17 +76,19 @@ fn load_from_directory_impl(
         );
     }
 
-    let loaded = off_exclusive_pool(|| {
-        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
-    });
-    let mut config = build_configuration(loaded);
-    if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+    let header_path = bsl_conventions::find_stored_child_ci_in(
         &scope,
         path,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    )
-    .and_then(|file| stdx::read_gate::read_to_string(file).ok())
-    .and_then(|xml| Configuration::from_xml_str(&xml).ok())
+    );
+    let has_configuration_header = header_path.is_some();
+    let loaded = off_exclusive_pool(|| {
+        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+    });
+    let mut config = build_configuration(loaded, has_configuration_header);
+    if let Some(header) = header_path
+        .and_then(|file| stdx::read_gate::read_to_string(file).ok())
+        .and_then(|xml| Configuration::from_xml_str(&xml).ok())
     {
         config.apply_source_header(&header);
     }
@@ -492,7 +494,7 @@ fn load_all_metadata_parallel(
     result
 }
 
-fn build_configuration(loaded: LoadedMetadata) -> Configuration {
+fn build_configuration(loaded: LoadedMetadata, has_configuration_header: bool) -> Configuration {
     let mut config = Configuration::new("Configuration");
     let objects = [
         loaded.catalogs.len(),
@@ -596,7 +598,9 @@ fn build_configuration(loaded: LoadedMetadata) -> Configuration {
         config.add_subsystem(subsystem);
     }
     config.apply_common_attributes(&loaded.common_attributes);
-    config.set_document_journals(loaded.document_journals);
+    if has_configuration_header {
+        config.set_document_journals(loaded.document_journals);
+    }
 
     config
 }
@@ -1533,7 +1537,7 @@ pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> V
     let dir = collection_dir(tree, root, "DocumentJournals");
     let mut names: Vec<String> =
         loose_xml_children(tree, &dir).into_iter().map(|(name, _)| name).collect();
-    names.sort_by_key(|name| name.fold_lower());
+    names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
     let mut unique: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
         if !unique.iter().any(|known| eq_ignore_case(known, &name)) {
@@ -2509,13 +2513,26 @@ mod tests {
     #[test]
     fn journal_names_that_lookup_as_different_are_not_deduplicated() {
         let dir = PathBuf::from("root").join("DocumentJournals");
-        let tree =
-            bsl_conventions::PathSetTree::from_files([dir.join("AΣ.xml"), dir.join("aς.xml")]);
+        let files = [dir.join("AΣ.xml"), dir.join("aς.xml")];
+        let scan = |paths: [PathBuf; 2]| {
+            discover_document_journal_structure(
+                Path::new("root"),
+                &bsl_conventions::PathSetTree::from_files(paths),
+            )
+        };
 
-        let names = discover_document_journal_structure(Path::new("root"), &tree);
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names.contains(&"AΣ".to_string()), "{names:?}");
-        assert!(names.contains(&"aς".to_string()), "{names:?}");
+        let names = scan(files.clone());
+        assert_eq!(names, ["AΣ", "aς"]);
+        assert_eq!(names, scan([files[1].clone(), files[0].clone()]));
+    }
+
+    #[test]
+    fn a_source_only_root_without_configuration_header_cannot_prove_journal_absence() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+
+        let config = load_from_directory(root.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
     }
 
     #[test]

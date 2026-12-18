@@ -116,6 +116,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     struct RootDiscovery {
         root_string: String,
         header: Option<PathBuf>,
+        describes_configuration: bool,
         read_metadata: Vec<PathBuf>,
         mdos: Vec<bsl_metadata::DiscoveredMdo>,
         defined_types: Vec<bsl_metadata::DiscoveredDefinedType>,
@@ -137,6 +138,13 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let discoveries: Vec<RootDiscovery> = prepared_roots
         .iter()
         .map(|(kind, root_path, _)| {
+            let header = bsl_conventions::find_stored_child_ci_in(
+                &tree,
+                root_path,
+                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+            );
+            let describes_configuration =
+                !matches!(kind, ide_db::metadata::RootKind::Base) || header.is_some();
             let mut mdos = bsl_metadata::discover_metadata_structure(root_path, &tree);
             mdos.extend(bsl_metadata::discover_register_structure(root_path, &tree));
             // An export root lists nothing by collection: its one object is
@@ -148,11 +156,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             }
             RootDiscovery {
                 root_string: root_path.to_string_lossy().to_string(),
-                header: bsl_conventions::find_stored_child_ci_in(
-                    &tree,
-                    root_path,
-                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-                ),
+                header,
+                describes_configuration,
                 read_metadata: bsl_metadata::loader::discover_read_metadata_files(root_path, &tree),
                 mdos,
                 defined_types: bsl_metadata::discover_defined_type_structure(root_path, &tree),
@@ -251,6 +256,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     // `intern_metadata_file` returns `None` and the MDO is dropped.
     vfs.with_write(|vfs| {
         for d in discoveries {
+            let describes_configuration = d.describes_configuration;
             if let Some(header) = &d.header {
                 intern_metadata_file(
                     vfs,
@@ -470,23 +476,25 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             }
             let document_journals =
                 d.document_journals.into_iter().map(|name| DocumentJournalEntry { name }).collect();
-            listings.push(RootStructureListing {
-                root: d.root_string,
-                data: MetadataListingData {
-                    common_attributes,
-                    document_journals,
-                    entries,
-                    defined_types,
-                    common_modules,
-                    event_subscriptions,
-                    scheduled_jobs,
-                    roles,
-                    http_services,
-                    web_services,
-                    integration_services,
-                    subsystems,
-                },
-            });
+            if describes_configuration {
+                listings.push(RootStructureListing {
+                    root: d.root_string,
+                    data: MetadataListingData {
+                        common_attributes,
+                        document_journals,
+                        entries,
+                        defined_types,
+                        common_modules,
+                        event_subscriptions,
+                        scheduled_jobs,
+                        roles,
+                        http_services,
+                        web_services,
+                        integration_services,
+                        subsystems,
+                    },
+                });
+            }
         }
     });
 
@@ -611,11 +619,14 @@ pub fn refresh_metadata_substrate(
                     &mut revisions,
                 );
             }
-            if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+            let header = bsl_conventions::find_stored_child_ci_in(
                 &tree,
                 root,
                 bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            ) {
+            );
+            let publishes_listing =
+                !matches!(kind, ide_db::metadata::RootKind::Base) || header.is_some();
+            if let Some(header) = header {
                 if enroll_refresh(
                     vfs,
                     &header,
@@ -860,23 +871,25 @@ pub fn refresh_metadata_substrate(
                 .into_iter()
                 .map(|name| DocumentJournalEntry { name })
                 .collect();
-            listings.push(RootStructureListing {
-                root: root.to_string_lossy().to_string(),
-                data: MetadataListingData {
-                    common_attributes,
-                    document_journals,
-                    entries,
-                    defined_types,
-                    common_modules,
-                    event_subscriptions,
-                    scheduled_jobs,
-                    roles,
-                    http_services,
-                    web_services,
-                    integration_services,
-                    subsystems,
-                },
-            });
+            if publishes_listing {
+                listings.push(RootStructureListing {
+                    root: root.to_string_lossy().to_string(),
+                    data: MetadataListingData {
+                        common_attributes,
+                        document_journals,
+                        entries,
+                        defined_types,
+                        common_modules,
+                        event_subscriptions,
+                        scheduled_jobs,
+                        roles,
+                        http_services,
+                        web_services,
+                        integration_services,
+                        subsystems,
+                    },
+                });
+            }
         }
     });
 
@@ -1159,6 +1172,22 @@ mod tests {
         let independent = view.database().configuration_for_root(&other);
         assert_eq!(independent.name(), "Other");
         assert_eq!(independent.compatibility_mode(), Some("Version8_3_27"));
+    }
+
+    #[test]
+    fn a_source_only_root_does_not_publish_an_empty_journal_list() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("sources");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        host.bootstrap_metadata_substrate(&vfs);
+
+        assert!(host.raw_database().metadata_listing(&root.to_string_lossy()).is_none());
+        let config = host.raw_database().configuration_for_root(&root);
+        assert_eq!(config.has_document_journal("Продажи"), None);
     }
 
     #[test]
