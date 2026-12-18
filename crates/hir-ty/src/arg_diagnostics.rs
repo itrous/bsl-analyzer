@@ -9,7 +9,6 @@ use hir_def::{
     BindingId, DefWithBodyId, ExprId, IdConversion, MethodId, MethodIdInput, ModuleId, Name, StmtId,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use stdx::case::CaseExt;
 use vfs::FileId;
 
 use bsl_types::builders::Builders;
@@ -413,7 +412,7 @@ impl<'a> DocumentedValues<'a> {
             self.body,
             self.bindings,
             &defs,
-            &name.fold_lower(),
+            name,
             read,
             stmt,
         )
@@ -446,33 +445,11 @@ impl<'a> DocumentedValues<'a> {
         let Some(stmt) = index.get(read.into_raw().into_u32() as usize).copied().flatten() else {
             return true;
         };
-        let target_norm = intern::NormName::intern(name.as_str());
-        let is_fast_ident = name
-            .as_str()
-            .chars()
-            .all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'));
-        let mut keys = vec![name.as_str().fold_lower()];
-        if !is_fast_ident {
-            for (_, expr) in self.body.exprs_iter() {
-                if let Expr::Path(n) = expr {
-                    if intern::NormName::intern(n.as_str()) == target_norm {
-                        let folded = n.as_str().fold_lower();
-                        if !keys.contains(&folded) {
-                            keys.push(folded);
-                        }
-                    }
-                }
-            }
-        }
-        let mut reaching = Vec::new();
-        for key in &keys {
-            let Some(part) =
-                crate::possible_writes::defs_reaching_read(self.body, &defs, key, read, stmt)
-            else {
-                return true;
-            };
-            reaching.extend(part);
-        }
+        let Some(reaching) =
+            crate::possible_writes::defs_reaching_read(self.body, &defs, name.as_str(), read, stmt)
+        else {
+            return true;
+        };
         let rebound_by_arg = reaching.iter().any(|def| {
             let DefSite::MayWrite(id) = def.def_site else {
                 return false;
@@ -486,14 +463,7 @@ impl<'a> DocumentedValues<'a> {
                 return false;
             }
             match defs.write(id).map(|write| write.kind) {
-                Some(WriteEventKind::Argument { call, arg, .. }) => {
-                    if !is_fast_ident {
-                        if let Expr::Path(arg_name) = self.body.expr(arg) {
-                            if intern::NormName::intern(arg_name.as_str()) != target_norm {
-                                return false;
-                            }
-                        }
-                    }
+                Some(WriteEventKind::Argument { call, .. }) => {
                     crate::narrow::expr_covers_expr(self.body, within, call.to_idx())
                 }
                 Some(WriteEventKind::Execute) => false,
@@ -503,39 +473,17 @@ impl<'a> DocumentedValues<'a> {
         if rebound_by_arg {
             return true;
         }
+        let target_norm = intern::NormName::intern(name.as_str());
         if module_vars.contains(&Name::new(target_norm.as_str())) {
-            let read_point = defs
-                .events()
-                .point_of(read)
-                .unwrap_or(hir_def::body::events::EvalPoint::Stmt(stmt));
-            let mutates = defs.events().stmts().iter().any(|stmt_events| {
-                stmt_events.roots.iter().any(|root| {
-                    root.point == read_point
-                        && root.calls.iter().any(|c| {
-                            !matches!(self.body.expr(c.call), Expr::New { .. })
-                                && !crate::narrow::is_unshadowed_guard_call(
-                                    self.body,
-                                    c.call,
-                                    shadowed_guards,
-                                )
-                                && narrow_solution
-                                    .is_none_or(|sol| sol.call_may_rebind(c.call.to_idx(), name))
-                                && crate::narrow::expr_covers_expr(
-                                    self.body,
-                                    within,
-                                    c.call.to_idx(),
-                                )
-                                && !crate::narrow::expr_covers_expr(
-                                    self.body,
-                                    c.call.to_idx(),
-                                    read.to_idx(),
-                                )
-                                && !crate::possible_writes::cannot_write_before_read(
-                                    self.body, c.call, read,
-                                )
-                        })
-                })
-            });
+            let mutates = match narrow_solution {
+                Some(sol) => sol.expr_has_rebound_call_before_read(self.body, within, read, name),
+                None => crate::narrow::expr_has_mutating_call_before_read(
+                    self.body,
+                    within,
+                    read,
+                    shadowed_guards,
+                ),
+            };
             if mutates {
                 return true;
             }

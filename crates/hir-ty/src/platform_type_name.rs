@@ -184,6 +184,27 @@ const NON_CORPUS_SINGLETONS: &[(&str, &str)] = &[
     ("РеквизитФормыКоллекция", "FormAttributeCollection"),
 ];
 
+const MODULE_BACKED_SINGLETONS: &[(&str, &str)] = &[
+    (crate::form_self::ORDINARY_FORM_TYPE_NAME, "Form"),
+    ("УправляемаяФорма", "ManagedForm"),
+    (crate::form_self::FORM_TYPE_NAME, "ClientApplicationForm"),
+    ("ФормаУправляемогоПриложения", "ManagedApplicationForm"),
+    ("НаборЗаписей", "RecordSet"),
+    ("НаборЗаписейРегистра", "RegisterRecordSet"),
+    ("КонстантаМенеджерЗначения", "ConstantValueManager"),
+    ("ОбщийМодуль", "CommonModule"),
+];
+
+/// Whether a nominal `PlatformObject` name denotes a module-backed value whose export
+/// properties can alias a module-level `Перем` (`ЭтотОбъект`, `ЭтаФорма`, manager,
+/// record set, or common module).
+pub(crate) fn is_module_backed_platform_object_name(name: &str) -> bool {
+    OBJECT_NAMES.iter().any(|(_, ru, en)| name_eq_ci(name, ru, en))
+        || MANAGER_NAMES.iter().any(|(_, ru, en)| name_eq_ci(name, ru, en))
+        || is_register_record_family(name)
+        || MODULE_BACKED_SINGLETONS.iter().any(|(ru, en)| name_eq_ci(name, ru, en))
+}
+
 /// The exactly-named half of [`is_known_non_corpus_type_name`]. Everything that
 /// predicate matches beyond this is a guess about the platform — a prefix/suffix
 /// shape, or a prefix × suffix product whose members are not all real types

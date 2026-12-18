@@ -2515,3 +2515,33 @@ fn confirming_structure_check_keeps_structure_type_past_returning_branch_overwri
         "returning branch Х = 1 must not override proven Structure type on remaining path"
     );
 }
+
+#[test]
+fn write_through_documented_catalog_object_parameter_cancels_export_module_var_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+// Параметры:
+//   Объект - СправочникОбъект - редактируемый объект.
+Процедура Тест(Объект) Экспорт
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Объект.Х = Новый Массив;
+        А = Х.ВГраница();
+        Б = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "writing Объект.Х through a СправочникОбъект parameter may mutate export Перем Х: {:?}",
+        unresolved(text)
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "Б = Х;", "Б = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must also drop Структура after Объект.Х = ... on СправочникОбъект"
+    );
+}

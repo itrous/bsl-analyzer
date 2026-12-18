@@ -5,7 +5,7 @@ use crate::{Diagnostic, DiagnosticCode};
 use hir::LocalRange;
 use hir::{BindingId, ExprId, IdConversion, StmtId};
 use std::collections::{HashSet, VecDeque};
-use stdx::case::{eq_ignore_case, CaseExt};
+use stdx::case::{eq_ignore_case, fold_lower_per_char};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -42,7 +42,7 @@ pub fn from_hir(
 
     let reaching_defs_result = ctx.reaching_definitions()?;
     let reaching_defs_set = reaching_defs_result.defs_before_stmt(stmt_id)?;
-    let param_name_lower = param_name.fold_lower();
+    let param_name_lower = fold_lower_per_char(param_name);
     let param_definitions: Vec<_> =
         reaching_defs_set.iter().filter(|def| def.var_name.as_str() == param_name_lower).collect();
 

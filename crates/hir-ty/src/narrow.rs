@@ -4,7 +4,6 @@ use hir_def::body::events::{for_each_expr_child, for_each_stmt_expr_root};
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, Literal, Stmt};
 use hir_def::{DefWithBodyId, ExprId, IdConversion, MethodIdInput, ModuleId, Name};
-use stdx::case::CaseExt;
 
 use bsl_types::builders::Builders;
 use bsl_types::facet::DateComponent;
@@ -893,44 +892,32 @@ impl<'db> NarrowingTransfer<'db> {
                     let next = self.infer_rhs_value(*value, state, body);
                     Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
-                Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
-                    let field_norm = intern::NormName::intern(field.as_str());
-                    if self.own_module_vars.contains(&field_norm)
-                        && !self.base_ruled_out_as_module_self(*base, state, body)
+                _ if !self.own_module_vars.is_empty() => {
+                    if let Some((base, write_target)) =
+                        crate::infer::classify_self_write_target(body, *target)
                     {
-                        Self::set_and_notify(
-                            state,
-                            Name::new(field_norm.as_str()),
-                            NarrowValue::Opaque(Box::new([])),
-                            on_change,
-                        );
-                    }
-                }
-                Expr::Index { base, index }
-                    if !self.own_module_vars.is_empty()
-                        && !self.base_ruled_out_as_module_self(*base, state, body) =>
-                {
-                    match body.expr_idx(*index) {
-                        Expr::Literal(Literal::String(key)) => {
-                            let key_norm = intern::NormName::intern(key.as_str());
-                            if self.own_module_vars.contains(&key_norm) {
-                                Self::set_and_notify(
-                                    state,
-                                    Name::new(key_norm.as_str()),
-                                    NarrowValue::Opaque(Box::new([])),
-                                    on_change,
-                                );
-                            }
-                        }
-                        Expr::Literal(_) => {}
-                        _ => {
-                            for &var_norm in &self.own_module_vars {
-                                Self::set_and_notify(
-                                    state,
-                                    Name::new(var_norm.as_str()),
-                                    NarrowValue::Opaque(Box::new([])),
-                                    on_change,
-                                );
+                        if !self.base_ruled_out_as_module_self(base, state, body) {
+                            match write_target {
+                                crate::infer::SelfWriteTarget::Name(var_norm) => {
+                                    if self.own_module_vars.contains(&var_norm) {
+                                        Self::set_and_notify(
+                                            state,
+                                            Name::new(var_norm.as_str()),
+                                            NarrowValue::Opaque(Box::new([])),
+                                            on_change,
+                                        );
+                                    }
+                                }
+                                crate::infer::SelfWriteTarget::AnyDynamic => {
+                                    for &var_norm in &self.own_module_vars {
+                                        Self::set_and_notify(
+                                            state,
+                                            Name::new(var_norm.as_str()),
+                                            NarrowValue::Opaque(Box::new([])),
+                                            on_change,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -1594,10 +1581,22 @@ impl NarrowSolution {
         narrow_value_arms(val)
     }
 
-    /// Whether `call` may rebind `name` (by-reference argument or active module-level variable).
-    pub(crate) fn call_may_rebind(&self, call: ExprIdx, name: &Name) -> bool {
+    /// Whether any call inside `within` recorded in `self.rebound_calls` for `name` may run
+    /// before `read`.
+    pub(crate) fn expr_has_rebound_call_before_read(
+        &self,
+        body: &Body,
+        within: ExprIdx,
+        read: ExprId,
+        name: &Name,
+    ) -> bool {
+        if self.rebound_calls.is_empty() {
+            return false;
+        }
         let folded = fold_name(name);
-        self.rebound_calls.get(&call).is_some_and(|names| names.iter().any(|n| n == &folded))
+        expr_has_matching_call_before_read(body, within, within, read, &|expr| {
+            self.rebound_calls.get(&expr).is_some_and(|names| names.iter().any(|n| n == &folded))
+        })
     }
 
     /// Total number of per-variable statement delta entries retained across basic blocks.
@@ -2028,29 +2027,6 @@ fn call_rebound_names(
     let body = flow.body();
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
-    // Map contextual `fold_lower` spellings (from `reaching_defs`) back to canonical `NormName`
-    // spellings when a body contains identifiers outside the ASCII/Cyrillic fast path (such as
-    // Greek final sigma `ΟΣ` → `ος` vs `NormName` `οσ`), used only when no exact argument
-    // expression is available (i.e. `Выполнить`).
-    let mut lower_to_norm: FxHashMap<String, Vec<Name>> = FxHashMap::default();
-    let mut record_spelling = |raw: &str| {
-        if !raw.chars().all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'))
-        {
-            let norm = Name::new(intern::NormName::intern(raw).as_str());
-            let entry = lower_to_norm.entry(raw.fold_lower()).or_default();
-            if !entry.contains(&norm) {
-                entry.push(norm);
-            }
-        }
-    };
-    for (_, expr) in body.exprs_iter() {
-        if let Expr::Path(n) = expr {
-            record_spelling(n.as_str());
-        }
-    }
-    for (_, b) in body.bindings_iter() {
-        record_spelling(b.name.as_str());
-    }
 
     let mut stmt_to_node: FxHashMap<StmtIdx, cfg::NodeIndex> = FxHashMap::default();
     let mut header_to_node: FxHashMap<ExprIdx, cfg::NodeIndex> = FxHashMap::default();
@@ -2089,28 +2065,12 @@ fn call_rebound_names(
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
                 continue;
             }
-            let exact_arg = match def.def_site {
-                DefSite::MayWrite(id) => match defs.write(id).map(|w| w.kind) {
-                    Some(WriteEventKind::Argument { call, arg, .. }) => {
-                        let exact_name = match body.expr(arg) {
-                            Expr::Path(n) => Some(fold_name(n)),
-                            _ => None,
-                        };
-                        Some((call, exact_name))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            let mapped: Vec<Name> = match &exact_arg {
-                Some((_, Some(exact))) => vec![exact.clone()],
-                _ => lower_to_norm.get(def.var_name.as_str()).cloned().unwrap_or_else(|| {
-                    vec![Name::new(intern::NormName::intern(&def.var_name).as_str())]
-                }),
-            };
-            for folded in mapped {
-                names.insert(folded.clone());
-                if let Some((call, _)) = exact_arg {
+            // `reaching_defs` folds keys with `fold_lower_per_char`, which matches `NormName`.
+            let folded = Name::new(def.var_name.as_str());
+            names.insert(folded.clone());
+            if let DefSite::MayWrite(id) = def.def_site {
+                if let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind)
+                {
                     arg_call_map.entry(call.to_idx()).or_default().insert(folded);
                 }
             }
@@ -2263,6 +2223,47 @@ fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) ->
         writes |= expression_writes_property_output(body, child, name);
     });
     writes
+}
+
+/// Whether `within` contains a non-constructor, non-guard call that may run before `read`
+/// (fallback when a converged [`NarrowSolution`] is not available).
+pub(crate) fn expr_has_mutating_call_before_read(
+    body: &Body,
+    within: ExprIdx,
+    read: ExprId,
+    shadowed_guards: &FxHashSet<Name>,
+) -> bool {
+    expr_has_matching_call_before_read(body, within, within, read, &|expr| {
+        matches!(body.expr_idx(expr), Expr::Call { .. } | Expr::MethodCall { .. })
+            && !is_unshadowed_guard_call(body, ExprId::from_idx(expr), shadowed_guards)
+    })
+}
+
+fn expr_has_matching_call_before_read(
+    body: &Body,
+    within: ExprIdx,
+    node: ExprIdx,
+    read: ExprId,
+    predicate: &impl Fn(ExprIdx) -> bool,
+) -> bool {
+    if predicate(node)
+        && !expr_covers_expr(body, node, read.to_idx())
+        && !crate::possible_writes::cannot_write_before_read_in_expr(
+            body,
+            within,
+            ExprId::from_idx(node),
+            read,
+        )
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, node, &mut |child| {
+        if !found {
+            found = expr_has_matching_call_before_read(body, within, child, read, predicate);
+        }
+    });
+    found
 }
 
 fn expression_holds_rebound_call(
@@ -3019,7 +3020,12 @@ impl GuardToReadRegion {
             let mut path = Vec::new();
             if !path_to(body, self.read_root, read.to_idx(), &mut path) {
                 return !expr_covers_expr(body, call.to_idx(), read.to_idx())
-                    && !crate::possible_writes::cannot_write_before_read(body, call, read);
+                    && !crate::possible_writes::cannot_write_before_read_in_expr(
+                        body,
+                        self.read_root,
+                        call,
+                        read,
+                    );
             }
             let mut events = Vec::new();
             let mut all_shadowed = |_: &Name| true;
@@ -3165,8 +3171,9 @@ pub fn apply_branch_guard(
 
 /// A confirming `ТипЗнч(Х) = Тип("Структура")` narrows to bare `Структура` without keys;
 /// when inference already resolved `base` at this exact read to a literal `Структура` with
-/// `structure_keys` fields (including `.Вставить` mutations), keep that richer structure instead
-/// of downgrading it, while leaving `DocComment` parameter types behind after rebinding.
+/// `structure_keys` fields (including `.Вставить` mutations — soft when conditional, closed when
+/// whole-body proven), keep that projection instead of downgrading it, while leaving `DocComment`
+/// parameter types behind after rebinding.
 pub(crate) fn prefer_refined_base<DB: TypeKernelDb + ?Sized>(
     db: &DB,
     narrowed: TypeId,

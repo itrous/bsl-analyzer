@@ -92,41 +92,116 @@ pub(crate) fn may_write_before(
 /// - `call` sits in the arguments of a method call whose receiver holds `read`;
 /// - `call` sits in the right operand of `И`/`ИЛИ` whose left operand holds `read`;
 /// - `call` sits in a branch of `?` whose condition or opposite branch holds `read`.
+///
+/// Computed in a single linear post-order walk over the expression root covering `read`.
 pub(crate) fn cannot_write_before_read(body: &Body, call: ExprId, read: ExprId) -> bool {
-    use hir_def::hir::BinaryOp;
-
-    let holds = |root: ExprIdx, target: ExprId| expr_contains(body, ExprId::from_idx(root), target);
-    body.exprs_iter().any(|(_, expr)| match expr {
-        Expr::MethodCall { receiver, args, .. } => {
-            holds(*receiver, read) && args.iter().any(|arg| holds(*arg, call))
-        }
-        Expr::Call { callee, args } => match body.expr_idx(*callee) {
-            Expr::Field { base, .. } => {
-                holds(*base, read) && args.iter().any(|arg| holds(*arg, call))
-            }
-            _ => false,
-        },
-        Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
-            holds(*lhs, read) && holds(*rhs, call)
-        }
-        Expr::Ternary { condition, then_expr, else_expr } => {
-            (holds(*condition, read) && (holds(*then_expr, call) || holds(*else_expr, call)))
-                || (holds(*then_expr, read) && holds(*else_expr, call))
-                || (holds(*else_expr, read) && holds(*then_expr, call))
-        }
-        _ => false,
-    })
+    let root = crate::narrow::containing_expr_root(body, read.to_idx());
+    cannot_write_before_read_in_expr(body, root, call, read)
 }
 
-fn expr_contains(body: &Body, root: ExprId, target: ExprId) -> bool {
+/// Linear post-order variant of [`cannot_write_before_read`] when the caller already knows
+/// the expression subtree `root` covering `read`.
+pub(crate) fn cannot_write_before_read_in_expr(
+    body: &Body,
+    root: ExprIdx,
+    call: ExprId,
+    read: ExprId,
+) -> bool {
+    scan_eval_order(body, root, call.to_idx(), read.to_idx()).2
+}
+
+/// Returns `(contains_call, contains_read, call_strictly_after_read)` for `node`.
+fn scan_eval_order(body: &Body, node: ExprIdx, call: ExprIdx, read: ExprIdx) -> (bool, bool, bool) {
+    use hir_def::hir::BinaryOp;
+
+    let mut has_call = node == call;
+    let mut has_read = node == read;
+    let mut ordered = false;
+
+    match body.expr_idx(node) {
+        Expr::MethodCall { receiver, args, .. } => {
+            let (rc, rr, ro) = scan_eval_order(body, *receiver, call, read);
+            has_call |= rc;
+            has_read |= rr;
+            ordered |= ro;
+            let mut args_call = false;
+            for &arg in args.iter() {
+                let (ac, ar, ao) = scan_eval_order(body, arg, call, read);
+                args_call |= ac;
+                has_call |= ac;
+                has_read |= ar;
+                ordered |= ao;
+            }
+            if rr && args_call {
+                ordered = true;
+            }
+        }
+        Expr::Call { callee, args } => {
+            let (cc, cr, co, base_has_read) = match body.expr_idx(*callee) {
+                Expr::Field { base, .. } => {
+                    let (bc, br, bo) = scan_eval_order(body, *base, call, read);
+                    (bc || *callee == call, br || *callee == read, bo, br)
+                }
+                _ => {
+                    let (cc, cr, co) = scan_eval_order(body, *callee, call, read);
+                    (cc, cr, co, false)
+                }
+            };
+            has_call |= cc;
+            has_read |= cr;
+            ordered |= co;
+            let mut args_call = false;
+            for &arg in args.iter() {
+                let (ac, ar, ao) = scan_eval_order(body, arg, call, read);
+                args_call |= ac;
+                has_call |= ac;
+                has_read |= ar;
+                ordered |= ao;
+            }
+            if base_has_read && args_call {
+                ordered = true;
+            }
+        }
+        Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
+            let (lc, lr, lo) = scan_eval_order(body, *lhs, call, read);
+            let (rc, rr, ro) = scan_eval_order(body, *rhs, call, read);
+            has_call |= lc | rc;
+            has_read |= lr | rr;
+            ordered |= lo | ro | (lr && rc);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            let (cc, cr, co) = scan_eval_order(body, *condition, call, read);
+            let (tc, tr, to) = scan_eval_order(body, *then_expr, call, read);
+            let (ec, er, eo) = scan_eval_order(body, *else_expr, call, read);
+            has_call |= cc | tc | ec;
+            has_read |= cr | tr | er;
+            ordered |= co | to | eo | (cr && (tc || ec)) | (tr && ec) | (er && tc);
+        }
+        _ => {
+            for_each_expr_child(body, node, &mut |child| {
+                let (cc, cr, co) = scan_eval_order(body, child, call, read);
+                has_call |= cc;
+                has_read |= cr;
+                ordered |= co;
+            });
+        }
+    }
+    (has_call, has_read, ordered)
+}
+
+fn expr_contains_idx(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
     if root == target {
         return true;
     }
     let mut found = false;
-    for_each_expr_child(body, root.to_idx(), &mut |child| {
-        found = found || expr_contains(body, ExprId::from_idx(child), target);
+    for_each_expr_child(body, root, &mut |child| {
+        found = found || expr_contains_idx(body, child, target);
     });
     found
+}
+
+fn expr_contains(body: &Body, root: ExprId, target: ExprId) -> bool {
+    expr_contains_idx(body, root.to_idx(), target.to_idx())
 }
 
 /// The definitions of `key` that reach `read` in statement `stmt`, with the possible writes its

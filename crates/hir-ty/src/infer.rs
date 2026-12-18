@@ -2225,6 +2225,32 @@ pub(crate) fn module_variable_names(
     out
 }
 
+/// Target of a member write (`base.Field = ...` or `base["Field"] = ...`) that can overwrite
+/// an export module-level `Перем` when `base` may alias the current module object.
+pub(crate) enum SelfWriteTarget {
+    Name(NormName),
+    AnyDynamic,
+}
+
+pub(crate) fn classify_self_write_target(
+    body: &Body,
+    target: ExprIdx,
+) -> Option<(ExprIdx, SelfWriteTarget)> {
+    match body.expr_idx(target) {
+        Expr::Field { base, field } => {
+            Some((*base, SelfWriteTarget::Name(NormName::intern(field.as_str()))))
+        }
+        Expr::Index { base, index } => match body.expr_idx(*index) {
+            Expr::Literal(hir_def::hir::Literal::String(key)) => {
+                Some((*base, SelfWriteTarget::Name(NormName::intern(key.as_str()))))
+            }
+            Expr::Literal(_) => None,
+            _ => Some((*base, SelfWriteTarget::AnyDynamic)),
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn type_may_be_module_self(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
     match db.lookup_type(ty) {
         TypeKind::Unknown
@@ -2236,15 +2262,7 @@ pub(crate) fn type_may_be_module_self(db: &dyn TypeKernelDb, ty: TypeId) -> bool
         | TypeKind::ObjectManager(_)
         | TypeKind::MetadataReference { .. } => true,
         TypeKind::PlatformObject(facet) => {
-            let lower = facet.name.to_lowercase();
-            lower.contains("форма")
-                || lower.contains("form")
-                || lower.contains("модуль")
-                || lower.contains("module")
-                || lower.contains("обработкаобъект")
-                || lower.contains("отчетобъект")
-                || lower.contains("dataprocessorobject")
-                || lower.contains("reportobject")
+            crate::platform_type_name::is_module_backed_platform_object_name(&facet.name)
         }
         TypeKind::Union(arms) => arms.iter().any(|&arm| type_may_be_module_self(db, arm)),
         _ => false,
@@ -4913,7 +4931,7 @@ impl<'db> InferenceContext<'db> {
         let read_scope = self.compile_scope_at_expr(use_expr);
         if let Some(stmt_id) = self.enclosing_stmt_of(use_expr) {
             if let Some(reaching) = self.reaching_defs() {
-                if let Some(defs) = reaching.defs_for_var_at_stmt(&key, stmt_id) {
+                if let Some(defs) = reaching.defs_for_var_at_stmt(name.as_str(), stmt_id) {
                     return defs.iter().any(|def| self.assignment_overlaps_scope(def, read_scope))
                         || self.handler_receives_write(stmt_id, &flow_key, &reaching, read_scope);
                 }
@@ -5120,29 +5138,6 @@ impl<'db> InferenceContext<'db> {
                 read_scope.map_or(!write_scope.dead_mode, |rs| write_scope.may_overlap(rs))
             };
         let target_norm = NormName::intern(name.as_str());
-        let is_fast_ident = name
-            .as_str()
-            .chars()
-            .all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'));
-        let mut keys = vec![name.as_str().fold_lower()];
-        if !is_fast_ident {
-            let mut add_spelling = |raw: &str| {
-                if NormName::intern(raw) == target_norm {
-                    let folded = raw.fold_lower();
-                    if !keys.contains(&folded) {
-                        keys.push(folded);
-                    }
-                }
-            };
-            for (_, expr) in self.body.exprs_iter() {
-                if let Expr::Path(n) = expr {
-                    add_spelling(n.as_str());
-                }
-            }
-            for (_, binding) in self.body.bindings_iter() {
-                add_spelling(binding.name.as_str());
-            }
-        }
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
         };
@@ -5154,69 +5149,52 @@ impl<'db> InferenceContext<'db> {
         else {
             return true;
         };
-        let mut pending = Vec::new();
-        for key in &keys {
-            let Some(reaching) =
-                crate::possible_writes::defs_reaching_read(&self.body, &defs, key, read, use_stmt)
-            else {
-                return true;
-            };
-            pending.extend(reaching);
-        }
+        let Some(mut pending) = crate::possible_writes::defs_reaching_read(
+            &self.body,
+            &defs,
+            name.as_str(),
+            read,
+            use_stmt,
+        ) else {
+            return true;
+        };
         let mut visited_non_rebinds: FxHashSet<StmtId> = FxHashSet::default();
         while let Some(def) = pending.pop() {
             let id = match def.def_site {
                 DefSite::Assignment(stmt) => {
                     let stmt_id = StmtId::from_raw(stmt);
-                    let matches_target = is_fast_ident
-                        || match self.body.stmt(stmt_id) {
-                            Stmt::Assign { target, .. } => {
-                                assignment_target_base(&self.body, ExprId::from_idx(*target))
-                                    .is_some_and(|(_, lhs)| {
-                                        NormName::intern(lhs.as_str()) == target_norm
-                                    })
-                            }
-                            _ => false,
-                        };
-                    if matches_target {
-                        if !stmt_may_coexist(&self.body_stmt_scopes, stmt_id) {
-                            continue;
-                        }
-                        if !region.stmt_can_precede_read(&cfg, stmt_id) {
-                            continue;
-                        }
-                        let is_direct_rebind = matches!(
-                            self.body.stmt(stmt_id),
-                            Stmt::Assign { target, .. }
-                                if matches!(self.body.expr_idx(*target), Expr::Path(_))
-                                    && !self
-                                        .rejected_assignment_targets
-                                        .contains(&ExprId::from_idx(*target))
-                        );
-                        if is_direct_rebind {
-                            return true;
-                        }
+                    if !stmt_may_coexist(&self.body_stmt_scopes, stmt_id) {
+                        continue;
+                    }
+                    if !region.stmt_can_precede_read(&cfg, stmt_id) {
+                        continue;
+                    }
+                    let is_direct_rebind = matches!(
+                        self.body.stmt(stmt_id),
+                        Stmt::Assign { target, .. }
+                            if matches!(self.body.expr_idx(*target), Expr::Path(_))
+                                && !self
+                                    .rejected_assignment_targets
+                                    .contains(&ExprId::from_idx(*target))
+                    );
+                    if is_direct_rebind {
+                        return true;
                     }
                     if visited_non_rebinds.insert(stmt_id) {
-                        // Indexed assignments (`Х[0] = 1`), rejected targets, and distinct names
-                        // colliding under `fold_lower` still kill prior definitions of `key` in
-                        // reaching definitions; walk through them to inspect earlier writes.
-                        for key in &keys {
-                            let Some(prior) = defs.defs_for_var_at_stmt(key, stmt_id) else {
-                                return true;
-                            };
-                            pending.extend(prior);
-                            pending.extend(defs.possible_writes_at(EvalPoint::Stmt(stmt_id), key));
-                        }
+                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
+                        // definitions of the base name in reaching definitions; walk through them
+                        // to inspect the definitions and call writes that reached this statement.
+                        let Some(prior) = defs.defs_for_var_at_stmt(name.as_str(), stmt_id) else {
+                            return true;
+                        };
+                        pending.extend(prior);
+                        pending.extend(
+                            defs.possible_writes_at(EvalPoint::Stmt(stmt_id), name.as_str()),
+                        );
                     }
                     continue;
                 }
                 DefSite::ForLoop(binding) | DefSite::ForEachLoop(binding) => {
-                    if !is_fast_ident
-                        && NormName::intern(self.body.binding(binding).name.as_str()) != target_norm
-                    {
-                        return true;
-                    }
                     let loop_stmt = self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
                         Stmt::For { var, .. } | Stmt::ForEach { var, .. }
                             if BindingId::from_idx(*var) == binding =>
@@ -5239,15 +5217,6 @@ impl<'db> InferenceContext<'db> {
             let Some(write) = defs.write(id) else {
                 return true;
             };
-            if !is_fast_ident {
-                if let WriteEventKind::Argument { arg, .. } = write.kind {
-                    if let Expr::Path(arg_name) = self.body.expr(arg) {
-                        if NormName::intern(arg_name.as_str()) != target_norm {
-                            continue;
-                        }
-                    }
-                }
-            }
             let write_stmt = match write.point {
                 EvalPoint::Stmt(stmt) => Some(stmt),
                 EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
@@ -5313,64 +5282,50 @@ impl<'db> InferenceContext<'db> {
                 }
                 if is_own_module_var {
                     if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
-                        let self_write_base = match self.body.expr_idx(*target) {
-                            Expr::Field { base, field }
-                                if NormName::intern(field.as_str()) == target_norm =>
-                            {
-                                Some(*base)
-                            }
-                            Expr::Index { base, index } => match self.body.expr_idx(*index) {
-                                Expr::Literal(hir_def::hir::Literal::String(key))
-                                    if NormName::intern(key.as_str()) == target_norm =>
-                                {
-                                    Some(*base)
-                                }
-                                Expr::Literal(_) => None,
-                                _ => Some(*base),
-                            },
-                            _ => None,
-                        };
+                        let self_write_base = classify_self_write_target(&self.body, *target)
+                            .and_then(|(base, kind)| match kind {
+                                SelfWriteTarget::Name(n) if n == target_norm => Some(base),
+                                SelfWriteTarget::AnyDynamic => Some(base),
+                                SelfWriteTarget::Name(_) => None,
+                            });
                         if let Some(base) = self_write_base {
                             if region.stmt_can_precede_read(&cfg, stmt_events.stmt) {
                                 let ruled_out = match self.body.expr_idx(base) {
                                     Expr::New { .. } | Expr::Literal(_) => true,
-                                    Expr::Path(base_name) => {
-                                        let base_key = base_name.as_str().fold_lower();
-                                        defs.defs_for_var_at_stmt(&base_key, stmt_events.stmt)
-                                            .is_some_and(|base_defs| {
-                                                !base_defs.is_empty()
-                                                    && base_defs.iter().all(|d| {
-                                                        let DefSite::Assignment(def_raw) =
-                                                            d.def_site
-                                                        else {
-                                                            return false;
-                                                        };
-                                                        let def_stmt = StmtId::from_raw(def_raw);
-                                                        match self.body.stmt(def_stmt) {
-                                                            Stmt::Assign {
-                                                                target: def_target,
-                                                                value,
-                                                            } if matches!(
-                                                                self.body.expr_idx(*def_target),
-                                                                Expr::Path(_)
-                                                            ) && !matches!(
-                                                                self.body.expr_idx(*value),
-                                                                Expr::Path(_)
-                                                            ) =>
-                                                            {
-                                                                self.expr_types
-                                                                    .get(&ExprId::from_idx(*value))
-                                                                    .is_some_and(|&ty| {
-                                                                        !type_may_be_module_self(
-                                                                            self.db, ty,
-                                                                        )
-                                                                    })
-                                                            }
-                                                            _ => false,
+                                    Expr::Path(base_name) => defs
+                                        .defs_for_var_at_stmt(base_name.as_str(), stmt_events.stmt)
+                                        .is_some_and(|base_defs| {
+                                            !base_defs.is_empty()
+                                                && base_defs.iter().all(|d| {
+                                                    let DefSite::Assignment(def_raw) = d.def_site
+                                                    else {
+                                                        return false;
+                                                    };
+                                                    let def_stmt = StmtId::from_raw(def_raw);
+                                                    match self.body.stmt(def_stmt) {
+                                                        Stmt::Assign {
+                                                            target: def_target,
+                                                            value,
+                                                        } if matches!(
+                                                            self.body.expr_idx(*def_target),
+                                                            Expr::Path(_)
+                                                        ) && !matches!(
+                                                            self.body.expr_idx(*value),
+                                                            Expr::Path(_)
+                                                        ) =>
+                                                        {
+                                                            self.expr_types
+                                                                .get(&ExprId::from_idx(*value))
+                                                                .is_some_and(|&ty| {
+                                                                    !type_may_be_module_self(
+                                                                        self.db, ty,
+                                                                    )
+                                                                })
                                                         }
-                                                    })
-                                            })
-                                    }
+                                                        _ => false,
+                                                    }
+                                                })
+                                        }),
                                     _ => false,
                                 };
                                 if !ruled_out {
@@ -5484,22 +5439,10 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 let resolver = self.get_resolver();
-                if crate::form_self::resolve_form_self_property(self.db, &resolver, &mod_name)
-                    .is_some()
-                    || crate::form_attr::resolve_form_attribute(self.db, &resolver, &mod_name)
+                if self.implicit_self_surface_owns_name(&resolver, &mod_name)
+                    || crate::form_self::resolve_form_self_property(self.db, &resolver, &mod_name)
                         .is_some()
                     || crate::form_items::resolve_ordinary_form_controls(
-                        self.db, &resolver, &mod_name,
-                    )
-                    .is_some()
-                    || crate::form_self::ordinary_form_surface_owns_name(
-                        self.db, &resolver, &mod_name,
-                    )
-                    || crate::this_object_attr::resolve_this_object_member(
-                        self.db, &resolver, &mod_name,
-                    )
-                    .is_some()
-                    || crate::this_object_attr::resolve_this_record_set_member(
                         self.db, &resolver, &mod_name,
                     )
                     .is_some()
@@ -8845,9 +8788,8 @@ impl<'db> InferenceContext<'db> {
                             EnvMemberKind::GlobalFunction,
                         );
                     }
-                    // This branch is entered even when the module declares a method of the
-                    // same name; such a polyfill (a local `СтрЗаменитьПоРегулярномуВыражению`
-                    // for an older platform) is the very code that must stay silent.
+                    // Platform version / compatibility checks apply only when no shadowed
+                    // global export or user declaration owns this bare name.
                     if (self.min_platform.is_some() || self.compat_mode.is_some())
                         && !self.is_call_name_shadowed(&name)
                     {
@@ -9828,6 +9770,21 @@ impl<'db> InferenceContext<'db> {
             })
     }
 
+    /// Whether a form attribute, ordinary-form surface member, or member of `ЭтотОбъект` owns
+    /// `name`, shadowing any same-named common module or global on a bare receiver.
+    fn implicit_self_surface_owns_name(
+        &self,
+        resolver: &hir_def::resolver::Resolver,
+        name: &Name,
+    ) -> bool {
+        crate::form_attr::resolve_form_attribute(self.db, resolver, name).is_some()
+            || crate::form_self::ordinary_form_surface_owns_name(self.db, resolver, name)
+            || crate::this_object_attr::resolve_this_object_member(self.db, resolver, name)
+                .is_some()
+            || crate::this_object_attr::resolve_this_record_set_member(self.db, resolver, name)
+                .is_some()
+    }
+
     fn dispatch_bare_ident_field_call(
         &mut self,
         module_name: &Name,
@@ -9875,44 +9832,10 @@ impl<'db> InferenceContext<'db> {
             return BareReceiverDispatch::Resolved(ret);
         }
 
-        // A form attribute shadows module and global names for a bare receiver.
-        // A typed attribute never reaches this dispatch (its receiver infers to
-        // a real type); an untyped one (empty <Type/> in Form.xml) lowers to
-        // Unknown and lands here — it is still a form attribute, not an
-        // unresolved module, so stay silent per gradual typing.
-        if crate::form_attr::resolve_form_attribute(self.db, &resolver, module_name).is_some() {
-            for arg in args {
-                self.infer_expr(*arg);
-            }
-            return BareReceiverDispatch::Resolved(self.db.unknown());
-        }
-
-        // An ordinary form module reads its own surface before the global metadata
-        // collections: a tabular section named `Документы` of the main attribute's
-        // object is that section, not `ДокументыМенеджер`. The read of such a name is
-        // untyped, so the call lands here and must not be judged against the collection.
-        if crate::form_self::ordinary_form_surface_owns_name(self.db, &resolver, module_name) {
-            for arg in args {
-                self.infer_expr(*arg);
-            }
-            return BareReceiverDispatch::Resolved(self.db.unknown());
-        }
-
-        // The same holds for a member of the module's own object (`ЭтотОбъект.Реквизит`):
-        // in an object or record-set module the bare name denotes that member and wins over
-        // a same-named common module, exactly as on the bare-name read path. A member that
-        // reaches this dispatch is untyped (`<Type/>`) or has a type that does not lower
-        // (`Отбор`, `ЛюбаяСсылка`); its read already inferred to Unknown, so the call on it
-        // is not this call site's to judge.
-        if crate::this_object_attr::resolve_this_object_member(self.db, &resolver, module_name)
-            .is_some()
-            || crate::this_object_attr::resolve_this_record_set_member(
-                self.db,
-                &resolver,
-                module_name,
-            )
-            .is_some()
-        {
+        // A form attribute, ordinary-form surface member, or member of `ЭтотОбъект` shadows
+        // common-module and global names for a bare receiver. An untyped member reaches this
+        // dispatch as `Unknown` and must stay silent rather than be judged as a module name.
+        if self.implicit_self_surface_owns_name(&resolver, module_name) {
             for arg in args {
                 self.infer_expr(*arg);
             }
