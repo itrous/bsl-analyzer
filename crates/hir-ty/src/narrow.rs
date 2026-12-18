@@ -277,7 +277,15 @@ impl<'db> NarrowingTransfer<'db> {
             return;
         };
         let arms = if holds {
-            self.refine_matched_with_base(matched, var)
+            let confirmed = self
+                .current_arms(state, var)
+                .map(|current| confirmed_arms(self.db, &current, matched))
+                .unwrap_or_default();
+            if confirmed.is_empty() {
+                self.refine_matched_with_base(matched, var)
+            } else {
+                confirmed
+            }
         } else {
             self.complement_of(state, var, matched)
         };
@@ -491,10 +499,45 @@ fn fold_name(n: &Name) -> Name {
     Name::new(&n.as_str().fold_lower())
 }
 
+/// Whether a check proving `proven` proves the value is exactly `candidate`.
+///
+/// This is not assignability: `Null` flows into every reference, `Never` into everything, and a
+/// metadata reference into anything, none of which a type check proves. A platform object and a
+/// refinement of it (a query result carrying its columns) are the same runtime type, and that is
+/// what the platform name settles.
+pub(crate) fn is_same_runtime_type(
+    db: &dyn TypeKernelDb,
+    candidate: TypeId,
+    proven: TypeId,
+) -> bool {
+    if candidate == proven {
+        return true;
+    }
+    let (Some(own), Some(other)) = (
+        crate::method_lookup::platform_type_key_id(db, candidate),
+        crate::method_lookup::platform_type_key_id(db, proven),
+    ) else {
+        return false;
+    };
+    stdx::case::eq_ignore_case(&own, &other)
+}
+
+/// The arms of `arms` that a check proving `proven` leaves standing; empty when none does.
+pub(crate) fn confirmed_arms(
+    db: &dyn TypeKernelDb,
+    arms: &[TypeId],
+    proven: TypeId,
+) -> Box<[TypeId]> {
+    let kept: Vec<TypeId> =
+        arms.iter().copied().filter(|arm| is_same_runtime_type(db, *arm, proven)).collect();
+    normalize_arms(db, kept)
+}
+
 /// `arms` without `matched`; an arm set that does not carry it is returned as it is, since
 /// there is nothing to subtract.
 fn ty_difference(db: &dyn TypeKernelDb, arms: &[TypeId], matched: TypeId) -> Box<[TypeId]> {
-    let remaining: Vec<TypeId> = arms.iter().copied().filter(|m| *m != matched).collect();
+    let remaining: Vec<TypeId> =
+        arms.iter().copied().filter(|m| !is_same_runtime_type(db, *m, matched)).collect();
     normalize_arms(db, remaining)
 }
 
@@ -561,7 +604,7 @@ pub fn narrow_query(
     let infer_ns = infer_start.elapsed().as_nanos();
 
     let base_types_start = Instant::now();
-    let base_types = build_base_types_for_body(body, per_body_types);
+    let base_types = build_base_types_for_body(db, body, per_body_types);
     let base_types_ns = base_types_start.elapsed().as_nanos();
 
     let body_clone_start = Instant::now();
@@ -615,17 +658,30 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
     );
 }
 
+/// The first typed occurrence of each name: a flow-insensitive bootstrap the flow state overrides.
+///
+/// An occurrence typed `Unknown` is skipped. For a local that is first assigned, the first
+/// `Expr::Path` is the assignment target, and a target carries no type: measured for `Х = 1`,
+/// `Х = Новый Структура` and `Результат = Запрос.Выполнить()`, the target is `Unknown` every
+/// time, while the reads after it carry the type (for the last, `Union[QueryResult{Поле},
+/// Undefined]`). Taking the first occurrence recorded `Unknown` for exactly the locals the map
+/// exists to describe.
 fn build_base_types_for_body(
+    db: &dyn TypeKernelDb,
     body: &Body,
     per_body_types: Option<&FxHashMap<hir_def::ExprId, TypeId>>,
 ) -> FxHashMap<Name, TypeId> {
+    let unknown = db.unknown();
     let mut base_types: FxHashMap<Name, TypeId> = FxHashMap::default();
     let Some(per_body) = per_body_types else {
         return base_types;
     };
     for (expr_id, expr) in body.exprs_iter() {
         if let Expr::Path(name) = expr {
-            if let Some(tid) = per_body.get(&expr_id).copied() {
+            let Some(tid) = per_body.get(&expr_id).copied() else {
+                continue;
+            };
+            if tid != unknown {
                 base_types.entry(fold_name(name)).or_insert(tid);
             }
         }

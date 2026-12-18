@@ -2786,23 +2786,18 @@ impl<'db> InferenceContext<'db> {
         if self.is_unknown(inferred) || self.is_unknown(checked) {
             return None;
         }
-        // A query result with columns is its own kind, not the platform object `Тип("РезультатЗапроса")`
-        // names, so assignability alone never confirms it: the platform name is the shared answer.
-        let checked_key = crate::method_lookup::platform_type_key_id(self.db, checked);
-        let assignable = |ty: TypeId| {
-            crate::subtype::is_assignable(self.db, ty, checked)
-                || crate::method_lookup::platform_type_key_id(self.db, ty)
-                    .zip(checked_key.as_deref())
-                    .is_some_and(|(own, proven)| stdx::case::eq_ignore_case(&own, proven))
+        // Assignability would confirm `Null`, `Never` and metadata references: the check proves
+        // the runtime type, which the platform name settles.
+        let arms: Vec<TypeId> = match self.db.lookup_type(inferred) {
+            TypeKind::Union(arms) => arms.iter().copied().collect(),
+            _ => vec![inferred],
         };
-        let TypeKind::Union(arms) = self.db.lookup_type(inferred) else {
-            return assignable(inferred).then_some(inferred);
-        };
-        let kept: Vec<TypeId> = arms.iter().copied().filter(|arm| assignable(*arm)).collect();
-        if kept.is_empty() {
-            return None;
+        let kept = crate::narrow::confirmed_arms(self.db, &arms, checked);
+        match *kept {
+            [] => None,
+            [only] => Some(only),
+            _ => Some(self.db.union(kept.to_vec())),
         }
-        Some(self.db.union(kept))
     }
 
     /// A write that gives the local `ty` from here on in walk order.

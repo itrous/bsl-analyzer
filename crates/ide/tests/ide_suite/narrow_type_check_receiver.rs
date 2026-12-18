@@ -6,7 +6,7 @@
 //! keeps a genuine miss on a resolvable type reportable.
 
 use hir::{HirDatabase, InferenceDiagnostic};
-use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+use ide_db::base_db::{RootQueryDb, SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
 use std::path::PathBuf;
 use vfs::{FileId, VfsPath};
@@ -366,4 +366,93 @@ fn a_loop_in_a_sibling_branch_does_not_kill_the_narrowing() {
     }
     let got = unresolved(&loop_source(MISS, LOOP_OVER_X));
     assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the sibling loop is never entered");
+}
+
+fn reference_check(init: &str, call: &str) -> String {
+    format!(
+        r#"
+Процедура Тест() Экспорт
+    Х = {init};
+    Если ТипЗнч(Х) = Тип("СправочникСсылка.Справочник1") Тогда
+        Х.{call};
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+const REFERENCE_MISS: &str = "НесуществующийМетод у СправочникСсылка.Справочник1";
+
+/// `Null` is assignable to every reference type, but a check proving the reference does not
+/// prove the value is `Null`: the checked type replaces it and the missing method is reported.
+#[test]
+fn a_null_arm_does_not_confirm_a_reference_check() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&reference_check("Null", "НесуществующийМетод()"));
+    assert_eq!(got, vec![REFERENCE_MISS.to_string()], "{got:?}");
+}
+
+/// Control: a receiver that really is the reference type reports the same method once, so the
+/// fixture reaches the check and the method is genuinely missing.
+#[test]
+fn a_receiver_of_the_reference_type_reports_the_same_miss() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&reference_check(
+        "Справочники.Справочник1.ПустаяСсылка()",
+        "НесуществующийМетод()",
+    ));
+    assert_eq!(got, vec![REFERENCE_MISS.to_string()], "{got:?}");
+}
+
+fn query_result_under_check(type_name: &str) -> String {
+    format!(
+        r#"
+Процедура Тест() Экспорт
+    Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Поле");
+    Результат = Запрос.Выполнить();
+    До = Результат;
+    Если ТипЗнч(Результат) = Тип("{type_name}") Тогда
+        Копия = Результат;
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// The type the IDE surface reads for the second `Результат` (the one inside the branch).
+fn branch_result_is_projection(text: &str) -> bool {
+    let (db, file_id) = setup(text);
+    let root = db.parse(file_id).syntax_node();
+    let mut seen = std::collections::HashSet::new();
+    let node = root
+        .descendants()
+        .filter(|n| n.kind() == syntax::SyntaxKind::EXPR && n.text() == "Результат")
+        .filter(|n| seen.insert(n.text_range()))
+        .last()
+        .expect("the branch reads Результат");
+    let sema = hir::Semantics::new(&db);
+    let facade = hir::Type::from_id(&db, file_id, sema.type_of_expr(file_id, &node));
+    matches!(facade.kind(), hir::TypeKind::QueryResult(facet) if facet.projection.is_some())
+}
+
+/// The CFG/IDE path keeps the columns of a query result a check confirms, as inference does.
+#[test]
+fn a_confirming_check_keeps_the_projection_on_the_ide_surface() {
+    if !has_platform_data() {
+        return;
+    }
+    assert!(branch_result_is_projection(&query_result_under_check("РезультатЗапроса")));
+}
+
+/// Control: a check against a different type leaves no projection standing.
+#[test]
+fn a_check_against_another_type_leaves_no_projection_on_the_ide_surface() {
+    if !has_platform_data() {
+        return;
+    }
+    assert!(!branch_result_is_projection(&query_result_under_check("Структура")));
 }
