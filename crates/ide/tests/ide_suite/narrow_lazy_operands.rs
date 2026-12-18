@@ -595,3 +595,36 @@ fn a_write_in_a_dead_preprocessor_branch_does_not_cancel_cfg_narrowing() {
         "a call in a dead preprocessor branch must not drop live CFG narrowing"
     );
 }
+
+#[test]
+fn a_local_shadowing_a_common_module_does_not_borrow_its_by_val_passing() {
+    use hir::HirDatabase;
+
+    let text = format!(
+        "{MODULE}\n\
+         Функция Свойство(Знач Ключ, Знач Результат) Экспорт\n\
+         \tВозврат Истина;\n\
+         КонецФункции\n\
+         //- /test.bsl\n\
+         Процедура Тест(Х, ПервыйОбщийМодуль)\n\
+         \tПервыйОбщийМодуль = Новый Структура(\"К\", Новый Массив);\n\
+         \tЕсли ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+         \t\tДля Н = 1 По 2 Цикл\n\
+         \t\t\tЕсли Н = 2 Тогда\n\
+         \t\t\t\tА = Х.ВГраница();\n\
+         \t\t\tКонецЕсли;\n\
+         \t\t\tПервыйОбщийМодуль.Свойство(\"К\", Х);\n\
+         \t\tКонецЦикла;\n\
+         \tКонецЕсли;\n\
+         КонецПроцедуры\n"
+    );
+    let (db, id) = setup(&text);
+    assert!(
+        !db.infer(id).diagnostics.iter().any(|(_, d)| matches!(
+            d,
+            hir::InferenceDiagnostic::UnresolvedMethodCall { method_name, .. }
+                if method_name.as_str() == "ВГраница"
+        )),
+        "a parameter shadowing a common module must not inherit the common module's Знач parameter passing"
+    );
+}

@@ -664,7 +664,7 @@ fn assignment_in_branch(body: &str) -> String {
     )
 }
 
-fn kind_of_name_at(text: &str, marker: &str, shift: usize) -> hir::TypeKind {
+fn kind_of_ident_at(text: &str, ident: &str, marker: &str, shift: usize) -> hir::TypeKind {
     let (db, file_id) = setup(text);
     let start = text.find(marker).expect("marker is in the source") + shift;
     let node = db
@@ -673,12 +673,16 @@ fn kind_of_name_at(text: &str, marker: &str, shift: usize) -> hir::TypeKind {
         .descendants()
         .find(|n| {
             n.kind() == syntax::SyntaxKind::EXPR
-                && n.text() == "Х"
+                && n.text() == ident
                 && usize::from(n.text_range().start()) == start
         })
         .expect("the name is an expression at the marker");
     let id = hir::Semantics::new(&db).type_of_expr(file_id, &node);
     hir::Type::from_id(&db, file_id, id).kind().clone()
+}
+
+fn kind_of_name_at(text: &str, marker: &str, shift: usize) -> hir::TypeKind {
+    kind_of_ident_at(text, "Х", marker, shift)
 }
 
 /// A read standing after an assignment of the same basic block sees the assigned type, not the
@@ -1283,5 +1287,180 @@ fn a_by_ref_call_in_a_dead_preprocessor_branch_does_not_cancel_checked_receiver(
         unresolved(text),
         vec![MISS_ON_CHECKED_TYPE.to_string()],
         "writes inside an uncompiled preprocessor branch must not cancel live receiver narrowing"
+    );
+}
+
+#[test]
+fn a_not_type_check_before_a_loop_survives_inside_the_loop_body() {
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) <> Тип("Структура") Тогда
+        Возврат;
+    КонецЕсли;
+    Для Н = 1 По 2 Цикл
+        А = Х;
+    КонецЦикла;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Structure(_)),
+        "a type check proven before a loop must survive into the loop body when the loop does not overwrite Х"
+    );
+}
+
+#[test]
+fn a_module_variable_sharing_a_builtin_name_is_cancelled_by_an_argumentless_call() {
+    if !has_platform_data() {
+        return;
+    }
+    let untouched = r#"
+Перем СтрДлина;
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(СтрДлина) = Тип("Структура") Тогда
+        СтрДлина.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(untouched),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "control: without a mutating call the type check fixes the module variable receiver"
+    );
+
+    let mutated = r#"
+Перем СтрДлина;
+
+Процедура Сменить()
+    СтрДлина = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(СтрДлина) = Тип("Структура") Тогда
+        Сменить();
+        А = СтрДлина.ВГраница();
+        Б = СтрДлина;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let got = unresolved(mutated);
+    assert!(
+        !got.iter().any(|msg| msg.contains("Структура")),
+        "a module variable sharing a platform builtin name must drop the checked Структура type after a mutating call: {got:?}"
+    );
+    assert!(
+        matches!(
+            kind_of_ident_at(mutated, "СтрДлина", "Б = СтрДлина;", "Б = ".len()),
+            hir::TypeKind::Unknown
+        ),
+        "CFG narrowing must also drop the checked type after the call"
+    );
+}
+
+#[test]
+fn a_dead_preprocessor_local_decl_does_not_shadow_a_module_variable() {
+    let text = r#"
+Перем Х;
+
+Процедура Сменить()
+    Х = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+#Если Сервер И Не Сервер Тогда
+    Перем Х;
+#КонецЕсли
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить();
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Unknown),
+        "a Перем declaration inside a dead preprocessor branch must not shadow the live module variable"
+    );
+}
+
+#[test]
+fn a_call_in_an_unreachable_nested_elsif_does_not_cancel_outer_module_var_check() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х;
+
+Функция Сменить()
+    Х = 1;
+    Возврат Истина;
+КонецФункции
+
+Процедура Тест(Флаг) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Если Флаг Тогда
+            Х.НесуществующийМетод();
+        ИначеЕсли Сменить() Тогда
+            А = 1;
+        КонецЕсли;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "a call in a later nested ИначеЕсли condition cannot reach the earlier Тогда branch"
+    );
+}
+
+#[test]
+fn sibling_roots_of_an_assignment_invalidate_each_other() {
+    let text = r#"
+Функция Левый(П)
+    П = "л";
+    Возврат 0;
+КонецФункции
+
+Функция Правый(П)
+    П = "п";
+    Возврат 1;
+КонецФункции
+
+Процедура Тест(Х) Экспорт
+    М = Новый Массив(1);
+    Если ТипЗнч(Х) <> Тип("Структура") Тогда
+        Возврат;
+    КонецЕсли;
+    М[Левый(Х)] = Правый(Х);
+КонецПроцедуры
+"#;
+    let left = kind_of_name_at(text, "Левый(Х)", "Левый(".len());
+    let right = kind_of_name_at(text, "Правый(Х)", "Правый(".len());
+    assert!(
+        !matches!((&left, &right), (hir::TypeKind::Structure(_), hir::TypeKind::Structure(_))),
+        "sibling roots of an assignment with by-ref calls cannot both keep the prior narrowing: left={left:?}, right={right:?}"
+    );
+}
+
+#[test]
+fn unused_module_variables_do_not_inflate_rebound_calls() {
+    use hir::{DefDatabase, DefWithBodyId, HirDatabase, ModuleId};
+
+    let mut decls = String::new();
+    for i in 0..128 {
+        decls.push_str(&format!("Перем Поле{i};\n"));
+    }
+    let calls = "Пинг();\n".repeat(64);
+    let text = format!(
+        "{decls}Процедура Пинг()\nКонецПроцедуры\nПроцедура Тест() Экспорт\n{calls}КонецПроцедуры\n"
+    );
+    let (db, file_id) = setup(&text);
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (key, _) =
+        bodies.iter_bodies().find(|(_, b)| b.stmts_iter().count() == 64).expect("Тест body");
+    let solution = db.narrow(file_id, DefWithBodyId::Method(key)).expect("narrow solution");
+    assert_eq!(
+        solution.recorded_rebound_calls(),
+        0,
+        "module variables not referenced in the method must not populate rebound_calls"
     );
 }

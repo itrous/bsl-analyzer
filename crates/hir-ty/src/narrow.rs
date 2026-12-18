@@ -1165,6 +1165,11 @@ impl NarrowSolution {
     pub fn recorded_statement_states(&self) -> usize {
         self.block_deltas.values().flat_map(|m| m.values()).map(|v| v.len()).sum()
     }
+
+    /// Number of call expressions retained for intra-expression invalidation.
+    pub fn recorded_rebound_calls(&self) -> usize {
+        self.rebound_calls.len()
+    }
 }
 
 impl std::ops::Deref for NarrowSolution {
@@ -1185,7 +1190,8 @@ pub fn narrow_body(
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
     let mut solver =
         dataflow::DataflowSolver::new(cfg, body.clone(), NarrowingTransfer::new(db, base_types));
-    solver.set_bottom_factory(NarrowState::new);
+    solver.set_bottom_factory(NarrowState::unreachable_bottom);
+    solver.set_initial_state(NarrowState::new());
     let result = solver.solve()?;
     Some(NarrowSolution::new(&fold_transfer, body, result, FxHashMap::default()))
 }
@@ -1251,7 +1257,7 @@ pub fn narrow_query(
     let dead_stmts: FxHashSet<StmtIdx> =
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
-    let module_vars = crate::infer::module_variable_names(db, file_id, body);
+    let module_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
     let flow = match owner {
         DefWithBodyId::ModuleCode => {
             crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
@@ -1288,7 +1294,8 @@ pub fn narrow_query(
             .with_shadowed_guard_callees(shadowed_guard_callees)
             .with_dead_stmts(dead_stmts, body),
     );
-    solver.set_bottom_factory(NarrowState::new);
+    solver.set_bottom_factory(NarrowState::unreachable_bottom);
+    solver.set_initial_state(NarrowState::new());
     let solved = solver
         .solve()
         .map(|result| NarrowSolution::new(&fold_transfer, body, result, rebound_calls));
@@ -1408,27 +1415,22 @@ fn call_rebound_names(
     let body = flow.body();
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
-    let mut call_map: FxHashMap<ExprIdx, Vec<Name>> = FxHashMap::default();
+    let mut call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
     let mut names_at = |point: EvalPoint,
                         roots: &[&hir_def::body::events::EvalRoot],
                         exec: bool|
      -> Box<[Name]> {
-        let mut names: Vec<Name> = Vec::new();
+        let mut names: FxHashSet<Name> = FxHashSet::default();
         for def in defs.writes_at_point(point) {
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
                 continue;
             }
             let folded = Name::new(&def.var_name);
-            if !names.contains(&folded) {
-                names.push(folded.clone());
-            }
+            names.insert(folded.clone());
             if let DefSite::MayWrite(id) = def.def_site {
                 if let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind)
                 {
-                    let entry = call_map.entry(call.to_idx()).or_default();
-                    if !entry.contains(&folded) {
-                        entry.push(folded);
-                    }
+                    call_map.entry(call.to_idx()).or_default().insert(folded);
                 }
             }
         }
@@ -1440,24 +1442,18 @@ fn call_rebound_names(
                         && !is_unshadowed_guard_call(body, c.call, shadowed_guards)
                     {
                         has_mutating_call = true;
-                        let entry = call_map.entry(c.call.to_idx()).or_default();
-                        for mv in module_vars {
-                            if !entry.contains(mv) {
-                                entry.push(mv.clone());
-                            }
-                        }
+                        call_map
+                            .entry(c.call.to_idx())
+                            .or_default()
+                            .extend(module_vars.iter().cloned());
                     }
                 }
             }
             if has_mutating_call {
-                for mv in module_vars {
-                    if !names.contains(mv) {
-                        names.push(mv.clone());
-                    }
-                }
+                names.extend(module_vars.iter().cloned());
             }
         }
-        names.into_boxed_slice()
+        names.into_iter().collect::<Vec<_>>().into_boxed_slice()
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
@@ -1480,7 +1476,10 @@ fn call_rebound_names(
             }
         }
     }
-    rebound.calls = call_map.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
+    rebound.calls = call_map
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect::<Vec<_>>().into_boxed_slice()))
+        .collect();
     Some(rebound)
 }
 
@@ -1549,8 +1548,8 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     let arms = result.get_arms_at(node, stmt, root, name)?;
     // A CFG vertex spans the whole expression tree: its input still holds the value from before
     // a rebinding call (`Свойство`, by-ref argument, or module-state call) evaluated earlier in
-    // the same expression.
-    if expr_rebound_before_read(body, root, expr_idx, name, result) {
+    // the same expression or in a sibling root of the same statement.
+    if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
         return None;
     }
     Some(narrowed_arms_type(db, arms))
@@ -1597,14 +1596,33 @@ fn expression_holds_rebound_call(
 }
 
 /// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
-/// may run before `expr_idx` inside the expression tree `root`.
+/// may run before `expr_idx` inside the expression tree `root` or in a sibling expression root
+/// of the same statement (whose evaluation order relative to `root` is unspecified).
 fn expr_rebound_before_read(
     body: &Body,
+    stmt: Option<StmtIdx>,
     root: ExprIdx,
     expr_idx: ExprIdx,
     name: &Name,
     result: &NarrowSolution,
 ) -> bool {
+    let folded = fold_name(name);
+    let node_rebinds = |node: ExprIdx| {
+        (result.syntactic_property_outputs && expression_writes_property_output(body, node, name))
+            || (!result.rebound_calls.is_empty()
+                && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
+    };
+    if let Some(stmt_idx) = stmt {
+        let mut sibling_rebinds = false;
+        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
+            if !sibling_rebinds && other_root != root && node_rebinds(other_root) {
+                sibling_rebinds = true;
+            }
+        });
+        if sibling_rebinds {
+            return true;
+        }
+    }
     let mut path = Vec::new();
     if !path_to(body, root, expr_idx, &mut path) {
         return false;
@@ -1613,14 +1631,8 @@ fn expr_rebound_before_read(
     let mut guard_shadowed =
         |callee: &Name| is_guard_callee_shadowed(&result.shadowed_guards, callee);
     walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
-    let folded = fold_name(name);
     events.into_iter().any(|event| match event {
-        ExprEvent::Hazard(node) => {
-            (result.syntactic_property_outputs
-                && expression_writes_property_output(body, node, name))
-                || (!result.rebound_calls.is_empty()
-                    && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
-        }
+        ExprEvent::Hazard(node) => node_rebinds(node),
         ExprEvent::Fact(..) => false,
     })
 }
@@ -1963,10 +1975,13 @@ pub enum GuardClause {
 }
 
 impl GuardClause {
-    fn ordinal(self) -> usize {
+    fn condition_expr(self, body: &Body, if_stmt: StmtIdx) -> Option<ExprIdx> {
+        let Stmt::If(if_stmt) = body.stmt_idx(if_stmt) else {
+            return None;
+        };
         match self {
-            GuardClause::If => 0,
-            GuardClause::ElsIf(index) => index + 1,
+            GuardClause::If => Some(if_stmt.condition),
+            GuardClause::ElsIf(index) => if_stmt.elsif_branches.get(index).map(|(cond, _)| *cond),
         }
     }
 }
@@ -2176,46 +2191,6 @@ fn push_branch_guards(
     }
 }
 
-/// If `header` is one of the condition headers of `branch.if_stmt`, reports whether a write
-/// during its evaluation runs at or after `branch.guard_clause` and before entering the branch
-/// holding `use_stmt`. Returns `None` when `header` belongs to a different statement.
-pub(crate) fn header_write_after_guard(
-    body: &Body,
-    branch: &BranchGuard,
-    use_stmt: StmtIdx,
-    header: ExprIdx,
-) -> Option<bool> {
-    let Stmt::If(if_stmt) = body.stmt_idx(branch.if_stmt) else {
-        return None;
-    };
-    let write_clause = if if_stmt.condition == header {
-        0
-    } else {
-        let idx = if_stmt.elsif_branches.iter().position(|(cond, _)| *cond == header)?;
-        idx + 1
-    };
-    let use_branch_max = if if_stmt.then_branch.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt))
-    {
-        0
-    } else if let Some(idx) = if_stmt
-        .elsif_branches
-        .iter()
-        .position(|(_, stmts)| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
-    {
-        idx + 1
-    } else if if_stmt
-        .else_branch
-        .as_ref()
-        .is_some_and(|stmts| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
-    {
-        if_stmt.elsif_branches.len()
-    } else {
-        return Some(true);
-    };
-    let guard_ord = branch.guard_clause.ordinal();
-    Some(write_clause >= guard_ord && write_clause <= use_branch_max)
-}
-
 /// Whether `target` is `root` itself or one of the statements nested in it.
 pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     if root == target {
@@ -2241,176 +2216,211 @@ pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     }
 }
 
-/// The branch of the `Если` `root` that holds `use_stmt`: sibling branches are never entered
-/// together with it.
-fn branch_holding(body: &Body, root: StmtIdx, use_stmt: StmtIdx) -> Option<&[StmtIdx]> {
-    let Stmt::If(if_stmt) = body.stmt_idx(root) else {
-        return None;
-    };
-    let mut branches: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
-    branches.extend(if_stmt.elsif_branches.iter().map(|(_, branch)| &branch[..]));
-    branches.extend(if_stmt.else_branch.as_deref());
-    branches.into_iter().find(|stmts| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
+/// The executable CFG subgraph between a [`BranchGuard`]'s taken edge and a read site,
+/// stopping before any re-evaluation of the guard condition itself.
+pub(crate) struct GuardToReadRegion {
+    pub(crate) read_node: cfg::NodeIndex,
+    pub(crate) read_stmt: Option<StmtIdx>,
+    pub(crate) read_root: ExprIdx,
+    pub(crate) between: FxHashSet<cfg::NodeIndex>,
+    /// True when an executable cycle inside the guarded region can reach `read_node` from itself
+    /// without re-evaluating the guard condition (an inner loop inside the branch).
+    pub(crate) read_loops_in_guard: bool,
 }
 
-/// Whether `target` can flow to `use_stmt` within `stmts` without leaving the enclosing guarded
-/// branch (where `in_loop` marks whether an inner loop already encloses both).
-fn stmts_can_flow(
-    body: &Body,
-    stmts: &[StmtIdx],
-    target: StmtIdx,
-    use_stmt: StmtIdx,
-    in_loop: bool,
-) -> bool {
-    let target_pos = stmts.iter().position(|s| stmt_covers_stmt(body, *s, target));
-    let use_pos = stmts.iter().position(|s| stmt_covers_stmt(body, *s, use_stmt));
-    let (Some(ti), Some(ui)) = (target_pos, use_pos) else {
-        return false;
-    };
-    if ti < ui {
-        return true;
-    }
-    if ti > ui {
-        return in_loop;
-    }
-    let container = stmts[ti];
-    if container == target || container == use_stmt {
-        return true;
-    }
-    match body.stmt_idx(container) {
-        Stmt::If(if_stmt) => {
-            let mut branches: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
-            branches.extend(if_stmt.elsif_branches.iter().map(|(_, b)| &b[..]));
-            branches.extend(if_stmt.else_branch.as_deref());
-            if let Some(shared) = branches.into_iter().find(|b| {
-                b.iter().any(|s| stmt_covers_stmt(body, *s, target))
-                    && b.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt))
-            }) {
-                stmts_can_flow(body, shared, target, use_stmt, in_loop)
-            } else {
-                // Mutually exclusive branches of a nested `Если` can only reach each other via a
-                // loop enclosing both inside the guarded branch.
-                in_loop
-            }
-        }
-        Stmt::PreprocIf(pre) => {
-            let mut branches: Vec<&[StmtIdx]> = vec![&pre.then_branch];
-            branches.extend(pre.elsif_branches.iter().map(|(_, _, b)| &b[..]));
-            branches.extend(pre.else_branch.as_deref());
-            if let Some(shared) = branches.into_iter().find(|b| {
-                b.iter().any(|s| stmt_covers_stmt(body, *s, target))
-                    && b.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt))
-            }) {
-                stmts_can_flow(body, shared, target, use_stmt, in_loop)
-            } else {
-                // Preprocessor branches are compiled mutually exclusively in every environment.
-                false
-            }
-        }
-        Stmt::While { body: inner, .. }
-        | Stmt::For { body: inner, .. }
-        | Stmt::ForEach { body: inner, .. } => stmts_can_flow(body, inner, target, use_stmt, true),
-        Stmt::Try { body: inner, except } => {
-            let t_in_try = inner.iter().any(|s| stmt_covers_stmt(body, *s, target));
-            let u_in_try = inner.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt));
-            if t_in_try && u_in_try {
-                stmts_can_flow(body, inner, target, use_stmt, in_loop)
-            } else if !t_in_try && !u_in_try {
-                stmts_can_flow(body, except, target, use_stmt, in_loop)
-            } else if t_in_try && !u_in_try {
-                true
-            } else {
-                in_loop
-            }
-        }
-        _ => true,
-    }
-}
-
-/// Whether a write made at `target` can reach the read in `use_stmt` without the condition of
-/// the `Если` `root` being evaluated again, so that the fact it established no longer holds
-/// for the value read.
-pub fn write_reaches_read_untested(
-    body: &Body,
-    root: StmtIdx,
-    use_stmt: StmtIdx,
-    target: StmtIdx,
-) -> bool {
-    if target == root {
-        return true;
-    }
-    let Some(branch) = branch_holding(body, root, use_stmt) else {
-        return false;
-    };
-    stmts_can_flow(body, branch, target, use_stmt, false)
-}
-
-/// Whether `read_point` (in `use_stmt`) can execute more than once inside the guarded branch of
-/// `root` without re-evaluating the guard (either nested inside a loop inside that branch, or as
-/// the repeating condition of a `Пока` loop inside that branch).
-pub(crate) fn point_in_inner_loop(
-    body: &Body,
-    root: StmtIdx,
-    use_stmt: StmtIdx,
-    read_point: hir_def::body::events::EvalPoint,
-) -> bool {
-    let Some(branch) = branch_holding(body, root, use_stmt) else {
-        return false;
-    };
-    fn walk(
+impl GuardToReadRegion {
+    pub(crate) fn compute(
         body: &Body,
-        stmts: &[StmtIdx],
-        use_stmt: StmtIdx,
-        read_point: hir_def::body::events::EvalPoint,
-        in_loop: bool,
+        cfg: &cfg::ControlFlowGraph,
+        branch: &BranchGuard,
+        read: ExprId,
+    ) -> Option<Self> {
+        use std::collections::VecDeque;
+
+        let guard_cond = branch.guard_clause.condition_expr(body, branch.if_stmt)?;
+        let guard_node = cfg.vertices().find_map(|(node, vertex)| match vertex {
+            cfg::CfgVertex::Conditional(v) if v.condition.to_idx() == guard_cond => Some(node),
+            _ => None,
+        })?;
+        let expected_edge =
+            if branch.on_true { CfgEdgeType::TrueBranch } else { CfgEdgeType::FalseBranch };
+
+        let mut reachable = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        for (target, edge) in cfg.outgoing_edges(guard_node) {
+            if *edge == expected_edge && target != guard_node && reachable.insert(target) {
+                queue.push_back(target);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for (v, edge) in cfg.outgoing_edges(u) {
+                if edge.is_executable() && v != guard_node && reachable.insert(v) {
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        let (read_node, read_stmt, read_root) = containing_vertex(body, cfg, read.to_idx())?;
+        if !reachable.contains(&read_node) {
+            return None;
+        }
+
+        let mut between = FxHashSet::default();
+        between.insert(read_node);
+        queue.push_back(read_node);
+        let mut read_loops_in_guard = false;
+        while let Some(v) = queue.pop_front() {
+            for (u, edge) in cfg.incoming_edges(v) {
+                if !edge.is_executable() || u == guard_node || !reachable.contains(&u) {
+                    continue;
+                }
+                if u == read_node {
+                    read_loops_in_guard = true;
+                }
+                if between.insert(u) {
+                    queue.push_back(u);
+                }
+            }
+        }
+
+        Some(Self { read_node, read_stmt, read_root, between, read_loops_in_guard })
+    }
+
+    /// Whether a statement-level effect (`Assign` target or `Execute`) at `stmt` can run on an
+    /// executable path from the guard to the read without re-testing the guard.
+    pub(crate) fn stmt_can_precede_read(
+        &self,
+        cfg: &cfg::ControlFlowGraph,
+        stmt: hir_def::StmtId,
     ) -> bool {
-        let Some(&container) = stmts.iter().find(|s| stmt_covers_stmt(body, **s, use_stmt)) else {
+        let Some((node, pos)) = self.between.iter().find_map(|&node| match cfg.vertex(node) {
+            Some(cfg::CfgVertex::BasicBlock(bb)) => {
+                bb.statements().iter().position(|&s| s == stmt).map(|pos| (node, pos))
+            }
+            _ => None,
+        }) else {
             return false;
         };
-        if container == use_stmt {
-            if in_loop {
-                return true;
-            }
-            return matches!(
-                (body.stmt_idx(container), read_point),
-                (Stmt::While { condition, .. }, hir_def::body::events::EvalPoint::Header(h))
-                    if h.to_idx() == *condition
-            );
+        if node != self.read_node || self.read_loops_in_guard {
+            return true;
         }
-        match body.stmt_idx(container) {
-            Stmt::If(if_stmt) => {
-                walk(body, &if_stmt.then_branch, use_stmt, read_point, in_loop)
-                    || if_stmt
-                        .elsif_branches
-                        .iter()
-                        .any(|(_, b)| walk(body, b, use_stmt, read_point, in_loop))
-                    || if_stmt
-                        .else_branch
-                        .as_deref()
-                        .is_some_and(|b| walk(body, b, use_stmt, read_point, in_loop))
+        let Some(cfg::CfgVertex::BasicBlock(bb)) = cfg.vertex(self.read_node) else {
+            return true;
+        };
+        let Some(read_stmt) = self.read_stmt else {
+            return true;
+        };
+        let Some(read_pos) = bb.statements().iter().position(|s| s.to_idx() == read_stmt) else {
+            return true;
+        };
+        pos < read_pos
+    }
+
+    /// Whether a call at `point` can execute before `read` without re-testing the guard.
+    pub(crate) fn call_can_precede_read(
+        &self,
+        body: &Body,
+        cfg: &cfg::ControlFlowGraph,
+        point: hir_def::body::events::EvalPoint,
+        call: ExprId,
+        read: ExprId,
+    ) -> bool {
+        use hir_def::body::events::EvalPoint;
+
+        let same_expr_before = || {
+            !expr_covers_expr(body, call.to_idx(), read.to_idx())
+                && !crate::possible_writes::cannot_write_before_read(body, call, read)
+        };
+        match point {
+            EvalPoint::Stmt(stmt) => {
+                let Some((node, pos)) =
+                    self.between.iter().find_map(|&node| match cfg.vertex(node) {
+                        Some(cfg::CfgVertex::BasicBlock(bb)) => {
+                            bb.statements().iter().position(|&s| s == stmt).map(|pos| (node, pos))
+                        }
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                if node != self.read_node || self.read_loops_in_guard {
+                    return true;
+                }
+                let Some(cfg::CfgVertex::BasicBlock(bb)) = cfg.vertex(self.read_node) else {
+                    return true;
+                };
+                let Some(read_stmt) = self.read_stmt else {
+                    return true;
+                };
+                let Some(read_pos) = bb.statements().iter().position(|s| s.to_idx() == read_stmt)
+                else {
+                    return true;
+                };
+                if pos < read_pos {
+                    return true;
+                }
+                if pos > read_pos {
+                    return false;
+                }
+                // Same statement: a call in a sibling expression root has unspecified order vs
+                // `read_root`, while a call in `read_root` follows expression evaluation order.
+                if expr_covers_expr(body, self.read_root, call.to_idx()) {
+                    same_expr_before()
+                } else {
+                    true
+                }
             }
-            Stmt::PreprocIf(pre) => {
-                walk(body, &pre.then_branch, use_stmt, read_point, in_loop)
-                    || pre
-                        .elsif_branches
-                        .iter()
-                        .any(|(_, _, b)| walk(body, b, use_stmt, read_point, in_loop))
-                    || pre
-                        .else_branch
-                        .as_deref()
-                        .is_some_and(|b| walk(body, b, use_stmt, read_point, in_loop))
+            EvalPoint::Header(header) => {
+                let Some((node, header_root_idx)) =
+                    self.between.iter().find_map(|&node| match cfg.vertex(node) {
+                        Some(cfg::CfgVertex::Conditional(v)) if v.condition == header => {
+                            Some((node, 0usize))
+                        }
+                        Some(cfg::CfgVertex::WhileHeader(v)) if v.condition == header => {
+                            Some((node, 0usize))
+                        }
+                        Some(cfg::CfgVertex::LoopEntry(v)) => {
+                            v.roots().iter().position(|&r| r == header).map(|idx| (node, idx))
+                        }
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                if node != self.read_node || self.read_loops_in_guard {
+                    return true;
+                }
+                if let Some(cfg::CfgVertex::LoopEntry(v)) = cfg.vertex(self.read_node) {
+                    let Some(read_idx) =
+                        v.roots().iter().position(|r| r.to_idx() == self.read_root)
+                    else {
+                        return true;
+                    };
+                    if header_root_idx < read_idx {
+                        return true;
+                    }
+                    if header_root_idx > read_idx {
+                        return false;
+                    }
+                }
+                same_expr_before()
             }
-            Stmt::While { body: inner, .. }
-            | Stmt::For { body: inner, .. }
-            | Stmt::ForEach { body: inner, .. } => walk(body, inner, use_stmt, read_point, true),
-            Stmt::Try { body: inner, except } => {
-                walk(body, inner, use_stmt, read_point, in_loop)
-                    || walk(body, except, use_stmt, read_point, in_loop)
-            }
-            _ => in_loop,
         }
     }
-    walk(body, branch, use_stmt, read_point, false)
+
+    /// Whether the `Для` / `Для Каждого` header binding `binding` lies on a path from the guard
+    /// to the read without re-testing the guard.
+    pub(crate) fn loop_binding_in_region(
+        &self,
+        cfg: &cfg::ControlFlowGraph,
+        binding: hir_def::BindingId,
+    ) -> bool {
+        self.between.iter().any(|&node| match cfg.vertex(node) {
+            Some(cfg::CfgVertex::ForHeader(v)) => v.loop_var == binding,
+            Some(cfg::CfgVertex::ForEachHeader(v)) => v.loop_var == binding,
+            _ => false,
+        })
+    }
 }
 
 /// What `guard` on the given branch proves about `ty` held by the guarded variable.
@@ -2645,7 +2655,7 @@ impl NarrowExprIndex {
     ) -> Option<TypeId> {
         let (node, stmt, root) = self.site_of(expr_idx)?;
         let arms = result.get_arms_at(node, stmt, root, name)?;
-        if expr_rebound_before_read(body, root, expr_idx, name, result) {
+        if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
             return None;
         }
         Some(narrowed_arms_type(db, arms))

@@ -1999,24 +1999,47 @@ pub(crate) fn shadowed_call_names(
     names.iter().filter(|name| context.is_guard_call_shadowed(name)).cloned().collect()
 }
 
-/// Folded names of module-level `Перем` declarations visible in `body` (i.e. not shadowed by a
-/// parameter or local `Перем` binding of `body`). Reads the tracked `module_variable_names_query`
-/// so per-method Salsa queries do not take a whole-file `item_tree` dependency.
+/// Folded names of module-level `Перем` declarations actually referenced in `body` and not
+/// shadowed by a parameter or a live local binding (ignoring bindings declared only inside
+/// uncompiled preprocessor branches). Reads `module_variable_names_query` so per-method Salsa
+/// queries do not take a whole-file `item_tree` dependency.
 pub(crate) fn module_variable_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     body: &Body,
+    dead_stmts: &FxHashSet<StmtIdx>,
 ) -> FxHashSet<Name> {
     let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
     if declared.is_empty() {
         return FxHashSet::default();
     }
+    let mut live_locals: FxHashSet<NormName> =
+        body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
+    for (stmt_id, stmt) in body.stmts_iter() {
+        if dead_stmts.contains(&stmt_id.to_idx()) {
+            continue;
+        }
+        match stmt {
+            Stmt::VarDecl { bindings } => {
+                for &b in bindings.iter() {
+                    live_locals.insert(NormName::intern(body.binding_idx(b).name.as_str()));
+                }
+            }
+            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
+                live_locals.insert(NormName::intern(body.binding_idx(*var).name.as_str()));
+            }
+            _ => {}
+        }
+    }
+    let mut referenced: FxHashSet<NormName> = FxHashSet::default();
+    for (_, expr) in body.exprs_iter() {
+        if let Expr::Path(name) = expr {
+            referenced.insert(NormName::intern(name.as_str()));
+        }
+    }
     let mut vars = FxHashSet::default();
     for var_name in declared.iter() {
-        let shadowed_by_local = body
-            .bindings_iter()
-            .any(|(_, binding)| NormName::intern(binding.name.as_str()) == *var_name);
-        if !shadowed_by_local {
+        if referenced.contains(var_name) && !live_locals.contains(var_name) {
             vars.insert(Name::new(var_name.as_str()));
         }
     }
@@ -4759,11 +4782,24 @@ impl<'db> InferenceContext<'db> {
         None
     }
 
+    /// Whether `name` is declared as a parameter or in at least one compiled statement of `body`
+    /// (ignoring `Перем`/`Для`/`Для Каждого` bindings that appear only in dead preprocessor
+    /// branches).
+    fn live_body_declares_binding(&self, name: &Name) -> bool {
+        let key = NormName::intern(name.as_str());
+        self.param_names.contains(&key)
+            || self
+                .body_binding_scopes
+                .get(&key)
+                .is_some_and(|scopes| scopes.iter().any(|s| s.is_some()))
+    }
+
     /// Whether the value `name` holds at `read` may differ from the one the `Если` branch
-    /// guard tested: a definition made after the guard reaches the read without re-testing the
-    /// guard (direct assignment, loop-variable binding, call/Execute may-write, or — for a
-    /// module variable — any call that can mutate module state). Without a reaching-definitions
-    /// solution an absence of writes is unproven, so it answers true.
+    /// guard tested: a definition made after the guard reaches the read along an executable CFG
+    /// path without re-testing the guard (direct assignment, loop-variable binding, call/Execute
+    /// may-write, or — for a module variable — any call that can mutate module state). Without a
+    /// reaching-definitions solution or CFG region an absence of writes is unproven, so it
+    /// answers true.
     fn name_rewritten_within_branch(
         &mut self,
         read: ExprId,
@@ -4771,29 +4807,28 @@ impl<'db> InferenceContext<'db> {
         use_stmt: StmtId,
         branch: &crate::narrow::BranchGuard,
     ) -> bool {
-        use dataflow::reaching_defs::DefSite;
+        use dataflow::reaching_defs::{DefSite, WriteEventKind};
         use hir_def::body::events::EvalPoint;
 
         if hir_def::body::events::hir_suppressed(&self.body) {
             return true;
         }
-        let if_stmt = branch.if_stmt;
         let key = name.as_str().fold_lower();
         let Some(defs) = self.executable_reaching_defs() else {
+            return true;
+        };
+        let Some(cfg) = self.flow_cfg() else {
+            return true;
+        };
+        let Some(region) =
+            crate::narrow::GuardToReadRegion::compute(&self.body, &cfg, branch, read)
+        else {
             return true;
         };
         let Some(reaching) =
             crate::possible_writes::defs_reaching_read(&self.body, &defs, &key, read, use_stmt)
         else {
             return true;
-        };
-        let inside = |body: &Body, stmt: StmtId| {
-            crate::narrow::write_reaches_read_untested(
-                body,
-                if_stmt,
-                use_stmt.to_idx(),
-                stmt.to_idx(),
-            )
         };
         let mut pending = reaching;
         let mut visited_non_rebinds: FxHashSet<StmtId> = FxHashSet::default();
@@ -4802,6 +4837,9 @@ impl<'db> InferenceContext<'db> {
                 DefSite::Assignment(stmt) => {
                     let stmt_id = StmtId::from_raw(stmt);
                     if !self.body_stmt_scopes.contains_key(&stmt_id) {
+                        continue;
+                    }
+                    if !region.stmt_can_precede_read(&cfg, stmt_id) {
                         continue;
                     }
                     let is_direct_rebind = matches!(
@@ -4813,10 +4851,9 @@ impl<'db> InferenceContext<'db> {
                                     .contains(&ExprId::from_idx(*target))
                     );
                     if is_direct_rebind {
-                        if inside(&self.body, stmt_id) {
-                            return true;
-                        }
-                    } else if inside(&self.body, stmt_id) && visited_non_rebinds.insert(stmt_id) {
+                        return true;
+                    }
+                    if visited_non_rebinds.insert(stmt_id) {
                         // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
                         // definitions of the base name in reaching definitions; walk through them
                         // to inspect the definitions and call writes that reached this statement.
@@ -4840,7 +4877,7 @@ impl<'db> InferenceContext<'db> {
                     if loop_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
                         continue;
                     }
-                    if loop_stmt.is_none_or(|s| inside(&self.body, s)) {
+                    if region.loop_binding_in_region(&cfg, binding) {
                         return true;
                     }
                     continue;
@@ -4856,6 +4893,18 @@ impl<'db> InferenceContext<'db> {
                 EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
             };
             if write_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
+                continue;
+            }
+            let writes_after = match write.kind {
+                WriteEventKind::Argument { call, .. } => {
+                    region.call_can_precede_read(&self.body, &cfg, write.point, call, read)
+                }
+                WriteEventKind::Execute => match write.point {
+                    EvalPoint::Stmt(stmt) => region.stmt_can_precede_read(&cfg, stmt),
+                    EvalPoint::Header(_) => true,
+                },
+            };
+            if !writes_after {
                 continue;
             }
             let rebinding = crate::possible_writes::rebinding(
@@ -4874,97 +4923,35 @@ impl<'db> InferenceContext<'db> {
                     // parameter passing directly before assuming it can rebind.
                     !matches!(
                         write.kind,
-                        dataflow::reaching_defs::WriteEventKind::Argument {
-                            call,
-                            position,
-                            ..
-                        } if self.unvisited_call_arg_passing(call, position as usize)
-                            == Some(bsl_platform::ParamPassing::ByVal)
+                        WriteEventKind::Argument { call, position, .. }
+                            if self.unvisited_call_arg_passing(call, position as usize)
+                                == Some(bsl_platform::ParamPassing::ByVal)
                     )
                 }
                 None => false,
             };
-            if !rebinds {
-                continue;
-            }
-            let writes_after = match write.point {
-                EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
-                EvalPoint::Header(expr) => match crate::narrow::header_write_after_guard(
-                    &self.body,
-                    branch,
-                    use_stmt.to_idx(),
-                    expr.to_idx(),
-                ) {
-                    Some(after) => after,
-                    None => write_stmt.is_none_or(|s| inside(&self.body, s)),
-                },
-            };
-            if writes_after {
+            if rebinds {
                 return true;
             }
         }
-        // A module variable can be mutated by any call (even argumentless) between the guard
-        // and the read, which per-argument reaching definitions do not record.
-        let is_module_var = !self.body_declares_binding(name)
-            && matches!(
-                self.get_resolver().resolve_name(self.db, name),
-                Some(hir_def::resolver::Resolution::Variable(_))
-            );
+        // A module variable (even one sharing a name with a platform built-in) can be mutated by
+        // any call or `Выполнить` along an executable path between the guard and the read.
+        let is_module_var = !self.live_body_declares_binding(name)
+            && self.get_resolver().resolve_module_variable(self.db, name).is_some();
         if is_module_var {
-            let read_point = defs.events().point_of(read).unwrap_or(EvalPoint::Stmt(use_stmt));
-            let in_inner_loop = crate::narrow::point_in_inner_loop(
-                &self.body,
-                if_stmt,
-                use_stmt.to_idx(),
-                read_point,
-            );
             for stmt_events in defs.events().stmts() {
                 if !self.body_stmt_scopes.contains_key(&stmt_events.stmt) {
                     continue;
                 }
-                if stmt_events.execute && inside(&self.body, stmt_events.stmt) {
+                if stmt_events.execute && region.stmt_can_precede_read(&cfg, stmt_events.stmt) {
                     return true;
                 }
                 for root in &stmt_events.roots {
-                    if root.point == read_point {
-                        for c in &root.calls {
-                            if !self.call_may_mutate_module_state(c.call) {
-                                continue;
-                            }
-                            if in_inner_loop
-                                || (!crate::narrow::expr_covers_expr(
-                                    &self.body,
-                                    c.call.to_idx(),
-                                    read.to_idx(),
-                                ) && !crate::possible_writes::cannot_write_before_read(
-                                    &self.body, c.call, read,
-                                ))
-                            {
-                                return true;
-                            }
-                        }
-                        continue;
-                    }
-                    let mutates_root = match root.point {
-                        EvalPoint::Header(header) => {
-                            if let Some(after) = crate::narrow::header_write_after_guard(
-                                &self.body,
-                                branch,
-                                use_stmt.to_idx(),
-                                header.to_idx(),
-                            ) {
-                                after
-                            } else {
-                                self.enclosing_stmt_of(header).is_none_or(|s| inside(&self.body, s))
-                            }
-                        }
-                        EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
-                    };
-                    if mutates_root {
-                        for c in &root.calls {
-                            if self.call_may_mutate_module_state(c.call) {
-                                return true;
-                            }
+                    for c in &root.calls {
+                        if region.call_can_precede_read(&self.body, &cfg, root.point, c.call, read)
+                            && self.call_may_mutate_module_state(c.call)
+                        {
+                            return true;
                         }
                     }
                 }
@@ -5033,9 +5020,55 @@ impl<'db> InferenceContext<'db> {
                 let Expr::Path(mod_name) = self.body.expr_idx(base) else {
                     return None;
                 };
+                let mod_name = mod_name.clone();
+                let key = NormName::intern(mod_name.as_str());
+                // Only treat `mod_name` as a common module when nothing in the body, module,
+                // global context, or implicit self surface can shadow it as a value receiver.
+                let assigned_in_live_body = self
+                    .body_assignment_scopes
+                    .get(&key)
+                    .is_some_and(|scopes| scopes.iter().any(|s| s.is_some()));
+                if self.live_body_declares_binding(&mod_name)
+                    || assigned_in_live_body
+                    || self.get_resolver().resolve_module_variable(self.db, &mod_name).is_some()
+                    || self.global_read_export(&mod_name).is_some()
+                    || self.global_surface_partly_unknown
+                    || self.implicit_self_surface_partly_unknown()
+                    || is_self_name(&mod_name.as_str().fold_lower())
+                    || bsl_platform::PlatformGlobalCatalog::instance()
+                        .lookup(mod_name.as_str())
+                        .is_some()
+                {
+                    return None;
+                }
                 let resolver = self.get_resolver();
+                if crate::form_self::resolve_form_self_property(self.db, &resolver, &mod_name)
+                    .is_some()
+                    || crate::form_attr::resolve_form_attribute(self.db, &resolver, &mod_name)
+                        .is_some()
+                    || crate::form_items::resolve_ordinary_form_controls(
+                        self.db, &resolver, &mod_name,
+                    )
+                    .is_some()
+                    || crate::form_self::ordinary_form_surface_owns_name(
+                        self.db, &resolver, &mod_name,
+                    )
+                    || crate::this_object_attr::resolve_this_object_member(
+                        self.db, &resolver, &mod_name,
+                    )
+                    .is_some()
+                    || crate::this_object_attr::resolve_this_record_set_member(
+                        self.db, &resolver, &mod_name,
+                    )
+                    .is_some()
+                    || crate::this_object_attr::standard_member_presence_unknown(
+                        self.db, &resolver, &mod_name,
+                    )
+                {
+                    return None;
+                }
                 let res = crate::method_resolution::resolve_qualified_call(
-                    self.db, mod_name, &field, &resolver,
+                    self.db, &mod_name, &field, &resolver,
                 )
                 .ok()?;
                 user_param_passing(

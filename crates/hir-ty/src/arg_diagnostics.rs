@@ -49,6 +49,7 @@ pub fn method_arg_diagnostics_query<'db>(
         &infer.call_arg_bindings,
         &infer.expr_types,
         &infer.binding_types,
+        &infer.dead_stmts,
     ))
 }
 
@@ -87,6 +88,7 @@ pub fn module_code_arg_diagnostics_query<'db>(
         &infer.call_arg_bindings,
         &infer.expr_types,
         &infer.binding_types,
+        &infer.dead_stmts,
     ))
 }
 
@@ -117,6 +119,7 @@ fn arg_diagnostics_heap(v: &Arc<Vec<InferenceDiagnostic>>) -> usize {
     stdx::heap::vec_bytes::<InferenceDiagnostic>(v.len())
 }
 
+#[allow(clippy::too_many_arguments, reason = "per-body inference slices passed directly")]
 fn body_arg_diagnostics(
     db: &dyn HirDatabase,
     file_id: FileId,
@@ -125,6 +128,7 @@ fn body_arg_diagnostics(
     bindings: &[CallArgBinding],
     expr_types: &FxHashMap<ExprId, TypeId>,
     binding_types: &FxHashMap<BindingId, TypeId>,
+    dead_stmts: &[StmtId],
 ) -> Vec<InferenceDiagnostic> {
     if bindings.is_empty() {
         return Vec::new();
@@ -156,8 +160,11 @@ fn body_arg_diagnostics(
                 shadowed_guards.get_or_insert_with(|| {
                     crate::narrow::shadowed_guard_callees(db, file_id, owner, body)
                 });
-                module_vars
-                    .get_or_insert_with(|| crate::infer::module_variable_names(db, file_id, body));
+                module_vars.get_or_insert_with(|| {
+                    let dead_set: FxHashSet<hir_def::hir::StmtIdx> =
+                        dead_stmts.iter().map(|s| s.to_idx()).collect();
+                    crate::infer::module_variable_names(db, file_id, body, &dead_set)
+                });
                 narrow = Some(db.narrow(file_id, owner).map(|result| {
                     let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());
                     (result, index)
