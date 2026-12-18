@@ -83,10 +83,12 @@ fn load_from_directory_impl(
     )
     .filter(|path| path.is_file());
     let has_configuration_header = header_path.is_some();
+    let external = crate::external_object::load_external_object_in(path, &scope);
+    let journals_complete = has_configuration_header || external.is_some();
     let loaded = off_exclusive_pool(|| {
         load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
     });
-    let mut config = build_configuration(loaded, has_configuration_header);
+    let mut config = build_configuration(loaded, journals_complete);
     if let Some(header) = header_path
         .and_then(|file| stdx::read_gate::read_to_string(file).ok())
         .and_then(|xml| Configuration::from_xml_str(&xml).ok())
@@ -105,10 +107,7 @@ fn load_from_directory_impl(
     }
     // An export root holds no collection at all; its one object is the whole
     // configuration this root contributes to a visibility chain.
-    if let Some(mut external) = crate::external_object::load_external_object_in(path, &scope) {
-        if !has_configuration_header {
-            config.set_document_journals(Vec::new());
-        }
+    if let Some(mut external) = external {
         if include_inspection {
             if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
                 let origin = source_origin(&main);
@@ -498,7 +497,7 @@ fn load_all_metadata_parallel(
     result
 }
 
-fn build_configuration(loaded: LoadedMetadata, has_configuration_header: bool) -> Configuration {
+fn build_configuration(loaded: LoadedMetadata, journals_complete: bool) -> Configuration {
     let mut config = Configuration::new("Configuration");
     let objects = [
         loaded.catalogs.len(),
@@ -602,8 +601,10 @@ fn build_configuration(loaded: LoadedMetadata, has_configuration_header: bool) -
         config.add_subsystem(subsystem);
     }
     config.apply_common_attributes(&loaded.common_attributes);
-    if has_configuration_header {
+    if journals_complete {
         config.set_document_journals(loaded.document_journals);
+    } else {
+        config.set_document_journals_partial(loaded.document_journals);
     }
 
     config
@@ -2542,6 +2543,14 @@ mod tests {
         std::fs::create_dir(directory_header.path().join("Configuration.xml")).unwrap();
         let config = load_from_directory(directory_header.path()).unwrap();
         assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let with_journal = stdx::test_temp::tempdir().unwrap();
+        let journals = with_journal.path().join("DocumentJournals");
+        std::fs::create_dir(&journals).unwrap();
+        std::fs::write(journals.join("Sales.xml"), "<x/>").unwrap();
+        let config = load_from_directory(with_journal.path()).unwrap();
+        assert_eq!(config.has_document_journal("Sales"), Some(true));
+        assert_eq!(config.has_document_journal("Other"), None);
     }
 
     #[test]
