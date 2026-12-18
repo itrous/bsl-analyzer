@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use stdx::case::CaseExt;
+use stdx::case::{eq_ignore_case, CaseExt};
 use stdx::path_exclusion::ExcludedPaths;
 
 use crate::scoped_fs::ScopedFs;
@@ -1534,8 +1534,13 @@ pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> V
     let mut names: Vec<String> =
         loose_xml_children(tree, &dir).into_iter().map(|(name, _)| name).collect();
     names.sort_by_key(|name| name.fold_lower());
-    names.dedup_by_key(|name| name.fold_lower());
-    names
+    let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !unique.iter().any(|known| eq_ignore_case(known, &name)) {
+            unique.push(name);
+        }
+    }
+    unique
 }
 
 pub fn parse_common_module_from_text(main_xml: &str) -> Option<crate::common_module::CommonModule> {
@@ -2499,6 +2504,18 @@ mod tests {
         let config = load_from_directory(path).unwrap();
         assert_eq!(config.has_document_journal("ЖурналДокументов1"), Some(true));
         assert_eq!(config.has_document_journal("НетТакогоЖурнала"), Some(false));
+    }
+
+    #[test]
+    fn journal_names_that_lookup_as_different_are_not_deduplicated() {
+        let dir = PathBuf::from("root").join("DocumentJournals");
+        let tree =
+            bsl_conventions::PathSetTree::from_files([dir.join("AΣ.xml"), dir.join("aς.xml")]);
+
+        let names = discover_document_journal_structure(Path::new("root"), &tree);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&"AΣ".to_string()), "{names:?}");
+        assert!(names.contains(&"aς".to_string()), "{names:?}");
     }
 
     #[test]
