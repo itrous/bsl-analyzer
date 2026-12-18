@@ -481,11 +481,13 @@ fn legacy_origins_see_no_facts_of_their_own() {
 
 #[test]
 fn the_batch_checks_a_shadowed_sources_identity_not_just_the_inferred_type() {
-    // Inference binds the shadowed `ТипЗнч` call by the platform signature, so the
-    // single-expression query answers from the inferred type alone; the batch refuses,
-    // because the callee proven for this body is the module's own function.
-    let src = "Функция ТипЗнч(А)
-    Возврат \"Д\";
+    // Even when the module's own `ТипЗнч` returns `Тип` (so the single-expression query
+    // answers from the inferred type alone), the batch refuses, because the callee proven
+    // for this body is the module's own function rather than the platform global.
+    let src = "// Возвращаемое значение:
+//  Тип
+Функция ТипЗнч(А)
+    Возврат Тип(\"Строка\");
 КонецФункции
 
 Процедура П(О)
