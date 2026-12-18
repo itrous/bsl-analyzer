@@ -1012,6 +1012,7 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         .unwrap_or_else(|| PathBuf::from(root));
 
     let mut config = Configuration::new("Configuration");
+    let mut has_configuration_header = false;
     if let Some(source_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
         let candidate = source_root_path
             .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
@@ -1023,6 +1024,7 @@ pub fn load_configuration_from_prepared_inputs<'db>(
             candidate,
             &[bsl_conventions::SegmentMatch::Ci],
         ) {
+            has_configuration_header = true;
             if !db.file_is_unread(header) {
                 if let Ok(header) = Configuration::from_xml_str(db.file_text_ref(header)) {
                     config.apply_source_header(&header);
@@ -1030,6 +1032,12 @@ pub fn load_configuration_from_prepared_inputs<'db>(
             }
         }
     }
+    let has_configuration_header = has_configuration_header
+        || bsl_conventions::find_child_ci(
+            &source_root_path,
+            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+        )
+        .is_some_and(|path| path.is_file());
 
     for entry in listing.entries(db).iter() {
         let files = MdoFiles::new(db, entry.kind, entry.main, entry.predefined, listing);
@@ -1116,9 +1124,11 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         }
     }
     config.apply_common_attributes(&common_attribute_set(db, listing));
-    config.set_document_journals(
-        listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect(),
-    );
+    if has_configuration_header {
+        config.set_document_journals(
+            listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect(),
+        );
+    }
 
     tracing::debug!(%root, "built configuration from prepared metadata inputs");
     Arc::new(config)

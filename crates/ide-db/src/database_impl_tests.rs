@@ -10645,6 +10645,10 @@ fn document_journal_existence_follows_the_listing_visible_to_the_file() {
     let base_dir = stdx::test_temp::unique_dir("bsl_document_journals");
     let base_root = base_dir.join("Base");
     let ext_root = base_dir.join("Ext");
+    std::fs::create_dir_all(&base_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::write(base_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(ext_root.join("Configuration.xml"), "<Configuration/>").unwrap();
 
     let mut db = RootDatabaseImpl::new();
     let base_consumer = FileId(0);
@@ -10704,4 +10708,28 @@ fn document_journal_existence_follows_the_listing_visible_to_the_file() {
 
     std::fs::remove_dir_all(&base_dir).ok();
     std::fs::remove_dir_all(&unlisted).ok();
+}
+
+#[test]
+fn an_anonymous_source_root_does_not_prove_journal_absence_from_an_empty_listing() {
+    use crate::query_resolver::AcrossRootsQueryResolver;
+    use bsl_metadata::QueryMetadataResolver;
+
+    let root = stdx::test_temp::unique_dir("bsl_document_journals_source_only");
+    let mut db = RootDatabaseImpl::new();
+    let consumer = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(consumer, VfsPath::new(root.join("Consumer.bsl").to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    db.set_file_source_root(consumer, SourceRootId(1));
+    db.set_file_text(consumer, "Процедура Т() КонецПроцедуры");
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    db.set_metadata_listing(
+        &root.to_string_lossy(),
+        MetadataListingData { document_journals: Vec::new(), ..MetadataListingData::default() },
+    );
+
+    assert_eq!(db.document_journal_exists_for_file(consumer, "Продажи"), None);
+    assert_eq!(AcrossRootsQueryResolver::new(&db).document_journal_exists("Продажи"), None);
+    std::fs::remove_dir_all(&root).ok();
 }

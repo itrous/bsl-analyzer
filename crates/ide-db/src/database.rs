@@ -1634,10 +1634,29 @@ impl RootDatabaseImpl {
         merged.map(Arc::new)
     }
 
+    /// A root describes a configuration only when it is not an anonymous main root of a
+    /// source-only project. Such a root has no `Configuration.xml` and cannot prove that a
+    /// journal is absent. Extensions and export roots are always treated as described.
+    fn root_describes_configuration(&self, root: &Path) -> bool {
+        let snapshot = self.workspace_configs_snapshot();
+        let Some(index) = snapshot.paths.iter().position(|(_, path)| path == root) else {
+            return true;
+        };
+        if !matches!(snapshot.kinds.get(index), Some(crate::metadata::RootKind::Base)) {
+            return true;
+        }
+        bsl_conventions::find_child_ci(
+            root,
+            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+        )
+        .is_some_and(|path| path.is_file())
+    }
+
     /// Whether the document journal `name` exists for `file_id`: in the base config or in the
     /// file's own visibility chain. `None` when that cannot be proven either way - the
-    /// per-root listings are absent and the whole-config fallback has not scanned journals -
-    /// so a caller reports a journal missing only on `Some(false)`.
+    /// per-root listings are absent, no visible root describes a configuration, or the
+    /// whole-config fallback has not scanned journals - so a caller reports a journal missing
+    /// only on `Some(false)`.
     pub fn document_journal_exists_for_file(&self, file_id: FileId, name: &str) -> Option<bool> {
         let (main_listing, chain_listings, bootstrapped) =
             self.metadata_listings_for_file(file_id)?;
@@ -1647,11 +1666,24 @@ impl RootDatabaseImpl {
             return self.merged_visible_configuration(file_id)?.has_document_journal(name);
         }
 
-        let found = main_listing
-            .into_iter()
-            .chain(chain_listings.into_iter().flatten())
-            .any(|listing| metadata::listing_has_document_journal(self, listing, name));
-        Some(found)
+        let mut checked_any = false;
+        let mut found = false;
+        let mut consider = |root: &Path, listing: Option<metadata::MetadataListingInput>| {
+            let Some(listing) = listing.filter(|_| self.root_describes_configuration(root)) else {
+                return;
+            };
+            checked_any = true;
+            found |= metadata::listing_has_document_journal(self, listing, name);
+        };
+        if let Some(roots) = self.visible_roots_for_file(file_id) {
+            if let Some(main) = roots.main.as_deref() {
+                consider(main, main_listing);
+            }
+            for ((_, path), listing) in roots.chain.iter().zip(chain_listings) {
+                consider(path, listing);
+            }
+        }
+        checked_any.then_some(found)
     }
 
     /// [`Self::document_journal_exists_for_file`] over the designer's view alone, for a query
@@ -1659,11 +1691,13 @@ impl RootDatabaseImpl {
     /// another root already holds the journal.
     pub fn document_journal_exists_across_designer_roots(&self, name: &str) -> Option<bool> {
         let roots = self.designer_config_roots();
-        if roots.is_empty() {
-            return None;
-        }
+        let mut described_roots = 0usize;
         let mut every_root_listed = true;
         for root in roots {
+            if !self.root_describes_configuration(Path::new(&root)) {
+                continue;
+            }
+            described_roots += 1;
             let Some(listing) = self.metadata_listing(&root) else {
                 every_root_listed = false;
                 continue;
@@ -1672,7 +1706,7 @@ impl RootDatabaseImpl {
                 return Some(true);
             }
         }
-        every_root_listed.then_some(false)
+        (described_roots > 0 && every_root_listed).then_some(false)
     }
 
     /// The defined-type counterpart of [`resolve_metadata_object_for_file`]:
