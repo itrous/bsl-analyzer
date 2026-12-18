@@ -2443,3 +2443,75 @@ fn distinct_final_sigma_assignment_does_not_hide_prior_reassignment_of_target_si
         unresolved(text)
     );
 }
+
+#[test]
+fn indexed_write_through_this_object_cancels_checked_export_module_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+Процедура Тест() Экспорт
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        ЭтотОбъект["Х"] = Новый Массив;
+        А = Х.ВГраница();
+        Б = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "writing ЭтотОбъект[\"Х\"] must cancel checked Структура receiver on Х: {:?}",
+        unresolved(text)
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "Б = Х;", "Б = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must also drop Структура after ЭтотОбъект[\"Х\"] = ..."
+    );
+}
+
+#[test]
+fn confirming_structure_check_preserves_literal_fields_even_after_earlier_scalar_type() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = 1;
+    В = Х;
+    Х = Новый Структура("Ключ", 1);
+    Б = Х;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    for marker in ["Б = Х;", "А = Х;"] {
+        assert!(
+            matches!(
+                kind_of_name_at(text, marker, "А = ".len()),
+                hir::TypeKind::Structure(f) if f.fields.is_some()
+            ),
+            "literal structure fields must remain visible at {marker}"
+        );
+    }
+}
+
+#[test]
+fn confirming_structure_check_keeps_structure_type_past_returning_branch_overwrite() {
+    let text = r#"
+Процедура Тест(Флаг) Экспорт
+    Х = Новый Структура("Ключ", 1);
+    Б = Х;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Если Флаг Тогда
+            Х = 1;
+            Возврат;
+        КонецЕсли;
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Structure(_)),
+        "returning branch Х = 1 must not override proven Structure type on remaining path"
+    );
+}

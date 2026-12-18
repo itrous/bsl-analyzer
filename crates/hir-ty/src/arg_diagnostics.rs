@@ -249,8 +249,9 @@ fn narrow_arg(
             if index.is_unreachable(result, expr_id.to_idx()) {
                 return base;
             }
-            let flow =
-                index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
+            let flow = index
+                .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
+                .map_or(base, |narrowed| crate::narrow::prefer_refined_base(db, narrowed, base));
             index.refine_by_expr_guards(
                 db,
                 body,

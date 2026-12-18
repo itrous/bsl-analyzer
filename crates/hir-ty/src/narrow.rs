@@ -698,33 +698,16 @@ impl<'db> NarrowingTransfer<'db> {
             return;
         };
         if holds {
-            if let Some((current, source)) = self.current_arms(state, var) {
-                let confirmed = confirmed_arms(self.db, &current, matched);
-                let preserve_literal_projection = source == ArmSource::Opaque
-                    && confirmed.len() == current.len()
-                    && self.base_types.get(&fold_name(var)).is_some_and(|&base| {
-                        matches!(
-                            self.db.lookup_type(base),
-                            TypeKind::Structure(f)
-                                if f.fields.is_some()
-                                    && f.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral)
-                        )
-                    });
-                if preserve_literal_projection {
-                    // The opaque value's runtime type already satisfies the check and inference's
-                    // own base type carries a `structure_keys` literal projection (including any
-                    // `.Вставить` mutations); keep `Opaque` so narrowing does not downgrade it.
-                    return;
-                }
-                let arms = if confirmed.is_empty() {
-                    arm_set_from_type_id(self.db, matched)
-                } else {
-                    confirmed
-                };
-                insert_if_informative(state, var, arms);
+            let confirmed = self
+                .current_arms(state, var)
+                .map(|(current, _)| confirmed_arms(self.db, &current, matched))
+                .unwrap_or_default();
+            let arms = if confirmed.is_empty() {
+                arm_set_from_type_id(self.db, matched)
             } else {
-                insert_if_informative(state, var, arm_set_from_type_id(self.db, matched));
-            }
+                confirmed
+            };
+            insert_if_informative(state, var, arms);
         } else if let Some(val) = self.complement_of(state, var, matched) {
             state.narrowed.insert(fold_name(var), val);
         }
@@ -912,37 +895,68 @@ impl<'db> NarrowingTransfer<'db> {
                 }
                 Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
                     let field_norm = intern::NormName::intern(field.as_str());
-                    if self.own_module_vars.contains(&field_norm) {
-                        let base_ruled_out = match body.expr_idx(*base) {
-                            Expr::New { .. } | Expr::Literal(_) => true,
-                            Expr::Path(base_name) => {
-                                state.narrowed.get(&fold_name(base_name)).is_some_and(|v| {
-                                    let arms = match v {
-                                        NarrowValue::Narrowed(a)
-                                        | NarrowValue::Base(a)
-                                        | NarrowValue::Opaque(a) => a,
-                                        NarrowValue::Unknown => return false,
-                                    };
-                                    !arms.is_empty()
-                                        && arms.iter().all(|&arm| {
-                                            !crate::infer::type_may_be_module_self(self.db, arm)
-                                        })
-                                })
+                    if self.own_module_vars.contains(&field_norm)
+                        && !self.base_ruled_out_as_module_self(*base, state, body)
+                    {
+                        Self::set_and_notify(
+                            state,
+                            Name::new(field_norm.as_str()),
+                            NarrowValue::Opaque(Box::new([])),
+                            on_change,
+                        );
+                    }
+                }
+                Expr::Index { base, index }
+                    if !self.own_module_vars.is_empty()
+                        && !self.base_ruled_out_as_module_self(*base, state, body) =>
+                {
+                    match body.expr_idx(*index) {
+                        Expr::Literal(Literal::String(key)) => {
+                            let key_norm = intern::NormName::intern(key.as_str());
+                            if self.own_module_vars.contains(&key_norm) {
+                                Self::set_and_notify(
+                                    state,
+                                    Name::new(key_norm.as_str()),
+                                    NarrowValue::Opaque(Box::new([])),
+                                    on_change,
+                                );
                             }
-                            _ => false,
-                        };
-                        if !base_ruled_out {
-                            Self::set_and_notify(
-                                state,
-                                Name::new(field_norm.as_str()),
-                                NarrowValue::Opaque(Box::new([])),
-                                on_change,
-                            );
+                        }
+                        Expr::Literal(_) => {}
+                        _ => {
+                            for &var_norm in &self.own_module_vars {
+                                Self::set_and_notify(
+                                    state,
+                                    Name::new(var_norm.as_str()),
+                                    NarrowValue::Opaque(Box::new([])),
+                                    on_change,
+                                );
+                            }
                         }
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn base_ruled_out_as_module_self(
+        &self,
+        base: ExprIdx,
+        state: &NarrowState,
+        body: &Body,
+    ) -> bool {
+        match body.expr_idx(base) {
+            Expr::New { .. } | Expr::Literal(_) => true,
+            Expr::Path(base_name) => state.narrowed.get(&fold_name(base_name)).is_some_and(|v| {
+                let arms = match v {
+                    NarrowValue::Narrowed(a) | NarrowValue::Base(a) | NarrowValue::Opaque(a) => a,
+                    NarrowValue::Unknown => return false,
+                };
+                !arms.is_empty()
+                    && arms.iter().all(|&arm| !crate::infer::type_may_be_module_self(self.db, arm))
+            }),
+            _ => false,
         }
     }
 }
@@ -1713,8 +1727,12 @@ fn solve_narrow_solution(
     module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     body_clone_ns: &mut u128,
 ) -> Option<NarrowSolution> {
-    let initial = NarrowState::from_base_types(transfer.db, &transfer.base_types);
     let (possible_env, server_true, server_false) = env_modes;
+    let initial = if server_true.is_empty() && server_false.is_empty() {
+        NarrowState::unreachable_bottom()
+    } else {
+        NarrowState::from_base_types(transfer.db, &transfer.base_types)
+    };
     let classes = preproc_decision_classes(&cfg, body, possible_env, server_true, server_false);
     if classes.is_empty() {
         let fold_transfer = transfer.clone();
@@ -3145,6 +3163,29 @@ pub fn apply_branch_guard(
     }
 }
 
+/// A confirming `ТипЗнч(Х) = Тип("Структура")` narrows to bare `Структура` without keys;
+/// when inference already resolved `base` at this exact read to a literal `Структура` with
+/// `structure_keys` fields (including `.Вставить` mutations), keep that richer structure instead
+/// of downgrading it, while leaving `DocComment` parameter types behind after rebinding.
+pub(crate) fn prefer_refined_base<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    narrowed: TypeId,
+    base: TypeId,
+) -> TypeId {
+    if matches!(db.lookup_type(narrowed), TypeKind::Structure(nf) if nf.fields.is_none())
+        && matches!(
+            db.lookup_type(base),
+            TypeKind::Structure(bf)
+                if bf.fields.is_some()
+                    && bf.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral)
+        )
+    {
+        base
+    } else {
+        narrowed
+    }
+}
+
 pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     db: &DB,
     file_id: FileId,
@@ -3162,7 +3203,8 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     let Some(result) = db.narrow(file_id, owner) else {
         return base;
     };
-    narrowed_type_at(db, &result, body, expr_id.to_idx(), name).unwrap_or(base)
+    narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
 }
 
 /// [`narrow_or_base`] for callers that hold the body's dataflow result and
@@ -3178,7 +3220,9 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base)
+    index
+        .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
 }
 
 /// The vertex whose roots cover the expression, the statement of that vertex holding it when the

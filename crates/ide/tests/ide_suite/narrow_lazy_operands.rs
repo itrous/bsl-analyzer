@@ -720,3 +720,25 @@ fn unreachable_nested_server_mode_does_not_emit_lazy_operand_type_mismatch() {
         "lazy operand inside unreachable #Если Сервер / #Если Не Сервер must not report TypeMismatch"
     );
 }
+
+#[test]
+fn method_wrapped_in_contradictory_server_preproc_does_not_emit_lazy_operand_type_mismatch() {
+    let text = format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+#Если Сервер Тогда\n\
+#Если Не Сервер Тогда\n\
+Процедура Тест(Флаг)\n\
+    Индекс = 5;\n\
+    Если Индекс = Неопределено И {USE} Тогда\n\
+    КонецЕсли;\n\
+КонецПроцедуры\n\
+#КонецЕсли\n\
+#КонецЕсли\n"
+    );
+    let (db, id) = setup(&text);
+    assert!(
+        mismatches(&db, id).is_empty(),
+        "a method wrapped in #Если Сервер / #Если Не Сервер is unreachable in every mode"
+    );
+}

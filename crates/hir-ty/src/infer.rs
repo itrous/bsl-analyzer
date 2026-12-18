@@ -5313,11 +5313,26 @@ impl<'db> InferenceContext<'db> {
                 }
                 if is_own_module_var {
                     if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
-                        if let Expr::Field { base, field } = self.body.expr_idx(*target) {
-                            if NormName::intern(field.as_str()) == target_norm
-                                && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
+                        let self_write_base = match self.body.expr_idx(*target) {
+                            Expr::Field { base, field }
+                                if NormName::intern(field.as_str()) == target_norm =>
                             {
-                                let ruled_out = match self.body.expr_idx(*base) {
+                                Some(*base)
+                            }
+                            Expr::Index { base, index } => match self.body.expr_idx(*index) {
+                                Expr::Literal(hir_def::hir::Literal::String(key))
+                                    if NormName::intern(key.as_str()) == target_norm =>
+                                {
+                                    Some(*base)
+                                }
+                                Expr::Literal(_) => None,
+                                _ => Some(*base),
+                            },
+                            _ => None,
+                        };
+                        if let Some(base) = self_write_base {
+                            if region.stmt_can_precede_read(&cfg, stmt_events.stmt) {
+                                let ruled_out = match self.body.expr_idx(base) {
                                     Expr::New { .. } | Expr::Literal(_) => true,
                                     Expr::Path(base_name) => {
                                         let base_key = base_name.as_str().fold_lower();
