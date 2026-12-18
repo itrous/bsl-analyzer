@@ -1116,6 +1116,9 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         }
     }
     config.apply_common_attributes(&common_attribute_set(db, listing));
+    config.set_document_journals(
+        listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect(),
+    );
 
     tracing::debug!(%root, "built configuration from prepared metadata inputs");
     Arc::new(config)

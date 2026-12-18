@@ -10696,6 +10696,12 @@ fn document_journal_existence_follows_the_listing_visible_to_the_file() {
     let partial_across = AcrossRootsQueryResolver::new(&partial);
     assert_eq!(partial_across.document_journal_exists("ЖурналБазы"), None);
 
+    // The prepared-input configuration keeps the journals of its listing too.
+    db.use_prepared_metadata_inputs();
+    let prepared = db.configuration_for_root(&base_root);
+    assert_eq!(prepared.has_document_journal("ЖурналБазы"), Some(true));
+    assert_eq!(prepared.has_document_journal("НетТакого"), Some(false));
+
     std::fs::remove_dir_all(&base_dir).ok();
     std::fs::remove_dir_all(&unlisted).ok();
 }
