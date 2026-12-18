@@ -27,44 +27,44 @@
   },
   "metrics": {
     "graph_ready_s": {
-      "value": 178.01244792600005, "unit": "s", "aggregate": "median_A",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+      "value": 203.7507416960002, "unit": "s", "aggregate": "median_A",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "graph_ready_cpu_s": {
-      "value": 1227.18, "unit": "s", "aggregate": "median_A",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+      "value": 1413.73, "unit": "s", "aggregate": "median_A",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "graph_resolve_s": {
-      "value": 18.48862886699999, "unit": "s", "aggregate": "median_A",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+      "value": 21.604459021000366, "unit": "s", "aggregate": "median_A",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "diagnostics_workspace_s": {
-      "value": 31.880065082999863, "unit": "s", "aggregate": "median_A",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+      "value": 35.97170784300033, "unit": "s", "aggregate": "median_A",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "hwm_kb": {
-      "value": 3906028, "unit": "KB", "aggregate": "max_A",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null}
+      "value": 3918924, "unit": "KB", "aggregate": "max_A",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "A", "runs": ["A-c1", "A-c2", "A-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "references_1_s": {
-      "value": 35.98526438099998, "unit": "s", "aggregate": "median_B",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+      "value": 39.61982480500046, "unit": "s", "aggregate": "median_B",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "references_2_same_s": {
-      "value": 8.14423615900023, "unit": "s", "aggregate": "median_B",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+      "value": 8.965446072000304, "unit": "s", "aggregate": "median_B",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     },
     "references_3_other_s": {
-      "value": 18.342160988999694, "unit": "s", "aggregate": "median_B",
-      "record_sha": "40f82ed6c16415f89833cc5a2b88c1295641feb0", "measured_at": "2026-12-13T23:25:30+00:00",
-      "evidence": {"kind": "initial", "summary": "vkcloud-pilot-2026-12-13/perf-data/gates/pilot-0.4.8-speedup/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null}
+      "value": 20.844690236999668, "unit": "s", "aggregate": "median_B",
+      "record_sha": "7d456ea8a349202dd74f488901d53ccbc3152a56", "measured_at": "2026-12-18T13:24:38+00:00",
+      "evidence": {"kind": "initial", "summary": "remote/row-2026-12-18/summary.json", "role": "candidate", "series": "B", "runs": ["B-c1", "B-c2", "B-c3"], "confirmation": null, "vm": {"flavor": "STD3-16-32", "server_id": "35603d9b-52ce-4ce0-bb7e-5b10984dc918"}, "base_sha": "e30d061e0f14480c19970e267e36fe38772d58fb"}
     }
   }
 }
