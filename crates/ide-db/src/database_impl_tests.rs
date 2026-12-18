@@ -151,6 +151,7 @@ fn parse_mdo_query_parses_catalog_from_overlay() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     let files = MdoFiles::new(&db, MdoType::Catalog, file_id, None, listing);
     let mdo = parse_mdo_query(&db, files).expect("catalog parsed via per-MDO query");
@@ -218,6 +219,7 @@ fn resolve_metadata_object_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(config_index(&db, listing).len(), 1);
 
@@ -317,6 +319,7 @@ fn resolve_register_by_name_resolves_via_listing_substrate() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
 
     let reg = resolve_register_by_name(&db, listing, "РегистрСведений1".to_string())
@@ -383,6 +386,7 @@ fn resolve_defined_type_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(defined_type_index(&db, listing).lookup("денежнаясумма"), Some(f1));
 
@@ -460,6 +464,7 @@ fn resolve_common_module_by_name_and_by_body_file() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
 
     // The by-name lookup, the body-file-by-name lookup, and the by-body reverse
@@ -570,6 +575,7 @@ fn resolve_event_subscription_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(event_subscription_index(&db, listing).lookup("передзаписью"), Some(before_file));
 
@@ -673,6 +679,7 @@ fn resolve_event_subscription_for_file_uses_bootstrapped_listing() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -760,6 +767,7 @@ fn main_event_subscription_names_fall_back_to_the_chain_for_an_extension_only_pr
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -919,6 +927,7 @@ fn resolve_scheduled_job_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(scheduled_job_index(&db, listing).lookup("регламентноезадание1"), Some(before_file));
 
@@ -1024,6 +1033,7 @@ fn resolve_scheduled_job_for_file_uses_bootstrapped_listing() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1151,6 +1161,7 @@ fn resolve_role_isolates_main_and_rights_content() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
 
     let files = role_index(&db, listing)
@@ -1271,6 +1282,7 @@ fn resolve_role_for_file_uses_bootstrapped_listing() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1379,6 +1391,7 @@ fn a_chain_resolves_the_owning_extension_first_and_lists_each_name_once() {
             MetadataListingData {
                 common_attributes: Vec::new(),
                 document_journals: Vec::new(),
+                document_journals_incomplete: false,
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
@@ -1463,6 +1476,7 @@ fn per_file_lookups_serve_an_extension_only_project_from_its_chain() {
             MetadataListingData {
                 common_attributes: Vec::new(),
                 document_journals: Vec::new(),
+                document_journals_incomplete: false,
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
@@ -1584,6 +1598,7 @@ fn role_links_to_object_rights_and_rls_condition_object_from_listed_substrate() 
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1688,6 +1703,7 @@ fn role_names_for_file_uses_bootstrapped_listing() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6334,6 +6350,7 @@ fn service_indexes_are_case_insensitive_and_track_module_file() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        false,
     );
     listing.set_http_services(&mut db).to(Arc::new(vec![HTTPServiceEntry {
         name: "Сервис1".to_string(),
@@ -6406,6 +6423,7 @@ fn module_metadata_http_service_late_module_file_registration_falls_back_to_whol
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6474,6 +6492,7 @@ fn module_metadata_web_service_late_module_file_registration_falls_back_to_whole
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6547,6 +6566,7 @@ fn subsystem_index_is_case_insensitive() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6693,6 +6713,7 @@ fn subsystem_membership_from_listed_substrate() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6713,6 +6734,7 @@ fn subsystem_membership_from_listed_substrate() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6821,6 +6843,7 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6841,6 +6864,7 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
         MetadataListingData {
             common_attributes: Vec::new(),
             document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6886,6 +6910,7 @@ fn empty_listing_data() -> MetadataListingData {
     MetadataListingData {
         common_attributes: Vec::new(),
         document_journals: Vec::new(),
+        document_journals_incomplete: false,
         entries: Vec::new(),
         defined_types: Vec::new(),
         common_modules: Vec::new(),
@@ -10695,6 +10720,8 @@ fn document_journal_existence_follows_the_listing_visible_to_the_file() {
 
     // A root without a listing cannot prove a journal missing, only another root can prove it present.
     let unlisted = stdx::test_temp::unique_dir("bsl_document_journals_unlisted");
+    std::fs::create_dir_all(&unlisted).unwrap();
+    std::fs::write(unlisted.join("Configuration.xml"), "<Configuration/>").unwrap();
     let mut partial = RootDatabaseImpl::new();
     partial.set_all_config_paths(vec![(None, unlisted.clone())], None);
     let partial_across = AcrossRootsQueryResolver::new(&partial);
@@ -10726,7 +10753,10 @@ fn an_anonymous_source_root_does_not_prove_journal_absence_from_an_empty_listing
     db.set_all_config_paths(vec![(None, root.clone())], None);
     db.set_metadata_listing(
         &root.to_string_lossy(),
-        MetadataListingData { document_journals: Vec::new(), ..MetadataListingData::default() },
+        MetadataListingData {
+            document_journals_incomplete: true,
+            ..MetadataListingData::default()
+        },
     );
 
     assert_eq!(db.document_journal_exists_for_file(consumer, "Продажи"), None);

@@ -176,6 +176,7 @@ pub(crate) mod heap_estimate {
             Arc<Vec<super::SubsystemEntry>>,
             Arc<Vec<super::CommonAttributeEntry>>,
             Arc<Vec<super::DocumentJournalEntry>>,
+            bool,
         ),
     ) -> usize {
         let (
@@ -191,6 +192,7 @@ pub(crate) mod heap_estimate {
             subsystems,
             common_attributes,
             document_journals,
+            _document_journals_incomplete,
         ) = fields;
 
         stdx::heap::vec_bytes::<super::MdoEntry>(entries.len())
@@ -1012,7 +1014,6 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         .unwrap_or_else(|| PathBuf::from(root));
 
     let mut config = Configuration::new("Configuration");
-    let mut has_configuration_header = false;
     if let Some(source_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
         let candidate = source_root_path
             .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
@@ -1024,7 +1025,6 @@ pub fn load_configuration_from_prepared_inputs<'db>(
             candidate,
             &[bsl_conventions::SegmentMatch::Ci],
         ) {
-            has_configuration_header = true;
             if !db.file_is_unread(header) {
                 if let Ok(header) = Configuration::from_xml_str(db.file_text_ref(header)) {
                     config.apply_source_header(&header);
@@ -1032,12 +1032,6 @@ pub fn load_configuration_from_prepared_inputs<'db>(
             }
         }
     }
-    let has_configuration_header = has_configuration_header
-        || bsl_conventions::find_child_ci(
-            &source_root_path,
-            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-        )
-        .is_some_and(|path| path.is_file());
 
     for entry in listing.entries(db).iter() {
         let files = MdoFiles::new(db, entry.kind, entry.main, entry.predefined, listing);
@@ -1124,10 +1118,12 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         }
     }
     config.apply_common_attributes(&common_attribute_set(db, listing));
-    if has_configuration_header {
-        config.set_document_journals(
-            listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect(),
-        );
+    let document_journals: Vec<String> =
+        listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect();
+    if *listing.document_journals_incomplete(db) {
+        config.set_document_journals_partial(document_journals);
+    } else {
+        config.set_document_journals(document_journals);
     }
 
     tracing::debug!(%root, "built configuration from prepared metadata inputs");
@@ -1581,6 +1577,7 @@ pub struct MetadataListingData {
     pub subsystems: Vec<SubsystemEntry>,
     pub common_attributes: Vec<CommonAttributeEntry>,
     pub document_journals: Vec<DocumentJournalEntry>,
+    pub document_journals_incomplete: bool,
 }
 
 /// Storage-neutral handles to a prepared metadata listing. The values contain
@@ -1600,6 +1597,7 @@ pub struct MetadataListingSnapshot {
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
     pub document_journals: Arc<Vec<DocumentJournalEntry>>,
+    pub document_journals_incomplete: bool,
 }
 
 impl From<MetadataListingData> for MetadataListingSnapshot {
@@ -1617,6 +1615,7 @@ impl From<MetadataListingData> for MetadataListingSnapshot {
             subsystems: Arc::new(data.subsystems),
             common_attributes: Arc::new(data.common_attributes),
             document_journals: Arc::new(data.document_journals),
+            document_journals_incomplete: data.document_journals_incomplete,
         }
     }
 }
@@ -1643,6 +1642,7 @@ pub struct MetadataListingInput {
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
     pub document_journals: Arc<Vec<DocumentJournalEntry>>,
+    pub document_journals_incomplete: bool,
 }
 
 /// The composing-file identities for one MDO, as held in a [`ConfigIndex`].
@@ -1709,14 +1709,26 @@ pub fn config_index(
     Arc::new(ConfigIndex { by_name, register_by_name })
 }
 
-/// Whether one config root lists the document journal `name`. Reads only the journals family,
-/// so a query that names a journal does not depend on any other part of the listing.
-pub fn listing_has_document_journal(
+/// Whether one config root lists the document journal `name`: `Some(false)` only when that
+/// root's list is complete; `None` when the list is incomplete and the name is absent. Reads
+/// only the journals family, so a query that names a journal does not depend on any other part
+/// of the listing.
+pub fn listing_document_journal_exists(
     db: &dyn base_db::SourceDatabase,
     listing: MetadataListingInput,
     name: &str,
-) -> bool {
-    listing.document_journals(db).iter().any(|entry| stdx::case::eq_ignore_case(&entry.name, name))
+) -> Option<bool> {
+    if listing
+        .document_journals(db)
+        .iter()
+        .any(|entry| stdx::case::eq_ignore_case(&entry.name, name))
+    {
+        Some(true)
+    } else if *listing.document_journals_incomplete(db) {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Every common attribute of one config root, read through the versioned VFS. Depends on the

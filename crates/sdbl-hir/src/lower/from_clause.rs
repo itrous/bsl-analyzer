@@ -1984,7 +1984,6 @@ fn parameter_source(table_ref: &syntax::ast::SdblTableRef) -> Option<ParameterSo
     Some(ParameterSource { name: Name::from(name), range: token.text_range() })
 }
 
-/// The root segment of a journal source: `ЖурналДокументов` or its English form.
 fn is_document_journal_root(segment: &str) -> bool {
     eq_case_folded(segment, "ЖурналДокументов") || eq_case_folded(segment, "DocumentJournal")
 }

@@ -820,6 +820,13 @@ impl Configuration {
         self.document_journals_complete = true;
     }
 
+    /// Record document journals without claiming the list is exhaustive: a listed name is
+    /// present, an absent one is unknown.
+    pub fn set_document_journals_partial(&mut self, names: Vec<String>) {
+        self.document_journals = Some(names);
+        self.document_journals_complete = false;
+    }
+
     /// Whether the document journal `name` exists, or `None` when the root was never
     /// scanned for journals, or the merged chain had an unscanned side and does not list it.
     pub fn has_document_journal(&self, name: &str) -> Option<bool> {

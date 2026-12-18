@@ -287,6 +287,7 @@ mod through_the_structure_listing {
                     .iter()
                     .map(|name| DocumentJournalEntry { name: (*name).to_string() })
                     .collect(),
+                document_journals_incomplete: false,
                 ..MetadataListingData::default()
             },
         );

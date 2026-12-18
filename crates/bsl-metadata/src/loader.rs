@@ -80,7 +80,8 @@ fn load_from_directory_impl(
         &scope,
         path,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    );
+    )
+    .filter(|path| path.is_file());
     let has_configuration_header = header_path.is_some();
     let loaded = off_exclusive_pool(|| {
         load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
@@ -105,6 +106,9 @@ fn load_from_directory_impl(
     // An export root holds no collection at all; its one object is the whole
     // configuration this root contributes to a visibility chain.
     if let Some(mut external) = crate::external_object::load_external_object_in(path, &scope) {
+        if !has_configuration_header {
+            config.set_document_journals(Vec::new());
+        }
         if include_inspection {
             if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
                 let origin = source_origin(&main);
@@ -2532,6 +2536,11 @@ mod tests {
         std::fs::write(root.path().join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
 
         let config = load_from_directory(root.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let directory_header = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(directory_header.path().join("Configuration.xml")).unwrap();
+        let config = load_from_directory(directory_header.path()).unwrap();
         assert_eq!(config.has_document_journal("Продажи"), None);
     }
 

@@ -129,6 +129,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         subsystems: Vec<bsl_metadata::DiscoveredSubsystem>,
         common_attributes: Vec<bsl_metadata::DiscoveredCommonAttribute>,
         document_journals: Vec<String>,
+        document_journals_incomplete: bool,
     }
 
     // Discover every root's structure WITHOUT the vfs lock — discovery walks
@@ -137,6 +138,14 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let discoveries: Vec<RootDiscovery> = prepared_roots
         .iter()
         .map(|(kind, root_path, _)| {
+            let header = bsl_conventions::find_stored_child_ci_in(
+                &tree,
+                root_path,
+                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+            )
+            .filter(|path| path.is_file());
+            let document_journals_incomplete =
+                !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
             let mut mdos = bsl_metadata::discover_metadata_structure(root_path, &tree);
             mdos.extend(bsl_metadata::discover_register_structure(root_path, &tree));
             // An export root lists nothing by collection: its one object is
@@ -148,11 +157,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             }
             RootDiscovery {
                 root_string: root_path.to_string_lossy().to_string(),
-                header: bsl_conventions::find_stored_child_ci_in(
-                    &tree,
-                    root_path,
-                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-                ),
+                header,
                 read_metadata: bsl_metadata::loader::discover_read_metadata_files(root_path, &tree),
                 mdos,
                 defined_types: bsl_metadata::discover_defined_type_structure(root_path, &tree),
@@ -174,6 +179,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 document_journals: bsl_metadata::discover_document_journal_structure(
                     root_path, &tree,
                 ),
+                document_journals_incomplete,
             }
         })
         .collect();
@@ -475,6 +481,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 data: MetadataListingData {
                     common_attributes,
                     document_journals,
+                    document_journals_incomplete: d.document_journals_incomplete,
                     entries,
                     defined_types,
                     common_modules,
@@ -611,11 +618,15 @@ pub fn refresh_metadata_substrate(
                     &mut revisions,
                 );
             }
-            if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+            let header = bsl_conventions::find_stored_child_ci_in(
                 &tree,
                 root,
                 bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            ) {
+            )
+            .filter(|path| path.is_file());
+            let document_journals_incomplete =
+                !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
+            if let Some(header) = header {
                 if enroll_refresh(
                     vfs,
                     &header,
@@ -865,6 +876,7 @@ pub fn refresh_metadata_substrate(
                 data: MetadataListingData {
                     common_attributes,
                     document_journals,
+                    document_journals_incomplete,
                     entries,
                     defined_types,
                     common_modules,
@@ -915,6 +927,7 @@ pub fn refresh_metadata_substrate(
                     || input.subsystems(db).as_ref() != &data.subsystems
                     || input.common_attributes(db).as_ref() != &data.common_attributes
                     || input.document_journals(db).as_ref() != &data.document_journals
+                    || *input.document_journals_incomplete(db) != data.document_journals_incomplete
             }
             None => true,
         };

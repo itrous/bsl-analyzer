@@ -204,6 +204,7 @@ mod tests {
             MetadataListingData {
                 common_attributes: Vec::new(),
                 document_journals: Vec::new(),
+                document_journals_incomplete: false,
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
