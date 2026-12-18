@@ -16,6 +16,14 @@ use std::collections::HashMap;
 use stdx::case::CaseExt;
 use uuid::Uuid;
 
+fn document_journals_complete_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Configuration {
     #[serde(rename = "uuid", default = "Uuid::new_v4")]
@@ -2519,12 +2527,4 @@ mod tests {
         config.set_document_journals(vec![name]);
         assert_eq!(config.estimated_heap_size() - before, delta);
     }
-}
-
-fn document_journals_complete_default() -> bool {
-    true
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
 }
