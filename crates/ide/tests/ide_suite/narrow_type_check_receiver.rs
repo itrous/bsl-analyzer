@@ -747,3 +747,60 @@ fn a_read_after_an_assignment_to_a_global_context_name_keeps_the_collection() {
     let kind = kind_of_named_expr_at(text, "Документы", "А = Документы;", "А = ".len());
     assert!(!matches!(kind, hir::TypeKind::Number(_)), "the assigned type leaked: {kind:?}");
 }
+
+/// `body` stands in the branch of a check that fixes `Х` to `Структура`; the module also holds a
+/// procedure that takes its argument by reference and one that takes it by value.
+fn call_in_branch(body: &str) -> String {
+    format!(
+        r#"
+Процедура ПоСсылке(П)
+    П = 1;
+КонецПроцедуры
+
+Процедура ПоЗначению(Знач П)
+    П = 1;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+{body}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// A call that may write the name back changes its value as surely as an assignment does, so a
+/// read after it in the same block does not carry the checked type.
+#[test]
+fn a_read_after_a_by_reference_call_in_the_same_block_drops_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = call_in_branch("        ПоСсылке(Х);\n        А = Х;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(!matches!(kind, hir::TypeKind::Structure(_)), "the checked type survived: {kind:?}");
+}
+
+/// Control: a `Знач` parameter is not a write, so the checked type survives the same call shape.
+#[test]
+fn a_read_after_a_by_value_call_in_the_same_block_keeps_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = call_in_branch("        ПоЗначению(Х);\n        А = Х;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}
+
+/// Control: a by-reference call after the read cannot have changed what the read saw.
+#[test]
+fn a_read_before_a_by_reference_call_in_the_same_block_keeps_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = call_in_branch("        А = Х;\n        ПоСсылке(Х);");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}

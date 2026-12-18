@@ -221,11 +221,25 @@ pub(crate) struct NarrowingTransfer<'db> {
     base_types: FxHashMap<Name, TypeId>,
     /// Assignment targets the inference resolved to a property of the global context.
     global_targets: FxHashSet<ExprIdx>,
+    /// The names, folded, that a call or `Выполнить` in a statement may write back. A call that
+    /// may write the name back changes its value as surely as an assignment does, so the state
+    /// must forget it there. Empty when the caller cannot answer, which is the blind behaviour.
+    call_rebound: FxHashMap<StmtIdx, Box<[Name]>>,
 }
 
 impl<'db> NarrowingTransfer<'db> {
     pub(crate) fn new(db: &'db dyn TypeKernelDb, base_types: FxHashMap<Name, TypeId>) -> Self {
-        Self { db, base_types, global_targets: FxHashSet::default() }
+        Self {
+            db,
+            base_types,
+            global_targets: FxHashSet::default(),
+            call_rebound: FxHashMap::default(),
+        }
+    }
+
+    fn with_call_rebound(mut self, call_rebound: FxHashMap<StmtIdx, Box<[Name]>>) -> Self {
+        self.call_rebound = call_rebound;
+        self
     }
 
     fn with_global_targets(mut self, global_targets: FxHashSet<ExprIdx>) -> Self {
@@ -411,6 +425,11 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
             Self::forget_property_outputs(body, expr, &mut new_state);
         });
+        if let Some(names) = self.call_rebound.get(&stmt_idx) {
+            for name in names.iter() {
+                new_state.narrowed.remove(name);
+            }
+        }
         if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
             if let Expr::Path(name) = body.expr_idx(*target) {
                 if self.global_targets.contains(target) {
@@ -721,12 +740,16 @@ pub fn narrow_query(
 
     let solve_start = Instant::now();
     let global_targets = global_property_targets(&infer_routed);
-    let fold_transfer =
-        NarrowingTransfer::new(db, base_types.clone()).with_global_targets(global_targets.clone());
+    let call_rebound = call_rebound_names(db, file_id, owner, body, &infer_routed);
+    let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
+        .with_global_targets(global_targets.clone())
+        .with_call_rebound(call_rebound.clone());
     let mut solver = dataflow::DataflowSolver::new(
         cfg,
         body_owned,
-        NarrowingTransfer::new(db, base_types).with_global_targets(global_targets),
+        NarrowingTransfer::new(db, base_types)
+            .with_global_targets(global_targets)
+            .with_call_rebound(call_rebound),
     );
     solver.set_bottom_factory(NarrowState::new);
     let solved = solver.solve().map(|result| NarrowSolution::new(&fold_transfer, body, result));
@@ -788,6 +811,49 @@ fn global_property_targets(inferred: &crate::infer::InferOwnerResult) -> FxHashS
             _ => None,
         })
         .collect()
+}
+
+/// For each statement, the names a call in it, or `Выполнить`, may write back.
+///
+/// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
+/// ask: a `Знач` parameter and a constructor argument are not writes. Without a reaching
+/// definitions solution nothing can be enumerated and the answer is empty.
+fn call_rebound_names(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    body: &Body,
+    inferred: &crate::infer::InferOwnerResult,
+) -> FxHashMap<StmtIdx, Box<[Name]>> {
+    use crate::possible_writes::{rebinding, Rebinding};
+    use hir_def::body::events::EvalPoint;
+
+    let defs = match owner {
+        DefWithBodyId::ModuleCode => db.module_code_reaching_definitions(file_id),
+        DefWithBodyId::Method(local_id) => {
+            let method = hir_def::MethodId { module: ModuleId { file_id }, local_id };
+            db.method_reaching_definitions(MethodIdInput::new(db, method))
+        }
+    };
+    let Some(defs) = defs else {
+        return FxHashMap::default();
+    };
+    let bindings = inferred.call_arg_bindings();
+    let mut rebound = FxHashMap::default();
+    for events in defs.events().stmts() {
+        let names: Box<[Name]> = defs
+            .writes_at_point(EvalPoint::Stmt(events.stmt))
+            .filter(|def| {
+                rebinding(db, body, bindings, &defs, def)
+                    .is_some_and(|rebinding| rebinding != Rebinding::Cannot)
+            })
+            .map(|def| Name::new(&def.var_name))
+            .collect();
+        if !names.is_empty() {
+            rebound.insert(events.stmt.to_idx(), names);
+        }
+    }
+    rebound
 }
 
 /// The first typed occurrence of each name: a flow-insensitive bootstrap the flow state overrides.
