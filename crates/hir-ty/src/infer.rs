@@ -4647,8 +4647,16 @@ impl<'db> InferenceContext<'db> {
             return true;
         }
         let key = name.as_str().fold_lower();
-        let inside =
-            |stmt: StmtId| crate::narrow::stmt_covers_stmt(&self.body, if_stmt, stmt.to_idx());
+        // A write inside the branch cancels the fact only when it reaches the read without the
+        // condition being tested again on the way.
+        let inside = |stmt: StmtId| {
+            crate::narrow::write_reaches_read_untested(
+                &self.body,
+                if_stmt,
+                use_stmt.to_idx(),
+                stmt.to_idx(),
+            )
+        };
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
         };

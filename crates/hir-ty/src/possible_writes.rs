@@ -10,7 +10,7 @@ use bsl_platform::ParamPassing;
 use dataflow::reaching_defs::{DefSite, Definition, ReachingDefsResult, WriteEventKind};
 use hir_def::body::events::{for_each_expr_child, EvalPoint};
 use hir_def::body::Body;
-use hir_def::hir::Expr;
+use hir_def::hir::{Expr, ExprIdx};
 use hir_def::{ExprId, IdConversion, StmtId};
 
 use crate::db::HirDatabase;
@@ -59,9 +59,14 @@ pub(crate) fn rebinding(
 }
 
 /// Whether a possible write made at the point that evaluates `read` may happen before it.
-/// The calls of one point are not ordered, so any call may write first, except one holding
-/// the read: it writes only after its arguments are read. `Выполнить` runs after its own
-/// expression.
+/// The calls of one point are not ordered, so any call may write first, with two exceptions.
+/// A call holding the read writes only after its arguments are read. A call sitting in the
+/// arguments of a call whose RECEIVER holds the read runs after the read: measured in a live
+/// 8.3.27 server context, `ТЗ.Добавить().Установить(0, ТЗ.Количество())` stores 1, so the row
+/// the receiver call added already existed when the argument was evaluated, while taking the
+/// count into a variable beforehand stores 0. Nothing is measured about the order among the
+/// arguments of one call, so a read in an argument still treats its sibling arguments as
+/// possibly written first. `Выполнить` runs after its own expression.
 pub(crate) fn may_write_before(
     body: &Body,
     defs: &ReachingDefsResult,
@@ -72,9 +77,29 @@ pub(crate) fn may_write_before(
         return false;
     };
     match defs.write(id).map(|write| write.kind) {
-        Some(WriteEventKind::Argument { call, .. }) => !expr_contains(body, call, read),
+        Some(WriteEventKind::Argument { call, .. }) => {
+            !expr_contains(body, call, read) && !runs_after_receiver_read(body, call, read)
+        }
         Some(WriteEventKind::Execute) | None => false,
     }
+}
+
+/// Whether `call` sits in the arguments of a method call whose receiver holds `read`. A method
+/// call is lowered either as `MethodCall` or as a `Call` of a `Field`, whose base is the receiver.
+fn runs_after_receiver_read(body: &Body, call: ExprId, read: ExprId) -> bool {
+    let holds = |root: ExprIdx, target: ExprId| expr_contains(body, ExprId::from_idx(root), target);
+    body.exprs_iter().any(|(_, expr)| match expr {
+        Expr::MethodCall { receiver, args, .. } => {
+            holds(*receiver, read) && args.iter().any(|arg| holds(*arg, call))
+        }
+        Expr::Call { callee, args } => match body.expr_idx(*callee) {
+            Expr::Field { base, .. } => {
+                holds(*base, read) && args.iter().any(|arg| holds(*arg, call))
+            }
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 fn expr_contains(body: &Body, root: ExprId, target: ExprId) -> bool {

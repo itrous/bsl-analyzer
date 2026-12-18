@@ -1290,10 +1290,103 @@ pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     }
 }
 
+/// The statement lists directly nested in `stmt`.
+fn nested_blocks(stmt: &Stmt) -> Vec<&[StmtIdx]> {
+    match stmt {
+        Stmt::If(if_stmt) => {
+            let mut blocks: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
+            blocks.extend(if_stmt.elsif_branches.iter().map(|(_, branch)| &branch[..]));
+            blocks.extend(if_stmt.else_branch.as_deref());
+            blocks
+        }
+        Stmt::PreprocIf(pre) => {
+            let mut blocks: Vec<&[StmtIdx]> = vec![&pre.then_branch];
+            blocks.extend(pre.elsif_branches.iter().map(|(_, _, branch)| &branch[..]));
+            blocks.extend(pre.else_branch.as_deref());
+            blocks
+        }
+        Stmt::While { body: inner, .. }
+        | Stmt::For { body: inner, .. }
+        | Stmt::ForEach { body: inner, .. } => vec![inner],
+        Stmt::Try { body: inner, except } => vec![inner, except],
+        _ => Vec::new(),
+    }
+}
+
+fn is_loop(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::While { .. } | Stmt::For { .. } | Stmt::ForEach { .. })
+}
+
+/// The statements of `stmts` and everything nested in them, in source order.
+fn preorder(body: &Body, stmts: &[StmtIdx], out: &mut Vec<StmtIdx>) {
+    for stmt in stmts {
+        out.push(*stmt);
+        for block in nested_blocks(body.stmt_idx(*stmt)) {
+            preorder(body, block, out);
+        }
+    }
+}
+
+/// The branch of the `Если` `root` that holds `use_stmt`: sibling branches are never entered
+/// together with it.
+fn branch_holding(body: &Body, root: StmtIdx, use_stmt: StmtIdx) -> Option<&[StmtIdx]> {
+    let Stmt::If(if_stmt) = body.stmt_idx(root) else {
+        return None;
+    };
+    let mut branches: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
+    branches.extend(if_stmt.elsif_branches.iter().map(|(_, branch)| &branch[..]));
+    branches.extend(if_stmt.else_branch.as_deref());
+    branches.into_iter().find(|stmts| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
+}
+
+/// Whether a write made at `target` can reach the read in `use_stmt` without the condition of
+/// the `Если` `root` being evaluated again, so that the fact it established no longer holds
+/// for the value read.
+///
+/// Inside the branch that holds the read, that is a write before the read (an enclosing
+/// statement's own header counts, it runs first), or a write sharing with the read a loop that
+/// is itself inside the branch: the back edge brings it round without passing the condition.
+/// A write after the read whose only way back is a loop enclosing the whole `Если` does not
+/// qualify - the condition is tested again on the way. The `Если` itself (a write made while
+/// its condition is evaluated) answers `true`: it may follow the test. A write in a sibling
+/// branch cannot reach the read except through a loop around the `Если`, so it answers `false`.
+pub fn write_reaches_read_untested(
+    body: &Body,
+    root: StmtIdx,
+    use_stmt: StmtIdx,
+    target: StmtIdx,
+) -> bool {
+    if target == root {
+        return true;
+    }
+    let Some(branch) = branch_holding(body, root, use_stmt) else {
+        return false;
+    };
+    if !branch.iter().any(|s| stmt_covers_stmt(body, *s, target)) {
+        return false;
+    }
+    let mut order = Vec::new();
+    preorder(body, branch, &mut order);
+    let position = |stmt: StmtIdx| order.iter().position(|s| *s == stmt);
+    let (Some(read_at), Some(write_at)) = (position(use_stmt), position(target)) else {
+        return true;
+    };
+    if write_at <= read_at {
+        return true;
+    }
+    order.iter().any(|candidate| {
+        is_loop(body.stmt_idx(*candidate))
+            && stmt_covers_stmt(body, *candidate, use_stmt)
+            && stmt_covers_stmt(body, *candidate, target)
+    })
+}
+
 /// Whether the branch of the `Если` `root` that holds `use_stmt` rebinds `name` in a way
 /// reaching definitions cannot attribute to a statement: a `Для` / `Для Каждого` whose loop
-/// variable is `name` (its definition carries a binding, not a statement). Sibling branches
-/// are never entered together with this one, so they are not walked.
+/// variable is `name` (its definition carries a binding, not a statement) and which reaches
+/// the read without the condition being tested again (see [`write_reaches_read_untested`]):
+/// one enclosing the read, or standing before it. A loop standing after the read does not
+/// count. Sibling branches are never entered together with this one, so they are not walked.
 ///
 /// A label needs no check here: `push_branch_guards` already gives a branch holding one no
 /// guard at all, so a jump back into the branch never reaches a narrowed receiver.
@@ -1303,38 +1396,18 @@ pub fn loop_variable_rebinds_within(
     use_stmt: StmtIdx,
     name: &Name,
 ) -> bool {
-    let Stmt::If(if_stmt) = body.stmt_idx(root) else {
+    let Some(branch) = branch_holding(body, root, use_stmt) else {
         return false;
     };
-    let mut branches: Vec<&[StmtIdx]> = vec![&if_stmt.then_branch];
-    branches.extend(if_stmt.elsif_branches.iter().map(|(_, branch)| &branch[..]));
-    branches.extend(if_stmt.else_branch.as_deref());
-    branches
-        .into_iter()
-        .filter(|stmts| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_stmt)))
-        .any(|stmts| stmts.iter().any(|s| loop_variable_within(body, *s, name)))
-}
-
-fn loop_variable_within(body: &Body, stmt: StmtIdx, name: &Name) -> bool {
-    let any = |stmts: &[StmtIdx]| stmts.iter().any(|s| loop_variable_within(body, *s, name));
-    match body.stmt_idx(stmt) {
-        Stmt::If(if_stmt) => {
-            any(&if_stmt.then_branch)
-                || if_stmt.elsif_branches.iter().any(|(_, branch)| any(branch))
-                || if_stmt.else_branch.as_ref().is_some_and(|branch| any(branch))
+    let mut order = Vec::new();
+    preorder(body, branch, &mut order);
+    order.into_iter().any(|stmt| match body.stmt_idx(stmt) {
+        Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
+            body.binding_idx(*var).name.eq_ignore_case(name)
+                && write_reaches_read_untested(body, root, use_stmt, stmt)
         }
-        Stmt::PreprocIf(pre) => {
-            any(&pre.then_branch)
-                || pre.elsif_branches.iter().any(|(_, _, branch)| any(branch))
-                || pre.else_branch.as_ref().is_some_and(|branch| any(branch))
-        }
-        Stmt::While { body: inner, .. } => any(inner),
-        Stmt::For { var, body: inner, .. } | Stmt::ForEach { var, body: inner, .. } => {
-            body.binding_idx(*var).name.eq_ignore_case(name) || any(inner)
-        }
-        Stmt::Try { body: inner, except } => any(inner) || any(except),
         _ => false,
-    }
+    })
 }
 
 /// What `guard` on the given branch proves about `ty` held by the guarded variable.

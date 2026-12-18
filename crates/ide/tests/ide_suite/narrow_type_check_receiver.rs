@@ -519,3 +519,133 @@ fn an_inequality_check_keeps_the_flow_type_of_a_name_assigned_once() {
     let in_branch = type_of_name_after(&text, "А = Х;", "А = ".len());
     assert_eq!(in_branch, first);
 }
+
+/// `Х` is fixed to `Структура` by the check; `callee` declares the helpers the branch calls.
+fn structure_source(callee: &str, branch: &str) -> String {
+    format!(
+        r#"
+{callee}
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+{branch}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// What a cancelled narrowing leaves: the miss reported on the type the definition gave `Х`.
+const MISS_ON_STALE_TYPE: &str = "НесуществующийМетод у ОбработкаОбъект.ТестоваяОбработка";
+const COPY_FN: &str = "Функция Копия(Знач Параметр)\n    Возврат 1;\nКонецФункции";
+const CHANGE_FN: &str = "Функция Изм(Параметр)\n    Возврат 1;\nКонецФункции";
+const TAKE_TWO: &str = "Процедура Принять(А, Б)\nКонецПроцедуры";
+
+/// The receiver of a call is evaluated before its arguments (measured in a live 8.3.27 server
+/// context), so a by-value call in the arguments cannot have changed `Х` before `Х.Вставить`
+/// looked it up: `Вставить` is a method `Структура` really has, and reporting it on the stale
+/// receiver type is a false positive.
+#[test]
+fn a_call_in_the_arguments_does_not_cancel_the_narrowing_of_the_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&structure_source(COPY_FN, "        Х.Вставить(\"а\", Копия(Х));"));
+    assert!(got.is_empty(), "`Вставить` exists on `Структура`: {got:?}");
+}
+
+/// The same shape with a method `Структура` lacks: the finding the narrowing owes.
+#[test]
+fn a_miss_on_the_receiver_survives_a_call_in_its_arguments() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&structure_source(COPY_FN, "        Х.НесуществующийМетод(Копия(Х));"));
+    assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the receiver is read first");
+}
+
+/// Control: no order among the arguments of one call is measured, so a read in an argument
+/// still treats a by-reference call in another argument as possibly writing first.
+#[test]
+fn a_by_reference_call_in_a_sibling_argument_still_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&structure_source(
+        &format!("{CHANGE_FN}\n\n{TAKE_TWO}"),
+        "        Принять(Х.НесуществующийМетод(), Изм(Х));",
+    ));
+    assert_eq!(
+        got,
+        vec![MISS_ON_STALE_TYPE.to_string()],
+        "the sibling argument may have replaced `Х` first"
+    );
+}
+
+/// A write inside the branch after the read reaches it only around the loop that encloses the
+/// whole `Если`, and that loop tests the condition again: the fact stands.
+#[test]
+fn a_write_after_the_read_around_a_loop_enclosing_the_check_keeps_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&around_loop(&format!("{MISS}\n        Изменить(Х);")));
+    assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the condition is tested again");
+}
+
+/// Control: the same write standing BEFORE the read reaches it with no test in between.
+#[test]
+fn a_write_before_the_read_around_a_loop_enclosing_the_check_still_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let got = unresolved(&around_loop(&format!("        Изменить(Х);\n{MISS}")));
+    assert_eq!(
+        got,
+        vec![MISS_ON_STALE_TYPE.to_string()],
+        "the callee may have replaced the checked value"
+    );
+}
+
+fn around_loop(branch: &str) -> String {
+    format!(
+        r#"
+Процедура Изменить(Параметр)
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Счетчик = 0;
+    Пока Счетчик < 3 Цикл
+        Счетчик = Счетчик + 1;
+        Если ТипЗнч(Х) = Тип("Структура") Тогда
+{branch}
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры
+"#
+    )
+}
+
+/// A loop binding the name that encloses the read has rebound it on the way in.
+#[test]
+fn a_loop_binding_the_name_around_the_read_kills_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = "        Для Каждого Х Из Метаданные.Справочники Цикл\n            Х.НесуществующийМетод();\n        КонецЦикла;";
+    let got = unresolved(&loop_source(branch, "        Сообщить(\"-\");"));
+    assert!(got.is_empty(), "the loop variable replaced the checked value: {got:?}");
+}
+
+/// A loop binding the name that stands after the read cannot have run before it.
+#[test]
+fn a_loop_binding_the_name_after_the_read_does_not_kill_the_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let branch = format!("{MISS}\n{LOOP_OVER_X}");
+    let got = unresolved(&loop_source(&branch, "        Сообщить(\"-\");"));
+    assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the loop runs after the read");
+}
