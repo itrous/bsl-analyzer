@@ -274,3 +274,36 @@ fn the_call_that_holds_the_use_is_not_a_write_before_it() {
 fn a_by_reference_call_after_the_use_keeps_the_guard() {
     assert_eq!(condition(&format!("{NUMBER} И {USE} И {WRITE}")), 0);
 }
+
+// The write is placed relative to the check, inside one compound left operand.
+
+/// A write standing BEFORE the check inside the same compound left operand does not touch what
+/// the check established.
+#[test]
+fn a_write_before_the_check_in_the_same_left_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("({WRITE} И {NUMBER}) И {USE}")), 0);
+}
+
+/// Pins the other side: a write AFTER the check in the same left operand drops it.
+#[test]
+fn a_write_after_the_check_in_the_same_left_operand_drops_the_guard() {
+    assert_eq!(condition(&format!("({NUMBER} И {WRITE}) И {USE}")), 1);
+}
+
+/// A write in the right operand, ahead of the read inside it, drops the guard of the left one.
+#[test]
+fn a_write_ahead_of_the_read_in_the_right_operand_drops_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({WRITE} = Истина) = ({USE})")), 1);
+}
+
+/// Control for the walk above: the same expression without the write keeps the guard.
+#[test]
+fn a_by_value_call_ahead_of_the_read_in_the_right_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({COPY} = Истина) = ({USE})")), 0);
+}
+
+/// A call after the read, inside the same right operand, has not happened yet.
+#[test]
+fn a_write_after_the_read_in_the_right_operand_keeps_the_guard() {
+    assert_eq!(condition(&format!("{NUMBER} И ({USE}) = ({WRITE} = Истина)")), 0);
+}

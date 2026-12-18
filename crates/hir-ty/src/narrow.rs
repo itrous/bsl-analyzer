@@ -349,15 +349,22 @@ impl<'db> NarrowingTransfer<'db> {
         if is_unknown_arms(&arms) {
             return unknown_arms();
         }
-        let remaining = if is_array_kind(self.db, matched) {
+        let array_check = is_array_kind(self.db, matched);
+        let carries_matched = arms.iter().any(|arm| {
+            if array_check {
+                is_array_kind(self.db, *arm)
+            } else {
+                is_same_runtime_type(self.db, *arm, matched)
+            }
+        });
+        if source == ArmSource::Bootstrap && !carries_matched {
+            return Box::new([]);
+        }
+        if array_check {
             ty_difference_array_aware(self.db, &arms)
         } else {
             ty_difference(self.db, &arms, matched)
-        };
-        if source == ArmSource::Bootstrap && remaining.len() == arms.len() {
-            return Box::new([]);
         }
-        remaining
     }
 
     fn infer_rhs_type(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> Box<[TypeId]> {
@@ -852,11 +859,35 @@ pub fn refine_by_short_circuit_guard(
     refine_through_short_circuits(db, body, &ops, expr_idx, name, base, may_have_been_rebound)
 }
 
-/// Walks the lazy operators enclosing `expr_idx` from the outermost inwards, which is the order
-/// their operands are evaluated in, so what an earlier operand proved is applied before what a
-/// later one did. A fact about `name` is dropped when a call inside any operand evaluated after
-/// its own, up to the one holding the read, may have rebound the name: it describes the value
-/// from before that call.
+/// What the walk to a read meets, in the order the platform evaluates it.
+enum LazyEvent {
+    /// A guard the left operand of a lazy operator proves when the right one is reached.
+    Fact(Guard, bool),
+    /// A sub-expression evaluated before the read that may have rebound the name.
+    Hazard(ExprIdx),
+}
+
+/// Applies the guarantees the earlier operands of the lazy `И` / `ИЛИ` enclosing `expr_idx`
+/// give to the read, in one walk from the outermost such operator down to the read.
+///
+/// The walk emits two kinds of event in evaluation order: a fact for each guard on `name` the
+/// left operand of an operator on the path proves, and a hazard for each call-bearing
+/// sub-expression evaluated before the read. A fact survives when no hazard follows it, because
+/// a write after the check describes the value from before it, while a write BEFORE the check
+/// does not touch what the check established. That is why one ordered list answers what the
+/// operand-granular question could not: a write inside the same compound operand, and a write
+/// in an operand of the read's own expression.
+///
+/// Children are walked in the order the platform evaluates them. For a call that is the
+/// receiver first, then the arguments, and it is measured rather than assumed: in a live 8.3.27
+/// server context `ТЗ.Добавить().Установить(0, ТЗ.Количество())` stores 1, i.e. the row the
+/// receiver call added already existed when the argument was evaluated, while taking the count
+/// into a variable beforehand stores 0 in the same field, so the probe tells the two orders
+/// apart. Every other construct is walked in child order, which is a best effort and not a
+/// guarantee.
+///
+/// An operator whose left operand holds the read lends it nothing: that operand is evaluated
+/// before the operator decides anything.
 fn refine_through_short_circuits(
     db: &dyn TypeKernelDb,
     body: &Body,
@@ -866,92 +897,163 @@ fn refine_through_short_circuits(
     base: TypeId,
     may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
 ) -> TypeId {
-    let mut enclosing: Vec<&ShortCircuit> = ops
-        .iter()
-        .filter(|(lhs, rhs, _)| {
-            expr_covers_expr(body, *lhs, expr_idx) || expr_covers_expr(body, *rhs, expr_idx)
-        })
-        .collect();
-    if enclosing.is_empty() {
-        return base;
+    // The outermost operator is the one with the longest way down to the read.
+    let mut outermost: Option<(&ShortCircuit, Vec<ExprIdx>)> = None;
+    for op in ops {
+        let mut path = Vec::new();
+        if !(path_to(body, op.0, expr_idx, &mut path) || path_to(body, op.1, expr_idx, &mut path)) {
+            continue;
+        }
+        if outermost.as_ref().is_none_or(|(_, longest)| path.len() > longest.len()) {
+            outermost = Some((op, path));
+        }
     }
-    // An operator nested in another sits inside one of the other's operands.
-    let depth = |op: &&ShortCircuit| {
-        enclosing
-            .iter()
-            .filter(|outer| {
-                outer.0 != op.0
-                    && (expr_covers_expr(body, outer.0, op.0)
-                        || expr_covers_expr(body, outer.1, op.0))
-            })
-            .count()
+    let Some(((lhs, rhs, is_and), path)) = outermost else {
+        return base;
     };
-    let mut ordered: Vec<(usize, &ShortCircuit)> =
-        enclosing.iter().map(|op| (depth(op), *op)).collect();
-    ordered.sort_by_key(|(depth, _)| *depth);
-    enclosing = ordered.into_iter().map(|(_, op)| op).collect();
 
-    // Only an operator whose right operand holds the read lends it a guarantee.
-    let guarding: Vec<(ExprIdx, Vec<(Guard, bool)>)> = enclosing
-        .iter()
-        .filter(|(_, rhs, _)| expr_covers_expr(body, *rhs, expr_idx))
-        .map(|(lhs, _, is_and)| {
-            let mut facts = Vec::new();
-            collect_operand_guards(body, *lhs, *is_and, &mut facts);
-            facts.retain(|(guard, _)| guard_var(guard).eq_ignore_case(name));
-            (*lhs, facts)
-        })
-        .collect();
-    if guarding.iter().all(|(_, facts)| facts.is_empty()) {
+    let mut events = Vec::new();
+    walk_lazy_operands(body, *lhs, *rhs, *is_and, &path, name, &mut events);
+
+    let Some(first_fact) = events.iter().position(|event| matches!(event, LazyEvent::Fact(..)))
+    else {
         return base;
-    }
-
-    // Whether a call in this operand or in a later one on the way to the read may have
-    // rebound the name; asked from the innermost level outwards and stopped at the first yes.
-    let mut rebound_after = vec![false; guarding.len()];
-    let mut rebound = false;
-    for (level, (lhs, _)) in guarding.iter().enumerate().rev() {
-        rebound = rebound || may_have_been_rebound(name, *lhs);
-        rebound_after[level] = rebound;
+    };
+    // From the read backwards: a hazard kills every fact before it, so the first one that
+    // answers yes ends the question.
+    let mut surviving: Vec<(&Guard, bool)> = Vec::new();
+    for (position, event) in events.iter().enumerate().rev() {
+        match event {
+            LazyEvent::Fact(guard, holds) => surviving.push((guard, *holds)),
+            LazyEvent::Hazard(node) => {
+                if position > first_fact && may_have_been_rebound(name, *node) {
+                    break;
+                }
+            }
+        }
     }
 
     let mut refined = base;
-    for ((_, facts), rebound) in guarding.iter().zip(rebound_after) {
-        if rebound {
+    for (guard, holds) in surviving.into_iter().rev() {
+        // Only a union can lose an arm, the way the ternary reads it; a type check also
+        // fixes the type of a value that carries one, and a check on a name nothing
+        // resolves must not leave the type from before it standing.
+        let is_type_check = matches!(guard, Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. });
+        if !is_type_check && !matches!(db.lookup_type(refined), TypeKind::Union(_)) {
             continue;
         }
-        for (guard, holds) in facts {
-            // Only a union can lose an arm, the way the ternary reads it; a type check also
-            // fixes the type of a value that carries one, and a check on a name nothing
-            // resolves must not leave the type from before it standing.
-            let is_type_check =
-                matches!(guard, Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. });
-            if !is_type_check && !matches!(db.lookup_type(refined), TypeKind::Union(_)) {
-                continue;
-            }
-            refined = refine_type_by_guard(db, guard, *holds, name, refined);
-        }
+        refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
     refined
 }
 
-/// The guards `cond` proves when it evaluates to `truth`, each with the polarity it has then.
-fn collect_operand_guards(body: &Body, cond: ExprIdx, truth: bool, out: &mut Vec<(Guard, bool)>) {
-    if let Some(guard) = recognize_guard(cond, body) {
-        out.push((guard, truth));
+/// The expressions from `root` down to `target`, both included; whether `root` covers it.
+fn path_to(body: &Body, root: ExprIdx, target: ExprIdx, path: &mut Vec<ExprIdx>) -> bool {
+    path.push(root);
+    if root == target {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, root, &mut |child| {
+        if !found {
+            found = path_to(body, child, target, path);
+        }
+    });
+    if !found {
+        path.pop();
+    }
+    found
+}
+
+/// Whether evaluating `expr` can put another value into a name: it holds a call.
+fn holds_call(body: &Body, expr: ExprIdx) -> bool {
+    if matches!(body.expr_idx(expr), Expr::Call { .. } | Expr::MethodCall { .. } | Expr::New { .. })
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = holds_call(body, child);
+        }
+    });
+    found
+}
+
+fn push_hazard(body: &Body, node: ExprIdx, events: &mut Vec<LazyEvent>) {
+    if holds_call(body, node) {
+        events.push(LazyEvent::Hazard(node));
+    }
+}
+
+/// The operands of one lazy operator on the way to the read; `path` starts at the operand that
+/// holds it.
+fn walk_lazy_operands(
+    body: &Body,
+    lhs: ExprIdx,
+    rhs: ExprIdx,
+    is_and: bool,
+    path: &[ExprIdx],
+    name: &Name,
+    events: &mut Vec<LazyEvent>,
+) {
+    if path[0] == rhs {
+        // The right operand is reached only past the left one, which proved its facts.
+        operand_events(body, lhs, is_and, name, events);
+    } else {
+        debug_assert_eq!(path[0], lhs);
+    }
+    walk_to_read(body, path, name, events);
+}
+
+/// Events of the expressions evaluated before the read inside `path[0]`, which holds it.
+fn walk_to_read(body: &Body, path: &[ExprIdx], name: &Name, events: &mut Vec<LazyEvent>) {
+    let [expr, next, ..] = path else {
+        return;
+    };
+    if let Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } =
+        body.expr_idx(*expr)
+    {
+        walk_lazy_operands(body, *lhs, *rhs, *op == BinaryOp::And, &path[1..], name, events);
         return;
     }
-    if let Expr::BinaryOp { lhs, rhs, op } = body.expr_idx(cond) {
-        let both = match op {
-            BinaryOp::And => truth,
-            BinaryOp::Or => !truth,
-            _ => return,
-        };
+    let mut children = Vec::new();
+    for_each_expr_child(body, *expr, &mut |child| children.push(child));
+    for child in children {
+        if child == *next {
+            walk_to_read(body, &path[1..], name, events);
+            return;
+        }
+        push_hazard(body, child, events);
+    }
+}
+
+/// What the operand `cond` proves when it evaluates to `truth`, with the hazards inside it, in
+/// the order it is evaluated.
+fn operand_events(
+    body: &Body,
+    cond: ExprIdx,
+    truth: bool,
+    name: &Name,
+    events: &mut Vec<LazyEvent>,
+) {
+    if let Some(guard) = recognize_guard(cond, body) {
+        if guard_var(&guard).eq_ignore_case(name) {
+            events.push(LazyEvent::Fact(guard, truth));
+        }
+        return;
+    }
+    if let Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } =
+        body.expr_idx(cond)
+    {
+        let both = if *op == BinaryOp::And { truth } else { !truth };
         if both {
-            collect_operand_guards(body, *lhs, truth, out);
-            collect_operand_guards(body, *rhs, truth, out);
+            operand_events(body, *lhs, truth, name, events);
+            operand_events(body, *rhs, truth, name, events);
+            return;
         }
     }
+    push_hazard(body, cond, events);
 }
 
 /// The variable a guard talks about.
