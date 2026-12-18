@@ -951,3 +951,115 @@ fn a_module_function_named_like_the_type_of_function_does_not_silence_a_missing_
     let control = unresolved(&own("Процедура Другая()\nКонецПроцедуры"));
     assert!(control.is_empty(), "the platform's check must keep silencing it: {control:?}");
 }
+
+#[test]
+fn elsif_header_writes_only_cancel_guards_evaluated_before_them() {
+    if !has_platform_data() {
+        return;
+    }
+    let write_before_elsif_guard = r#"
+Функция Изменить(Значение)
+    Значение = ЭтотОбъект;
+    Возврат Ложь;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если Изменить(Х) Тогда
+        Сообщить("1");
+    ИначеЕсли ТипЗнч(Х) = Тип("ДанныеФормыСтруктура") Тогда
+        Х.Свойство("Организация", З);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(write_before_elsif_guard).is_empty(),
+        "a write in an earlier condition happens before the ИначеЕсли check"
+    );
+
+    let write_between_negated_guard_and_else = r#"
+Функция Изменить(Значение)
+    Значение = ЭтотОбъект;
+    Возврат Ложь;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) <> Тип("ДанныеФормыСтруктура") Тогда
+        Сообщить("1");
+    ИначеЕсли Изменить(Х) Тогда
+        Сообщить("2");
+    Иначе
+        Х.Свойство("Организация", З);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        !unresolved(write_between_negated_guard_and_else).is_empty(),
+        "a write in an intermediate ИначеЕсли cancels the negated check before Иначе"
+    );
+}
+
+#[test]
+fn a_for_loop_in_a_sibling_nested_if_branch_does_not_cancel_the_outer_check() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Флаг) Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("ДанныеФормыСтруктура") Тогда
+        Если Флаг Тогда
+            Для Х = 1 По 2 Цикл
+            КонецЦикла;
+        Иначе
+            Х.Свойство("Организация", З);
+        КонецЕсли;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "the loop in the sibling branch cannot reach the else branch without re-testing"
+    );
+}
+
+#[test]
+fn an_argumentless_call_cancels_narrowing_for_a_module_variable_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let mutated = r#"
+Перем Х;
+
+Процедура Переписать()
+    Х = ЭтотОбъект;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Переписать();
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(mutated).is_empty(),
+        "an argumentless call can overwrite a module variable between check and use"
+    );
+
+    let untouched = r#"
+Перем Х;
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(untouched),
+        vec!["НесуществующийМетод у Структура".to_string()],
+        "without an intervening call the check still narrows the module variable"
+    );
+}

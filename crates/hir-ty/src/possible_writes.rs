@@ -59,14 +59,18 @@ pub(crate) fn rebinding(
 }
 
 /// Whether a possible write made at the point that evaluates `read` may happen before it.
-/// The calls of one point are not ordered, so any call may write first, with two exceptions.
-/// A call holding the read writes only after its arguments are read. A call sitting in the
-/// arguments of a call whose RECEIVER holds the read runs after the read: measured in a live
-/// 8.3.27 server context, `ТЗ.Добавить().Установить(0, ТЗ.Количество())` stores 1, so the row
-/// the receiver call added already existed when the argument was evaluated, while taking the
-/// count into a variable beforehand stores 0. Nothing is measured about the order among the
-/// arguments of one call, so a read in an argument still treats its sibling arguments as
-/// possibly written first. `Выполнить` runs after its own expression.
+/// The calls of one point are not ordered, so any call may write first, with four exceptions:
+/// 1. A call holding the read writes only after its arguments are read.
+/// 2. A call sitting in the arguments of a call whose RECEIVER holds the read runs after the read:
+///    measured in a live 8.3.27 server context, `ТЗ.Добавить().Установить(0, ТЗ.Количество())`
+///    stores 1, so the row the receiver call added already existed when the argument was
+///    evaluated, while taking the count into a variable beforehand stores 0. Nothing is measured
+///    about the order among the arguments of one call, so a read in an argument still treats its
+///    sibling arguments as possibly written first.
+/// 3. In lazy `И`/`ИЛИ`, a call in the right operand runs only after the left operand.
+/// 4. In `?(Усл, А, Б)`, calls in `А`/`Б` run only after `Усл`, and `А` and `Б` never both run.
+///
+/// `Выполнить` runs after its own expression.
 pub(crate) fn may_write_before(
     body: &Body,
     defs: &ReachingDefsResult,
@@ -78,15 +82,19 @@ pub(crate) fn may_write_before(
     };
     match defs.write(id).map(|write| write.kind) {
         Some(WriteEventKind::Argument { call, .. }) => {
-            !expr_contains(body, call, read) && !runs_after_receiver_read(body, call, read)
+            !expr_contains(body, call, read) && !cannot_write_before_read(body, call, read)
         }
         Some(WriteEventKind::Execute) | None => false,
     }
 }
 
-/// Whether `call` sits in the arguments of a method call whose receiver holds `read`. A method
-/// call is lowered either as `MethodCall` or as a `Call` of a `Field`, whose base is the receiver.
-fn runs_after_receiver_read(body: &Body, call: ExprId, read: ExprId) -> bool {
+/// Whether `call` cannot run before `read` within the same evaluation point:
+/// - `call` sits in the arguments of a method call whose receiver holds `read`;
+/// - `call` sits in the right operand of `И`/`ИЛИ` whose left operand holds `read`;
+/// - `call` sits in a branch of `?` whose condition or opposite branch holds `read`.
+pub(crate) fn cannot_write_before_read(body: &Body, call: ExprId, read: ExprId) -> bool {
+    use hir_def::hir::BinaryOp;
+
     let holds = |root: ExprIdx, target: ExprId| expr_contains(body, ExprId::from_idx(root), target);
     body.exprs_iter().any(|(_, expr)| match expr {
         Expr::MethodCall { receiver, args, .. } => {
@@ -98,6 +106,14 @@ fn runs_after_receiver_read(body: &Body, call: ExprId, read: ExprId) -> bool {
             }
             _ => false,
         },
+        Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
+            holds(*lhs, read) && holds(*rhs, call)
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            (holds(*condition, read) && (holds(*then_expr, call) || holds(*else_expr, call)))
+                || (holds(*then_expr, read) && holds(*else_expr, call))
+                || (holds(*else_expr, read) && holds(*then_expr, call))
+        }
         _ => false,
     })
 }

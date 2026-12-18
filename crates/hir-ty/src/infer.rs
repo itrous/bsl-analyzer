@@ -1406,6 +1406,10 @@ pub struct InferenceContext<'db> {
     indeterminate_bare_reads: FxHashSet<ExprId>,
     /// Semantic ownership verdicts for assignment targets, including surface gaps.
     assignment_target_resolutions: FxHashMap<ExprId, BareNameResolution>,
+    /// Assignment targets the platform refuses to rebind (unwritable global-context
+    /// properties and read-only form-self properties). Narrowing reads this fact
+    /// directly instead of scraping diagnostics.
+    rejected_assignment_targets: FxHashSet<ExprId>,
 
     /// Bare reads the cascade resolved as a local of this body; only these are
     /// judged by the definite-initialization check.
@@ -1552,6 +1556,7 @@ pub struct BodyInferenceResult {
     /// consumers must not read such a receiver as proven foreign.
     pub(crate) notify_receiver_indeterminate: FxHashSet<ExprId>,
     pub assignment_target_resolutions: FxHashMap<ExprId, BareNameResolution>,
+    pub(crate) rejected_assignment_targets: FxHashSet<ExprId>,
     pub diagnostics: Vec<InferenceDiagnostic>,
     pub call_arg_bindings: Vec<CallArgBinding>,
     /// Statements walked inside a `#Если` branch nothing proves compiled (see
@@ -1588,6 +1593,7 @@ impl BodyInferenceResult {
             notify_receiver_resolutions: FxHashMap::default(),
             notify_receiver_indeterminate: FxHashSet::default(),
             assignment_target_resolutions: FxHashMap::default(),
+            rejected_assignment_targets: FxHashSet::default(),
             diagnostics: Vec::new(),
             call_arg_bindings: Vec::new(),
             uncompiled_stmts: Vec::new(),
@@ -1614,6 +1620,7 @@ pub struct ModuleCodeInferenceResult {
     /// See [`BodyInferenceResult::notify_receiver_indeterminate`].
     pub(crate) notify_receiver_indeterminate: FxHashSet<ExprId>,
     pub assignment_target_resolutions: FxHashMap<ExprId, BareNameResolution>,
+    pub(crate) rejected_assignment_targets: FxHashSet<ExprId>,
     pub diagnostics: Vec<InferenceDiagnostic>,
     pub call_arg_bindings: Vec<CallArgBinding>,
     /// See [`BodyInferenceResult::uncompiled_stmts`].
@@ -1641,6 +1648,7 @@ impl Default for ModuleCodeInferenceResult {
             notify_receiver_resolutions: FxHashMap::default(),
             notify_receiver_indeterminate: FxHashSet::default(),
             assignment_target_resolutions: FxHashMap::default(),
+            rejected_assignment_targets: FxHashSet::default(),
             diagnostics: Vec::new(),
             call_arg_bindings: Vec::new(),
             uncompiled_stmts: Vec::new(),
@@ -1669,6 +1677,7 @@ impl ModuleCodeInferenceResult {
             notify_receiver_resolutions: body.notify_receiver_resolutions,
             notify_receiver_indeterminate: body.notify_receiver_indeterminate,
             assignment_target_resolutions: body.assignment_target_resolutions,
+            rejected_assignment_targets: body.rejected_assignment_targets,
             diagnostics: body.diagnostics,
             call_arg_bindings: body.call_arg_bindings,
             uncompiled_stmts: body.uncompiled_stmts,
@@ -1706,6 +1715,20 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => r.assignment_target_resolutions.get(&expr),
             InferOwnerResult::ModuleCode(r) => r.assignment_target_resolutions.get(&expr),
+        }
+    }
+
+    pub(crate) fn assignment_target_resolutions(&self) -> &FxHashMap<ExprId, BareNameResolution> {
+        match self {
+            InferOwnerResult::Method(r) => &r.assignment_target_resolutions,
+            InferOwnerResult::ModuleCode(r) => &r.assignment_target_resolutions,
+        }
+    }
+
+    pub(crate) fn rejected_assignment_targets(&self) -> &FxHashSet<ExprId> {
+        match self {
+            InferOwnerResult::Method(r) => &r.rejected_assignment_targets,
+            InferOwnerResult::ModuleCode(r) => &r.rejected_assignment_targets,
         }
     }
 
@@ -2310,6 +2333,7 @@ impl<'db> InferenceContext<'db> {
             bare_name_resolutions: FxHashMap::default(),
             indeterminate_bare_reads: FxHashSet::default(),
             assignment_target_resolutions: FxHashMap::default(),
+            rejected_assignment_targets: FxHashSet::default(),
             local_reads: FxHashSet::default(),
             calls_with_unread_target: rustc_hash::FxHashSet::default(),
             checked_receivers: FxHashMap::default(),
@@ -3719,6 +3743,7 @@ impl<'db> InferenceContext<'db> {
             notify_receiver_resolutions,
             notify_receiver_indeterminate,
             assignment_target_resolutions: self.assignment_target_resolutions,
+            rejected_assignment_targets: self.rejected_assignment_targets,
             diagnostics: self.diagnostics,
             call_arg_bindings: self.call_arg_bindings,
             uncompiled_stmts: self.uncompiled_stmts,
@@ -4628,38 +4653,41 @@ impl<'db> InferenceContext<'db> {
         let name = name.clone();
         let use_stmt = self.enclosing_stmt_of(receiver_expr)?;
         // A guard whose callee a declaration takes over is that function's call, not a check.
-        let mut found = None;
-        for branch in crate::narrow::branch_guards_for_stmt(&self.body, use_stmt) {
-            if guard_var(&branch.guard).eq_ignore_case(&name)
-                && branch.exact_type_name().is_some()
-                && !self.any_call_name_shadowed(&branch.callees)
-            {
-                found = Some(branch);
-                break;
+        // Guards are walked from innermost `Если` to outermost, and within one `Если` from the
+        // latest clause (`ИначеЕсли`) to the earliest (`Если`); the first guard whose value still
+        // reaches the read without being overwritten wins.
+        let guards = crate::narrow::branch_guards_for_stmt(&self.body, use_stmt);
+        for same_if in guards.chunk_by(|a, b| a.if_stmt == b.if_stmt) {
+            for branch in same_if.iter().rev() {
+                if !guard_var(&branch.guard).eq_ignore_case(&name)
+                    || branch.exact_type_name().is_none()
+                    || self.any_call_name_shadowed(&branch.callees)
+                {
+                    continue;
+                }
+                if self.name_rewritten_within_branch(receiver_expr, &name, use_stmt, branch) {
+                    continue;
+                }
+                let type_name = branch.exact_type_name()?;
+                return Some(
+                    checked_type_by_name(self.db, type_name).unwrap_or_else(|| self.db.unknown()),
+                );
             }
         }
-        let branch = found?;
-        let name = &name;
-        let type_name = branch.exact_type_name()?;
-
-        if self.name_rewritten_within_branch(receiver_expr, name, use_stmt, branch.if_stmt) {
-            return None;
-        }
-        Some(checked_type_by_name(self.db, type_name).unwrap_or_else(|| self.db.unknown()))
+        None
     }
 
-    /// Whether the value `name` holds at `read` may differ from the one the `Если` at `if_stmt`
-    /// tested: a definition made inside it reaches the read, or a call or `Выполнить` inside it
-    /// may have written the name back first, or a loop in its branch binds the name. Only what reaches THIS read counts, so a write in a
-    /// sibling branch or an unrelated loop leaves the fact standing; a write before the `Если`
-    /// is what the condition tested. Without a reaching-definitions solution an absence of
-    /// writes is unproven, so it answers true.
+    /// Whether the value `name` holds at `read` may differ from the one the `Если` branch
+    /// guard tested: a definition made after the guard reaches the read without re-testing the
+    /// guard (direct assignment, loop-variable binding, call/Execute may-write, or — for a
+    /// module variable — any call that can mutate module state). Without a reaching-definitions
+    /// solution an absence of writes is unproven, so it answers true.
     fn name_rewritten_within_branch(
-        &self,
+        &mut self,
         read: ExprId,
         name: &Name,
         use_stmt: StmtId,
-        if_stmt: StmtIdx,
+        branch: &crate::narrow::BranchGuard,
     ) -> bool {
         use dataflow::reaching_defs::DefSite;
         use hir_def::body::events::EvalPoint;
@@ -4667,12 +4695,7 @@ impl<'db> InferenceContext<'db> {
         if hir_def::body::events::hir_suppressed(&self.body) {
             return true;
         }
-        // A loop variable's definition carries a binding, not a statement, so reaching
-        // definitions cannot place it inside the branch.
-        if crate::narrow::loop_variable_rebinds_within(&self.body, if_stmt, use_stmt.to_idx(), name)
-        {
-            return true;
-        }
+        let if_stmt = branch.if_stmt;
         let key = name.as_str().fold_lower();
         // A write inside the branch cancels the fact only when it reaches the read without the
         // condition being tested again on the way.
@@ -4684,6 +4707,14 @@ impl<'db> InferenceContext<'db> {
                 stmt.to_idx(),
             )
         };
+        let header_after_guard = |header: ExprId| -> Option<bool> {
+            crate::narrow::header_write_after_guard(
+                &self.body,
+                branch,
+                use_stmt.to_idx(),
+                header.to_idx(),
+            )
+        };
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
         };
@@ -4692,9 +4723,20 @@ impl<'db> InferenceContext<'db> {
         else {
             return true;
         };
-        reaching.iter().any(|def| {
+        let rewritten_by_def = reaching.iter().any(|def| {
             let id = match def.def_site {
                 DefSite::Assignment(stmt) => return inside(StmtId::from_raw(stmt)),
+                DefSite::ForLoop(binding) | DefSite::ForEachLoop(binding) => {
+                    let loop_stmt = self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
+                        Stmt::For { var, .. } | Stmt::ForEach { var, .. }
+                            if BindingId::from_idx(*var) == binding =>
+                        {
+                            Some(stmt_id)
+                        }
+                        _ => None,
+                    });
+                    return loop_stmt.is_none_or(inside);
+                }
                 DefSite::MayWrite(id) => id,
                 _ => return false,
             };
@@ -4712,12 +4754,78 @@ impl<'db> InferenceContext<'db> {
             let Some(write) = defs.write(id) else {
                 return true;
             };
-            let at = match write.point {
-                EvalPoint::Stmt(stmt) => Some(stmt),
-                EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
-            };
-            at.is_none_or(inside)
-        })
+            match write.point {
+                EvalPoint::Stmt(stmt) => inside(stmt),
+                EvalPoint::Header(expr) => match header_after_guard(expr) {
+                    Some(after) => after,
+                    None => self.enclosing_stmt_of(expr).is_none_or(inside),
+                },
+            }
+        });
+        if rewritten_by_def {
+            return true;
+        }
+        // A module variable can be mutated by any call (even argumentless) between the guard
+        // and the read, which per-argument reaching definitions do not record.
+        let is_module_var = !self.body_declares_binding(name)
+            && matches!(
+                self.get_resolver().resolve_name(self.db, name),
+                Some(hir_def::resolver::Resolution::Variable(_))
+            );
+        if is_module_var {
+            let read_point = defs.events().point_of(read).unwrap_or(EvalPoint::Stmt(use_stmt));
+            let call_may_mutate_module_state =
+                |call: ExprId| -> bool { !matches!(self.body.expr(call), Expr::New { .. }) };
+            let mutates = defs.events().stmts().iter().any(|stmt_events| {
+                if !self.body_stmt_scopes.contains_key(&stmt_events.stmt) {
+                    return false;
+                }
+                if stmt_events.execute && inside(stmt_events.stmt) {
+                    return true;
+                }
+                stmt_events.roots.iter().any(|root| {
+                    let has_call = root.calls.iter().any(|c| call_may_mutate_module_state(c.call));
+                    if !has_call {
+                        return false;
+                    }
+                    if root.point == read_point {
+                        return root.calls.iter().any(|c| {
+                            call_may_mutate_module_state(c.call)
+                                && !crate::narrow::expr_covers_expr(
+                                    &self.body,
+                                    c.call.to_idx(),
+                                    read.to_idx(),
+                                )
+                                && !crate::possible_writes::cannot_write_before_read(
+                                    &self.body, c.call, read,
+                                )
+                        });
+                    }
+                    match root.point {
+                        EvalPoint::Header(header) => {
+                            if let Some(after) = header_after_guard(header) {
+                                // Skip the guard's own condition (its callees are `ТипЗнч`/`Тип`),
+                                // only later intermediate `ИначеЕсли` headers can mutate between
+                                // the check and the branch entry.
+                                after
+                                    && !crate::narrow::is_guard_condition_header(
+                                        &self.body,
+                                        branch,
+                                        header.to_idx(),
+                                    )
+                            } else {
+                                self.enclosing_stmt_of(header).is_none_or(inside)
+                            }
+                        }
+                        EvalPoint::Stmt(stmt) => inside(stmt),
+                    }
+                })
+            });
+            if mutates {
+                return true;
+            }
+        }
+        false
     }
 
     /// True when the `Если` branch holding this call rules out every definition
@@ -5978,6 +6086,7 @@ impl<'db> InferenceContext<'db> {
                         match form_self_resolution {
                             Some(prop) => {
                                 if prop.is_readonly {
+                                    self.rejected_assignment_targets.insert(target_id);
                                     let form_ty = self.db.platform_object(
                                         crate::form_self::FORM_TYPE_NAME.to_string(),
                                     );
@@ -6002,6 +6111,7 @@ impl<'db> InferenceContext<'db> {
                             // where the name is missing from an environment it IS a plain
                             // local, so that case falls through to the implicit-local arm.
                             None if unwritable.is_some() => {
+                                self.rejected_assignment_targets.insert(target_id);
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::GlobalPropertyNotWritable {
                                         lhs: target_id,

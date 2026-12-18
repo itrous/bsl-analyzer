@@ -24,7 +24,7 @@ use crate::call_resolution::{
 };
 use crate::db::HirDatabase;
 use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
-use crate::narrow::{refine_by_short_circuit_guard, refine_by_ternary_guard, NarrowSolution};
+use crate::narrow::{containing_expr_root, refine_by_expr_guards, NarrowSolution};
 
 #[cfg(test)]
 mod tests;
@@ -138,7 +138,7 @@ fn body_arg_diagnostics(
     let mut narrow: Option<Option<(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
     // The guard callees a declaration takes over from the platform, asked once per body.
-    let mut shadowed_guards: FxHashSet<Name> = FxHashSet::default();
+    let mut shadowed_guards: Option<FxHashSet<Name>> = None;
     let mut out = Vec::new();
     for binding in bindings {
         // A branch no environment of this body compiles never reaches the
@@ -148,10 +148,12 @@ fn body_arg_diagnostics(
             continue;
         }
         if narrowing_enabled && narrow.is_none() {
-            shadowed_guards = crate::narrow::shadowed_guard_callees(db, file_id, owner, body);
             let any_path_arg =
                 binding.args.iter().any(|arg_id| matches!(body.expr(*arg_id), Expr::Path(_)));
             if any_path_arg {
+                shadowed_guards.get_or_insert_with(|| {
+                    crate::narrow::shadowed_guard_callees(db, file_id, owner, body)
+                });
                 narrow = Some(db.narrow(file_id, owner).map(|result| {
                     let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());
                     (result, index)
@@ -159,6 +161,8 @@ fn body_arg_diagnostics(
             }
         }
         let narrow_pair = narrow.as_ref().and_then(|n| n.as_ref());
+        let empty_shadowed = FxHashSet::default();
+        let shadowed_ref = shadowed_guards.as_ref().unwrap_or(&empty_shadowed);
 
         let post_types: Vec<TypeId> = binding
             .args
@@ -173,7 +177,7 @@ fn body_arg_diagnostics(
                     *arg_id,
                     base,
                     &mut values,
-                    &shadowed_guards,
+                    shadowed_ref,
                 )
             })
             .collect();
@@ -227,39 +231,27 @@ fn narrow_arg(
         Some((result, index)) => {
             let flow =
                 index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base);
-            let flow = index.refine_by_ternary_guard(
+            index.refine_by_expr_guards(
                 db,
                 body,
                 expr_id.to_idx(),
                 name,
                 flow,
-                &mut guard_shadowed,
-            );
-            index.refine_by_short_circuit_guard(
-                db,
-                body,
-                expr_id.to_idx(),
-                name,
-                flow,
+                base,
                 &mut rebound,
                 &mut guard_shadowed,
             )
         }
         None => {
-            let flow = refine_by_ternary_guard(
+            let root = containing_expr_root(body, expr_id.to_idx());
+            refine_by_expr_guards(
                 db,
                 body,
+                root,
                 expr_id.to_idx(),
                 name,
                 base,
-                &mut guard_shadowed,
-            );
-            refine_by_short_circuit_guard(
-                db,
-                body,
-                expr_id.to_idx(),
-                name,
-                flow,
+                base,
                 &mut rebound,
                 &mut guard_shadowed,
             )

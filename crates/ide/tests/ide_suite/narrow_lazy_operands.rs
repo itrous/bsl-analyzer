@@ -427,3 +427,49 @@ fn the_same_ternary_without_a_module_type_of_function_narrows_the_value() {
     let statements = format!("    Х = ?({NUMBER}, {USE}, Ложь);\n");
     assert_eq!(count_with("", &statements), 0);
 }
+
+#[test]
+fn a_by_ref_write_before_the_read_cancels_an_enclosing_if_narrowing() {
+    let statements = format!(
+        "    Если {NUMBER} Тогда\n        Если ПервыйОбщийМодуль.Сбросить(Индекс) И {USE} Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    );
+    assert_eq!(
+        count(&statements),
+        1,
+        "by-ref write in lhs must cancel the enclosing CFG narrowing"
+    );
+
+    let control = format!(
+        "    Если {NUMBER} Тогда\n        Если ПервыйОбщийМодуль.Сохранить(Индекс) И {USE} Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&control), 0, "by-val call in lhs must preserve the enclosing CFG narrowing");
+}
+
+#[test]
+fn a_by_ref_write_in_ternary_condition_cancels_enclosing_narrowing_in_both_arms() {
+    let statements = format!(
+        "    Если {NUMBER} Тогда\n        Х = ?(ПервыйОбщийМодуль.Сбросить(Индекс), {USE}, Ложь);\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 1);
+
+    let control = format!(
+        "    Если {NUMBER} Тогда\n        Х = ?(ПервыйОбщийМодуль.Сохранить(Индекс), {USE}, Ложь);\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&control), 0);
+}
+
+#[test]
+fn a_write_in_the_then_arm_of_a_ternary_does_not_cancel_narrowing_in_the_else_arm() {
+    let statements = format!(
+        "    Если {NUMBER} И ?(Флаг, ПервыйОбщийМодуль.Сбросить(Индекс), {USE}) Тогда\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0, "the sibling ternary arm never runs before the else arm");
+}
+
+#[test]
+fn a_by_ref_write_in_the_right_operand_does_not_cancel_a_read_in_the_left_operand() {
+    let statements = format!(
+        "    Если {NUMBER} Тогда\n        Если {USE} И ПервыйОбщийМодуль.Сбросить(Индекс) Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 0, "the right operand runs only after the left one");
+}
