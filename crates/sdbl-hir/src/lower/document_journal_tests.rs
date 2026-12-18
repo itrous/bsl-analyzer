@@ -137,6 +137,12 @@ fn a_scanned_root_without_journals_reports_every_journal() {
     );
 }
 
+#[test]
+fn a_missing_journal_is_reported_under_the_lexer_case_folding() {
+    let query = "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументо\u{1C80}.Нет КАК Ж";
+    assert_eq!(missing_sources(config(Some(LISTED)), query), ["ЖурналДокументо\u{1C80}.Нет"]);
+}
+
 /// Control for the whole file: the neighbouring sources keep their verdicts.
 #[test]
 fn catalogs_keep_their_verdicts_next_to_journals() {

@@ -7,7 +7,7 @@ use crate::standard_fields::{
 use crate::SdblType;
 use bsl_metadata::{is_standard_attribute_name, MdoType};
 use rustc_hash::FxHashSet;
-use stdx::case::{eq_ignore_case, CaseExt};
+use stdx::case::{eq_case_folded, eq_ignore_case, CaseExt};
 use syntax::ast::AstNode;
 use text_size::TextRange;
 
@@ -1984,5 +1984,5 @@ fn parameter_source(table_ref: &syntax::ast::SdblTableRef) -> Option<ParameterSo
 
 /// The root segment of a journal source: `ЖурналДокументов` or its English form.
 fn is_document_journal_root(segment: &str) -> bool {
-    eq_ignore_case(segment, "ЖурналДокументов") || eq_ignore_case(segment, "DocumentJournal")
+    eq_case_folded(segment, "ЖурналДокументов") || eq_case_folded(segment, "DocumentJournal")
 }
