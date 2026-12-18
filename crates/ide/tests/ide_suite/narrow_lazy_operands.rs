@@ -473,3 +473,89 @@ fn a_by_ref_write_in_the_right_operand_does_not_cancel_a_read_in_the_left_operan
     );
     assert_eq!(count(&statements), 0, "the right operand runs only after the left one");
 }
+
+#[test]
+fn a_trailing_non_raising_assignment_in_try_does_not_flow_into_except() {
+    assert!(
+        plain_mismatches(
+            "    Попытка\n        Р = 1 / 0;\n        Индекс = Неопределено;\n    Исключение\n        ПервыйОбщийМодуль.Удалить(Индекс);\n    КонецПопытки;\n"
+        )
+        .is_empty(),
+        "assignment after the last raising statement never completes on the exception path"
+    );
+    assert_eq!(
+        plain_mismatches(
+            "    Попытка\n        Индекс = Неопределено;\n        Р = 1 / 0;\n    Исключение\n        ПервыйОбщийМодуль.Удалить(Индекс);\n    КонецПопытки;\n"
+        )
+        .len(),
+        1,
+        "assignment before a raising statement must reach the exception handler"
+    );
+}
+
+#[test]
+fn an_argumentless_call_cancels_module_var_narrowing_in_lazy_operands_and_cfg() {
+    let text = format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Перем Индекс;\n\
+Функция УстановитьИндекс()\n\
+    Индекс = 1;\n\
+    Возврат Истина;\n\
+КонецФункции\n\
+Процедура Тест()\n\
+    Если Индекс = Неопределено И УстановитьИндекс() И {USE} Тогда\n\
+    КонецЕсли;\n\
+КонецПроцедуры\n"
+    );
+    let (db, id) = setup(&text);
+    assert!(
+        mismatches(&db, id).is_empty(),
+        "an argumentless call between check and read cancels narrowing of a module variable"
+    );
+
+    let cfg_text = format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Перем Индекс;\n\
+Процедура УстановитьИндекс()\n\
+    Индекс = 1;\n\
+КонецПроцедуры\n\
+Процедура Тест()\n\
+    Если Индекс = Неопределено Тогда\n\
+        УстановитьИндекс();\n\
+        Р = ПервыйОбщийМодуль.Удалить(Индекс);\n\
+    КонецЕсли;\n\
+КонецПроцедуры\n"
+    );
+    let (db, id) = setup(&cfg_text);
+    assert!(
+        mismatches(&db, id).is_empty(),
+        "an argumentless call in the branch cancels CFG narrowing of a module variable"
+    );
+}
+
+#[test]
+fn a_module_function_shadowing_a_builtin_uses_its_own_by_ref_passing() {
+    let own = "Функция ЗначениеЗаполнено(П) Экспорт\n    П = Неопределено;\n    Возврат Истина;\nКонецФункции\n\n";
+    let statements =
+        format!("    Если {NUMBER} И ЗначениеЗаполнено(Индекс) И {USE} Тогда\n    КонецЕсли;\n");
+    assert_eq!(
+        count_with(own, &statements),
+        1,
+        "shadowed builtin taking its parameter by reference must cancel the earlier check"
+    );
+}
+
+#[test]
+fn a_by_ref_write_in_for_lower_bound_cancels_narrowing_in_upper_bound() {
+    let statements = format!(
+        "    Если {NUMBER} Тогда\n        Для Сч = ?(ПервыйОбщийМодуль.Сбросить(Индекс), 1, 2) По ПервыйОбщийМодуль.Удалить(Индекс) Цикл\n        КонецЦикла;\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&statements), 1, "lower bound runs before upper bound");
+
+    let control = format!(
+        "    Если {NUMBER} Тогда\n        Для Сч = ?(ПервыйОбщийМодуль.Сохранить(Индекс), 1, 2) По ПервыйОбщийМодуль.Удалить(Индекс) Цикл\n        КонецЦикла;\n    КонецЕсли;\n"
+    );
+    assert_eq!(count(&control), 0, "by-val lower bound preserves narrowing in upper bound");
+}

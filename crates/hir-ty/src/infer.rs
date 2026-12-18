@@ -1971,8 +1971,9 @@ pub fn unshadowed_platform_global_calls<'db>(
         .unwrap_or_default()
 }
 
-/// The names among `names` that a declaration of the module, or of the global context, takes
-/// over from the platform: the inference's own answer, [`InferenceContext::is_call_name_shadowed`].
+/// The names among `names` that a declaration of the module, of the global context, or of the
+/// implicit receiver (such as an ordinary form's main-attribute object) takes over from the
+/// platform: the inference's own answer.
 pub(crate) fn shadowed_call_names(
     db: &dyn HirDatabase,
     file_id: FileId,
@@ -1982,7 +1983,31 @@ pub(crate) fn shadowed_call_names(
     let Some(mut context) = routed_inference_context(db, file_id, owner, None, None) else {
         return Vec::new();
     };
-    names.iter().filter(|name| context.is_call_name_shadowed(name)).cloned().collect()
+    names.iter().filter(|name| context.is_guard_call_shadowed(name)).cloned().collect()
+}
+
+/// Folded names of module-level `Перем` declarations visible in `body` (i.e. not shadowed by a
+/// parameter or local `Перем` binding of `body`). Reads the tracked `module_variable_names_query`
+/// so per-method Salsa queries do not take a whole-file `item_tree` dependency.
+pub(crate) fn module_variable_names(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    body: &Body,
+) -> FxHashSet<Name> {
+    let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
+    if declared.is_empty() {
+        return FxHashSet::default();
+    }
+    let mut vars = FxHashSet::default();
+    for var_name in declared.iter() {
+        let shadowed_by_local = body
+            .bindings_iter()
+            .any(|(_, binding)| NormName::intern(binding.name.as_str()) == *var_name);
+        if !shadowed_by_local {
+            vars.insert(Name::new(var_name.as_str()));
+        }
+    }
+    vars
 }
 
 /// Value flow through calls whose platform signature and receiver type are proved for this body.
@@ -3457,7 +3482,11 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn any_call_name_shadowed(&mut self, names: &[Name]) -> bool {
-        names.iter().any(|name| self.is_call_name_shadowed(name))
+        names.iter().any(|name| self.is_guard_call_shadowed(name))
+    }
+
+    fn is_guard_call_shadowed(&mut self, name: &Name) -> bool {
+        self.is_call_name_shadowed(name) || self.bare_receiver_shadows_global_call(name, 1)
     }
 
     fn is_call_name_shadowed(&mut self, name: &Name) -> bool {
@@ -4644,7 +4673,7 @@ impl<'db> InferenceContext<'db> {
     fn type_checked_receiver(&mut self, receiver_expr: ExprId) -> Option<TypeId> {
         use crate::narrow::{checked_type_by_name, guard_var};
 
-        if !self.db.type_narrowing_enabled() {
+        if !self.db.type_narrowing_enabled() || self.in_dead_branch {
             return None;
         }
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
@@ -4697,24 +4726,6 @@ impl<'db> InferenceContext<'db> {
         }
         let if_stmt = branch.if_stmt;
         let key = name.as_str().fold_lower();
-        // A write inside the branch cancels the fact only when it reaches the read without the
-        // condition being tested again on the way.
-        let inside = |stmt: StmtId| {
-            crate::narrow::write_reaches_read_untested(
-                &self.body,
-                if_stmt,
-                use_stmt.to_idx(),
-                stmt.to_idx(),
-            )
-        };
-        let header_after_guard = |header: ExprId| -> Option<bool> {
-            crate::narrow::header_write_after_guard(
-                &self.body,
-                branch,
-                use_stmt.to_idx(),
-                header.to_idx(),
-            )
-        };
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
         };
@@ -4723,9 +4734,31 @@ impl<'db> InferenceContext<'db> {
         else {
             return true;
         };
-        let rewritten_by_def = reaching.iter().any(|def| {
+        let inside = |body: &Body, stmt: StmtId| {
+            crate::narrow::write_reaches_read_untested(
+                body,
+                if_stmt,
+                use_stmt.to_idx(),
+                stmt.to_idx(),
+            )
+        };
+        for def in &reaching {
             let id = match def.def_site {
-                DefSite::Assignment(stmt) => return inside(StmtId::from_raw(stmt)),
+                DefSite::Assignment(stmt) => {
+                    let stmt_id = StmtId::from_raw(stmt);
+                    let is_direct_rebind = matches!(
+                        self.body.stmt(stmt_id),
+                        Stmt::Assign { target, .. }
+                            if matches!(self.body.expr_idx(*target), Expr::Path(_))
+                                && !self
+                                    .rejected_assignment_targets
+                                    .contains(&ExprId::from_idx(*target))
+                    );
+                    if is_direct_rebind && inside(&self.body, stmt_id) {
+                        return true;
+                    }
+                    continue;
+                }
                 DefSite::ForLoop(binding) | DefSite::ForEachLoop(binding) => {
                     let loop_stmt = self.body.stmts_iter().find_map(|(stmt_id, stmt)| match stmt {
                         Stmt::For { var, .. } | Stmt::ForEach { var, .. }
@@ -4735,35 +4768,61 @@ impl<'db> InferenceContext<'db> {
                         }
                         _ => None,
                     });
-                    return loop_stmt.is_none_or(inside);
+                    if loop_stmt.is_none_or(|s| inside(&self.body, s)) {
+                        return true;
+                    }
+                    continue;
                 }
                 DefSite::MayWrite(id) => id,
-                _ => return false,
+                _ => continue,
             };
-            let rebinds = crate::possible_writes::rebinding(
+            let rebinding = crate::possible_writes::rebinding(
                 self.db,
                 &self.body,
                 &self.call_arg_bindings,
                 &defs,
                 def,
-            )
-            .is_some_and(|rebinding| rebinding != crate::possible_writes::Rebinding::Cannot);
+            );
+            let rebinds = match rebinding {
+                Some(crate::possible_writes::Rebinding::Cannot) => false,
+                Some(crate::possible_writes::Rebinding::Certain) => true,
+                Some(crate::possible_writes::Rebinding::Unattested) => {
+                    // `self.call_arg_bindings` is populated in walk order, so a call in a later
+                    // sibling argument or on a loop back-edge may not be bound yet; resolve its
+                    // parameter passing directly before assuming it can rebind.
+                    !matches!(
+                        defs.write(id).map(|w| w.kind),
+                        Some(dataflow::reaching_defs::WriteEventKind::Argument {
+                            call,
+                            position,
+                            ..
+                        }) if self.unvisited_call_arg_passing(call, position as usize)
+                            == Some(bsl_platform::ParamPassing::ByVal)
+                    )
+                }
+                None => false,
+            };
             if !rebinds {
-                return false;
+                continue;
             }
             let Some(write) = defs.write(id) else {
                 return true;
             };
-            match write.point {
-                EvalPoint::Stmt(stmt) => inside(stmt),
-                EvalPoint::Header(expr) => match header_after_guard(expr) {
+            let writes_after = match write.point {
+                EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
+                EvalPoint::Header(expr) => match crate::narrow::header_write_after_guard(
+                    &self.body,
+                    branch,
+                    use_stmt.to_idx(),
+                    expr.to_idx(),
+                ) {
                     Some(after) => after,
-                    None => self.enclosing_stmt_of(expr).is_none_or(inside),
+                    None => self.enclosing_stmt_of(expr).is_none_or(|s| inside(&self.body, s)),
                 },
+            };
+            if writes_after {
+                return true;
             }
-        });
-        if rewritten_by_def {
-            return true;
         }
         // A module variable can be mutated by any call (even argumentless) between the guard
         // and the read, which per-argument reaching definitions do not record.
@@ -4780,7 +4839,7 @@ impl<'db> InferenceContext<'db> {
                 if !self.body_stmt_scopes.contains_key(&stmt_events.stmt) {
                     return false;
                 }
-                if stmt_events.execute && inside(stmt_events.stmt) {
+                if stmt_events.execute && inside(&self.body, stmt_events.stmt) {
                     return true;
                 }
                 stmt_events.roots.iter().any(|root| {
@@ -4803,7 +4862,12 @@ impl<'db> InferenceContext<'db> {
                     }
                     match root.point {
                         EvalPoint::Header(header) => {
-                            if let Some(after) = header_after_guard(header) {
+                            if let Some(after) = crate::narrow::header_write_after_guard(
+                                &self.body,
+                                branch,
+                                use_stmt.to_idx(),
+                                header.to_idx(),
+                            ) {
                                 // Skip the guard's own condition (its callees are `ТипЗнч`/`Тип`),
                                 // only later intermediate `ИначеЕсли` headers can mutate between
                                 // the check and the branch entry.
@@ -4814,10 +4878,10 @@ impl<'db> InferenceContext<'db> {
                                         header.to_idx(),
                                     )
                             } else {
-                                self.enclosing_stmt_of(header).is_none_or(inside)
+                                self.enclosing_stmt_of(header).is_none_or(|s| inside(&self.body, s))
                             }
                         }
-                        EvalPoint::Stmt(stmt) => inside(stmt),
+                        EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
                     }
                 })
             });
@@ -4826,6 +4890,80 @@ impl<'db> InferenceContext<'db> {
             }
         }
         false
+    }
+
+    /// Resolves the passing direction of `position`-th argument of a call that `infer_expr` has
+    /// not visited yet (e.g. a later sibling argument or a call on a loop back-edge).
+    fn unvisited_call_arg_passing(
+        &mut self,
+        call: ExprId,
+        position: usize,
+    ) -> Option<bsl_platform::ParamPassing> {
+        let Expr::Call { callee, args } = self.body.expr(call) else {
+            return None;
+        };
+        let arg_count = args.len();
+        match self.body.expr_idx(*callee).clone() {
+            Expr::Path(name) => {
+                if let Some(method) = self.find_local_method(&name) {
+                    return user_param_passing(
+                        self.db,
+                        crate::call_resolution::UserMethodId::from(method.id),
+                        position,
+                    );
+                }
+                let key = NormName::intern(name.as_str());
+                let exports = self.global_export_map();
+                if let Some(export) = exports.get(&key) {
+                    if let [variant] = export.variants.as_slice() {
+                        return user_param_passing(
+                            self.db,
+                            crate::call_resolution::UserMethodId::from(variant.method),
+                            position,
+                        );
+                    }
+                    return None;
+                }
+                if self.global_surface_partly_unknown
+                    || self.bare_receiver_shadows_global_call(&name, arg_count)
+                {
+                    return None;
+                }
+                let sigs = builtin::builtin_functions().get(name.as_str())?;
+                let callable = builtin::builtin_functions().callable_id(name.as_str())?;
+                let mut seen_matching = false;
+                for (ordinal, sig) in sigs.iter().enumerate() {
+                    let max = sig.max_args().map(|m| m as usize);
+                    if arg_count < sig.required_count() || max.is_some_and(|m| arg_count > m) {
+                        continue;
+                    }
+                    seen_matching = true;
+                    let call_sig = sig.to_call_signature(self.db, callable, ordinal);
+                    if call_sig.params.get(position).and_then(|p| p.passing)
+                        != Some(bsl_platform::ParamPassing::ByVal)
+                    {
+                        return None;
+                    }
+                }
+                seen_matching.then_some(bsl_platform::ParamPassing::ByVal)
+            }
+            Expr::Field { base, field } => {
+                let Expr::Path(mod_name) = self.body.expr_idx(base) else {
+                    return None;
+                };
+                let resolver = self.get_resolver();
+                let res = crate::method_resolution::resolve_qualified_call(
+                    self.db, mod_name, &field, &resolver,
+                )
+                .ok()?;
+                user_param_passing(
+                    self.db,
+                    crate::call_resolution::UserMethodId::from(res.method_id),
+                    position,
+                )
+            }
+            _ => None,
+        }
     }
 
     /// True when the `Если` branch holding this call rules out every definition
@@ -8117,144 +8255,154 @@ impl<'db> InferenceContext<'db> {
         }
 
         if let Some(name) = &bare_callee_name {
-            let name = name.clone();
-            if let Some(sigs) = builtin::builtin_functions().get(name.as_str()) {
-                debug_assert!(
-                    !sigs.is_empty(),
-                    "BuiltinFunctions::get must never return an empty overload set"
-                );
-
-                if let Some(first) = sigs.first() {
-                    self.check_member_env(
-                        callee,
-                        &name,
-                        first.env(),
-                        EnvMemberKind::GlobalFunction,
+            if !self.bare_module_method_exists(name) || is_proceed_with_call_name(name) {
+                let name = name.clone();
+                if let Some(sigs) = builtin::builtin_functions().get(name.as_str()) {
+                    debug_assert!(
+                        !sigs.is_empty(),
+                        "BuiltinFunctions::get must never return an empty overload set"
                     );
-                }
-                // This branch is entered even when the module declares a method of the
-                // same name; such a polyfill (a local `СтрЗаменитьПоРегулярномуВыражению`
-                // for an older platform) is the very code that must stay silent.
-                if (self.min_platform.is_some() || self.compat_mode.is_some())
-                    && !self.is_call_name_shadowed(&name)
-                {
-                    self.check_min_platform(callee, &name, || {
-                        crate::min_platform::global_function(name.as_str())
-                    });
-                    self.check_compat_mode(callee, &name, || {
-                        crate::compat_mode::hidden_global(name.as_str())
-                    });
-                }
 
-                for arg in args {
-                    self.infer_expr(*arg);
-                }
-                if let Some(function) =
-                    crate::metadata_path::MetadataPathFunction::of(name.as_str())
-                {
-                    self.check_metadata_path_argument(function, &name, args);
-                }
-                let Some(callable) = builtin::builtin_functions().callable_id(name.as_str()) else {
-                    return self.db.unknown();
-                };
-                let Ok(mut candidates) = crate::call_resolution::CallCandidateSet::try_from(
-                    sigs.iter()
-                        .enumerate()
-                        .map(|(ordinal, signature)| {
-                            signature.to_call_signature(self.db, callable, ordinal)
-                        })
-                        .collect::<Vec<_>>(),
-                ) else {
-                    return self.db.unknown();
-                };
-                // Weaving `&Вместо`: a bare `ПродолжитьВызов(...)` invokes the original base
-                // method, so (a) its result is that method's return type, not the platform
-                // global's generic return, and (b) it must pass a valid argument count for that
-                // method — the platform global is variadic, so the arity check above never fires
-                // and the base-method arity is enforced here instead. Both apply only inside a
-                // `&Вместо` interceptor (`proceed_*` are `None` everywhere else → no change).
-                if is_proceed_with_call_name(&name) {
-                    if let Some(proceed_ty) = self.proceed_return {
-                        for candidate in candidates.signatures_mut() {
-                            candidate.return_ty = proceed_ty;
+                    if let Some(first) = sigs.first() {
+                        self.check_member_env(
+                            callee,
+                            &name,
+                            first.env(),
+                            EnvMemberKind::GlobalFunction,
+                        );
+                    }
+                    // This branch is entered even when the module declares a method of the
+                    // same name; such a polyfill (a local `СтрЗаменитьПоРегулярномуВыражению`
+                    // for an older platform) is the very code that must stay silent.
+                    if (self.min_platform.is_some() || self.compat_mode.is_some())
+                        && !self.is_call_name_shadowed(&name)
+                    {
+                        self.check_min_platform(callee, &name, || {
+                            crate::min_platform::global_function(name.as_str())
+                        });
+                        self.check_compat_mode(callee, &name, || {
+                            crate::compat_mode::hidden_global(name.as_str())
+                        });
+                    }
+
+                    for arg in args {
+                        self.infer_expr(*arg);
+                    }
+                    if let Some(function) =
+                        crate::metadata_path::MetadataPathFunction::of(name.as_str())
+                    {
+                        self.check_metadata_path_argument(function, &name, args);
+                    }
+                    let Some(callable) = builtin::builtin_functions().callable_id(name.as_str())
+                    else {
+                        return self.db.unknown();
+                    };
+                    let Ok(mut candidates) = crate::call_resolution::CallCandidateSet::try_from(
+                        sigs.iter()
+                            .enumerate()
+                            .map(|(ordinal, signature)| {
+                                signature.to_call_signature(self.db, callable, ordinal)
+                            })
+                            .collect::<Vec<_>>(),
+                    ) else {
+                        return self.db.unknown();
+                    };
+                    // Weaving `&Вместо`: a bare `ПродолжитьВызов(...)` invokes the original base
+                    // method, so (a) its result is that method's return type, not the platform
+                    // global's generic return, and (b) it must pass a valid argument count for that
+                    // method — the platform global is variadic, so the arity check above never fires
+                    // and the base-method arity is enforced here instead. Both apply only inside a
+                    // `&Вместо` interceptor (`proceed_*` are `None` everywhere else → no change).
+                    if is_proceed_with_call_name(&name) {
+                        if let Some(proceed_ty) = self.proceed_return {
+                            for candidate in candidates.signatures_mut() {
+                                candidate.return_ty = proceed_ty;
+                            }
                         }
                     }
-                }
-                let ret = self.record_candidate_call_arg_binding(callee, args, candidates);
-                if self.loop_depth > 0
-                    && crate::method_lookup::is_platform_name_str(name.as_str(), "Строка", "String")
-                    && args.len() == 1
-                    && !self.is_call_name_shadowed(&name)
-                    && self.platform_read_call_is_resolved(callee, true)
-                    && self.expr_types.get(&args[0]).is_some_and(|ty| self.is_object_reference(*ty))
-                {
-                    self.push_inference_diagnostic(InferenceDiagnostic::ImplicitDatabaseRead {
-                        expr: call_expr,
-                        kind: ImplicitDatabaseReadKind::RefPresentation {
-                            cause: RefPresentationCause::Cast,
-                        },
-                    });
-                }
-                if self.loop_depth > 0 {
-                    // `СтрШаблон` takes the template first; every later argument is printed.
-                    let first_printed = if crate::method_lookup::is_platform_name_str(
-                        name.as_str(),
-                        "СтрШаблон",
-                        "StrTemplate",
-                    ) {
-                        Some(1)
-                    } else if crate::method_lookup::is_platform_name_str(
-                        name.as_str(),
-                        "Сообщить",
-                        "Message",
-                    ) {
-                        Some(0)
-                    } else {
-                        None
-                    };
-                    if let Some(first) = first_printed {
-                        if !self.is_call_name_shadowed(&name)
-                            && self.platform_read_call_is_resolved(callee, true)
-                        {
-                            for &arg in args.iter().skip(first) {
-                                if self
-                                    .expr_types
-                                    .get(&arg)
-                                    .is_some_and(|ty| self.is_object_reference(*ty))
-                                {
-                                    self.push_inference_diagnostic(
-                                        InferenceDiagnostic::ImplicitDatabaseRead {
-                                            expr: arg,
-                                            kind: ImplicitDatabaseReadKind::RefPresentation {
-                                                cause: RefPresentationCause::Call {
-                                                    name: name.clone(),
+                    let ret = self.record_candidate_call_arg_binding(callee, args, candidates);
+                    if self.loop_depth > 0
+                        && crate::method_lookup::is_platform_name_str(
+                            name.as_str(),
+                            "Строка",
+                            "String",
+                        )
+                        && args.len() == 1
+                        && !self.is_call_name_shadowed(&name)
+                        && self.platform_read_call_is_resolved(callee, true)
+                        && self
+                            .expr_types
+                            .get(&args[0])
+                            .is_some_and(|ty| self.is_object_reference(*ty))
+                    {
+                        self.push_inference_diagnostic(InferenceDiagnostic::ImplicitDatabaseRead {
+                            expr: call_expr,
+                            kind: ImplicitDatabaseReadKind::RefPresentation {
+                                cause: RefPresentationCause::Cast,
+                            },
+                        });
+                    }
+                    if self.loop_depth > 0 {
+                        // `СтрШаблон` takes the template first; every later argument is printed.
+                        let first_printed = if crate::method_lookup::is_platform_name_str(
+                            name.as_str(),
+                            "СтрШаблон",
+                            "StrTemplate",
+                        ) {
+                            Some(1)
+                        } else if crate::method_lookup::is_platform_name_str(
+                            name.as_str(),
+                            "Сообщить",
+                            "Message",
+                        ) {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        if let Some(first) = first_printed {
+                            if !self.is_call_name_shadowed(&name)
+                                && self.platform_read_call_is_resolved(callee, true)
+                            {
+                                for &arg in args.iter().skip(first) {
+                                    if self
+                                        .expr_types
+                                        .get(&arg)
+                                        .is_some_and(|ty| self.is_object_reference(*ty))
+                                    {
+                                        self.push_inference_diagnostic(
+                                            InferenceDiagnostic::ImplicitDatabaseRead {
+                                                expr: arg,
+                                                kind: ImplicitDatabaseReadKind::RefPresentation {
+                                                    cause: RefPresentationCause::Call {
+                                                        name: name.clone(),
+                                                    },
                                                 },
                                             },
-                                        },
-                                    );
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                let ret = self.refine_first_argument_return(&name, args, ret);
-                if is_proceed_with_call_name(&name) {
-                    if let Some((required, total)) = self.proceed_arity {
-                        if args.len() < required || args.len() > total {
-                            self.push_inference_diagnostic(
-                                InferenceDiagnostic::MismatchedArgCount {
-                                    call_expr: callee,
-                                    required_count: required,
-                                    total_count: total,
-                                    found: args.len(),
-                                    version_limit: None,
-                                },
-                            );
+                    let ret = self.refine_first_argument_return(&name, args, ret);
+                    if is_proceed_with_call_name(&name) {
+                        if let Some((required, total)) = self.proceed_arity {
+                            if args.len() < required || args.len() > total {
+                                self.push_inference_diagnostic(
+                                    InferenceDiagnostic::MismatchedArgCount {
+                                        call_expr: callee,
+                                        required_count: required,
+                                        total_count: total,
+                                        found: args.len(),
+                                        version_limit: None,
+                                    },
+                                );
+                            }
                         }
                     }
+                    self.expr_types.insert(callee, self.db.unknown());
+                    return ret;
                 }
-                self.expr_types.insert(callee, self.db.unknown());
-                return ret;
             }
         }
 

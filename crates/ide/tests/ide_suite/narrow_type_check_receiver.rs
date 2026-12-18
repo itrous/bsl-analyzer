@@ -1063,3 +1063,107 @@ fn an_argumentless_call_cancels_narrowing_for_a_module_variable_receiver() {
         "without an intervening call the check still narrows the module variable"
     );
 }
+
+#[test]
+fn a_later_sibling_by_val_call_does_not_cancel_the_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Функция Копия(Знач Значение)
+    Возврат Значение;
+КонецФункции
+
+Процедура Принять(А, Б)
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Принять(Х.НесуществующийМетод(), Копия(Х));
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec!["НесуществующийМетод у Структура".to_string()],
+        "by-val call in a later sibling argument cannot overwrite the receiver"
+    );
+}
+
+#[test]
+fn an_index_assignment_does_not_cancel_the_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Параметр) Экспорт
+    Если ТипЗнч(Параметр) = Тип("Структура") Тогда
+        Параметр["Ключ"] = 1;
+        Параметр.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec!["НесуществующийМетод у Структура".to_string()],
+        "indexed element write mutates the value in place rather than rebinding the variable"
+    );
+}
+
+#[test]
+fn a_by_ref_call_in_ternary_condition_cancels_ide_narrowing_in_arm() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Функция ПоСсылке(П)
+    П = 1;
+    Возврат Истина;
+КонецФункции
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) <> Тип("Структура") Тогда
+        Возврат;
+    Иначе
+        А = ?(ПоСсылке(Х), Х, 0);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "), Х, 0", "), ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Unknown),
+        "by-ref call in ternary condition must cancel IDE narrowing: {kind:?}"
+    );
+}
+
+#[test]
+fn english_query_result_type_check_preserves_query_projection() {
+    if !has_platform_data() {
+        return;
+    }
+    assert!(
+        branch_result_is_projection(&query_result_under_check("QueryResult")),
+        "English platform name must match the Russian QueryResult key and keep its columns"
+    );
+}
+
+#[test]
+fn a_dead_preprocessor_branch_does_not_restore_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("СправочникСсылка.Справочник1") Тогда
+#Если Сервер И Не Сервер Тогда
+        Х.НесуществующийМетод();
+#КонецЕсли
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "calls inside a dead preprocessor branch must not get checked-receiver diagnostics"
+    );
+}

@@ -137,8 +137,10 @@ fn body_arg_diagnostics(
     // bare name as an argument — the only shape narrowing can refine.
     let mut narrow: Option<Option<(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
-    // The guard callees a declaration takes over from the platform, asked once per body.
+    // The guard callees a declaration takes over from the platform, and visible module-level
+    // `Перем` names, asked once per body.
     let mut shadowed_guards: Option<FxHashSet<Name>> = None;
+    let mut module_vars: Option<FxHashSet<Name>> = None;
     let mut out = Vec::new();
     for binding in bindings {
         // A branch no environment of this body compiles never reaches the
@@ -154,6 +156,8 @@ fn body_arg_diagnostics(
                 shadowed_guards.get_or_insert_with(|| {
                     crate::narrow::shadowed_guard_callees(db, file_id, owner, body)
                 });
+                module_vars
+                    .get_or_insert_with(|| crate::infer::module_variable_names(db, file_id, body));
                 narrow = Some(db.narrow(file_id, owner).map(|result| {
                     let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());
                     (result, index)
@@ -161,8 +165,9 @@ fn body_arg_diagnostics(
             }
         }
         let narrow_pair = narrow.as_ref().and_then(|n| n.as_ref());
-        let empty_shadowed = FxHashSet::default();
-        let shadowed_ref = shadowed_guards.as_ref().unwrap_or(&empty_shadowed);
+        let empty_set = FxHashSet::default();
+        let shadowed_ref = shadowed_guards.as_ref().unwrap_or(&empty_set);
+        let module_vars_ref = module_vars.as_ref().unwrap_or(&empty_set);
 
         let post_types: Vec<TypeId> = binding
             .args
@@ -178,6 +183,7 @@ fn body_arg_diagnostics(
                     base,
                     &mut values,
                     shadowed_ref,
+                    module_vars_ref,
                 )
             })
             .collect();
@@ -206,7 +212,7 @@ fn body_arg_diagnostics(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the two predicates are the caller's answers; grouping would only rename them"
+    reason = "caller context passed directly without a single-use wrapper struct"
 )]
 fn narrow_arg(
     db: &dyn HirDatabase,
@@ -217,6 +223,7 @@ fn narrow_arg(
     base: TypeId,
     values: &mut DocumentedValues<'_>,
     shadowed_guards: &FxHashSet<Name>,
+    module_vars: &FxHashSet<Name>,
 ) -> TypeId {
     if !narrowing_enabled {
         return base;
@@ -224,7 +231,9 @@ fn narrow_arg(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    let mut rebound = |name: &Name, within: ExprIdx| values.rebound_within(expr_id, name, within);
+    let mut rebound = |name: &Name, within: ExprIdx| {
+        values.rebound_within(expr_id, name, within, module_vars, shadowed_guards)
+    };
     let mut guard_shadowed =
         |callee: &Name| crate::narrow::is_guard_callee_shadowed(shadowed_guards, callee);
     match narrow {
@@ -399,10 +408,19 @@ impl<'a> DocumentedValues<'a> {
     }
 
     /// Whether a call inside `within` may have rebound `name` before the read `read` is
-    /// evaluated: a by-reference or unattested argument of a call that sits in that expression.
-    /// The call holding the read writes only after its arguments are read, so it never counts.
-    /// Without a reaching-definitions solution the absence of such a call is unproven.
-    fn rebound_within(&mut self, read: ExprId, name: &Name, within: ExprIdx) -> bool {
+    /// evaluated: a by-reference or unattested argument of a call that sits in that expression,
+    /// or — for a module-level `Перем` — any non-constructor, non-guard call in `within` that
+    /// may run before `read`. The call holding the read writes only after its arguments are read,
+    /// so it never counts. Without a reaching-definitions solution the absence of such a call is
+    /// unproven.
+    fn rebound_within(
+        &mut self,
+        read: ExprId,
+        name: &Name,
+        within: ExprIdx,
+        module_vars: &FxHashSet<Name>,
+        shadowed_guards: &FxHashSet<Name>,
+    ) -> bool {
         use dataflow::reaching_defs::WriteEventKind;
 
         if hir_def::body::events::hir_suppressed(self.body) {
@@ -415,16 +433,13 @@ impl<'a> DocumentedValues<'a> {
         let Some(stmt) = index.get(read.into_raw().into_u32() as usize).copied().flatten() else {
             return true;
         };
-        let Some(reaching) = crate::possible_writes::defs_reaching_read(
-            self.body,
-            &defs,
-            &name.as_str().fold_lower(),
-            read,
-            stmt,
-        ) else {
+        let key = name.as_str().fold_lower();
+        let Some(reaching) =
+            crate::possible_writes::defs_reaching_read(self.body, &defs, &key, read, stmt)
+        else {
             return true;
         };
-        reaching.iter().any(|def| {
+        let rebound_by_arg = reaching.iter().any(|def| {
             let DefSite::MayWrite(id) = def.def_site else {
                 return false;
             };
@@ -443,7 +458,46 @@ impl<'a> DocumentedValues<'a> {
                 Some(WriteEventKind::Execute) => false,
                 None => true,
             }
-        })
+        });
+        if rebound_by_arg {
+            return true;
+        }
+        if module_vars.contains(&Name::new(&key)) {
+            let read_point = defs
+                .events()
+                .point_of(read)
+                .unwrap_or(hir_def::body::events::EvalPoint::Stmt(stmt));
+            let mutates = defs.events().stmts().iter().any(|stmt_events| {
+                stmt_events.roots.iter().any(|root| {
+                    root.point == read_point
+                        && root.calls.iter().any(|c| {
+                            !matches!(self.body.expr(c.call), Expr::New { .. })
+                                && !crate::narrow::is_unshadowed_guard_call(
+                                    self.body,
+                                    c.call,
+                                    shadowed_guards,
+                                )
+                                && crate::narrow::expr_covers_expr(
+                                    self.body,
+                                    within,
+                                    c.call.to_idx(),
+                                )
+                                && !crate::narrow::expr_covers_expr(
+                                    self.body,
+                                    c.call.to_idx(),
+                                    read.to_idx(),
+                                )
+                                && !crate::possible_writes::cannot_write_before_read(
+                                    self.body, c.call, read,
+                                )
+                        })
+                })
+            });
+            if mutates {
+                return true;
+            }
+        }
+        false
     }
 
     fn reaching(&mut self) -> Option<Arc<ReachingDefsResult>> {

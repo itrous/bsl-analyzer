@@ -42,7 +42,7 @@ pub(crate) fn map_table_bytes<K, V>(len: usize) -> usize {
 /// property access or an index can raise, and so can arithmetic: `A + B` raises on a type
 /// mismatch and `A / B` on a zero divisor, so it is NOT safe. A minus on a name is not safe
 /// either - it raises when the name holds a string.
-pub(crate) fn is_non_raising_assignment(body: &Body, stmt: StmtIdx) -> bool {
+pub fn is_non_raising_assignment(body: &Body, stmt: StmtIdx) -> bool {
     let Stmt::Assign { target, value } = body.stmt_idx(stmt) else { return false };
     if !matches!(body.expr_idx(*target), Expr::Path(_)) {
         return false;

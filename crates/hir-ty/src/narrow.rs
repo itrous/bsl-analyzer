@@ -248,6 +248,10 @@ pub struct NarrowState {
     /// КонецЕсли` keeps the inverted guard after the block instead of being
     /// diluted by the terminated then-branch.
     unreachable: bool,
+    /// State accumulated from points in the current vertex that may actually raise an
+    /// exception (before any direct assignment completes, skipping non-raising assignments).
+    /// Consumed by `transfer_edge(CfgEdgeType::Exception)` and cleared on every edge.
+    exceptional: Option<FxHashMap<Name, NarrowValue>>,
 }
 
 impl NarrowState {
@@ -260,11 +264,7 @@ impl NarrowState {
     }
 
     pub fn get(&self, name: &Name) -> Option<&[TypeId]> {
-        match self.narrowed.get(&fold_name(name))? {
-            NarrowValue::Narrowed(arms) => Some(&arms[..]),
-            NarrowValue::Unknown => Some(&[]),
-            NarrowValue::Opaque(_) => None,
-        }
+        narrow_value_arms(self.narrowed.get(&fold_name(name))?)
     }
 
     pub fn len(&self) -> usize {
@@ -274,6 +274,34 @@ impl NarrowState {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn narrow_value_arms(val: &NarrowValue) -> Option<&[TypeId]> {
+    match val {
+        NarrowValue::Narrowed(arms) => Some(&arms[..]),
+        NarrowValue::Unknown => Some(&[]),
+        NarrowValue::Opaque(_) => None,
+    }
+}
+
+fn merge_narrow_maps(
+    a: &FxHashMap<Name, NarrowValue>,
+    b: &FxHashMap<Name, NarrowValue>,
+) -> FxHashMap<Name, NarrowValue> {
+    let mut narrowed = FxHashMap::default();
+    for (k, v_a) in a {
+        if let Some(joined) = join_narrow_values(Some(v_a), b.get(k)) {
+            narrowed.insert(k.clone(), joined);
+        }
+    }
+    for (k, v_b) in b {
+        if !a.contains_key(k) {
+            if let Some(joined) = join_narrow_values(None, Some(v_b)) {
+                narrowed.insert(k.clone(), joined);
+            }
+        }
+    }
+    narrowed
 }
 
 fn join_narrow_values(a: Option<&NarrowValue>, b: Option<&NarrowValue>) -> Option<NarrowValue> {
@@ -319,6 +347,7 @@ impl Lattice for NarrowState {
                 narrowed: other.narrowed.clone(),
                 pending_guard: None,
                 unreachable: other.unreachable,
+                exceptional: None,
             };
         }
         if other.unreachable {
@@ -326,22 +355,15 @@ impl Lattice for NarrowState {
                 narrowed: self.narrowed.clone(),
                 pending_guard: None,
                 unreachable: false,
+                exceptional: None,
             };
         }
-        let mut narrowed = FxHashMap::default();
-        for (k, v_self) in &self.narrowed {
-            if let Some(joined) = join_narrow_values(Some(v_self), other.narrowed.get(k)) {
-                narrowed.insert(k.clone(), joined);
-            }
+        NarrowState {
+            narrowed: merge_narrow_maps(&self.narrowed, &other.narrowed),
+            pending_guard: None,
+            unreachable: false,
+            exceptional: None,
         }
-        for (k, v_other) in &other.narrowed {
-            if !self.narrowed.contains_key(k) {
-                if let Some(joined) = join_narrow_values(None, Some(v_other)) {
-                    narrowed.insert(k.clone(), joined);
-                }
-            }
-        }
-        NarrowState { narrowed, pending_guard: None, unreachable: false }
     }
 }
 
@@ -592,6 +614,84 @@ impl<'db> NarrowingTransfer<'db> {
             }
         }
     }
+    fn set_and_notify(
+        state: &mut NarrowState,
+        folded: Name,
+        val: NarrowValue,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        if state.narrowed.get(&folded) != Some(&val) {
+            on_change(&folded, &val);
+            state.narrowed.insert(folded, val);
+        }
+    }
+
+    fn forget_property_outputs_notify(
+        body: &Body,
+        expr: ExprIdx,
+        state: &mut NarrowState,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        for_each_expr_child(body, expr, &mut |child| {
+            Self::forget_property_outputs_notify(body, child, state, on_change);
+        });
+        if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
+            Self::set_and_notify(
+                state,
+                fold_name(output),
+                NarrowValue::Opaque(Box::new([])),
+                on_change,
+            );
+        }
+    }
+
+    /// Applies one statement to `state` in place, reporting each variable whose entry changed.
+    fn apply_stmt_in_place(
+        &self,
+        stmt_idx: StmtIdx,
+        state: &mut NarrowState,
+        body: &Body,
+        track_exceptional: bool,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
+            Self::forget_property_outputs_notify(body, expr, state, on_change);
+        });
+        if let Some(names) = self.call_rebound.get(&stmt_idx) {
+            for name in names.iter() {
+                Self::set_and_notify(
+                    state,
+                    name.clone(),
+                    NarrowValue::Opaque(Box::new([])),
+                    on_change,
+                );
+            }
+        }
+        if track_exceptional && !dataflow::is_non_raising_assignment(body, stmt_idx) {
+            state.exceptional = Some(match &state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
+                None => state.narrowed.clone(),
+            });
+        }
+        if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
+            if let Expr::Path(name) = body.expr_idx(*target) {
+                if self.rejected_targets.contains(target) {
+                    return;
+                }
+                if self.form_member_targets.contains(target) {
+                    Self::set_and_notify(
+                        state,
+                        fold_name(name),
+                        NarrowValue::Opaque(Box::new([])),
+                        on_change,
+                    );
+                    return;
+                }
+                let next = self.infer_rhs_value(*value, state, body);
+                Self::set_and_notify(state, fold_name(name), next, on_change);
+            }
+        }
+    }
 }
 
 impl Transfer<NarrowState> for NarrowingTransfer<'_> {
@@ -599,33 +699,31 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
     /// property or read-only form property) rebinds nothing, and a write to a writable form
     /// property drops any prior narrowing without substituting the property's type.
     fn transfer_stmt(&self, stmt_id: RawIdx, state: &NarrowState, body: &Body) -> NarrowState {
+        if state.unreachable {
+            return NarrowState::unreachable_bottom();
+        }
         let mut new_state = state.clone();
-        let stmt_idx: StmtIdx = Idx::from_raw(stmt_id);
-        for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
-            Self::forget_property_outputs(body, expr, &mut new_state);
-        });
-        if let Some(names) = self.call_rebound.get(&stmt_idx) {
-            for name in names.iter() {
-                Self::forget_folded(&mut new_state, name.clone());
-            }
-        }
-        if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
-            if let Expr::Path(name) = body.expr_idx(*target) {
-                if self.rejected_targets.contains(target) {
-                    return new_state;
-                }
-                if self.form_member_targets.contains(target) {
-                    Self::forget_name(&mut new_state, name);
-                    return new_state;
-                }
-                let next = self.infer_rhs_value(*value, &new_state, body);
-                new_state.narrowed.insert(fold_name(name), next);
-            }
-        }
+        self.apply_stmt_in_place(
+            Idx::from_raw(stmt_id),
+            &mut new_state,
+            body,
+            true,
+            &mut |_, _| {},
+        );
         new_state
     }
 
+    fn transfer_stmt_in_place(&self, stmt_id: RawIdx, state: &mut NarrowState, body: &Body) {
+        if state.unreachable {
+            return;
+        }
+        self.apply_stmt_in_place(Idx::from_raw(stmt_id), state, body, true, &mut |_, _| {});
+    }
+
     fn transfer_expr(&self, expr_id: ExprId, state: &NarrowState, body: &Body) -> NarrowState {
+        if state.unreachable {
+            return NarrowState::unreachable_bottom();
+        }
         let mut new_state = state.clone();
         Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
         if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
@@ -633,6 +731,10 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 Self::forget_folded(&mut new_state, name.clone());
             }
         }
+        new_state.exceptional = Some(match &new_state.exceptional {
+            Some(prev) => merge_narrow_maps(prev, &new_state.narrowed),
+            None => new_state.narrowed.clone(),
+        });
         new_state.pending_guard = recognize_guard_callees(expr_id.to_idx(), body)
             .filter(|(_, callees)| {
                 !callees
@@ -644,11 +746,26 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
     }
 
     fn transfer_edge(&self, edge_kind: CfgEdgeType, state: &NarrowState) -> NarrowState {
-        if !edge_kind.is_executable() {
+        if !edge_kind.is_executable() || state.unreachable {
             return NarrowState::unreachable_bottom();
         }
-        let mut new_state = state.clone();
-        new_state.unreachable = false;
+        if edge_kind == CfgEdgeType::Exception {
+            let Some(exc) = &state.exceptional else {
+                return NarrowState::unreachable_bottom();
+            };
+            return NarrowState {
+                narrowed: exc.clone(),
+                pending_guard: None,
+                unreachable: false,
+                exceptional: None,
+            };
+        }
+        let mut new_state = NarrowState {
+            narrowed: state.narrowed.clone(),
+            pending_guard: state.pending_guard.clone(),
+            unreachable: false,
+            exceptional: None,
+        };
         let pending = new_state.pending_guard.take();
         match (edge_kind, pending) {
             (CfgEdgeType::TrueBranch, Some(g)) => self.apply_guard(&mut new_state, &g, true),
@@ -664,7 +781,21 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         state: &mut NarrowState,
         body: &Body,
     ) {
+        if state.unreachable {
+            return;
+        }
         Self::forget_name(state, &body.binding(loop_var).name);
+    }
+
+    fn transfer_try_entry(
+        &self,
+        _try_stmt: hir_def::StmtId,
+        state: &mut NarrowState,
+        _body: &Body,
+    ) {
+        if !state.unreachable {
+            state.exceptional = Some(state.narrowed.clone());
+        }
     }
 
     fn follows_possible_failures(&self) -> bool {
@@ -809,7 +940,14 @@ pub(crate) fn is_same_runtime_type(
     ) else {
         return false;
     };
-    stdx::case::eq_ignore_case(&own, &other)
+    if stdx::case::eq_ignore_case(&own, &other) {
+        return true;
+    }
+    let platform = bsl_platform::PlatformData::instance();
+    if let (Some(a), Some(b)) = (platform.get_type(&own), platform.get_type(&other)) {
+        return std::ptr::eq(a, b);
+    }
+    false
 }
 
 /// The arms of `arms` that a check proving `proven` leaves standing; empty when none does.
@@ -841,17 +979,21 @@ fn is_unfilled_witness(db: &dyn TypeKernelDb, id: TypeId) -> bool {
     matches!(db.lookup_type(id), TypeKind::Undefined | TypeKind::Null)
 }
 
-/// The narrowing of one body: the per-block dataflow result together with the state at the
-/// entry of the statements the block states do not describe.
+/// The narrowing of one body: the per-block dataflow result together with per-variable
+/// statement deltas inside basic blocks, multi-root header deltas (`Для` lower→upper bound),
+/// and the call expressions that may rebind variables within a single expression tree.
 ///
-/// A basic block has a single entry state, so a read that stands after an assignment of the
-/// same block would see the type from before it. The states at the statements are computed
-/// once here, by folding the transfer function over each block, and consecutive unchanged
-/// statements share a single `Arc<NarrowState>` so straight-line blocks do not clone maps.
+/// Storing only per-variable change points keeps memory linear in the number of mutations
+/// inside straight-line blocks (instead of quadratic full-map snapshots).
+type BlockVarDeltas = FxHashMap<Name, Box<[(u32, NarrowValue)]>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowSolution {
     result: dataflow::DataflowResult<NarrowState>,
-    statement_entry: FxHashMap<StmtIdx, Arc<NarrowState>>,
+    stmt_pos: FxHashMap<StmtIdx, u32>,
+    block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
+    header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
+    rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
 }
 
 impl NarrowSolution {
@@ -859,43 +1001,102 @@ impl NarrowSolution {
         transfer: &NarrowingTransfer<'_>,
         body: &Body,
         result: dataflow::DataflowResult<NarrowState>,
+        rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
     ) -> Self {
-        let mut statement_entry = FxHashMap::default();
+        let mut stmt_pos = FxHashMap::default();
+        let mut block_deltas = FxHashMap::default();
+        let mut header_deltas = FxHashMap::default();
         for (node, vertex) in result.cfg().vertices() {
-            let cfg::CfgVertex::BasicBlock(block) = vertex else {
-                continue;
-            };
-            let Some(block_in) = result.block_in(node) else {
-                continue;
-            };
-            let mut state = block_in.clone();
-            let mut shared: Option<Arc<NarrowState>> = None;
-            for &stmt_id in block.statements() {
-                if state != *block_in {
-                    let entry = shared.get_or_insert_with(|| Arc::new(state.clone()));
-                    statement_entry.insert(stmt_id.to_idx(), Arc::clone(entry));
+            match vertex {
+                cfg::CfgVertex::BasicBlock(block) => {
+                    let Some(block_in) = result.block_in(node) else {
+                        continue;
+                    };
+                    if block_in.unreachable {
+                        continue;
+                    }
+                    let mut state = block_in.clone();
+                    let mut per_var: FxHashMap<Name, Vec<(u32, NarrowValue)>> =
+                        FxHashMap::default();
+                    for (idx, &stmt_id) in block.statements().iter().enumerate() {
+                        let pos = idx as u32;
+                        stmt_pos.insert(stmt_id.to_idx(), pos);
+                        transfer.apply_stmt_in_place(
+                            stmt_id.to_idx(),
+                            &mut state,
+                            body,
+                            false,
+                            &mut |folded, val| {
+                                per_var.entry(folded.clone()).or_default().push((pos, val.clone()));
+                            },
+                        );
+                    }
+                    if !per_var.is_empty() {
+                        let boxed =
+                            per_var.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
+                        block_deltas.insert(node, boxed);
+                    }
                 }
-                let next = transfer.transfer_stmt(stmt_id.into_raw(), &state, body);
-                if next != state {
-                    state = next;
-                    shared = None;
+                cfg::CfgVertex::LoopEntry(entry) if entry.roots().len() > 1 => {
+                    let Some(block_in) = result.block_in(node) else {
+                        continue;
+                    };
+                    if block_in.unreachable {
+                        continue;
+                    }
+                    let mut state = block_in.clone();
+                    for (idx, &root_id) in entry.roots().iter().enumerate() {
+                        if idx > 0 {
+                            let mut changed = FxHashMap::default();
+                            for (k, v) in &state.narrowed {
+                                if block_in.narrowed.get(k) != Some(v) {
+                                    changed.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if !changed.is_empty() {
+                                header_deltas.insert(root_id.to_idx(), changed);
+                            }
+                        }
+                        transfer.transfer_expr_in_place(root_id, &mut state, body);
+                    }
                 }
+                _ => {}
             }
         }
-        Self { result, statement_entry }
+        Self { result, stmt_pos, block_deltas, header_deltas, rebound_calls }
     }
 
-    /// The state a read standing in `stmt` of the block `vertex` sees: the state at the entry
-    /// of the statement when it differs from the block entry, else the block entry.
-    fn state_at(&self, vertex: cfg::NodeIndex, stmt: Option<StmtIdx>) -> Option<&NarrowState> {
-        stmt.and_then(|stmt| self.statement_entry.get(&stmt).map(Arc::as_ref))
-            .or_else(|| self.result.block_in(vertex))
+    /// The narrowed arm slice for `name` on entry to `stmt` (in a basic block) or `root` (in a
+    /// multi-root loop entry) of `vertex`.
+    fn get_arms_at(
+        &self,
+        vertex: cfg::NodeIndex,
+        stmt: Option<StmtIdx>,
+        root: ExprIdx,
+        name: &Name,
+    ) -> Option<&[TypeId]> {
+        let folded = fold_name(name);
+        if let Some(stmt) = stmt {
+            if let Some(pos) = self.stmt_pos.get(&stmt).copied() {
+                if let Some(entries) =
+                    self.block_deltas.get(&vertex).and_then(|map| map.get(&folded))
+                {
+                    let idx = entries.partition_point(|(write_pos, _)| *write_pos < pos);
+                    if idx > 0 {
+                        return narrow_value_arms(&entries[idx - 1].1);
+                    }
+                }
+            }
+        } else if let Some(val) = self.header_deltas.get(&root).and_then(|map| map.get(&folded)) {
+            return narrow_value_arms(val);
+        }
+        let val = self.result.block_in(vertex)?.narrowed.get(&folded)?;
+        narrow_value_arms(val)
     }
 
-    /// How many statements carry a state of their own, as opposed to sharing the entry
-    /// state of their block.
+    /// Total number of per-variable statement delta entries retained across basic blocks.
     pub fn recorded_statement_states(&self) -> usize {
-        self.statement_entry.len()
+        self.block_deltas.values().flat_map(|m| m.values()).map(|v| v.len()).sum()
     }
 }
 
@@ -919,7 +1120,7 @@ pub fn narrow_body(
         dataflow::DataflowSolver::new(cfg, body.clone(), NarrowingTransfer::new(db, base_types));
     solver.set_bottom_factory(NarrowState::new);
     let result = solver.solve()?;
-    Some(NarrowSolution::new(&fold_transfer, body, result))
+    Some(NarrowSolution::new(&fold_transfer, body, result, FxHashMap::default()))
 }
 
 pub fn narrow_query(
@@ -980,8 +1181,18 @@ pub fn narrow_query(
             _ => None,
         })
         .collect();
-    let call_rebound = call_rebound_names(db, file_id, owner, body_arc, &infer_routed);
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
+    let module_vars = crate::infer::module_variable_names(db, file_id, body);
+    let call_rebound = call_rebound_names(
+        db,
+        file_id,
+        owner,
+        body_arc,
+        &infer_routed,
+        &module_vars,
+        &shadowed_guard_callees,
+    );
+    let rebound_calls = call_rebound.calls.clone();
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
         .with_expr_types(infer_routed.expr_types())
         .with_rejected_targets(rejected_targets.clone())
@@ -999,7 +1210,9 @@ pub fn narrow_query(
             .with_shadowed_guard_callees(shadowed_guard_callees),
     );
     solver.set_bottom_factory(NarrowState::new);
-    let solved = solver.solve().map(|result| NarrowSolution::new(&fold_transfer, body, result));
+    let solved = solver
+        .solve()
+        .map(|result| NarrowSolution::new(&fold_transfer, body, result, rebound_calls));
     let solve_ns = solve_start.elapsed().as_nanos();
 
     let stages = NarrowQueryStages {
@@ -1059,6 +1272,25 @@ pub(crate) fn shadowed_guard_callees(
     crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
 }
 
+/// Whether `call` is an unshadowed pure guard built-in (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`)
+/// that cannot mutate module variables.
+pub(crate) fn is_unshadowed_guard_call(
+    body: &Body,
+    call: ExprId,
+    shadowed_guards: &FxHashSet<Name>,
+) -> bool {
+    let Expr::Call { callee, .. } = body.expr(call) else {
+        return false;
+    };
+    let Expr::Path(name) = body.expr_idx(*callee) else {
+        return false;
+    };
+    let is_guard_name = is_value_filled_name(name)
+        || is_type_of_name(name)
+        || crate::method_lookup::is_platform_name(name, "Тип", "Type");
+    is_guard_name && !is_guard_callee_shadowed(shadowed_guards, name)
+}
+
 /// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
 #[derive(Default, Clone)]
 struct CallRebound {
@@ -1067,24 +1299,28 @@ struct CallRebound {
     /// Per header expression: the condition of `Если`, `ИначеЕсли` and `Пока`, the bounds of
     /// `Для`, the collection of `Для Каждого`.
     headers: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Per call expression, for intra-expression invalidation in `narrowed_type_at`.
+    calls: FxHashMap<ExprIdx, Box<[Name]>>,
 }
 
 /// The names a call in each evaluation point, or `Выполнить`, may write back.
 ///
 /// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
-/// ask: a `Знач` parameter and a constructor argument are not writes. The reaching definitions are
-/// the executable solution, the one the inference and the argument diagnostics read, so the three
-/// readers agree on which writes exist. Without it nothing can be enumerated and the answer is
-/// empty.
+/// ask: a `Знач` parameter and a constructor argument are not writes. For module-level `Перем`
+/// variables, any non-constructor, non-guard call can also overwrite module state without naming
+/// the variable as an argument.
 fn call_rebound_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
     body: &Arc<Body>,
     inferred: &crate::infer::InferOwnerResult,
+    module_vars: &FxHashSet<Name>,
+    shadowed_guards: &FxHashSet<Name>,
 ) -> CallRebound {
     use crate::body_flow::BodyFlow;
     use crate::possible_writes::{rebinding, Rebinding};
+    use dataflow::reaching_defs::{DefSite, WriteEventKind};
     use hir_def::body::events::EvalPoint;
 
     let flow = match owner {
@@ -1098,18 +1334,62 @@ fn call_rebound_names(
         return CallRebound::default();
     };
     let bindings = inferred.call_arg_bindings();
-    let names_at = |point: EvalPoint| -> Box<[Name]> {
-        defs.writes_at_point(point)
-            .filter(|def| {
-                rebinding(db, body, bindings, &defs, def)
-                    .is_some_and(|rebinding| rebinding != Rebinding::Cannot)
-            })
-            .map(|def| Name::new(&def.var_name))
-            .collect()
+    let mut call_map: FxHashMap<ExprIdx, Vec<Name>> = FxHashMap::default();
+    let mut names_at = |point: EvalPoint,
+                        roots: &[&hir_def::body::events::EvalRoot],
+                        exec: bool|
+     -> Box<[Name]> {
+        let mut names: Vec<Name> = Vec::new();
+        for def in defs.writes_at_point(point) {
+            if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
+                continue;
+            }
+            let folded = Name::new(&def.var_name);
+            if !names.contains(&folded) {
+                names.push(folded.clone());
+            }
+            if let DefSite::MayWrite(id) = def.def_site {
+                if let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind)
+                {
+                    let entry = call_map.entry(call.to_idx()).or_default();
+                    if !entry.contains(&folded) {
+                        entry.push(folded);
+                    }
+                }
+            }
+        }
+        if !module_vars.is_empty() {
+            let mut has_mutating_call = exec;
+            for root in roots {
+                for c in root.calls.iter() {
+                    if !matches!(body.expr(c.call), Expr::New { .. })
+                        && !is_unshadowed_guard_call(body, c.call, shadowed_guards)
+                    {
+                        has_mutating_call = true;
+                        let entry = call_map.entry(c.call.to_idx()).or_default();
+                        for mv in module_vars {
+                            if !entry.contains(mv) {
+                                entry.push(mv.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if has_mutating_call {
+                for mv in module_vars {
+                    if !names.contains(mv) {
+                        names.push(mv.clone());
+                    }
+                }
+            }
+        }
+        names.into_boxed_slice()
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
-        let names = names_at(EvalPoint::Stmt(events.stmt));
+        let stmt_roots: Vec<_> =
+            events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
+        let names = names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
         if !names.is_empty() {
             rebound.stmts.insert(events.stmt.to_idx(), names);
         }
@@ -1117,12 +1397,13 @@ fn call_rebound_names(
             if !matches!(root.point, EvalPoint::Header(_)) {
                 continue;
             }
-            let names = names_at(root.point);
+            let names = names_at(root.point, &[root], false);
             if !names.is_empty() {
                 rebound.headers.insert(root.root.to_idx(), names);
             }
         }
     }
+    rebound.calls = call_map.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
     rebound
 }
 
@@ -1188,10 +1469,11 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
 ) -> Option<TypeId> {
     let cfg = result.cfg();
     let (node, stmt, root) = containing_vertex(body, cfg, expr_idx)?;
-    let arms = result.state_at(node, stmt)?.get(name)?;
+    let arms = result.get_arms_at(node, stmt, root, name)?;
     // A CFG vertex spans the whole expression tree: its input still holds the value from before
-    // a `Свойство(..., name)` write evaluated earlier in the same expression.
-    if property_output_written_before_read(body, root, expr_idx, name) {
+    // a rebinding call (`Свойство`, by-ref argument, or module-state call) evaluated earlier in
+    // the same expression.
+    if expr_rebound_before_read(body, root, expr_idx, name, &result.rebound_calls) {
         return None;
     }
     Some(narrowed_arms_type(db, arms))
@@ -1219,12 +1501,32 @@ fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) ->
     writes
 }
 
-/// Whether `Свойство(..., name)` may run before `expr_idx` inside the expression tree `root`.
-fn property_output_written_before_read(
+fn expression_holds_rebound_call(
+    body: &Body,
+    expr: ExprIdx,
+    folded_name: &Name,
+    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
+) -> bool {
+    if rebound_calls.get(&expr).is_some_and(|names| names.iter().any(|n| n == folded_name)) {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = expression_holds_rebound_call(body, child, folded_name, rebound_calls);
+        }
+    });
+    found
+}
+
+/// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
+/// may run before `expr_idx` inside the expression tree `root`.
+fn expr_rebound_before_read(
     body: &Body,
     root: ExprIdx,
     expr_idx: ExprIdx,
     name: &Name,
+    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
 ) -> bool {
     let mut path = Vec::new();
     if !path_to(body, root, expr_idx, &mut path) {
@@ -1233,8 +1535,13 @@ fn property_output_written_before_read(
     let mut events = Vec::new();
     let mut no_shadow = |_: &Name| false;
     walk_expr_to_read(body, &path, name, &mut events, &mut no_shadow);
+    let folded = fold_name(name);
     events.into_iter().any(|event| match event {
-        ExprEvent::Hazard(node) => expression_writes_property_output(body, node, name),
+        ExprEvent::Hazard(node) => {
+            expression_writes_property_output(body, node, name)
+                || (!rebound_calls.is_empty()
+                    && expression_holds_rebound_call(body, node, &folded, rebound_calls))
+        }
         ExprEvent::Fact(..) => false,
     })
 }
@@ -2207,8 +2514,8 @@ impl NarrowExprIndex {
         name: &Name,
     ) -> Option<TypeId> {
         let (node, stmt, root) = self.site_of(expr_idx)?;
-        let arms = result.state_at(node, stmt)?.get(name)?;
-        if property_output_written_before_read(body, root, expr_idx, name) {
+        let arms = result.get_arms_at(node, stmt, root, name)?;
+        if expr_rebound_before_read(body, root, expr_idx, name, &result.rebound_calls) {
             return None;
         }
         Some(narrowed_arms_type(db, arms))
@@ -4331,6 +4638,25 @@ mod tests {
         assert_eq!(type_id_of_arms(&db, &batch_diff), db.undefined());
 
         assert_eq!(checked_type_by_name(&db, "ЛюбаяСсылка"), None);
+    }
+
+    #[test]
+    fn straight_line_block_retains_linear_delta_entries() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let mut stmts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let x = b.path(&format!("Х{i}"));
+            let v = b.alloc(Expr::Literal(Literal::Undefined));
+            stmts.push(b.assign(x, v));
+        }
+        b.set_top_level(stmts);
+        let result = narrow_own_graph(&db, b.body, FxHashMap::default()).expect("converges");
+        assert!(
+            result.recorded_statement_states() <= 512,
+            "expected linear delta storage, got {}",
+            result.recorded_statement_states()
+        );
     }
 }
 
