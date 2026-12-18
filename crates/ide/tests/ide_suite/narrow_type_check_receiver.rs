@@ -456,3 +456,66 @@ fn a_check_against_another_type_leaves_no_projection_on_the_ide_surface() {
     }
     assert!(!branch_result_is_projection(&query_result_under_check("Структура")));
 }
+
+const REASSIGNED: &str = "    Х = Новый Структура;\n";
+
+fn reassigned_under_inequality(reassign: &str) -> String {
+    format!(
+        r#"
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Сообщить(Х);
+{reassign}    Если Х <> Неопределено Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// The type of the `Х` that starts at the byte offset `marker` plus `shift` in `text`.
+fn type_of_name_after(text: &str, marker: &str, shift: usize) -> hir::TypeId {
+    let (db, file_id) = setup(text);
+    let start = text.find(marker).expect("marker is in the source") + shift;
+    let node = db
+        .parse(file_id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == "Х"
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("the name is an expression at the marker");
+    hir::Semantics::new(&db).type_of_expr(file_id, &node)
+}
+
+/// The first typed read of the name is the bootstrap and carries the first assignment's type; an
+/// untyped right-hand side then drops the flow entry, so only the bootstrap still names it. A
+/// `<> Неопределено` check cannot subtract anything from it and must not pin it: the name in the
+/// branch is of the type the second assignment gave it.
+#[test]
+fn an_inequality_check_does_not_pin_the_bootstrap_type_of_a_reassigned_name() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = reassigned_under_inequality(REASSIGNED);
+    let first = type_of_name_after(&text, "Сообщить(Х)", "Сообщить(".len());
+    let before_check = type_of_name_after(&text, "Если Х <>", "Если ".len());
+    let in_branch = type_of_name_after(&text, "А = Х;", "А = ".len());
+    assert_ne!(in_branch, first, "the branch carries the first assignment's type");
+    assert_eq!(in_branch, before_check, "the check changed the type the name had before it");
+}
+
+/// Control: without the second assignment the flow entry stands, the branch names the first
+/// type, and the fixture does reach the narrowing.
+#[test]
+fn an_inequality_check_keeps_the_flow_type_of_a_name_assigned_once() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = reassigned_under_inequality("");
+    let first = type_of_name_after(&text, "Сообщить(Х)", "Сообщить(".len());
+    let in_branch = type_of_name_after(&text, "А = Х;", "А = ".len());
+    assert_eq!(in_branch, first);
+}

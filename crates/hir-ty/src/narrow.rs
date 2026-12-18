@@ -207,6 +207,15 @@ impl Lattice for NarrowState {
     }
 }
 
+/// Who answered a request for the arms a variable carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmSource {
+    /// The dataflow state: the type at this point, authoritative.
+    Flow,
+    /// The flow-insensitive first occurrence of the name; it may describe another value.
+    Bootstrap,
+}
+
 pub(crate) struct NarrowingTransfer<'db> {
     db: &'db dyn TypeKernelDb,
     base_types: FxHashMap<Name, TypeId>,
@@ -252,7 +261,7 @@ impl<'db> NarrowingTransfer<'db> {
             }
             Guard::ValueFilled { var } => {
                 if on_true {
-                    let Some(current) = self.current_arms(state, var) else {
+                    let Some((current, _)) = self.current_arms(state, var) else {
                         return;
                     };
                     let residual = ty_difference_unfilled_witnesses(self.db, &current);
@@ -279,7 +288,7 @@ impl<'db> NarrowingTransfer<'db> {
         let arms = if holds {
             let confirmed = self
                 .current_arms(state, var)
-                .map(|current| confirmed_arms(self.db, &current, matched))
+                .map(|(current, _)| confirmed_arms(self.db, &current, matched))
                 .unwrap_or_default();
             if confirmed.is_empty() {
                 self.refine_matched_with_base(matched, var)
@@ -314,31 +323,41 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
 
-    /// The type `var` carries at this point: the flow-sensitive arm set when the state holds one,
-    /// and the first-occurrence base only when it does not.
+    /// The type `var` carries at this point, with the source that answered: the flow-sensitive
+    /// arm set when the state holds one, and the first-occurrence base only when it does not.
     ///
     /// Reading the base where the state has an answer resurrects arms an earlier check already
     /// ruled out.
-    fn current_arms(&self, state: &NarrowState, var: &Name) -> Option<Box<[TypeId]>> {
+    fn current_arms(&self, state: &NarrowState, var: &Name) -> Option<(Box<[TypeId]>, ArmSource)> {
         let folded = fold_name(var);
         if let Some(arms) = state.narrowed.get(&folded) {
-            return Some(arms.clone());
+            return Some((arms.clone(), ArmSource::Flow));
         }
         let &base = self.base_types.get(&folded)?;
-        Some(arm_set_from_type_id(self.db, base))
+        Some((arm_set_from_type_id(self.db, base), ArmSource::Bootstrap))
     }
 
+    /// What is left of `var` once `matched` is excluded.
+    ///
+    /// A flow-sensitive set that does not carry `matched` stays as it is. A bootstrap set that
+    /// does not carry it describes some other value of the name, so the check proves nothing
+    /// about it and the answer is empty, i.e. uninformative.
     fn complement_of(&self, state: &NarrowState, var: &Name, matched: TypeId) -> Box<[TypeId]> {
-        let Some(arms) = self.current_arms(state, var) else {
+        let Some((arms, source)) = self.current_arms(state, var) else {
             return Box::new([]);
         };
         if is_unknown_arms(&arms) {
             return unknown_arms();
         }
-        if is_array_kind(self.db, matched) {
-            return ty_difference_array_aware(self.db, &arms);
+        let remaining = if is_array_kind(self.db, matched) {
+            ty_difference_array_aware(self.db, &arms)
+        } else {
+            ty_difference(self.db, &arms, matched)
+        };
+        if source == ArmSource::Bootstrap && remaining.len() == arms.len() {
+            return Box::new([]);
         }
-        ty_difference(self.db, &arms, matched)
+        remaining
     }
 
     fn infer_rhs_type(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> Box<[TypeId]> {
@@ -792,6 +811,8 @@ fn refine_type_by_guard(
     base_types.insert(fold_name(name), ty);
     let transfer = NarrowingTransfer::new(db, base_types);
     let mut state = NarrowState::new();
+    // `ty` is the type under consideration, not a bootstrap guess, so the state carries it.
+    insert_if_informative(&mut state, name, arm_set_from_type_id(db, ty));
     transfer.apply_guard(&mut state, guard, on_true);
     state.get(name).map_or(ty, |arms| narrowed_arms_type(db, arms))
 }
