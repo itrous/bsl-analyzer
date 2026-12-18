@@ -41,7 +41,7 @@ union-receiver'e возвращают `None` — union'ы остаются тр�
 - **Чтение:**
   - `Semantics::type_of_expr` / `FileSymbolCtx::type_of_expr` мерджат CFG-overlay
     `NarrowSolution` с базовым типом выражения (с сохранением `BslLiteral`
-    проекций `structure_keys` на подтверждающих проверках).
+    проекций `structure_keys` и проекций `Query` на подтверждающих проверках).
   - `arg_diagnostics` применяет `NarrowSolution` плюс внутривыраженческое
     сужение `refine_by_expr_guards` через ленивые `И`/`ИЛИ` и ветви `?(Усл, А, Б)`.
 - **Feature flag:** `type_narrowing` в `bsl-analyzer.toml` (по

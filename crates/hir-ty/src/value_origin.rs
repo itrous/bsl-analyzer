@@ -222,7 +222,7 @@ impl<'a> ValueOriginWalk<'a> {
             return ValueOrigin::Unproven(Unproven::OpaqueDefinition);
         };
         let Some(defs) =
-            crate::possible_writes::defs_reaching_read(self.body, &reaching, &key, expr, stmt)
+            crate::possible_writes::defs_reaching_read(self.body, &reaching, name, expr, stmt)
         else {
             return ValueOrigin::Unproven(Unproven::OpaqueDefinition);
         };

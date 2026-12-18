@@ -4637,9 +4637,8 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn flow_local_type_at(&mut self, name: &Name, expr: ExprId) -> TypeId {
-        let name_key = name.as_str().fold_lower();
         let read_scope = self.compile_scope_at_expr(expr);
-        let Some(definitions) = self.reaching_assignment_types(expr, &name_key) else {
+        let Some(definitions) = self.reaching_assignment_types(expr, name.as_str()) else {
             let target = NormName::intern(name.as_str());
             if let Some(ty) = self.body.params().find_map(|binding| {
                 (NormName::intern(self.body.binding(binding).name.as_str()) == target)
@@ -4984,7 +4983,8 @@ impl<'db> InferenceContext<'db> {
         // Without flow facts a non-reaching assignment must not vouch for the
         // call (it would hide a real error after a straight-line
         // reassignment), so no reaching definitions — no suppression.
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, &key) else {
+        let name = name.clone();
+        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
             return false;
         };
 
@@ -5505,8 +5505,7 @@ impl<'db> InferenceContext<'db> {
             return false;
         }
 
-        let key = name.as_str().fold_lower();
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, &key) else {
+        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
             return false;
         };
         if reaching.is_empty() {
