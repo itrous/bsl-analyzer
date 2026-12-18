@@ -8692,7 +8692,7 @@ mod lite_tests {
             crate::cache::WorkspaceCacheLayout::for_project(&project, None, &root, None).unwrap();
         assert_eq!(selected.root(), layout.root());
         layout.ensure().expect("populate workspace cache layout");
-        let lease = crate::workspace_lease::WorkspaceLease::claim_cache(&layout);
+        let lease = crate::workspace_lease::WorkspaceLease::claim_cache_without_heartbeat(&layout);
         assert!(lease.owns_caches(), "the fixture owns its populated workspace cache");
         for db in [layout.graph_db_path(), layout.search_db_path()] {
             std::fs::write(&db, b"SENTINEL-WORKSPACE-PROJECT-DB").expect("populate project db");
