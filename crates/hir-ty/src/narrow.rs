@@ -50,6 +50,16 @@ pub enum Guard {
 }
 
 pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
+    recognize_guard_callees(expr, body).map(|(guard, _)| guard)
+}
+
+/// The names a guard is recognized by: callees that are the platform's functions only while no
+/// nearer declaration takes the name over. The recognition below is by name alone and has no
+/// scope to ask, so the callees are handed to whoever has one.
+pub type GuardCallees = Vec<Name>;
+
+/// [`recognize_guard`] together with the callee names the recognition rested on.
+pub fn recognize_guard_callees(expr: ExprIdx, body: &Body) -> Option<(Guard, GuardCallees)> {
     match body.expr_idx(expr) {
         Expr::BinaryOp { lhs, rhs, op } => match op {
             BinaryOp::Eq => recognize_eq_guard(*lhs, *rhs, body, false),
@@ -58,12 +68,9 @@ pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
         },
         Expr::Call { callee, args } => {
             let callee_name = path_name(*callee, body)?;
-            if callee_name.eq_ignore_case(&Name::new("ЗначениеЗаполнено"))
-                || callee_name.eq_ignore_case(&Name::new("ValueIsFilled"))
-                || callee_name.eq_ignore_case(&Name::new("ValueFilled"))
-            {
+            if is_value_filled_name(&callee_name) {
                 let var = single_path_arg(args, body)?;
-                return Some(Guard::ValueFilled { var });
+                return Some((Guard::ValueFilled { var }, vec![callee_name]));
             }
             None
         }
@@ -71,7 +78,44 @@ pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
     }
 }
 
-fn recognize_eq_guard(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) -> Option<Guard> {
+fn is_value_filled_name(name: &Name) -> bool {
+    name.eq_ignore_case(&Name::new("ЗначениеЗаполнено"))
+        || name.eq_ignore_case(&Name::new("ValueIsFilled"))
+        || name.eq_ignore_case(&Name::new("ValueFilled"))
+}
+
+fn is_type_of_name(name: &Name) -> bool {
+    name.eq_ignore_case(&Name::new("ТипЗнч")) || name.eq_ignore_case(&Name::new("TypeOf"))
+}
+
+/// The names a call must keep for a guard to be recognized in `body`, as they are written.
+/// Asking the scope about them is the caller's business; a body that calls none of them has
+/// nothing to ask.
+pub(crate) fn guard_callee_names_used(body: &Body) -> Vec<Name> {
+    let mut used: Vec<Name> = Vec::new();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else {
+            continue;
+        };
+        let Expr::Path(name) = body.expr_idx(*callee) else {
+            continue;
+        };
+        let is_guard_name = is_value_filled_name(name)
+            || is_type_of_name(name)
+            || crate::method_lookup::is_platform_name(name, "Тип", "Type");
+        if is_guard_name && !used.iter().any(|seen| seen.eq_ignore_case(name)) {
+            used.push(name.clone());
+        }
+    }
+    used
+}
+
+fn recognize_eq_guard(
+    lhs: ExprIdx,
+    rhs: ExprIdx,
+    body: &Body,
+    negated: bool,
+) -> Option<(Guard, GuardCallees)> {
     if let Some(g) =
         try_type_check(lhs, rhs, body, negated).or_else(|| try_type_check(rhs, lhs, body, negated))
     {
@@ -81,24 +125,28 @@ fn recognize_eq_guard(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) ->
     if let Some(var) =
         try_undefined_compare(lhs, rhs, body).or_else(|| try_undefined_compare(rhs, lhs, body))
     {
-        return Some(if negated {
-            Guard::IsNotUndefined { var }
-        } else {
-            Guard::IsUndefined { var }
-        });
+        let guard =
+            if negated { Guard::IsNotUndefined { var } } else { Guard::IsUndefined { var } };
+        return Some((guard, Vec::new()));
     }
 
     None
 }
 
-fn try_type_check(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) -> Option<Guard> {
-    let var = type_of_arg(lhs, body)?;
-    let type_name = type_literal_arg(rhs, body)?;
-    Some(if negated {
+fn try_type_check(
+    lhs: ExprIdx,
+    rhs: ExprIdx,
+    body: &Body,
+    negated: bool,
+) -> Option<(Guard, GuardCallees)> {
+    let (var, type_of) = type_of_arg(lhs, body)?;
+    let (type_name, type_ctor) = type_literal_arg(rhs, body)?;
+    let guard = if negated {
         Guard::NotTypeCheck { var, type_name }
     } else {
         Guard::TypeCheck { var, type_name }
-    })
+    };
+    Some((guard, vec![type_of, type_ctor]))
 }
 
 fn try_undefined_compare(lhs: ExprIdx, rhs: ExprIdx, body: &Body) -> Option<Name> {
@@ -109,18 +157,17 @@ fn try_undefined_compare(lhs: ExprIdx, rhs: ExprIdx, body: &Body) -> Option<Name
     }
 }
 
-fn type_of_arg(expr: ExprIdx, body: &Body) -> Option<Name> {
+fn type_of_arg(expr: ExprIdx, body: &Body) -> Option<(Name, Name)> {
     let (callee_name, args) = call_parts(expr, body)?;
-    if !callee_name.eq_ignore_case(&Name::new("ТипЗнч"))
-        && !callee_name.eq_ignore_case(&Name::new("TypeOf"))
-    {
+    if !is_type_of_name(&callee_name) {
         return None;
     }
-    single_path_arg(args, body)
+    Some((single_path_arg(args, body)?, callee_name))
 }
 
-fn type_literal_arg(expr: ExprIdx, body: &Body) -> Option<String> {
-    crate::type_literal::type_ctor_literal(body, expr).map(|(_, text)| text.to_owned())
+fn type_literal_arg(expr: ExprIdx, body: &Body) -> Option<(String, Name)> {
+    crate::type_literal::type_ctor_literal(body, expr)
+        .map(|(callee, text)| (text.to_owned(), callee.clone()))
 }
 
 fn call_parts(expr: ExprIdx, body: &Body) -> Option<(Name, &[ExprIdx])> {
@@ -228,6 +275,10 @@ pub(crate) struct NarrowingTransfer<'db> {
     /// The same, for the header expressions (`Если`, `Пока`, `Для` conditions and bounds), which
     /// the dataflow evaluates through `transfer_expr` and not through a statement.
     header_rebound: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// The guard callees, folded, that a declaration of the module or of the global context takes
+    /// over: a call to one is that function, not the platform's, and proves nothing. Empty when
+    /// the caller cannot answer, which is the blind behaviour.
+    shadowed_guard_callees: FxHashSet<Name>,
 }
 
 impl<'db> NarrowingTransfer<'db> {
@@ -238,7 +289,13 @@ impl<'db> NarrowingTransfer<'db> {
             global_targets: FxHashSet::default(),
             call_rebound: FxHashMap::default(),
             header_rebound: FxHashMap::default(),
+            shadowed_guard_callees: FxHashSet::default(),
         }
+    }
+
+    fn with_shadowed_guard_callees(mut self, shadowed: FxHashSet<Name>) -> Self {
+        self.shadowed_guard_callees = shadowed;
+        self
     }
 
     fn with_call_rebound(mut self, call_rebound: CallRebound) -> Self {
@@ -467,7 +524,13 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 new_state.narrowed.remove(name);
             }
         }
-        new_state.pending_guard = recognize_guard(expr_id.to_idx(), body);
+        new_state.pending_guard = recognize_guard_callees(expr_id.to_idx(), body)
+            .filter(|(_, callees)| {
+                !callees
+                    .iter()
+                    .any(|callee| self.shadowed_guard_callees.contains(&fold_name(callee)))
+            })
+            .map(|(guard, _)| guard);
         new_state
     }
 
@@ -751,15 +814,18 @@ pub fn narrow_query(
     let solve_start = Instant::now();
     let global_targets = global_property_targets(&infer_routed);
     let call_rebound = call_rebound_names(db, file_id, owner, body_arc, &infer_routed);
+    let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
         .with_global_targets(global_targets.clone())
-        .with_call_rebound(call_rebound.clone());
+        .with_call_rebound(call_rebound.clone())
+        .with_shadowed_guard_callees(shadowed_guard_callees.clone());
     let mut solver = dataflow::DataflowSolver::new(
         cfg,
         body_owned,
         NarrowingTransfer::new(db, base_types)
             .with_global_targets(global_targets)
-            .with_call_rebound(call_rebound),
+            .with_call_rebound(call_rebound)
+            .with_shadowed_guard_callees(shadowed_guard_callees),
     );
     solver.set_bottom_factory(NarrowState::new);
     let solved = solver.solve().map(|result| NarrowSolution::new(&fold_transfer, body, result));
@@ -803,6 +869,23 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
         solve_us = to_us(stages.solve_ns),
         "narrow_query stages",
     );
+}
+
+/// The guard callees of `body`, folded, that a declaration takes over from the platform.
+///
+/// The question is the inference's own, so the answer is the one it gives for every other call
+/// of the same name; a body calling none of the guard names does not start it.
+fn shadowed_guard_callees(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    body: &Body,
+) -> FxHashSet<Name> {
+    let used = guard_callee_names_used(body);
+    if used.is_empty() {
+        return FxHashSet::default();
+    }
+    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
 }
 
 /// The assignment targets the inference refused as writes to a property of the global context.
@@ -1271,6 +1354,8 @@ pub struct BranchGuard {
     /// The `Если` that proves it. A definition made inside this statement is
     /// not the value the condition tested, so the guard says nothing about it.
     pub if_stmt: StmtIdx,
+    /// The callees the guard was recognized by; see [`GuardCallees`].
+    pub callees: GuardCallees,
 }
 
 impl BranchGuard {
@@ -1436,8 +1521,8 @@ fn push_branch_guards(
         return;
     }
     let push = |condition: ExprIdx, on_true: bool, acc: &mut Vec<BranchGuard>| {
-        if let Some(guard) = recognize_guard(condition, body) {
-            acc.push(BranchGuard { guard, on_true, if_stmt: if_stmt_idx });
+        if let Some((guard, callees)) = recognize_guard_callees(condition, body) {
+            acc.push(BranchGuard { guard, on_true, if_stmt: if_stmt_idx, callees });
         }
     };
     match branch {
@@ -3114,6 +3199,46 @@ mod tests {
         assert_eq!(type_id_of_arms(&db, &step1), db.string(None, false));
         let step2 = ty_difference(&db, &step1, db.string(None, false));
         assert_eq!(type_id_of_arms(&db, &step2), db.unknown());
+    }
+
+    fn shadowed(names: &[&str]) -> FxHashSet<Name> {
+        names.iter().map(|name| fold_name(&Name::new(name))).collect()
+    }
+
+    /// `ТипЗнч(Х) = Тип("Структура")` and `ЗначениеЗаполнено(Х)`: the guards the callees name.
+    #[test]
+    fn a_guard_whose_callee_a_declaration_takes_over_is_not_stashed() {
+        let mut b = ExprBuilder::new();
+        let x = b.path("Х");
+        let type_of = b.path("ТипЗнч");
+        let lhs = b.call(type_of, vec![x]);
+        let type_ctor = b.path("Тип");
+        let literal = b.string_lit("Структура");
+        let rhs = b.call(type_ctor, vec![literal]);
+        let type_check = b.bin(lhs, rhs, BinaryOp::Eq);
+        let y = b.path("Х");
+        let filled = b.path("ЗначениеЗаполнено");
+        let value_filled = b.call(filled, vec![y]);
+
+        let db = kdb();
+        let stash = |tr: &NarrowingTransfer<'_>, expr: ExprIdx| {
+            tr.transfer_expr(ExprId::from_idx(expr), &NarrowState::new(), &b.body).pending_guard
+        };
+        let blind = transfer_no_bases(&db);
+        assert!(stash(&blind, type_check).is_some());
+        assert!(stash(&blind, value_filled).is_some());
+
+        // Either callee of the type check being taken over is enough, and the name is matched
+        // in any spelling of its case.
+        for names in [&["типзнч"][..], &["Тип"][..]] {
+            let tr = transfer_no_bases(&db).with_shadowed_guard_callees(shadowed(names));
+            assert_eq!(stash(&tr, type_check), None, "{names:?}");
+            assert!(stash(&tr, value_filled).is_some(), "{names:?}");
+        }
+        let tr =
+            transfer_no_bases(&db).with_shadowed_guard_callees(shadowed(&["ЗначениеЗаполнено"]));
+        assert_eq!(stash(&tr, value_filled), None);
+        assert!(stash(&tr, type_check).is_some());
     }
 
     #[test]

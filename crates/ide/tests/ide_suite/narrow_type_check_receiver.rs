@@ -883,3 +883,71 @@ fn a_read_after_a_by_value_call_in_an_elsif_condition_keeps_the_checked_type() {
     let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
     assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
 }
+
+/// A module that declares its own function under a name the platform owns: `own` is the
+/// declaration, `check` the condition that reads like a guard, `body` stands in its branch.
+fn own_function_guard(own: &str, check: &str, body: &str) -> String {
+    format!(
+        r#"
+{own}
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если {check} Тогда
+{body}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+const OWN_TYPE_OF: &str =
+    "Функция ТипЗнч(Знач Значение) Экспорт\n    Возврат Истина;\nКонецФункции";
+
+/// A module's own `ТипЗнч` takes the name over from the platform, so `ТипЗнч(Х) = Тип("Структура")`
+/// is a comparison of that function's result and fixes nothing about `Х`.
+#[test]
+fn a_module_function_named_like_the_type_of_function_proves_nothing_about_the_value() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = own_function_guard(OWN_TYPE_OF, r#"ТипЗнч(Х) = Тип("Структура")"#, "        А = Х;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(!matches!(kind, hir::TypeKind::Structure(_)), "the module's call narrowed: {kind:?}");
+}
+
+/// Control: the same module without its own `ТипЗнч` narrows, so the fixture reaches the guard.
+#[test]
+fn the_same_module_without_its_own_type_of_function_narrows_the_value() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = own_function_guard(
+        "Процедура Другая()\nКонецПроцедуры",
+        r#"ТипЗнч(Х) = Тип("Структура")"#,
+        "        А = Х;",
+    );
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}
+
+/// The inference path: a method looked up on the receiver of a check. With the platform's
+/// `ТипЗнч` the branch is form data and the call is not reported; with the module's own function
+/// there is no check and the object, which has no `Свойство`, is what the receiver is.
+#[test]
+fn a_module_function_named_like_the_type_of_function_does_not_silence_a_missing_method() {
+    if !has_platform_data() {
+        return;
+    }
+    let own = |own: &str| {
+        own_function_guard(
+            own,
+            r#"ТипЗнч(Х) = Тип("ДанныеФормыСтруктура")"#,
+            r#"        Х.Свойство("Организация", З);"#,
+        )
+    };
+    let got = unresolved(&own(OWN_TYPE_OF));
+    assert!(!got.is_empty(), "the module's call silenced the miss: {got:?}");
+    let control = unresolved(&own("Процедура Другая()\nКонецПроцедуры"));
+    assert!(control.is_empty(), "the platform's check must keep silencing it: {control:?}");
+}

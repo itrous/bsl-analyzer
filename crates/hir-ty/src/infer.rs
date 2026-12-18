@@ -1948,6 +1948,20 @@ pub fn unshadowed_platform_global_calls<'db>(
         .unwrap_or_default()
 }
 
+/// The names among `names` that a declaration of the module, or of the global context, takes
+/// over from the platform: the inference's own answer, [`InferenceContext::is_call_name_shadowed`].
+pub(crate) fn shadowed_call_names(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    names: &[Name],
+) -> Vec<Name> {
+    let Some(mut context) = routed_inference_context(db, file_id, owner, None, None) else {
+        return Vec::new();
+    };
+    names.iter().filter(|name| context.is_call_name_shadowed(name)).cloned().collect()
+}
+
 /// Value flow through calls whose platform signature and receiver type are proved for this body.
 pub fn platform_call_effects<'db>(
     db: &'db dyn HirDatabase,
@@ -3418,6 +3432,10 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    fn any_call_name_shadowed(&mut self, names: &[Name]) -> bool {
+        names.iter().any(|name| self.is_call_name_shadowed(name))
+    }
+
     fn is_call_name_shadowed(&mut self, name: &Name) -> bool {
         // Variables are NOT asked: BSL keeps names of variables and of methods
         // apart, so `Имя(...)` is looked up among methods even where a local
@@ -4598,7 +4616,7 @@ impl<'db> InferenceContext<'db> {
     ///
     /// The fact is about the value that flowed into the `Если`: a definition made inside it, or
     /// one a call may have written unseen, is another value and leaves the receiver as typed.
-    fn type_checked_receiver(&self, receiver_expr: ExprId) -> Option<TypeId> {
+    fn type_checked_receiver(&mut self, receiver_expr: ExprId) -> Option<TypeId> {
         use crate::narrow::{checked_type_by_name, guard_var};
 
         if !self.db.type_narrowing_enabled() {
@@ -4607,12 +4625,21 @@ impl<'db> InferenceContext<'db> {
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
             return None;
         };
+        let name = name.clone();
         let use_stmt = self.enclosing_stmt_of(receiver_expr)?;
-        let branch = crate::narrow::branch_guards_for_stmt(&self.body, use_stmt).into_iter().find(
-            |branch| {
-                guard_var(&branch.guard).eq_ignore_case(name) && branch.exact_type_name().is_some()
-            },
-        )?;
+        // A guard whose callee a declaration takes over is that function's call, not a check.
+        let mut found = None;
+        for branch in crate::narrow::branch_guards_for_stmt(&self.body, use_stmt) {
+            if guard_var(&branch.guard).eq_ignore_case(&name)
+                && branch.exact_type_name().is_some()
+                && !self.any_call_name_shadowed(&branch.callees)
+            {
+                found = Some(branch);
+                break;
+            }
+        }
+        let branch = found?;
+        let name = &name;
         let type_name = branch.exact_type_name()?;
 
         if self.name_rewritten_within_branch(receiver_expr, name, use_stmt, branch.if_stmt) {
@@ -4710,19 +4737,24 @@ impl<'db> InferenceContext<'db> {
     /// statement, not one assigned after it. A definition that establishes no
     /// type of its own — a BSL parameter, an element of an untyped collection —
     /// has nothing to survive with, so it does not hold the diagnostic open.
-    fn branch_guard_rules_out_every_reaching_def(&self, receiver_expr: ExprId) -> bool {
+    fn branch_guard_rules_out_every_reaching_def(&mut self, receiver_expr: ExprId) -> bool {
         use crate::narrow::{apply_branch_guard, branch_guards_for_stmt, guard_var, GuardVerdict};
 
         let Expr::Path(name) = self.body.expr(receiver_expr) else {
             return false;
         };
+        let name = name.clone();
         let Some(use_stmt) = self.enclosing_stmt_of(receiver_expr) else {
             return false;
         };
-        let guards: Vec<_> = branch_guards_for_stmt(&self.body, use_stmt)
-            .into_iter()
-            .filter(|branch| guard_var(&branch.guard).eq_ignore_case(name))
-            .collect();
+        let mut guards = Vec::new();
+        for branch in branch_guards_for_stmt(&self.body, use_stmt) {
+            if guard_var(&branch.guard).eq_ignore_case(&name)
+                && !self.any_call_name_shadowed(&branch.callees)
+            {
+                guards.push(branch);
+            }
+        }
         if guards.is_empty() {
             return false;
         }
