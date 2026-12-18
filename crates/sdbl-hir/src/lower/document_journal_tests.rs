@@ -143,6 +143,16 @@ fn a_missing_journal_is_reported_under_the_lexer_case_folding() {
     assert_eq!(missing_sources(config(Some(LISTED)), query), ["ЖурналДокументо\u{1C80}.Нет"]);
 }
 
+#[test]
+fn graph_lowering_does_not_check_document_journals() {
+    let held = config(Some(LISTED));
+    let ast = parser::parse_sdbl("SELECT J.Ref AS Ref FROM DocumentJournal.NoSuchJournal AS J");
+    let graph = crate::lower::lower_sdbl_to_hir_for_graph(&ast, Some(&held));
+    assert!(!graph
+        .all_diagnostics()
+        .any(|d| matches!(d, SdblDiagnostic::QueryToMissingMetadata { .. })));
+}
+
 /// Control for the whole file: the neighbouring sources keep their verdicts.
 #[test]
 fn catalogs_keep_their_verdicts_next_to_journals() {

@@ -467,12 +467,14 @@ impl LoweringContext<'_> {
         // A document journal has no `MdoType`: only whether it EXISTS is known, so a missing
         // one is reported and an existing one stays unchecked inside, as before.
         if is_document_journal_root(mdo_type_str) {
-            if let Some(resolver) = self.resolver {
-                if resolver.document_journal_exists(&parts[1]) == Some(false) {
-                    self.diagnostics.push(SdblDiagnostic::QueryToMissingMetadata {
-                        table_name: parts.join("."),
-                        range,
-                    });
+            if !self.graph_only {
+                if let Some(resolver) = self.resolver {
+                    if resolver.document_journal_exists(&parts[1]) == Some(false) {
+                        self.diagnostics.push(SdblDiagnostic::QueryToMissingMetadata {
+                            table_name: parts.join("."),
+                            range,
+                        });
+                    }
                 }
             }
             return (None, None);
