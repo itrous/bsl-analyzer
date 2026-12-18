@@ -594,8 +594,7 @@ pub fn conditional_env_tracking(
     tree: &crate::conditional_tree::ConditionalTree,
     range: text_size::TextRange,
 ) -> (EnvFlags, EnvFlags) {
-    let (definite, undecided, _, _, _) =
-        conditional_env_where(tree, |node| node.contains_range(range));
+    let (definite, undecided, _) = conditional_env_where(tree, |node| node.contains_range(range));
     (definite, undecided)
 }
 
@@ -605,8 +604,7 @@ pub fn conditional_env_info(
     tree: &crate::conditional_tree::ConditionalTree,
     range: text_size::TextRange,
 ) -> (EnvFlags, EnvFlags, bool) {
-    let info = conditional_env_where(tree, |node| node.contains_range(range));
-    (info.0, info.1, info.2)
+    conditional_env_where(tree, |node| node.contains_range(range))
 }
 
 /// Like [`conditional_env_info`], also returning the environments compatible
@@ -615,7 +613,9 @@ pub fn conditional_env_modes(
     tree: &crate::conditional_tree::ConditionalTree,
     range: text_size::TextRange,
 ) -> (EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags) {
-    conditional_env_where(tree, |node| node.contains_range(range))
+    let (definite, undecided, contradiction, modes) = declaration_envs(tree, range);
+    let (all_st, all_sf) = initial_server_mode_envs(EnvFlags::ALL);
+    (definite, undecided, contradiction, modes.possible[1] & all_st, modes.possible[0] & all_sf)
 }
 
 /// [`conditional_env`] for a cursor point, with half-open containment: the
@@ -639,7 +639,15 @@ pub fn initial_server_mode_envs(possible: EnvFlags) -> (EnvFlags, EnvFlags) {
 fn conditional_env_where(
     tree: &crate::conditional_tree::ConditionalTree,
     encloses: impl Fn(&text_size::TextRange) -> bool,
-) -> (EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags) {
+) -> (EnvFlags, EnvFlags, bool) {
+    conditional_env_for_node_full(tree, enclosing_node(tree, encloses), None, &mut || true)
+        .unwrap_or((EnvFlags::EMPTY, EnvFlags::ALL, false))
+}
+
+fn enclosing_node(
+    tree: &crate::conditional_tree::ConditionalTree,
+    encloses: impl Fn(&text_size::TextRange) -> bool,
+) -> Option<crate::conditional_tree::ConditionalIdx> {
     // The innermost enclosing node is the smallest containing range: an `If`
     // node's range covers its ElsIf/Else clauses, so depth alone cannot
     // distinguish the then-branch from a sibling clause.
@@ -655,14 +663,40 @@ fn conditional_env_where(
         }
     }
 
-    let (all_st, all_sf) = initial_server_mode_envs(EnvFlags::ALL);
-    conditional_env_for_node_full(tree, node, &mut || true).unwrap_or((
-        EnvFlags::EMPTY,
-        EnvFlags::ALL,
-        false,
-        all_st,
-        all_sf,
-    ))
+    node
+}
+
+/// Definite and possible masks for client/server and file infobase modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeEnvs {
+    pub definite: [EnvFlags; 2],
+    pub possible: [EnvFlags; 2],
+}
+
+impl ModeEnvs {
+    pub const ALL: Self = Self { definite: [EnvFlags::ALL; 2], possible: [EnvFlags::ALL; 2] };
+}
+
+pub(crate) fn declaration_envs(
+    tree: &crate::conditional_tree::ConditionalTree,
+    range: text_size::TextRange,
+) -> (EnvFlags, EnvFlags, bool, ModeEnvs) {
+    let node = enclosing_node(tree, |r| r.contains_range(range));
+    let masks = |server| {
+        conditional_env_for_node_full(tree, node, server, &mut || true).unwrap_or((
+            EnvFlags::EMPTY,
+            EnvFlags::ALL,
+            false,
+        ))
+    };
+    let (definite, undecided, contradiction) = masks(None);
+    let modes = if undecided.is_empty() {
+        ModeEnvs { definite: [definite; 2], possible: [definite; 2] }
+    } else {
+        let parts = [false, true].map(|server| masks(Some(server)));
+        ModeEnvs { definite: parts.map(|p| p.0), possible: parts.map(|p| p.0 | p.1) }
+    };
+    (definite, undecided, contradiction, modes)
 }
 
 /// Environment of an already located conditional node. Callers that index the tree
@@ -683,18 +717,18 @@ pub fn conditional_env_for_node_with_work(
     node: Option<crate::conditional_tree::ConditionalIdx>,
     spend: &mut dyn FnMut() -> bool,
 ) -> Option<(EnvFlags, EnvFlags)> {
-    let (definite, undecided, _, _, _) = conditional_env_for_node_full(tree, node, spend)?;
+    let (definite, undecided, _) = conditional_env_for_node_full(tree, node, None, spend)?;
     Some((definite, undecided))
 }
 
 fn conditional_env_for_node_full(
     tree: &crate::conditional_tree::ConditionalTree,
     node: Option<crate::conditional_tree::ConditionalIdx>,
+    server: Option<bool>,
     spend: &mut dyn FnMut() -> bool,
-) -> Option<(EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags)> {
+) -> Option<(EnvFlags, EnvFlags, bool)> {
     let mut env = EnvFlags::ALL;
     let mut possible = EnvFlags::ALL;
-    let (mut server_true, mut server_false) = initial_server_mode_envs(EnvFlags::ALL);
     let mut contradiction = false;
     let mut cur = node;
     while let Some(idx) = cur {
@@ -706,16 +740,12 @@ fn conditional_env_for_node_full(
             // ElsIf/Else clauses always point at their chain's `If`.
             ConditionalKind::ElsIf | ConditionalKind::Else => match tree.parent(idx) {
                 Some(parent) => parent,
-                None => {
-                    let (st, sf) = initial_server_mode_envs(EnvFlags::ALL);
-                    return Some((EnvFlags::EMPTY, EnvFlags::ALL, false, st, sf));
-                }
+                None => return Some((EnvFlags::EMPTY, EnvFlags::ALL, false)),
             },
         };
 
         let mut remaining = EnvFlags::ALL;
         let mut possible_remaining = EnvFlags::ALL;
-        let (mut st_remaining, mut sf_remaining) = initial_server_mode_envs(EnvFlags::ALL);
         for branch in
             std::iter::once(chain_if).chain(tree.conditional(chain_if).siblings.iter().copied())
         {
@@ -723,37 +753,30 @@ fn conditional_env_for_node_full(
                 return None;
             }
             let data = tree.conditional(branch);
-            let (branch_env, branch_possible, branch_contradiction, branch_st, branch_sf) =
-                match data.kind {
-                    ConditionalKind::If | ConditionalKind::ElsIf => {
-                        let condition = data
-                            .condition_text
-                            .as_deref()
-                            .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
-                        (
-                            condition.narrow_branch(&mut remaining),
-                            condition.possible_branch(&mut possible_remaining),
-                            condition.is_contradiction(),
-                            condition.possible_branch_in_mode(&mut st_remaining, true),
-                            condition.possible_branch_in_mode(&mut sf_remaining, false),
-                        )
-                    }
-                    ConditionalKind::Else => {
-                        (remaining, possible_remaining, false, st_remaining, sf_remaining)
-                    }
-                };
+            let (branch_env, branch_possible, branch_contradiction) = match data.kind {
+                ConditionalKind::If | ConditionalKind::ElsIf => {
+                    let condition = data
+                        .condition_text
+                        .as_deref()
+                        .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
+                    (
+                        condition.narrow_in_mode(&mut remaining, server),
+                        condition.possible_in_mode(&mut possible_remaining, server),
+                        server.is_none() && condition.is_contradiction(),
+                    )
+                }
+                ConditionalKind::Else => (remaining, possible_remaining, false),
+            };
             if branch == idx {
                 env = env & branch_env;
                 possible = possible & branch_possible;
-                server_true = server_true & branch_st;
-                server_false = server_false & branch_sf;
                 contradiction = contradiction || branch_contradiction;
                 break;
             }
         }
         cur = tree.parent(chain_if);
     }
-    Some((env, possible.without(env), contradiction, server_true, server_false))
+    Some((env, possible.without(env), contradiction))
 }
 
 fn is_compilation_directive(kind: &AnnotationKind) -> bool {

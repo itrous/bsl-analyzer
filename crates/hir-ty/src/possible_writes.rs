@@ -44,18 +44,21 @@ pub(crate) fn rebinding(
             if matches!(body.expr(call), Expr::New { .. }) {
                 Rebinding::Cannot
             } else {
-                match argument_passing_of(db, bindings, arg) {
-                    Some(ParamPassing::ByVal) => Rebinding::Cannot,
-                    Some(ParamPassing::ByRef) => Rebinding::Certain,
-                    // `ParamPassing` is non-exhaustive: a direction that cannot be named is
-                    // no proof of a copy.
-                    _ => Rebinding::Unattested,
-                }
+                argument_rebinding(argument_passing_of(db, bindings, arg))
             }
         }
         Some(WriteEventKind::Execute) => Rebinding::Certain,
         None => Rebinding::Unattested,
     })
+}
+
+pub(crate) fn argument_rebinding(passing: Option<ParamPassing>) -> Rebinding {
+    match passing {
+        Some(ParamPassing::ByVal) => Rebinding::Cannot,
+        Some(ParamPassing::ByRef) => Rebinding::Certain,
+        // A direction that cannot be named is no proof of a copy.
+        _ => Rebinding::Unattested,
+    }
 }
 
 /// Whether a possible write made at the point that evaluates `read` may happen before it.
@@ -213,10 +216,24 @@ pub(crate) fn defs_reaching_read(
     read: ExprId,
     stmt: StmtId,
 ) -> Option<Vec<Definition>> {
+    defs_reaching_read_with_index(body, defs, key, read, stmt, None)
+}
+
+pub(crate) fn defs_reaching_read_with_index(
+    body: &Body,
+    defs: &ReachingDefsResult,
+    key: &str,
+    read: ExprId,
+    stmt: StmtId,
+    index: Option<&dataflow::reaching_defs::StatementReadIndex>,
+) -> Option<Vec<Definition>> {
     let point = defs.events().point_of(read).unwrap_or(EvalPoint::Stmt(stmt));
     let mut reaching = match point {
         EvalPoint::Header(header) => defs.defs_for_var_at_header(key, header)?,
-        EvalPoint::Stmt(_) => defs.defs_for_var_at_stmt(key, stmt)?,
+        EvalPoint::Stmt(_) => match index {
+            Some(index) => index.before(key, stmt)?,
+            None => defs.defs_for_var_at_stmt(key, stmt)?,
+        },
     };
     reaching.extend(
         defs.possible_writes_at(point, key)

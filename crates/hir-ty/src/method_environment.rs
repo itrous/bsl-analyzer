@@ -69,10 +69,29 @@ pub(crate) fn possible_method_env_with_metadata(
     options: &EnvOptions,
 ) -> Option<EnvFlags> {
     let decl = db.interface_method(method)?;
+    possible_declaration_env(db, method.module.file_id, metadata, Some(&decl), options)
+}
+
+/// The physical and spliced bodies use the same selected configuration.
+/// No declaration denotes module code, not a missing method.
+pub(crate) fn possible_declaration_env(
+    db: &dyn HirDatabase,
+    file_id: vfs::FileId,
+    metadata: &hir_def::ModuleMetadata,
+    declaration: Option<&hir_def::MethodDecl>,
+    options: &EnvOptions,
+) -> Option<EnvFlags> {
+    let context = db.file_compilation_context(file_id);
+    let Some(decl) = declaration else {
+        let env = context.map_or_else(
+            || execution_env::possible_module_code_env(metadata, options),
+            |context| context.possible_module_environment(metadata),
+        );
+        return (!env.is_empty()).then_some(env);
+    };
     if decl.preproc_contradiction {
         return Some(EnvFlags::EMPTY);
     }
-    let context = db.file_compilation_context(method.module.file_id);
     let environment = context.as_ref().map_or_else(
         || execution_env::possible_body_env(metadata, &decl.directives, options),
         |context| context.possible_body_environment(metadata, &decl.directives),
@@ -652,6 +671,7 @@ mod tests {
             preproc_contradiction: false,
             preproc_server_true: hir_def::execution_env::initial_server_mode_envs(EnvFlags::ALL).0,
             preproc_server_false: hir_def::execution_env::initial_server_mode_envs(EnvFlags::ALL).1,
+            preproc_modes: hir_def::execution_env::ModeEnvs::ALL,
             docs: None,
             return_type_ref: None,
         }

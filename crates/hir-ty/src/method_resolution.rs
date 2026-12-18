@@ -699,6 +699,7 @@ mod tests {
                 hir_def::execution_env::EnvFlags::ALL,
             )
             .1,
+            preproc_modes: hir_def::execution_env::ModeEnvs::ALL,
             docs: Some(std::sync::Arc::new(docs)),
             return_type_ref: None,
         }

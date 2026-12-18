@@ -494,6 +494,17 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn method_syntax(&self, method_id: MethodId) -> Option<SyntaxNode> {
+        if let Some(eid) = self.effective_for(method_id.module.file_id) {
+            // Effective method keys and source ranges belong to the spliced base.
+            let symbols = hir::symbol_tree_effective(self.db, eid);
+            let method = symbols.find_method_by_id(MethodId {
+                module: ModuleId::new(eid.base_file(self.db)),
+                ..method_id
+            })?;
+            return method
+                .syntax_node(&hir::parse_effective(self.db, eid))
+                .map(|n| hir::detach(&n));
+        }
         let input = hir::MethodIdInput::new(self.db, method_id);
         hir::method_syntax_query(self.db, input).as_ref().map(|syntax| syntax.detached_root())
     }
@@ -577,6 +588,37 @@ impl AnalysisProvider for SalsaProvider<'_> {
         expr: hir::ExprId,
     ) -> hir::ValueOrigin {
         hir::value_origin_of(self.db, file_id, owner, expr)
+    }
+
+    fn text_comparison_facts(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &Arc<hir::Body>,
+        globals: &rustc_hash::FxHashSet<hir::ExprId>,
+        operands: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::TextFact> {
+        // A routed body (effective splice or weaving interceptor) has ids of its own, so its
+        // flow is built from the body in hand instead of the memoised method/module-code one.
+        let flow = if self.effective_for(file_id).is_some() || self.weaving_for(file_id).is_some() {
+            hir::BodyFlow::detached(Arc::clone(body), matches!(owner, DefWithBodyId::Method(_)))
+        } else {
+            match owner {
+                DefWithBodyId::Method(local_id) => {
+                    let method_id = MethodId { module: ModuleId::new(file_id), local_id };
+                    let input = hir::MethodIdInput::new(self.db, method_id);
+                    hir::BodyFlow::for_method(self.db, input, body)
+                }
+                DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(self.db, file_id, body),
+            }
+        };
+        hir::text_comparison_facts(
+            self.db,
+            &flow,
+            &self.infer_owner(file_id, owner),
+            globals,
+            operands,
+        )
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {

@@ -106,6 +106,11 @@ pub trait Transfer<L: Lattice> {
         state.clone()
     }
 
+    /// Refine an outgoing preprocessor edge when the analysis knows which
+    /// environments can compile it. By default both alternatives remain live.
+    fn transfer_preproc_edge(&self, _condition: hir_def::LocalRange, _taken: bool, _state: &mut L) {
+    }
+
     fn transfer_loop_var_bind(&self, _loop_var: hir_def::BindingId, _state: &mut L, _body: &Body) {}
 
     /// Whether states cross the `Exception` edges that only say a protected point
@@ -609,6 +614,15 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             return None;
         }
         let mut edge_state = self.transfer.transfer_edge(edge_kind, state);
+        if matches!(edge_kind, CfgEdgeType::TrueBranch | CfgEdgeType::FalseBranch) {
+            if let Some(cfg::CfgVertex::PreprocCondition(condition)) = self.cfg.vertex(source) {
+                self.transfer.transfer_preproc_edge(
+                    condition.condition_range,
+                    edge_kind == CfgEdgeType::TrueBranch,
+                    &mut edge_state,
+                );
+            }
+        }
         if matches!(edge_kind, CfgEdgeType::Exception)
             && matches!(self.cfg.vertex(source), Some(cfg::CfgVertex::Try))
         {

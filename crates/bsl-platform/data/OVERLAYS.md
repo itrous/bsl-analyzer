@@ -151,6 +151,67 @@ The fact is carried into the loaded corpus as a `result_follows_argument_text` k
 parameter and nowhere else: `platform_facts.json` stays an unchanged extract, whose key set
 `tests/bundled_facts.rs` keeps closed, and nothing writes the key back to disk.
 
+## Text operations in `call_value_effects`
+
+A text operation belongs to one global function signature, resolved by either
+alias in `target.name`. It is independent of transfers such as `argument_to_result`
+and does not imply preservation of arguments or an exception effect. Indices are
+zero-based. `text_search` looks for `needle_index` in `parameter_index`; the result
+is a numeric position or a Boolean test. `localized_text` selects a translation
+from `parameter_index`, not from the language code. `text_prefix` takes the
+beginning of `parameter_index`. Length occupies the second argument, so a
+source index of `1` is invalid even if the target is missing. Both positions
+must be fixed in the target signature for the effect to apply. Unlike
+`result_follows_argument_text`, this does not preserve the whole text: only
+a direct comparison of the call can use the prefix fact.
+
+Only `function` targets are allowed. Unknown fields or effects, missing or blank
+strings, `parameter_count`, missing, negative, fractional or null indices, equal
+search indices and `needle_index` outside `text_search` are errors even with an
+empty corpus. Missing, ambiguous or variant functions and missing or variadic
+source/needle slots are skipped. A second text operation on the same resolved
+signature, even via another alias, is an error.
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "call_value_effects": [
+    {
+      "target": {"kind": "function", "name": "Find"},
+      "effect": "text_search", "parameter_index": 0, "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Найти(<Строка>, <ПодстрокаПоиска>): substring position.",
+      "rationale": "The number result alone does not establish a directed search."
+    },
+    {
+      "target": {"kind": "function", "name": "StrStartsWith"},
+      "effect": "text_search", "parameter_index": 0, "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, СтрНачинаетсяС(<Строка>, <СтрокаПоиска>): prefix test.",
+      "rationale": "Only the second string is the prefix sought."
+    },
+    {
+      "target": {"kind": "function", "name": "StrEndsWith"},
+      "effect": "text_search", "parameter_index": 0, "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, СтрЗаканчиваетсяНа(<Строка>, <СтрокаПоиска>): suffix test.",
+      "rationale": "Only the second string is the suffix sought."
+    },
+    {
+      "target": {"kind": "function", "name": "NStr"},
+      "effect": "localized_text", "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, НСтр(<ИсходнаяСтрока>, <КодЯзыка>): translation selection.",
+      "rationale": "Only the first string supplies the translation."
+    },
+    {
+      "target": {"kind": "function", "name": "Left"},
+      "effect": "text_prefix", "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Лев(<Строка>, <ЧислоСимволов>): leading characters.",
+      "rationale": "A string result can be a prefix rather than the complete source."
+    }
+  ]
+}
+```
+
 ## Type property addition schema
 
 <!-- overlay-document -->

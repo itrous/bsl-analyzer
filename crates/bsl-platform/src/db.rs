@@ -72,6 +72,7 @@ pub struct PlatformDataInner {
     manager_methods_by_prefix: FxHashMap<SmolStr, Vec<usize>>,
     global_functions: Vec<GlobalFunction>,
     global_functions_by_name: FxHashMap<SmolStr, usize>,
+    global_functions_by_id: FxHashMap<u32, usize>,
     call_value_effects: FxHashMap<CallValueEffectTarget, Vec<CallValueEffect>>,
     method_docs_by_id: FxHashMap<u32, usize>,
     global_function_docs_by_id: FxHashMap<u32, usize>,
@@ -398,11 +399,13 @@ impl PlatformDataInner {
         }
 
         let mut global_functions_by_name = FxHashMap::default();
+        let mut global_functions_by_id = FxHashMap::default();
 
         for (idx, function) in global_functions.iter().enumerate() {
             let ru_key: SmolStr = function.name.fold_lower().into();
             let en_key: SmolStr = function.english_name.fold_lower().into();
 
+            global_functions_by_id.insert(function.id, idx);
             global_functions_by_name.insert(ru_key, idx);
             global_functions_by_name.insert(en_key, idx);
         }
@@ -530,6 +533,7 @@ impl PlatformDataInner {
             manager_methods_by_prefix,
             global_functions,
             global_functions_by_name,
+            global_functions_by_id,
             call_value_effects,
             method_docs_by_id,
             global_function_docs_by_id,
@@ -713,6 +717,11 @@ impl PlatformDataInner {
         let key: SmolStr = name.fold_lower().into();
         let idx = *self.global_functions_by_name.get(&key)?;
         self.global_functions.get(idx)
+    }
+
+    /// The original declaration behind a resolved global callable.
+    pub fn global_function_by_id(&self, id: u32) -> Option<&GlobalFunction> {
+        self.global_functions.get(*self.global_functions_by_id.get(&id)?)
     }
 
     pub fn all_global_functions(&self) -> &[GlobalFunction] {

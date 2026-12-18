@@ -269,6 +269,7 @@ mod tests {
                     crate::execution_env::EnvFlags::ALL,
                 )
                 .1,
+                preproc_modes: crate::execution_env::ModeEnvs::ALL,
                 docs: None,
                 return_type_ref: None,
             },

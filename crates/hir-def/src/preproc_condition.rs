@@ -210,6 +210,8 @@ impl PreprocCondition {
         }
     }
 
+    /// Evaluate a single environment, fixing `Сервер` where its value depends
+    /// on the infobase mode. Use the same mode for every directive in a body.
     pub fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
         self.eval_with_symbol(&|sym| sym.eval(env, server))
     }
@@ -281,6 +283,13 @@ impl PreprocCondition {
         })
     }
 
+    fn eval_in_mode(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
+        match server {
+            None => self.eval(env),
+            Some(_) => self.eval_with(env, server),
+        }
+    }
+
     /// Environment mask of one `#Если`/`#ИначеЕсли` branch in a chain.
     ///
     /// `remaining` holds the environments not yet claimed by earlier
@@ -291,9 +300,14 @@ impl PreprocCondition {
     /// chain, including `#Иначе` (which receives whatever is left in
     /// `remaining`).
     pub fn narrow_branch(&self, remaining: &mut EnvFlags) -> EnvFlags {
+        self.narrow_in_mode(remaining, None)
+    }
+
+    /// Definite branch membership with the infobase mode fixed when known.
+    pub fn narrow_in_mode(&self, remaining: &mut EnvFlags, server: Option<bool>) -> EnvFlags {
         let mut mask = EnvFlags::EMPTY;
         for env in remaining.iter() {
-            match self.eval(env) {
+            match self.eval_in_mode(env, server) {
                 Some(true) => {
                     mask = mask | env;
                     *remaining = remaining.without(env);
@@ -311,9 +325,14 @@ impl PreprocCondition {
     /// environment both here and in `remaining`; a true condition takes it
     /// out of later branches, and a false condition leaves it only there.
     pub fn possible_branch(&self, remaining: &mut EnvFlags) -> EnvFlags {
+        self.possible_in_mode(remaining, None)
+    }
+
+    /// Possible branch membership with the infobase mode fixed when known.
+    pub fn possible_in_mode(&self, remaining: &mut EnvFlags, server: Option<bool>) -> EnvFlags {
         let mut mask = EnvFlags::EMPTY;
         for env in remaining.iter() {
-            match self.eval(env) {
+            match self.eval_in_mode(env, server) {
                 Some(true) => {
                     mask = mask | env;
                     *remaining = remaining.without(env);

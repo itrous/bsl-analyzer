@@ -21,6 +21,15 @@ pub enum CallValueEffectTarget {
 pub enum CallValueEffect {
     /// The result describes the exception of the innermost active handler.
     CurrentExceptionToResult,
+    /// Searches `text` for `needle`, returning a position or a predicate.
+    TextSearch {
+        text: usize,
+        needle: usize,
+    },
+    /// Selects a translation from the given description.
+    LocalizedText(usize),
+    /// Returns only the beginning of the source text.
+    TextPrefix(usize),
     ArgumentToResult(usize),
     ArgumentToReceiver(usize),
     ReceiverToResult,
@@ -29,6 +38,13 @@ pub enum CallValueEffect {
     NoArgumentWriteback {
         parameter_count: usize,
     },
+}
+
+impl CallValueEffect {
+    /// Text operations describe comparison roles, not exception-value transfers.
+    pub fn is_text_operation(&self) -> bool {
+        matches!(self, Self::TextSearch { .. } | Self::LocalizedText(_) | Self::TextPrefix(_))
+    }
 }
 
 enum Target {
@@ -51,6 +67,7 @@ pub(crate) fn resolve(
                 "target",
                 "effect",
                 "parameter_index",
+                "needle_index",
                 "parameter_count",
                 "evidence_source",
                 "rationale",
@@ -97,7 +114,30 @@ pub(crate) fn resolve(
         if effect_name != "no_argument_writeback" && entry.contains_key("parameter_count") {
             return Err(invalid("parameter_count is only valid for no_argument_writeback"));
         }
+        if effect_name != "text_search" && entry.contains_key("needle_index") {
+            return Err(invalid("needle_index is only valid for text_search"));
+        }
         let effect = match effect_name.as_str() {
+            "text_search" if matches!(target, Target::GlobalFunction(_)) => {
+                let text = parameter_number("parameter_index")?;
+                let needle = parameter_number("needle_index")?;
+                if text == needle {
+                    return Err(invalid(
+                        "text_search requires distinct parameter and needle indices",
+                    ));
+                }
+                CallValueEffect::TextSearch { text, needle }
+            }
+            "text_prefix" if matches!(target, Target::GlobalFunction(_)) => {
+                let text = parameter_number("parameter_index")?;
+                if text == 1 {
+                    return Err(invalid("text_prefix source cannot occupy the length slot"));
+                }
+                CallValueEffect::TextPrefix(text)
+            }
+            "localized_text" if matches!(target, Target::GlobalFunction(_)) => {
+                CallValueEffect::LocalizedText(parameter_number("parameter_index")?)
+            }
             "current_exception_to_result"
                 if matches!(target, Target::GlobalFunction(_))
                     && !entry.contains_key("parameter_index") =>
@@ -133,7 +173,19 @@ pub(crate) fn resolve(
 
         // An extract from another release may omit the target or represent a different signature.
         let Some((target, params)) = target.signature(snapshot) else { continue };
+        let fixed = |index: usize| {
+            params.get(index).is_some_and(|p| {
+                !p.is_variadic
+                    && (index + 1 != params.len()
+                        || crate::ParameterSeries::parse(&p.name).is_none())
+            })
+        };
         match effect {
+            CallValueEffect::TextSearch { text, needle } if !fixed(text) || !fixed(needle) => {
+                continue
+            }
+            CallValueEffect::LocalizedText(index) if !fixed(index) => continue,
+            CallValueEffect::TextPrefix(index) if !fixed(index) || !fixed(1) => continue,
             CallValueEffect::ArgumentToResult(index)
             | CallValueEffect::ArgumentToReceiver(index)
                 if index >= params.len() =>
@@ -151,6 +203,9 @@ pub(crate) fn resolve(
         let effects = resolved.entry(target).or_default();
         if effects.contains(&effect) {
             return Err(invalid("duplicates a call value effect for this signature"));
+        }
+        if effect.is_text_operation() && effects.iter().any(CallValueEffect::is_text_operation) {
+            return Err(invalid("conflicting text operations for this signature"));
         }
         effects.push(effect);
     }

@@ -803,6 +803,26 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         hir::value_origin_of(&self.db, file_id, owner, expr)
     }
 
+    fn unshadowed_platform_global_calls(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        ide_db::SalsaProvider::new(&self.db, None).unshadowed_platform_global_calls(file_id, owner)
+    }
+
+    fn text_comparison_facts(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &std::sync::Arc<hir::Body>,
+        globals: &rustc_hash::FxHashSet<hir::ExprId>,
+        operands: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::TextFact> {
+        ide_db::SalsaProvider::new(&self.db, None)
+            .text_comparison_facts(file_id, owner, body, globals, operands)
+    }
+
     fn executed_query_texts(
         &self,
         method_id: hir::MethodId,

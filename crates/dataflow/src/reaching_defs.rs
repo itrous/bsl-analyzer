@@ -188,6 +188,16 @@ impl DefinitionIndex {
         body: &Body,
         events: &BodyEvents,
         params: impl IntoIterator<Item = (Name, BindingId)>,
+        spend: impl FnMut(usize) -> bool,
+    ) -> Option<Arc<Self>> {
+        Self::index_writes(body, events, params, &|_| true, spend)
+    }
+
+    fn index_writes(
+        body: &Body,
+        events: &BodyEvents,
+        params: impl IntoIterator<Item = (Name, BindingId)>,
+        may_write: &dyn Fn(ExprId) -> bool,
         mut spend: impl FnMut(usize) -> bool,
     ) -> Option<Arc<Self>> {
         let mut index = IndexBuilder::default();
@@ -264,6 +274,9 @@ impl DefinitionIndex {
                             return None;
                         }
                         let Expr::Path(name) = body.expr_idx(arg) else { continue };
+                        if !may_write(ExprId::from_idx(arg)) {
+                            continue;
+                        }
                         index.add_write(
                             root.point,
                             &fold_lower_per_char(name.as_str()),
@@ -607,6 +620,37 @@ pub fn solve_executable_reaching_definitions_with_work(
     recovered: RecoveredBody,
     spend: &mut dyn FnMut(usize) -> bool,
 ) -> Option<Arc<ReachingDefsResult>> {
+    solve_executable_with_choices(
+        cfg,
+        body_arc,
+        events,
+        seed_params,
+        recovered,
+        ExecutionChoices { branches: None, argument_may_write: &|_| true },
+        spend,
+    )
+}
+
+/// Semantic evidence supplied by a caller for one execution environment.
+pub struct ExecutionChoices<'a> {
+    /// `None` keeps directives opaque to the ordinary exception-tail scan.
+    /// A compilation with no known choices still examines each possible arm.
+    pub branches: Option<FxHashMap<hir_def::LocalRange, bool>>,
+    /// Called once per bare argument, before a write enters any reaching set.
+    /// Only a proven copy can be omitted.
+    pub argument_may_write: &'a dyn Fn(ExprId) -> bool,
+}
+
+/// The same executable solve, restricted to feasible branches and writes.
+pub fn solve_executable_with_choices(
+    cfg: Arc<cfg::ControlFlowGraph>,
+    body_arc: &Arc<Body>,
+    events: Arc<BodyEvents>,
+    seed_params: bool,
+    recovered: RecoveredBody,
+    choices: ExecutionChoices<'_>,
+    spend: &mut dyn FnMut(usize) -> bool,
+) -> Option<Arc<ReachingDefsResult>> {
     #[cfg(feature = "test-seams")]
     note_executable_solve();
     let body: &Body = body_arc;
@@ -614,15 +658,16 @@ pub fn solve_executable_reaching_definitions_with_work(
         return None;
     }
     let params = params_of(body, seed_params);
-    let def_index = DefinitionIndex::from_body_with_params_with_work(
+    let def_index = DefinitionIndex::index_writes(
         body,
         &events,
         params.iter().cloned(),
+        choices.argument_may_write,
         &mut *spend,
     )?;
     let entry = entry_definitions_with_work(&def_index, &events, &params, spend)?;
     let budget = visit_budget(&cfg);
-    let transfer = ExecutableReachingDefsTransfer::new_with_work(body, spend)?;
+    let transfer = ExecutableReachingDefsTransfer::new_with_work(body, choices.branches, spend)?;
     let solved = solve_executable_with_work(transfer, cfg, body, entry, budget, spend)?;
     publish_executable_with_work(&solved, body_arc, events, spend)
 }
@@ -1006,6 +1051,17 @@ impl ReachingDefsResult {
         &self.events
     }
 
+    /// An executable solve can rule out a mapped evaluation point entirely.
+    /// A missing mapping is not evidence that the expression is unreachable.
+    pub fn proves_unreachable(&self, expr: ExprId) -> bool {
+        let block = match self.events.point_of(expr) {
+            Some(EvalPoint::Stmt(stmt)) => self.stmt_to_block.get(&stmt),
+            Some(EvalPoint::Header(root)) => self.root_blocks.get(&root),
+            None => None,
+        };
+        self.executable && block.is_some_and(|id| !self.block_in.contains_key(id))
+    }
+
     /// The CFG basic block holding `stmt_id`, if it lives in one.
     pub fn block_of_stmt(&self, stmt_id: hir_def::StmtId) -> Option<petgraph::graph::NodeIndex> {
         self.stmt_to_block.get(&stmt_id).copied()
@@ -1166,6 +1222,84 @@ impl ReachingDefsResult {
     }
 }
 
+/// A batch view of an executable solution. Within a basic block only the last
+/// ordinary write of a name and the possible writes after it reach a read.
+/// Index those events once rather than replaying unrelated kills for every read.
+pub struct StatementReadIndex {
+    solution: Arc<ReachingDefsResult>,
+    positions: FxHashMap<StmtId, usize>,
+    writes: FxHashMap<(petgraph::graph::NodeIndex, SmolStr), Vec<(usize, u32)>>,
+}
+
+impl StatementReadIndex {
+    /// A sparse normal-exit history; exceptional paths are already in the block inputs.
+    pub fn new(solution: Arc<ReachingDefsResult>) -> Self {
+        let mut positions = FxHashMap::default();
+        let mut writes: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        if solution.executable {
+            for (&block, stmts) in &solution.block_stmts {
+                let Some(input) = solution.block_in.get(&block) else { continue };
+                let index = input.def_index();
+                for (pos, &raw) in stmts.iter().enumerate() {
+                    let stmt = StmtId::from_raw(raw);
+                    positions.insert(stmt, pos);
+                    let mut record = |id| {
+                        let key = (block, index.get_definition(id).var_name.clone());
+                        writes.entry(key).or_default().push((pos, id));
+                    };
+                    if !crate::is_non_raising_assignment(&solution.body, stmt.to_idx()) {
+                        for &id in index.point_writes(EvalPoint::Stmt(stmt)) {
+                            record(id);
+                        }
+                    }
+                    for (_, id) in
+                        ExecutableReachingDefsTransfer::stmt_writes(stmt, &solution.body, index)
+                    {
+                        record(id);
+                    }
+                }
+            }
+        }
+        Self { solution, positions, writes }
+    }
+
+    /// Same definitions, in the same index order, as `defs_for_var_at_stmt`.
+    pub fn before(&self, name: &str, stmt: StmtId) -> Option<Vec<Definition>> {
+        if !self.solution.executable {
+            return self.solution.defs_for_var_at_stmt(name, stmt);
+        }
+        let block = self.solution.block_of_stmt(stmt)?;
+        let input = self.solution.defs_at_block(block)?;
+        let index = input.def_index();
+        let pos = *self.positions.get(&stmt)?;
+        let mut ids = Vec::new();
+        let mut killed = false;
+        if let Some(history) = self.writes.get(&(block, SmolStr::new(fold_lower_per_char(name)))) {
+            let end = history.partition_point(|&(at, _)| at < pos);
+            for &(_, id) in history[..end].iter().rev() {
+                ids.push(id);
+                if !matches!(index.get_definition(id).def_site, DefSite::MayWrite(_)) {
+                    killed = true;
+                    break;
+                }
+            }
+        }
+        if !killed {
+            ids.extend(
+                index
+                    .defs_for_var(name)
+                    .iter()
+                    .copied()
+                    .filter(|&id| input.bits.contains(id as usize)),
+            );
+        }
+        // A loop's input may already contain the very same possible write.
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids.into_iter().map(|id| index.get_definition(id).clone()).collect())
+    }
+}
+
 /// Definitions reaching a point along executable paths, or `Unreached` when no
 /// executable path gets there. `Unreached` is the neutral element of the join
 /// and makes no definitions; an entry reached with nothing is `Reached` with an
@@ -1241,7 +1375,8 @@ impl Lattice for ExecutableDefs {
 }
 
 struct ExecutableReachingDefsTransfer {
-    /// See [`writes_hidden_on_exception`].
+    choices: FxHashMap<hir_def::LocalRange, bool>,
+    /// See [`writes_hidden_on_exception_with_work`].
     hidden_on_exception: FxHashSet<StmtId>,
 }
 
@@ -1255,11 +1390,50 @@ struct ExecutableReachingDefsTransfer {
 /// already records.
 fn writes_hidden_on_exception_with_work(
     body: &Body,
+    choices: Option<&FxHashMap<hir_def::LocalRange, bool>>,
     spend: &mut dyn FnMut(usize) -> bool,
 ) -> Option<FxHashSet<StmtId>> {
     let mut hidden = FxHashSet::default();
-    hide_writes_after_safe_tail(body.body_stmts_typed(), body, false, &mut hidden, spend)?;
+    hide_writes_after_safe_tail(body.body_stmts_typed(), body, choices, false, &mut hidden, spend)?;
     Some(hidden)
+}
+
+// A selected directive is not a runtime boundary: its tail may start or end
+// outside the directive. Keep an undecided directive as an opaque statement.
+fn append_compiled_region(
+    stmts: &[StmtIdx],
+    body: &Body,
+    choices: &FxHashMap<hir_def::LocalRange, bool>,
+    out: &mut Vec<StmtIdx>,
+    spend: &mut dyn FnMut(usize) -> bool,
+) -> Option<()> {
+    for &stmt in stmts {
+        if !spend(1) {
+            return None;
+        }
+        let Stmt::PreprocIf(directive) = body.stmt_idx(stmt) else {
+            out.push(stmt);
+            continue;
+        };
+        for branch in directive.branches() {
+            if !spend(1) {
+                return None;
+            }
+            if let Some(range) = branch.condition_range {
+                match choices.get(&range) {
+                    Some(false) => continue,
+                    Some(true) => {}
+                    None => {
+                        out.push(stmt);
+                        break;
+                    }
+                }
+            }
+            append_compiled_region(branch.stmts, body, choices, out, spend)?;
+            break;
+        }
+    }
+    Some(())
 }
 
 /// `region_ends_safely` means that once `stmts` completes, nothing that can raise remains.
@@ -1269,10 +1443,18 @@ fn writes_hidden_on_exception_with_work(
 fn hide_writes_after_safe_tail(
     stmts: &[StmtIdx],
     body: &Body,
+    choices: Option<&FxHashMap<hir_def::LocalRange, bool>>,
     region_ends_safely: bool,
     hidden: &mut FxHashSet<StmtId>,
     spend: &mut dyn FnMut(usize) -> bool,
 ) -> Option<()> {
+    let mut compiled = Vec::new();
+    let stmts = if let Some(known) = choices.filter(|choices| !choices.is_empty()) {
+        append_compiled_region(stmts, body, known, &mut compiled, spend)?;
+        &compiled
+    } else {
+        stmts
+    };
     // A suffix table makes every "is the rest non-raising?" question O(1), so a flat
     // body is scanned linearly instead of rescanning its tail for every statement.
     // The allocation and initialisation are proportional to the region, so they are
@@ -1299,36 +1481,32 @@ fn hide_writes_after_safe_tail(
         if ends_safely_after && !crate::is_non_raising_assignment(body, stmt_id) {
             hidden.insert(StmtId::from_idx(stmt_id));
         }
+        let mut visit = |region: &[StmtIdx], safe| {
+            hide_writes_after_safe_tail(region, body, choices, safe, hidden, spend)
+        };
         match body.stmt_idx(stmt_id) {
             Stmt::For { body: nested, .. }
             | Stmt::ForEach { body: nested, .. }
-            | Stmt::While { body: nested, .. } => {
-                hide_writes_after_safe_tail(nested, body, false, hidden, spend)?;
-            }
+            | Stmt::While { body: nested, .. } => visit(nested, false)?,
             Stmt::If(if_stmt) => {
-                hide_writes_after_safe_tail(
-                    &if_stmt.then_branch,
-                    body,
-                    ends_safely_after,
-                    hidden,
-                    spend,
-                )?;
+                visit(&if_stmt.then_branch, ends_safely_after)?;
                 for (_, branch) in if_stmt.elsif_branches.iter() {
-                    hide_writes_after_safe_tail(branch, body, ends_safely_after, hidden, spend)?;
+                    visit(branch, ends_safely_after)?;
                 }
                 if let Some(else_stmts) = &if_stmt.else_branch {
-                    hide_writes_after_safe_tail(
-                        else_stmts,
-                        body,
-                        ends_safely_after,
-                        hidden,
-                        spend,
-                    )?;
+                    visit(else_stmts, ends_safely_after)?;
+                }
+            }
+            // An earlier condition may be undecided even if a later arm
+            // is known to match. Its arms still inherit the outer tail.
+            Stmt::PreprocIf(directive) if choices.is_some() => {
+                for branch in directive.branches() {
+                    visit(branch.stmts, ends_safely_after)?;
                 }
             }
             Stmt::Try { body: protected, except, .. } => {
-                hide_writes_after_safe_tail(protected, body, false, hidden, spend)?;
-                hide_writes_after_safe_tail(except, body, ends_safely_after, hidden, spend)?;
+                visit(protected, false)?;
+                visit(except, ends_safely_after)?;
             }
             _ => {}
         }
@@ -1339,17 +1517,29 @@ fn hide_writes_after_safe_tail(
 impl ExecutableReachingDefsTransfer {
     #[cfg(test)]
     fn new(body: &Body) -> Self {
-        Self::new_with_work(body, &mut |_| true).expect("an unlimited work budget cannot exhaust")
+        Self::new_with_work(body, None, &mut |_| true)
+            .expect("an unlimited work budget cannot exhaust")
     }
 
-    fn new_with_work(body: &Body, spend: &mut dyn FnMut(usize) -> bool) -> Option<Self> {
-        Some(Self { hidden_on_exception: writes_hidden_on_exception_with_work(body, spend)? })
+    fn new_with_work(
+        body: &Body,
+        choices: Option<FxHashMap<hir_def::LocalRange, bool>>,
+        spend: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<Self> {
+        Some(Self {
+            hidden_on_exception: writes_hidden_on_exception_with_work(
+                body,
+                choices.as_ref(),
+                spend,
+            )?,
+            choices: choices.unwrap_or_default(),
+        })
     }
 
     /// Replaying a block's normal exits does not consult [`Self::hidden_on_exception`]:
     /// that set changes only the exceptional exit.
     fn replay() -> Self {
-        Self { hidden_on_exception: FxHashSet::default() }
+        Self { choices: FxHashMap::default(), hidden_on_exception: FxHashSet::default() }
     }
 
     /// A point evaluated over the definitions `input`: its possible writes add
@@ -1414,6 +1604,17 @@ impl ExecutableReachingDefsTransfer {
 }
 
 impl Transfer<ExecutableDefs> for ExecutableReachingDefsTransfer {
+    fn transfer_preproc_edge(
+        &self,
+        condition: hir_def::LocalRange,
+        taken: bool,
+        state: &mut ExecutableDefs,
+    ) {
+        if self.choices.get(&condition).is_some_and(|&choice| choice != taken) {
+            *state = ExecutableDefs::unreached();
+        }
+    }
+
     fn transfer_stmt(
         &self,
         stmt_id: RawIdx,

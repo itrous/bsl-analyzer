@@ -183,11 +183,16 @@ impl BodyEvents {
 
 /// The body may be missing statements or edges, so no path through it is proven.
 pub fn hir_suppressed(body: &Body) -> bool {
+    statements_incomplete(body) || has_unresolved_jump(body)
+}
+
+/// Lowering may have lost a statement. Readers with a compilation-specific
+/// label set check jump targets separately in that set.
+pub fn statements_incomplete(body: &Body) -> bool {
     body.is_lowering_incomplete()
         || body.stmts_iter().any(|(_, stmt)| {
             matches!(stmt, Stmt::Expr(expr) if body.is_recovered(ExprId::from_idx(*expr)))
         })
-        || has_unresolved_jump(body)
 }
 
 /// A `Перейти` names a label the body does not have: the graph cannot place the jump, so the

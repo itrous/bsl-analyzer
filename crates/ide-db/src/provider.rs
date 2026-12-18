@@ -5,7 +5,7 @@ use stdx::case::CaseExt;
 use base_db::SourceRootId;
 use bsl_metadata::Configuration;
 use hir::{
-    call_graph::NotifyReg, dataflow::effect_summary::EffectSummary, AssignmentResolution,
+    call_graph::NotifyReg, dataflow::effect_summary::EffectSummary, AssignmentResolution, Body,
     DefWithBodyId, InferenceDiagnostic, InferenceResult, ItemTree, MethodDocs, MethodId,
     ModuleBodies, ModuleId, ModuleIndex, ModuleMetadata, SymbolTree, VariableDocs, VariableId,
 };
@@ -560,6 +560,19 @@ pub trait AnalysisProvider {
         _expr: hir::ExprId,
     ) -> hir::ValueOrigin {
         hir::ValueOrigin::Unproven(hir::Unproven::OpaqueDefinition)
+    }
+
+    /// Text facts of the requested comparison operands, proven in the given body. A provider
+    /// that knows nothing proves nothing.
+    fn text_comparison_facts(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Arc<Body>,
+        _globals: &rustc_hash::FxHashSet<hir::ExprId>,
+        _operands: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::TextFact> {
+        Default::default()
     }
 
     /// The query literals executed as a whole `Запрос` text in the method.

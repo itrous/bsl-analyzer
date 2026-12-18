@@ -169,7 +169,7 @@ impl ConditionalTreeBuilder {
     }
 
     fn build(mut self, root: &SyntaxNode) -> ConditionalTree {
-        self.torn_ends = torn_group_ends(root);
+        self.torn_ends = torn_group_ends(root, false);
         self.collect_conditionals(root);
         self.tree
     }
@@ -437,6 +437,33 @@ impl ConditionalTreeBuilder {
     }
 }
 
+/// Includes the parsed arm between the opaque parts, which may themselves
+/// belong to different constructs.
+pub(crate) struct TornGroups(Vec<(u32, text_size::TextSize)>);
+
+impl TornGroups {
+    pub(crate) fn new(root: &SyntaxNode) -> Self {
+        let mut groups: Vec<_> = torn_group_ends(root, true).into_iter().collect();
+        groups.sort_unstable_by_key(|&(start, _)| start);
+        // Nested groups must not shorten the enclosing interval.
+        for i in 1..groups.len() {
+            groups[i].1 = groups[i].1.max(groups[i - 1].1);
+        }
+        Self(groups)
+    }
+
+    pub(crate) fn overlaps(&self, range: TextRange) -> bool {
+        self.overlap_end(range).is_some()
+    }
+
+    /// End of the last overlapping interval, including its enclosing groups.
+    pub(crate) fn overlap_end(&self, range: TextRange) -> Option<text_size::TextSize> {
+        let n = self.0.partition_point(|&(start, _)| start < u32::from(range.end()));
+        let end = self.0.get(n.checked_sub(1)?)?.1;
+        (end > range.start()).then_some(end)
+    }
+}
+
 /// The end of every torn group, by the start of its `#Если` part.
 ///
 /// The parts of one group are not linked in the tree: the `#Если` part stands
@@ -444,7 +471,8 @@ impl ConditionalTreeBuilder {
 /// branch read ended, possibly in another construct. Groups nest in the text,
 /// so the parts pair up in document order. A `#Если` part that ends with the
 /// group's `#КонецЕсли` read no branch and is a group by itself.
-fn torn_group_ends(root: &SyntaxNode) -> FxHashMap<u32, text_size::TextSize> {
+/// For overlap checks only, clip groups that cross a detached root's edges.
+fn torn_group_ends(root: &SyntaxNode, clip: bool) -> FxHashMap<u32, text_size::TextSize> {
     let mut ends = FxHashMap::default();
     let mut open = Vec::new();
     for node in root.descendants().filter(|node| node.kind() == SyntaxKind::PRE_TORN_IF_PART) {
@@ -459,6 +487,13 @@ fn torn_group_ends(root: &SyntaxNode) -> FxHashMap<u32, text_size::TextSize> {
             }
         } else if let Some(start) = open.pop() {
             ends.insert(u32::from(start), range.end());
+        } else if clip {
+            ends.insert(u32::from(root.text_range().start()), range.end());
+        }
+    }
+    if clip {
+        for start in open {
+            ends.insert(u32::from(start), root.text_range().end());
         }
     }
     ends

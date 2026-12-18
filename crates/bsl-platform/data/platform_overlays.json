@@ -605,6 +605,44 @@
       "effect": "clear_receiver",
       "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Array.Clear.",
       "rationale": "The array is emptied in place."
+    },
+    {
+      "target": {"kind": "function", "name": "Find"},
+      "effect": "text_search",
+      "parameter_index": 0,
+      "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Найти(<Строка>, <ПодстрокаПоиска>): position of the substring in the source string.",
+      "rationale": "Two strings and a number do not identify the search direction or distinguish a position from a length."
+    },
+    {
+      "target": {"kind": "function", "name": "StrStartsWith"},
+      "effect": "text_search",
+      "parameter_index": 0,
+      "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, СтрНачинаетсяС(<Строка>, <СтрокаПоиска>): tests the beginning of the string.",
+      "rationale": "The string parameters have the same type; only the second is the prefix to match."
+    },
+    {
+      "target": {"kind": "function", "name": "StrEndsWith"},
+      "effect": "text_search",
+      "parameter_index": 0,
+      "needle_index": 1,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, СтрЗаканчиваетсяНа(<Строка>, <СтрокаПоиска>): tests the end of the string.",
+      "rationale": "The string parameters have the same type; only the second is the suffix to match."
+    },
+    {
+      "target": {"kind": "function", "name": "NStr"},
+      "effect": "localized_text",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, НСтр(<ИсходнаяСтрока>, <КодЯзыка>): selects a translation from the source string.",
+      "rationale": "Only the first string supplies the text. The other string selects a language."
+    },
+    {
+      "target": {"kind": "function", "name": "Left"},
+      "effect": "text_prefix",
+      "parameter_index": 0,
+      "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Лев(<Строка>, <ЧислоСимволов>): takes the requested number of leading characters.",
+      "rationale": "A string result does not imply preservation of the full text. Only the prefix of the first argument is compared."
     }
   ],
   "type_property_additions": [
