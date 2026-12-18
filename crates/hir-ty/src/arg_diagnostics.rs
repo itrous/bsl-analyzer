@@ -440,12 +440,33 @@ impl<'a> DocumentedValues<'a> {
         let Some(stmt) = index.get(read.into_raw().into_u32() as usize).copied().flatten() else {
             return true;
         };
-        let key = name.as_str().fold_lower();
-        let Some(reaching) =
-            crate::possible_writes::defs_reaching_read(self.body, &defs, &key, read, stmt)
-        else {
-            return true;
-        };
+        let target_norm = intern::NormName::intern(name.as_str());
+        let is_fast_ident = name
+            .as_str()
+            .chars()
+            .all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'));
+        let mut keys = vec![name.as_str().fold_lower()];
+        if !is_fast_ident {
+            for (_, expr) in self.body.exprs_iter() {
+                if let Expr::Path(n) = expr {
+                    if intern::NormName::intern(n.as_str()) == target_norm {
+                        let folded = n.as_str().fold_lower();
+                        if !keys.contains(&folded) {
+                            keys.push(folded);
+                        }
+                    }
+                }
+            }
+        }
+        let mut reaching = Vec::new();
+        for key in &keys {
+            let Some(part) =
+                crate::possible_writes::defs_reaching_read(self.body, &defs, key, read, stmt)
+            else {
+                return true;
+            };
+            reaching.extend(part);
+        }
         let rebound_by_arg = reaching.iter().any(|def| {
             let DefSite::MayWrite(id) = def.def_site else {
                 return false;
@@ -469,7 +490,7 @@ impl<'a> DocumentedValues<'a> {
         if rebound_by_arg {
             return true;
         }
-        if module_vars.contains(&Name::new(&key)) {
+        if module_vars.contains(&Name::new(target_norm.as_str())) {
             let read_point = defs
                 .events()
                 .point_of(read)

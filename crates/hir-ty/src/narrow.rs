@@ -231,10 +231,12 @@ enum NarrowValue {
     /// Checked against an unresolvable type name; surfaced as `db.unknown()`.
     Unknown,
     /// Overwritten by an expression whose type narrowing does not project directly
-    /// (constructor, call, loop variable, by-ref call, property output, form property).
-    /// Never surfaced by `narrowed_type_at`, never copied as a narrowed type, and
-    /// blocks fallback to the flow-insensitive `base_types`; non-empty arms carry the
-    /// RHS type of that write so a subsequent guard can confirm or subtract against it.
+    /// (constructor, call, loop variable, by-ref call, property output, form property), or
+    /// seeded from a known `base_types` entry at method entry. Never surfaced by
+    /// `narrowed_type_at`, never copied as a narrowed type, and blocks fallback to the
+    /// flow-insensitive `base_types`; non-empty arms carry the known runtime arms so a
+    /// subsequent guard can confirm or subtract against them, and joining with a one-sided
+    /// assignment preserves both the entry arms and the assigned arms.
     Opaque(Box<[TypeId]>),
 }
 
@@ -262,6 +264,17 @@ pub struct NarrowState {
 impl NarrowState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn from_base_types(db: &dyn TypeKernelDb, base_types: &FxHashMap<Name, TypeId>) -> Self {
+        let mut state = Self::new();
+        for (name, &tid) in base_types {
+            let arms = arm_set_from_type_id(db, tid);
+            if !arms.is_empty() {
+                state.narrowed.insert(name.clone(), NarrowValue::Opaque(arms));
+            }
+        }
+        state
     }
 
     fn unreachable_bottom() -> Self {
@@ -428,12 +441,17 @@ pub(crate) struct NarrowingTransfer<'db> {
     exception_stmts: FxHashSet<StmtIdx>,
     exception_headers: FxHashSet<ExprIdx>,
     exception_loop_vars: FxHashSet<hir_def::BindingId>,
-    /// Current-module `Перем` declarations referenced in the body, keyed by `NormName` to their
-    /// `fold_lower` spellings in `body`.
-    own_module_vars: FxHashMap<intern::NormName, Vec<Name>>,
-    /// Normalized local names that may alias the current module's self object (`ЭтотОбъект`,
-    /// `ЭтаФорма`, or local aliases assigned from them).
-    self_aliases: FxHashSet<intern::NormName>,
+    /// Current-module `Перем` declarations referenced in the body.
+    own_module_vars: FxHashSet<intern::NormName>,
+    /// Module-level and application-module exported `Перем` variables invalidated by any
+    /// mutating call or `Выполнить` (filtered per compilation-environment class).
+    call_mutable_module_vars: Vec<Name>,
+    /// Statements containing a non-constructor, non-guard call or `Выполнить` that can mutate
+    /// module state.
+    module_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a non-constructor, non-guard call that can mutate module
+    /// state.
+    module_mutating_headers: FxHashSet<ExprIdx>,
     /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
     preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
@@ -459,8 +477,10 @@ impl<'db> NarrowingTransfer<'db> {
             exception_stmts: FxHashSet::default(),
             exception_headers: FxHashSet::default(),
             exception_loop_vars: FxHashSet::default(),
-            own_module_vars: FxHashMap::default(),
-            self_aliases: FxHashSet::default(),
+            own_module_vars: FxHashSet::default(),
+            call_mutable_module_vars: Vec::new(),
+            module_mutating_stmts: FxHashSet::default(),
+            module_mutating_headers: FxHashSet::default(),
             preproc_decisions: FxHashMap::default(),
             syntactic_property_outputs: true,
         }
@@ -517,17 +537,22 @@ impl<'db> NarrowingTransfer<'db> {
         self
     }
 
-    fn with_own_module_vars(
-        mut self,
-        own_module_vars: FxHashMap<intern::NormName, Vec<Name>>,
-        self_aliases: FxHashSet<intern::NormName>,
-    ) -> Self {
-        self.own_module_vars = own_module_vars;
-        self.self_aliases = self_aliases;
+    fn with_shared_module_vars(mut self, shared: crate::infer::SharedModuleVars) -> Self {
+        self.own_module_vars = shared.own_by_norm;
+        self.call_mutable_module_vars = shared.call_mutable.into_iter().collect();
         self
     }
 
-    fn with_preproc_decisions(mut self, decisions: FxHashMap<PreprocKey, Option<bool>>) -> Self {
+    fn with_preproc_decisions(
+        mut self,
+        decisions: FxHashMap<PreprocKey, Option<bool>>,
+        class_locals: &FxHashSet<intern::NormName>,
+    ) -> Self {
+        if !class_locals.is_empty() {
+            self.own_module_vars.retain(|norm| !class_locals.contains(norm));
+            self.call_mutable_module_vars
+                .retain(|name| !class_locals.contains(&intern::NormName::intern(name.as_str())));
+        }
         self.preproc_decisions = decisions;
         self
     }
@@ -535,6 +560,8 @@ impl<'db> NarrowingTransfer<'db> {
     fn with_call_rebound(mut self, call_rebound: CallRebound) -> Self {
         self.call_rebound = call_rebound.stmts;
         self.header_rebound = call_rebound.headers;
+        self.module_mutating_stmts = call_rebound.module_mutating_stmts;
+        self.module_mutating_headers = call_rebound.module_mutating_headers;
         self.syntactic_property_outputs = false;
         self
     }
@@ -812,6 +839,18 @@ impl<'db> NarrowingTransfer<'db> {
                 );
             }
         }
+        if !self.call_mutable_module_vars.is_empty()
+            && self.module_mutating_stmts.contains(&stmt_idx)
+        {
+            for name in &self.call_mutable_module_vars {
+                Self::set_and_notify(
+                    state,
+                    name.clone(),
+                    NarrowValue::Opaque(Box::new([])),
+                    on_change,
+                );
+            }
+        }
         if track_exceptional
             && self.exception_stmts.contains(&stmt_idx)
             && !dataflow::is_non_raising_assignment(body, stmt_idx)
@@ -840,20 +879,38 @@ impl<'db> NarrowingTransfer<'db> {
                     Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
                 Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
-                    if let Expr::Path(base_name) = body.expr_idx(*base) {
-                        if self.self_aliases.contains(&intern::NormName::intern(base_name.as_str()))
-                        {
-                            let field_norm = intern::NormName::intern(field.as_str());
-                            if let Some(spellings) = self.own_module_vars.get(&field_norm) {
-                                for folded in spellings {
-                                    Self::set_and_notify(
-                                        state,
-                                        folded.clone(),
-                                        NarrowValue::Opaque(Box::new([])),
-                                        on_change,
-                                    );
-                                }
+                    let field_norm = intern::NormName::intern(field.as_str());
+                    if self.own_module_vars.contains(&field_norm) {
+                        let base_ruled_out_by_flow = match body.expr_idx(*base) {
+                            Expr::Path(base_name) => {
+                                state.narrowed.get(&fold_name(base_name)).is_some_and(|v| {
+                                    matches!(
+                                        v,
+                                        NarrowValue::Narrowed(arms)
+                                            if !arms.is_empty()
+                                                && arms.iter().all(|&arm| {
+                                                    !crate::infer::type_may_be_module_self(
+                                                        self.db, arm,
+                                                    )
+                                                })
+                                    )
+                                })
                             }
+                            _ => false,
+                        };
+                        if !base_ruled_out_by_flow
+                            && crate::infer::expr_may_be_module_self(
+                                self.db,
+                                self.expr_types,
+                                *base,
+                            )
+                        {
+                            Self::set_and_notify(
+                                state,
+                                Name::new(field_norm.as_str()),
+                                NarrowValue::Opaque(Box::new([])),
+                                on_change,
+                            );
                         }
                     }
                 }
@@ -902,6 +959,13 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         }
         if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
             for name in names.iter() {
+                Self::forget_folded(&mut new_state, name.clone());
+            }
+        }
+        if !self.call_mutable_module_vars.is_empty()
+            && self.module_mutating_headers.contains(&expr_id.to_idx())
+        {
+            for name in &self.call_mutable_module_vars {
                 Self::forget_folded(&mut new_state, name.clone());
             }
         }
@@ -995,17 +1059,6 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 Some(prev) => merge_narrow_maps(prev, &state.narrowed),
                 None => state.narrowed.clone(),
             });
-        }
-    }
-
-    fn transfer_try_entry(
-        &self,
-        _try_stmt: hir_def::StmtId,
-        state: &mut NarrowState,
-        _body: &Body,
-    ) {
-        if !state.unreachable {
-            state.exceptional = Some(state.narrowed.clone());
         }
     }
 
@@ -1107,7 +1160,7 @@ fn merge_arm_sets(a: &[TypeId], b: &[TypeId]) -> Box<[TypeId]> {
 }
 
 fn fold_name(n: &Name) -> Name {
-    Name::new(&n.as_str().fold_lower())
+    Name::new(intern::NormName::intern(n.as_str()).as_str())
 }
 
 /// Whether a check proving `proven` proves the value is exactly `candidate`.
@@ -1132,11 +1185,26 @@ pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
         (TypeKind::MetadataRef(a), TypeKind::MetadataRef(b)) => {
             return a.kind == b.kind && stdx::case::eq_ignore_case(&a.name, &b.name);
         }
+        (TypeKind::ThisObject { owner, .. }, TypeKind::MetadataRef(b))
+        | (TypeKind::MetadataRef(b), TypeKind::ThisObject { owner, .. }) => {
+            return hir_def::ty::MetadataKind::object_kind_for(owner.mdo_type) == Some(b.kind)
+                && stdx::case::eq_ignore_case(&owner.name, &b.name);
+        }
+        (TypeKind::ThisObject { owner: a, .. }, TypeKind::ThisObject { owner: b, .. }) => {
+            return a.mdo_type == b.mdo_type && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
         (TypeKind::MetadataObject(a), TypeKind::MetadataObject(b)) => {
             return a.kind == b.kind && stdx::case::eq_ignore_case(&a.name, &b.name);
         }
         (TypeKind::ObjectManager(a), TypeKind::ObjectManager(b)) => {
             return a.mdo == b.mdo && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (TypeKind::ThisManager { owner, .. }, TypeKind::ObjectManager(b))
+        | (TypeKind::ObjectManager(b), TypeKind::ThisManager { owner, .. }) => {
+            return owner.mdo_type == b.mdo && stdx::case::eq_ignore_case(&owner.name, &b.name);
+        }
+        (TypeKind::ThisManager { owner: a, .. }, TypeKind::ThisManager { owner: b, .. }) => {
+            return a.mdo_type == b.mdo_type && stdx::case::eq_ignore_case(&a.name, &b.name);
         }
         (
             TypeKind::MetadataReference { kind: ka, name: na },
@@ -1386,20 +1454,34 @@ fn preproc_decision_classes(
     };
     let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
     for env in envs {
-        let vec: Vec<Option<bool>> = conds
-            .iter()
-            .map(|(_, cond)| {
-                if cond.is_contradiction() {
-                    Some(false)
-                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
-                    Some(true)
-                } else {
-                    cond.eval(env)
-                }
-            })
-            .collect();
-        if !seen.contains(&vec) {
-            seen.push(vec);
+        // In thick client and external connection, `Сервер` depends on the infobase mode
+        // (file vs client-server), so evaluate the whole body consistently for each mode.
+        let server_modes: &[Option<bool>] = if matches!(
+            env,
+            EnvFlags::THICK_CLIENT_MANAGED
+                | EnvFlags::THICK_CLIENT_ORDINARY
+                | EnvFlags::EXTERNAL_CONNECTION
+        ) {
+            &[Some(true), Some(false)]
+        } else {
+            &[None]
+        };
+        for &server in server_modes {
+            let vec: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, cond)| {
+                    if cond.is_contradiction() {
+                        Some(false)
+                    } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                        Some(true)
+                    } else {
+                        cond.eval_with(env, server)
+                    }
+                })
+                .collect();
+            if !seen.contains(&vec) {
+                seen.push(vec);
+            }
         }
     }
     // In a config-less file (`possible_env == None`), mobile-app runtimes outside `EnvFlags`
@@ -1417,7 +1499,7 @@ fn preproc_decision_classes(
                 } else if seen.iter().all(|row| row[i] == Some(false)) {
                     None
                 } else {
-                    cond.eval(EnvFlags::EMPTY)
+                    cond.eval_with(EnvFlags::EMPTY, Some(false))
                 }
             })
             .collect();
@@ -1436,20 +1518,26 @@ fn solve_narrow_dataflow(
     transfer: NarrowingTransfer<'_>,
     possible_env: Option<hir_def::execution_env::EnvFlags>,
 ) -> Option<dataflow::DataflowResult<NarrowState>> {
+    let initial = NarrowState::from_base_types(transfer.db, &transfer.base_types);
     let classes = preproc_decision_classes(&cfg, body, possible_env);
     if classes.is_empty() {
         let mut solver = dataflow::DataflowSolver::new(cfg, body.clone(), transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
-        solver.set_initial_state(NarrowState::new());
+        solver.set_initial_state(initial);
         return solver.solve().filter(|r| r.converged());
     }
     let mut merged: Option<dataflow::DataflowResult<NarrowState>> = None;
     for decisions in classes {
-        let class_transfer = transfer.clone().with_preproc_decisions(decisions);
+        let class_locals = crate::infer::active_local_bindings_for_preproc(
+            body,
+            &transfer.dead_stmts,
+            Some(&decisions),
+        );
+        let class_transfer = transfer.clone().with_preproc_decisions(decisions, &class_locals);
         let mut solver =
             dataflow::DataflowSolver::new(Arc::clone(&cfg), body.clone(), class_transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
-        solver.set_initial_state(NarrowState::new());
+        solver.set_initial_state(initial.clone());
         let part = solver.solve().filter(|r| r.converged())?;
         match &mut merged {
             Some(acc) => acc.join_with(&part),
@@ -1533,18 +1621,6 @@ pub fn narrow_query(
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
     let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
-    let own_norms: FxHashSet<intern::NormName> = shared_vars.own_by_norm.keys().copied().collect();
-    let self_aliases = if shared_vars.own_by_norm.is_empty() {
-        FxHashSet::default()
-    } else {
-        crate::infer::self_object_aliases(
-            db,
-            body,
-            &dead_stmts,
-            &own_norms,
-            Some(infer_routed.expr_types()),
-        )
-    };
     let flow = match owner {
         DefWithBodyId::ModuleCode => {
             crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
@@ -1570,7 +1646,7 @@ pub fn narrow_query(
         .with_form_member_targets(form_member_targets)
         .with_call_rebound(call_rebound)
         .with_shadowed_guard_callees(shadowed_guard_callees)
-        .with_own_module_vars(shared_vars.own_by_norm, self_aliases)
+        .with_shared_module_vars(shared_vars)
         .with_dead_stmts(dead_stmts, body);
     let fold_transfer = transfer.clone();
     let possible_env = crate::infer::owner_possible_env(db, file_id, owner);
@@ -1669,6 +1745,10 @@ struct CallRebound {
     headers: FxHashMap<ExprIdx, Box<[Name]>>,
     /// Per call expression, for intra-expression invalidation in `narrowed_type_at`.
     calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Statements containing a non-constructor, non-guard call or `Выполнить`.
+    module_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a non-constructor, non-guard call.
+    module_mutating_headers: FxHashSet<ExprIdx>,
 }
 
 /// The names a call in each evaluation point, or `Выполнить`, may write back.
@@ -1692,27 +1772,57 @@ fn call_rebound_names(
     let body = flow.body();
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
+    // Map contextual `fold_lower` spellings (from `reaching_defs`) back to canonical `NormName`
+    // spellings when a body contains identifiers outside the ASCII/Cyrillic fast path (such as
+    // Greek final sigma `ΟΣ` → `ος` vs `NormName` `οσ`).
+    let mut lower_to_norm: FxHashMap<String, Vec<Name>> = FxHashMap::default();
+    let mut record_spelling = |raw: &str| {
+        if !raw.chars().all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'))
+        {
+            let norm = Name::new(intern::NormName::intern(raw).as_str());
+            let entry = lower_to_norm.entry(raw.fold_lower()).or_default();
+            if !entry.contains(&norm) {
+                entry.push(norm);
+            }
+        }
+    };
+    for (_, expr) in body.exprs_iter() {
+        if let Expr::Path(n) = expr {
+            record_spelling(n.as_str());
+        }
+    }
+    for (_, b) in body.bindings_iter() {
+        record_spelling(b.name.as_str());
+    }
+
     let mut call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
     let mut names_at = |point: EvalPoint,
                         roots: &[&hir_def::body::events::EvalRoot],
                         exec: bool|
-     -> Box<[Name]> {
+     -> (Box<[Name]>, bool) {
         let mut names: FxHashSet<Name> = FxHashSet::default();
         for def in defs.writes_at_point(point) {
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
                 continue;
             }
-            let folded = Name::new(&def.var_name);
-            names.insert(folded.clone());
-            if let DefSite::MayWrite(id) = def.def_site {
-                if let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind)
-                {
-                    call_map.entry(call.to_idx()).or_default().insert(folded);
+            let mapped: Vec<Name> =
+                lower_to_norm.get(def.var_name.as_str()).cloned().unwrap_or_else(|| {
+                    vec![Name::new(intern::NormName::intern(&def.var_name).as_str())]
+                });
+            for folded in mapped {
+                names.insert(folded.clone());
+                if let DefSite::MayWrite(id) = def.def_site {
+                    if let Some(WriteEventKind::Argument { call, .. }) =
+                        defs.write(id).map(|w| w.kind)
+                    {
+                        call_map.entry(call.to_idx()).or_default().insert(folded);
+                    }
                 }
             }
         }
+        let mut has_mutating_call = false;
         if !module_vars.is_empty() {
-            let mut has_mutating_call = exec;
+            has_mutating_call = exec;
             for root in roots {
                 for c in root.calls.iter() {
                     if !matches!(body.expr(c.call), Expr::New { .. })
@@ -1726,11 +1836,8 @@ fn call_rebound_names(
                     }
                 }
             }
-            if has_mutating_call {
-                names.extend(module_vars.iter().cloned());
-            }
         }
-        names.into_iter().collect::<Vec<_>>().into_boxed_slice()
+        (names.into_iter().collect::<Vec<_>>().into_boxed_slice(), has_mutating_call)
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
@@ -1739,17 +1846,24 @@ fn call_rebound_names(
         }
         let stmt_roots: Vec<_> =
             events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
-        let names = names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
+        let (names, mutates_module) =
+            names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
         if !names.is_empty() {
             rebound.stmts.insert(events.stmt.to_idx(), names);
+        }
+        if mutates_module {
+            rebound.module_mutating_stmts.insert(events.stmt.to_idx());
         }
         for root in events.roots.iter() {
             if !matches!(root.point, EvalPoint::Header(_)) {
                 continue;
             }
-            let names = names_at(root.point, &[root], false);
+            let (names, mutates_module) = names_at(root.point, &[root], false);
             if !names.is_empty() {
                 rebound.headers.insert(root.root.to_idx(), names);
+            }
+            if mutates_module {
+                rebound.module_mutating_headers.insert(root.root.to_idx());
             }
         }
     }
@@ -5205,6 +5319,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ty_difference_subtracts_this_object_for_matching_metadata_object_type() {
+        let db = kdb();
+        let obj = db.mk_this_object(
+            bsl_types::kind::ConfigId::Root,
+            bsl_types::facet::MdoRefFacet::new(
+                bsl_metadata::MdoType::Catalog,
+                "Номенклатура".to_string(),
+            ),
+        );
+        let checked = checked_type_by_name(&db, "СправочникОбъект.Номенклатура")
+            .expect("catalog object type must resolve");
+        let n = db.number(None, None);
+        assert_eq!(ty_difference(&db, &[obj, n], checked).as_ref(), &[n]);
     }
 }
 

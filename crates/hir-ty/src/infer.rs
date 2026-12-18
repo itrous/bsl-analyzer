@@ -2002,12 +2002,110 @@ pub(crate) fn shadowed_call_names(
 /// Visible module-level and application-module exported `Перем` variables referenced in a body.
 #[derive(Default, Clone)]
 pub(crate) struct SharedModuleVars {
-    /// Folded (`fold_lower`) spellings referenced in `body` for both current-module `Перем` and
-    /// application-module exported `Перем` (invalidated by any mutating call or `Выполнить`).
+    /// Canonical folded (`NormName::as_str`) names referenced in `body` for both current-module
+    /// `Перем` and application-module exported `Перем` (invalidated by any mutating call or
+    /// `Выполнить`).
     pub(crate) call_mutable: FxHashSet<Name>,
-    /// Current-module `Перем` declarations referenced in `body`, keyed by their `NormName` to
-    /// their `fold_lower` spellings in `body` (also invalidated by self-object field writes).
-    pub(crate) own_by_norm: FxHashMap<NormName, Vec<Name>>,
+    /// Current-module `Перем` declarations referenced in `body` (also invalidated by self-object
+    /// field writes).
+    pub(crate) own_by_norm: FxHashSet<NormName>,
+}
+
+type PreprocDecisionKey = (cfg_types::LocalRange, Option<cfg_types::LocalRange>);
+
+fn collect_local_bindings_stmts(
+    body: &Body,
+    stmts: &[StmtIdx],
+    dead_stmts: &FxHashSet<StmtIdx>,
+    decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>,
+    out: &mut FxHashSet<NormName>,
+) {
+    for &stmt_idx in stmts {
+        if dead_stmts.contains(&stmt_idx) {
+            continue;
+        }
+        match body.stmt_idx(stmt_idx) {
+            Stmt::VarDecl { bindings } => {
+                for &b in bindings.iter() {
+                    out.insert(NormName::intern(body.binding_idx(b).name.as_str()));
+                }
+            }
+            Stmt::For { var, body: inner, .. } | Stmt::ForEach { var, body: inner, .. } => {
+                out.insert(NormName::intern(body.binding_idx(*var).name.as_str()));
+                collect_local_bindings_stmts(body, inner, dead_stmts, decisions, out);
+            }
+            Stmt::While { body: inner, .. } => {
+                collect_local_bindings_stmts(body, inner, dead_stmts, decisions, out);
+            }
+            Stmt::If(if_stmt) => {
+                collect_local_bindings_stmts(
+                    body,
+                    &if_stmt.then_branch,
+                    dead_stmts,
+                    decisions,
+                    out,
+                );
+                for (_, branch) in if_stmt.elsif_branches.iter() {
+                    collect_local_bindings_stmts(body, branch, dead_stmts, decisions, out);
+                }
+                if let Some(branch) = &if_stmt.else_branch {
+                    collect_local_bindings_stmts(body, branch, dead_stmts, decisions, out);
+                }
+            }
+            Stmt::Try { body: inner, except } => {
+                collect_local_bindings_stmts(body, inner, dead_stmts, decisions, out);
+                collect_local_bindings_stmts(body, except, dead_stmts, decisions, out);
+            }
+            Stmt::PreprocIf(pre) => {
+                let Some(map) = decisions else {
+                    continue;
+                };
+                let then_key = (pre.condition_range, Some(pre.directive_range));
+                let then_val = map.get(&then_key).copied().flatten();
+                if then_val == Some(true) {
+                    collect_local_bindings_stmts(
+                        body,
+                        &pre.then_branch,
+                        dead_stmts,
+                        decisions,
+                        out,
+                    );
+                    continue;
+                }
+                let mut all_prior_false = then_val == Some(false);
+                let mut taken = false;
+                for (cond_range, dir_range, branch) in pre.elsif_branches.iter() {
+                    let key = (*cond_range, Some(*dir_range));
+                    let val = map.get(&key).copied().flatten();
+                    if all_prior_false && val == Some(true) {
+                        collect_local_bindings_stmts(body, branch, dead_stmts, decisions, out);
+                        taken = true;
+                        break;
+                    }
+                    all_prior_false &= val == Some(false);
+                }
+                if !taken && all_prior_false {
+                    if let Some(branch) = &pre.else_branch {
+                        collect_local_bindings_stmts(body, branch, dead_stmts, decisions, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Local bindings (parameters, `Перем`, loop variables) that are guaranteed active in `body` under
+/// `decisions` (or unconditionally across all compilation environments when `decisions` is `None`).
+pub(crate) fn active_local_bindings_for_preproc(
+    body: &Body,
+    dead_stmts: &FxHashSet<StmtIdx>,
+    decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>,
+) -> FxHashSet<NormName> {
+    let mut locals: FxHashSet<NormName> =
+        body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
+    collect_local_bindings_stmts(body, body.body_stmts_typed(), dead_stmts, decisions, &mut locals);
+    locals
 }
 
 /// Possible execution environments of `owner` in `file_id`, or `None` when the module's
@@ -2035,9 +2133,9 @@ pub(crate) fn owner_possible_env(
     }
 }
 
-/// Folded names of module-level `Перем` declarations and application-module exported variables
-/// actually referenced in `body` and not shadowed by a parameter or a live local binding
-/// (ignoring bindings declared only inside uncompiled preprocessor branches). Reads
+/// Canonical folded (`NormName::as_str`) names of module-level `Перем` declarations and
+/// application-module exported variables actually referenced in `body` and not unconditionally
+/// shadowed by a parameter or a local binding outside `#Если` branches. Reads
 /// `module_variable_names_query` and application-module interfaces so per-method Salsa queries
 /// do not take a whole-file `item_tree` or `module_bodies` dependency.
 pub(crate) fn module_variable_names(
@@ -2046,32 +2144,11 @@ pub(crate) fn module_variable_names(
     body: &Body,
     dead_stmts: &FxHashSet<StmtIdx>,
 ) -> SharedModuleVars {
-    let mut live_locals: FxHashSet<NormName> =
-        body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
-    for (stmt_id, stmt) in body.stmts_iter() {
-        if dead_stmts.contains(&stmt_id.to_idx()) {
-            continue;
-        }
-        match stmt {
-            Stmt::VarDecl { bindings } => {
-                for &b in bindings.iter() {
-                    live_locals.insert(NormName::intern(body.binding_idx(b).name.as_str()));
-                }
-            }
-            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
-                live_locals.insert(NormName::intern(body.binding_idx(*var).name.as_str()));
-            }
-            _ => {}
-        }
-    }
-    let mut referenced: FxHashMap<NormName, Vec<Name>> = FxHashMap::default();
+    let unconditional_locals = active_local_bindings_for_preproc(body, dead_stmts, None);
+    let mut referenced: FxHashSet<NormName> = FxHashSet::default();
     for (_, expr) in body.exprs_iter() {
         if let Expr::Path(name) = expr {
-            let entry = referenced.entry(NormName::intern(name.as_str())).or_default();
-            let folded = Name::new(&name.as_str().fold_lower());
-            if !entry.contains(&folded) {
-                entry.push(folded);
-            }
+            referenced.insert(NormName::intern(name.as_str()));
         }
     }
     if referenced.is_empty() {
@@ -2080,11 +2157,9 @@ pub(crate) fn module_variable_names(
     let mut out = SharedModuleVars::default();
     let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
     for var_name in declared.iter() {
-        if !live_locals.contains(var_name) {
-            if let Some(spellings) = referenced.get(var_name) {
-                out.call_mutable.extend(spellings.iter().cloned());
-                out.own_by_norm.insert(*var_name, spellings.clone());
-            }
+        if !unconditional_locals.contains(var_name) && referenced.contains(var_name) {
+            out.call_mutable.insert(Name::new(var_name.as_str()));
+            out.own_by_norm.insert(*var_name);
         }
     }
     let resolver = hir_def::resolver::Resolver::for_module(hir_def::ModuleId::new(file_id));
@@ -2094,106 +2169,56 @@ pub(crate) fn module_variable_names(
             && matches!(entry.definition, hir_def::resolver::GlobalExportDefinition::Variable(_))
         {
             let norm = NormName::intern(entry.name.as_str());
-            if !live_locals.contains(&norm) {
-                if let Some(spellings) = referenced.get(&norm) {
-                    out.call_mutable.extend(spellings.iter().cloned());
-                }
+            if !unconditional_locals.contains(&norm) && referenced.contains(&norm) {
+                out.call_mutable.insert(Name::new(norm.as_str()));
             }
         }
     }
     out
 }
 
-/// Normalized local names in `body` that may alias the current module's self object
-/// (`ЭтотОбъект` / `ThisObject` / `ЭтаФорма` / `ThisForm`), excluding self-names shadowed by
-/// parameters, live local bindings, live assignments, or module-level `Перем`, and following
-/// transitive assignments (`О = ЭтотОбъект; П = О;`) as well as `TypeKind::ThisObject`.
-pub(crate) fn self_object_aliases(
+/// Whether `base` in an assignment `base.<field> = ...` could evaluate to the current module's
+/// self object (`ЭтотОбъект` / `ЭтаФорма`) and therefore mutate an exported module-level `Перем`.
+///
+/// Only concrete types that can never be the module object (primitives, `Structure`, `Array`,
+/// `Map`, `ValueTable`, `Query`, etc.) rule out aliasing `ЭтотОбъект`; untyped expressions
+/// (`Unknown`/`Any`), `ThisObject`/`ThisManager`, metadata/form objects, or an unvisited
+/// expression (`None`) are conservatively treated as possible self-writes.
+pub(crate) fn expr_may_be_module_self(
     db: &dyn TypeKernelDb,
-    body: &Body,
-    dead_stmts: &FxHashSet<StmtIdx>,
-    own_module_var_norms: &FxHashSet<NormName>,
     expr_types: Option<&FxHashMap<ExprId, TypeId>>,
-) -> FxHashSet<NormName> {
-    let mut shadowed: FxHashSet<NormName> =
-        body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
-    for (stmt_id, stmt) in body.stmts_iter() {
-        if dead_stmts.contains(&stmt_id.to_idx()) {
-            continue;
-        }
-        match stmt {
-            Stmt::VarDecl { bindings } => {
-                for &b in bindings.iter() {
-                    shadowed.insert(NormName::intern(body.binding_idx(b).name.as_str()));
-                }
-            }
-            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
-                shadowed.insert(NormName::intern(body.binding_idx(*var).name.as_str()));
-            }
-            Stmt::Assign { target, .. } => {
-                if let Expr::Path(name) = body.expr_idx(*target) {
-                    shadowed.insert(NormName::intern(name.as_str()));
-                }
-            }
-            _ => {}
-        }
+    base: ExprIdx,
+) -> bool {
+    match expr_types.and_then(|map| map.get(&ExprId::from_idx(base)).copied()) {
+        Some(ty) => type_may_be_module_self(db, ty),
+        None => true,
     }
-    shadowed.extend(own_module_var_norms.iter().copied());
+}
 
-    let mut aliases: FxHashSet<NormName> = FxHashSet::default();
-    for raw in ["этотобъект", "thisobject", "этаформа", "thisform"] {
-        let norm = NormName::intern(raw);
-        if !shadowed.contains(&norm) {
-            aliases.insert(norm);
+pub(crate) fn type_may_be_module_self(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::Unknown
+        | TypeKind::Any
+        | TypeKind::ThisObject { .. }
+        | TypeKind::ThisManager { .. }
+        | TypeKind::MetadataRef(_)
+        | TypeKind::MetadataObject(_)
+        | TypeKind::ObjectManager(_)
+        | TypeKind::MetadataReference { .. } => true,
+        TypeKind::PlatformObject(facet) => {
+            let lower = facet.name.to_lowercase();
+            lower.contains("форма")
+                || lower.contains("form")
+                || lower.contains("модуль")
+                || lower.contains("module")
+                || lower.contains("обработкаобъект")
+                || lower.contains("отчетобъект")
+                || lower.contains("dataprocessorobject")
+                || lower.contains("reportobject")
         }
+        TypeKind::Union(arms) => arms.iter().any(|&arm| type_may_be_module_self(db, arm)),
+        _ => false,
     }
-    if let Some(types) = expr_types {
-        for (expr_id, expr) in body.exprs_iter() {
-            if let Expr::Path(name) = expr {
-                if let Some(&ty) = types.get(&expr_id) {
-                    let has_this_object = match db.lookup_type(ty) {
-                        TypeKind::ThisObject { .. } => true,
-                        TypeKind::Union(arms) => arms
-                            .iter()
-                            .any(|&arm| matches!(db.lookup_type(arm), TypeKind::ThisObject { .. })),
-                        _ => false,
-                    };
-                    if has_this_object {
-                        aliases.insert(NormName::intern(name.as_str()));
-                    }
-                }
-            }
-        }
-    }
-    fn expr_may_alias_self(body: &Body, expr: ExprIdx, aliases: &FxHashSet<NormName>) -> bool {
-        match body.expr_idx(expr) {
-            Expr::Path(name) => aliases.contains(&NormName::intern(name.as_str())),
-            Expr::Ternary { then_expr, else_expr, .. } => {
-                expr_may_alias_self(body, *then_expr, aliases)
-                    || expr_may_alias_self(body, *else_expr, aliases)
-            }
-            _ => false,
-        }
-    }
-    loop {
-        let mut grew = false;
-        for (stmt_id, stmt) in body.stmts_iter() {
-            if dead_stmts.contains(&stmt_id.to_idx()) {
-                continue;
-            }
-            if let Stmt::Assign { target, value } = stmt {
-                if let Expr::Path(lhs) = body.expr_idx(*target) {
-                    if expr_may_alias_self(body, *value, &aliases) {
-                        grew |= aliases.insert(NormName::intern(lhs.as_str()));
-                    }
-                }
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    aliases
 }
 
 /// Value flow through calls whose platform signature and receiver type are proved for this body.
@@ -3708,14 +3733,41 @@ impl<'db> InferenceContext<'db> {
         // `Перем СтрДлина` leaves `СтрДлина("abcd")` calling the platform function
         // (checked on 8.3.17 and 8.3.27).
         let key = NormName::intern(name.as_str());
+        let possible_env = self.possible_env;
+        let method_reachable_here = |decl: &hir_def::module_interface::MethodDecl| -> bool {
+            !decl.preproc_contradiction
+                && (possible_env.is_empty()
+                    || (decl.preproc_env | decl.preproc_undecided).intersects(possible_env))
+        };
         // Not through `resolve_name`: it answers `Builtin` first, and every name
         // worth asking about here — `Тип` above all — is precisely a builtin, so
         // the module would never be consulted.
         let resolver = self.get_resolver();
-        if resolver.resolve_module_method(self.db, name).is_some() {
-            return true;
+        if let Some(first) = resolver.resolve_module_method(self.db, name) {
+            let mut modules = vec![first.module];
+            if let Some(base) = self.weaving_base {
+                if base != first.module {
+                    modules.push(base);
+                }
+            }
+            for module in modules {
+                let mut ordinal = 0u32;
+                while let Some(decl) = self.db.interface_method(hir_def::MethodId {
+                    module,
+                    local_id: hir_def::MethodKey { name: key, ordinal },
+                }) {
+                    if method_reachable_here(&decl) {
+                        return true;
+                    }
+                    ordinal += 1;
+                }
+            }
         }
-        self.global_export_map().contains_key(&key)
+        self.global_export_map().get(&key).is_some_and(|export| {
+            export.variants.iter().any(|v| {
+                self.db.interface_method(v.method).is_none_or(|decl| method_reachable_here(&decl))
+            })
+        })
     }
 
     fn record_notify_constructor_environment(
@@ -4962,7 +5014,30 @@ impl<'db> InferenceContext<'db> {
                 };
                 read_scope.is_none_or(|rs| write_scope.may_overlap(rs))
             };
-        let key = name.as_str().fold_lower();
+        let target_norm = NormName::intern(name.as_str());
+        let is_fast_ident = name
+            .as_str()
+            .chars()
+            .all(|c| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё'));
+        let mut keys = vec![name.as_str().fold_lower()];
+        if !is_fast_ident {
+            let mut add_spelling = |raw: &str| {
+                if NormName::intern(raw) == target_norm {
+                    let folded = raw.fold_lower();
+                    if !keys.contains(&folded) {
+                        keys.push(folded);
+                    }
+                }
+            };
+            for (_, expr) in self.body.exprs_iter() {
+                if let Expr::Path(n) = expr {
+                    add_spelling(n.as_str());
+                }
+            }
+            for (_, binding) in self.body.bindings_iter() {
+                add_spelling(binding.name.as_str());
+            }
+        }
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
         };
@@ -4974,12 +5049,15 @@ impl<'db> InferenceContext<'db> {
         else {
             return true;
         };
-        let Some(reaching) =
-            crate::possible_writes::defs_reaching_read(&self.body, &defs, &key, read, use_stmt)
-        else {
-            return true;
-        };
-        let mut pending = reaching;
+        let mut pending = Vec::new();
+        for key in &keys {
+            let Some(reaching) =
+                crate::possible_writes::defs_reaching_read(&self.body, &defs, key, read, use_stmt)
+            else {
+                return true;
+            };
+            pending.extend(reaching);
+        }
         let mut visited_non_rebinds: FxHashSet<StmtId> = FxHashSet::default();
         while let Some(def) = pending.pop() {
             let id = match def.def_site {
@@ -5006,11 +5084,13 @@ impl<'db> InferenceContext<'db> {
                         // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
                         // definitions of the base name in reaching definitions; walk through them
                         // to inspect the definitions and call writes that reached this statement.
-                        let Some(prior) = defs.defs_for_var_at_stmt(&key, stmt_id) else {
-                            return true;
-                        };
-                        pending.extend(prior);
-                        pending.extend(defs.possible_writes_at(EvalPoint::Stmt(stmt_id), &key));
+                        for key in &keys {
+                            let Some(prior) = defs.defs_for_var_at_stmt(key, stmt_id) else {
+                                return true;
+                            };
+                            pending.extend(prior);
+                            pending.extend(defs.possible_writes_at(EvalPoint::Stmt(stmt_id), key));
+                        }
                     }
                     continue;
                 }
@@ -5093,33 +5173,6 @@ impl<'db> InferenceContext<'db> {
         let is_app_global_var =
             !shadowed_by_local && !is_own_module_var && self.global_read_export(name).is_some();
         if is_own_module_var || is_app_global_var {
-            let target_norm = NormName::intern(name.as_str());
-            let self_aliases = if is_own_module_var {
-                let dead_stmts: FxHashSet<StmtIdx> = self
-                    .body
-                    .stmts_iter()
-                    .filter_map(|(stmt_id, _)| {
-                        (!stmt_may_coexist(&self.body_stmt_scopes, stmt_id))
-                            .then_some(stmt_id.to_idx())
-                    })
-                    .collect();
-                let own_norms: FxHashSet<NormName> = hir_def::module_variable_names_query(
-                    self.db,
-                    base_db::FileIdInput::new(self.db, self.context_file_id),
-                )
-                .iter()
-                .copied()
-                .collect();
-                self_object_aliases(
-                    self.db,
-                    &self.body,
-                    &dead_stmts,
-                    &own_norms,
-                    Some(&self.expr_types),
-                )
-            } else {
-                FxHashSet::default()
-            };
             for stmt_events in defs.events().stmts() {
                 if !stmt_may_coexist(&self.body_stmt_scopes, stmt_events.stmt) {
                     continue;
@@ -5130,13 +5183,11 @@ impl<'db> InferenceContext<'db> {
                 if is_own_module_var {
                     if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
                         if let Expr::Field { base, field } = self.body.expr_idx(*target) {
-                            if let Expr::Path(base_name) = self.body.expr_idx(*base) {
-                                if self_aliases.contains(&NormName::intern(base_name.as_str()))
-                                    && NormName::intern(field.as_str()) == target_norm
-                                    && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
-                                {
-                                    return true;
-                                }
+                            if NormName::intern(field.as_str()) == target_norm
+                                && expr_may_be_module_self(self.db, Some(&self.expr_types), *base)
+                                && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
+                            {
+                                return true;
                             }
                         }
                     }

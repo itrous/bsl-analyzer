@@ -1716,3 +1716,182 @@ fn a_this_object_write_invalidates_a_module_variable_with_greek_final_sigma() {
         "writing ЭтотОбъект.ΟΣ must invalidate module variable ΟΣ with Greek final sigma"
     );
 }
+
+#[test]
+fn a_one_sided_overwrite_does_not_restore_the_base_parameter_type() {
+    let text = "// Параметры:\n\
+                //   Х - Неопределено, Структура:\n\
+                //    * Адрес - Строка - адрес.\n\
+                Процедура Тест(Х, Флаг) Экспорт\n\
+                \tЕсли Флаг Тогда\n\
+                \t\tХ = 1;\n\
+                \tКонецЕсли;\n\
+                \tЕсли Х <> Неопределено Тогда\n\
+                \t\tА = Х;\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Union(_)),
+        "a one-sided overwrite must not collapse back to the documented base type: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_compound_self_receiver_write_cancels_narrowing_of_an_exported_module_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест() Экспорт
+    Контейнер = Новый Структура("Владелец", ЭтотОбъект);
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Контейнер.Владелец.Х = Новый Массив;
+        А = Х.ВГраница();
+        Б = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        Vec::<String>::new(),
+        "writing an exported module variable through a compound receiver holding ЭтотОбъект must cancel checked-receiver narrowing"
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "Б = Х;", "Б = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must also drop Структура after a compound self-receiver write"
+    );
+}
+
+#[test]
+fn a_local_declaration_in_another_preprocessor_branch_does_not_shadow_a_module_variable() {
+    let text = r#"
+Перем Х;
+
+Процедура Сменить()
+    Х = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+#Если ВнешнееСоединение Тогда
+    Перем Х;
+#Иначе
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить();
+        А = Х;
+    КонецЕсли;
+#КонецЕсли
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Unknown),
+        "a local Перем in an incompatible preprocessor branch must not suppress module-variable invalidation"
+    );
+}
+
+#[test]
+fn an_unreachable_preprocessor_function_does_not_shadow_builtin_type_of() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+#Если Сервер И Не Сервер Тогда
+Функция ТипЗнч(Знач П)
+    Возврат Тип("Число");
+КонецФункции
+#КонецЕсли
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "an unreachable preprocessor-contradiction function must not shadow platform ТипЗнч"
+    );
+}
+
+#[test]
+fn non_raising_assignments_at_try_start_survive_into_the_exception_handler() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Неопределено;
+    Попытка
+        Х = 1;
+        Р = 1 / 0;
+    Исключение
+        А = Х;
+    КонецПопытки;
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Number(_)),
+        "non-raising assignments before the first potentially failing statement must hold in Исключение: got {kind:?}"
+    );
+}
+
+#[test]
+fn server_and_not_server_preprocessor_blocks_do_not_mix_in_one_compilation() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = 1;
+#Если Сервер Тогда
+    Х = Неопределено;
+#КонецЕсли
+#Если Не Сервер Тогда
+    А = Х;
+#КонецЕсли
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Number(_)),
+        "Сервер and Не Сервер blocks cannot both compile in the same compilation unit: got {kind:?}"
+    );
+}
+
+#[test]
+fn a_later_self_alias_assignment_does_not_retroactively_cancel_an_earlier_field_write() {
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест() Экспорт
+    О = Новый Структура("Х", 0);
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        О.Х = 1;
+        А = Х;
+        О = ЭтотОбъект;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    let kind = kind_of_name_at(text, "А = Х;", "А = ".len());
+    assert!(
+        matches!(kind, hir::TypeKind::Structure(_)),
+        "a later assignment of ЭтотОбъект to О must not cancel narrowing after an earlier Structure field write: got {kind:?}"
+    );
+}
+
+#[test]
+fn greek_sigma_casing_variants_match_between_guard_and_assignment() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = "Процедура Тест(ΟΣ) Экспорт\n\
+                \tЕсли ТипЗнч(ΟΣ) = Тип(\"Структура\") Тогда\n\
+                \t\tοσ = Новый Массив;\n\
+                \t\tА = ΟΣ.ВГраница();\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    assert_eq!(
+        unresolved(text),
+        Vec::<String>::new(),
+        "assignment via οσ (U+03C3) must invalidate checked receiver ΟΣ (U+03A3)"
+    );
+}

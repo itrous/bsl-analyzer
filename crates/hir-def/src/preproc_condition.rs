@@ -210,7 +210,7 @@ impl PreprocCondition {
         }
     }
 
-    fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
+    pub fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
         self.eval_with_symbol(&|sym| sym.eval(env, server))
     }
 
