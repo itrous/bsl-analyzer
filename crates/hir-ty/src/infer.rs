@@ -2031,16 +2031,22 @@ pub(crate) fn module_variable_names(
             _ => {}
         }
     }
-    let mut referenced: FxHashSet<NormName> = FxHashSet::default();
+    let mut referenced: FxHashMap<NormName, Vec<Name>> = FxHashMap::default();
     for (_, expr) in body.exprs_iter() {
         if let Expr::Path(name) = expr {
-            referenced.insert(NormName::intern(name.as_str()));
+            let entry = referenced.entry(NormName::intern(name.as_str())).or_default();
+            let folded = Name::new(&name.as_str().fold_lower());
+            if !entry.contains(&folded) {
+                entry.push(folded);
+            }
         }
     }
     let mut vars = FxHashSet::default();
     for var_name in declared.iter() {
-        if referenced.contains(var_name) && !live_locals.contains(var_name) {
-            vars.insert(Name::new(var_name.as_str()));
+        if !live_locals.contains(var_name) {
+            if let Some(spellings) = referenced.get(var_name) {
+                vars.extend(spellings.iter().cloned());
+            }
         }
     }
     vars
@@ -4783,23 +4789,31 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Whether `name` is declared as a parameter or in at least one compiled statement of `body`
-    /// (ignoring `Перем`/`Для`/`Для Каждого` bindings that appear only in dead preprocessor
-    /// branches).
-    fn live_body_declares_binding(&self, name: &Name) -> bool {
+    /// whose compilation environment can overlap `read_scope` (when given).
+    fn live_body_declares_binding_at(
+        &self,
+        name: &Name,
+        read_scope: Option<CompileEnvScope>,
+    ) -> bool {
         let key = NormName::intern(name.as_str());
         self.param_names.contains(&key)
-            || self
-                .body_binding_scopes
-                .get(&key)
-                .is_some_and(|scopes| scopes.iter().any(|s| s.is_some()))
+            || self.body_binding_scopes.get(&key).is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .any(|s| s.is_some_and(|ws| read_scope.is_none_or(|rs| ws.may_overlap(rs))))
+            })
+    }
+
+    fn live_body_declares_binding(&self, name: &Name) -> bool {
+        self.live_body_declares_binding_at(name, None)
     }
 
     /// Whether the value `name` holds at `read` may differ from the one the `Если` branch
     /// guard tested: a definition made after the guard reaches the read along an executable CFG
     /// path without re-testing the guard (direct assignment, loop-variable binding, call/Execute
-    /// may-write, or — for a module variable — any call that can mutate module state). Without a
-    /// reaching-definitions solution or CFG region an absence of writes is unproven, so it
-    /// answers true.
+    /// may-write, or — for a module variable — any call or `ЭтотОбъект.<name>` write that can
+    /// mutate module state). Without a reaching-definitions solution or CFG region an absence of
+    /// writes is unproven, so it answers true.
     fn name_rewritten_within_branch(
         &mut self,
         read: ExprId,
@@ -4813,6 +4827,14 @@ impl<'db> InferenceContext<'db> {
         if hir_def::body::events::hir_suppressed(&self.body) {
             return true;
         }
+        let read_scope = self.body_stmt_scopes.get(&use_stmt).copied();
+        let stmt_may_coexist =
+            |scopes: &FxHashMap<StmtId, CompileEnvScope>, stmt: StmtId| -> bool {
+                let Some(write_scope) = scopes.get(&stmt).copied() else {
+                    return false;
+                };
+                read_scope.is_none_or(|rs| write_scope.may_overlap(rs))
+            };
         let key = name.as_str().fold_lower();
         let Some(defs) = self.executable_reaching_defs() else {
             return true;
@@ -4836,7 +4858,7 @@ impl<'db> InferenceContext<'db> {
             let id = match def.def_site {
                 DefSite::Assignment(stmt) => {
                     let stmt_id = StmtId::from_raw(stmt);
-                    if !self.body_stmt_scopes.contains_key(&stmt_id) {
+                    if !stmt_may_coexist(&self.body_stmt_scopes, stmt_id) {
                         continue;
                     }
                     if !region.stmt_can_precede_read(&cfg, stmt_id) {
@@ -4874,7 +4896,7 @@ impl<'db> InferenceContext<'db> {
                         }
                         _ => None,
                     });
-                    if loop_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
+                    if loop_stmt.is_some_and(|s| !stmt_may_coexist(&self.body_stmt_scopes, s)) {
                         continue;
                     }
                     if region.loop_binding_in_region(&cfg, binding) {
@@ -4892,7 +4914,7 @@ impl<'db> InferenceContext<'db> {
                 EvalPoint::Stmt(stmt) => Some(stmt),
                 EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
             };
-            if write_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
+            if write_stmt.is_some_and(|s| !stmt_may_coexist(&self.body_stmt_scopes, s)) {
                 continue;
             }
             let writes_after = match write.kind {
@@ -4935,16 +4957,30 @@ impl<'db> InferenceContext<'db> {
             }
         }
         // A module variable (even one sharing a name with a platform built-in) can be mutated by
-        // any call or `Выполнить` along an executable path between the guard and the read.
-        let is_module_var = !self.live_body_declares_binding(name)
+        // any call, `Выполнить`, or `ЭтотОбъект.<name> = ...` write along an executable path
+        // between the guard and the read.
+        let is_module_var = !self.live_body_declares_binding_at(name, read_scope)
             && self.get_resolver().resolve_module_variable(self.db, name).is_some();
         if is_module_var {
+            let target_norm = NormName::intern(name.as_str());
             for stmt_events in defs.events().stmts() {
-                if !self.body_stmt_scopes.contains_key(&stmt_events.stmt) {
+                if !stmt_may_coexist(&self.body_stmt_scopes, stmt_events.stmt) {
                     continue;
                 }
                 if stmt_events.execute && region.stmt_can_precede_read(&cfg, stmt_events.stmt) {
                     return true;
+                }
+                if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
+                    if let Expr::Field { base, field } = self.body.expr_idx(*target) {
+                        if let Expr::Path(base_name) = self.body.expr_idx(*base) {
+                            if is_self_name(&base_name.as_str().fold_lower())
+                                && NormName::intern(field.as_str()) == target_norm
+                                && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
                 for root in &stmt_events.roots {
                     for c in &root.calls {
@@ -7153,7 +7189,8 @@ impl<'db> InferenceContext<'db> {
     /// `true` only while this read is the callee of a bare call and the call
     /// channel leaves that callee undiagnosed.
     fn bare_callee_spared_by_call_channel(&self, name: &hir_def::Name) -> bool {
-        self.reading_bare_call_callee && self.implicit_receiver_call_is_silent(name)
+        self.reading_bare_call_callee
+            && (self.bare_module_method_exists(name) || self.implicit_receiver_call_is_silent(name))
     }
 
     fn resolve_bare_name(

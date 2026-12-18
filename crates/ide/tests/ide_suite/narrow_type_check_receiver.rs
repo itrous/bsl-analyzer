@@ -1464,3 +1464,142 @@ fn unused_module_variables_do_not_inflate_rebound_calls() {
         "module variables not referenced in the method must not populate rebound_calls"
     );
 }
+
+#[test]
+fn a_dead_preprocessor_branch_is_excluded_from_cfg_join() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Неопределено;
+#Если Сервер И Не Сервер Тогда
+    Х = 1;
+#Иначе
+    Х = 1;
+#КонецЕсли
+    А = Х;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Number(_)),
+        "a dead preprocessor branch must not leak the pre-branch type into the join after #КонецЕсли"
+    );
+}
+
+#[test]
+fn a_this_object_write_cancels_narrowing_of_an_exported_module_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест() Экспорт
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        ЭтотОбъект.Х = Новый Массив;
+        А = Х.ВГраница();
+        Б = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        Vec::<String>::new(),
+        "writing ЭтотОбъект.Х must cancel the checked Структура type on Х"
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "Б = Х;", "Б = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must also drop Структура after ЭтотОбъект.Х = ..."
+    );
+}
+
+#[test]
+fn a_confirming_type_check_preserves_structure_fields() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Новый Структура("Ключ", 1);
+    До = Х;
+    Если ТипЗнч(Х) <> Тип("Структура") Тогда
+        Возврат;
+    КонецЕсли;
+    После = Х;
+КонецПроцедуры
+"#;
+    for marker in ["До = ", "После = "] {
+        assert!(
+            matches!(
+                kind_of_name_at(text, &format!("{marker}Х;"), marker.len()),
+                hir::TypeKind::Structure(f) if f.fields.is_some()
+            ),
+            "confirming ТипЗнч(Х) <> Тип(\"Структура\") must keep structure fields at {marker}"
+        );
+    }
+}
+
+#[test]
+fn a_by_ref_call_in_right_operand_of_comparison_does_not_cancel_left_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Функция Изм(П)
+    П = 1;
+    Возврат 0;
+КонецФункции
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        А = Х.НесуществующийМетод() = Изм(Х);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "a call in the right operand of `=` runs after the receiver in the left operand"
+    );
+}
+
+#[test]
+fn a_module_variable_with_greek_final_sigma_is_invalidated_on_call() {
+    let text = r#"
+Перем ΟΣ;
+
+Процедура Сменить()
+    ΟΣ = Новый Массив;
+КонецПроцедуры
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(ΟΣ) = Тип("Структура") Тогда
+        Сменить();
+        А = ΟΣ;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_ident_at(text, "ΟΣ", "А = ΟΣ;", "А = ".len()), hir::TypeKind::Unknown),
+        "module-variable invalidation must match fold_lower normalization for Greek final sigma"
+    );
+}
+
+#[test]
+fn a_for_loop_header_propagates_body_mutations_to_exception_handler() {
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) <> Тип("Число") Тогда
+        Возврат;
+    КонецЕсли;
+    Попытка
+        Для Сч = 1 По 2 Цикл
+            Х = Неопределено;
+            Сч = Неопределено;
+        КонецЦикла;
+    Исключение
+        А = Х;
+    КонецПопытки;
+КонецПроцедуры
+"#;
+    assert!(
+        !matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Number(_)),
+        "an exception on loop-header re-entry must carry body mutations into Исключение"
+    );
+}

@@ -406,6 +406,9 @@ pub(crate) struct NarrowingTransfer<'db> {
     dead_headers: FxHashSet<ExprIdx>,
     /// Loop variable bindings belonging to loops in `dead_stmts`.
     dead_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Visible module-level `Перем` names (folded via `fold_name`) referenced in the body, so
+    /// self-qualified writes (`ЭтотОбъект.<name> = ...`) invalidate their narrowing.
+    module_vars: FxHashSet<Name>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
     /// standalone `narrow_body` when `call_rebound` from inference is unavailable).
     syntactic_property_outputs: bool,
@@ -425,6 +428,7 @@ impl<'db> NarrowingTransfer<'db> {
             dead_stmts: FxHashSet::default(),
             dead_headers: FxHashSet::default(),
             dead_loop_vars: FxHashSet::default(),
+            module_vars: FxHashSet::default(),
             syntactic_property_outputs: true,
         }
     }
@@ -436,6 +440,11 @@ impl<'db> NarrowingTransfer<'db> {
 
     fn with_shadowed_guard_callees(mut self, shadowed: FxHashSet<Name>) -> Self {
         self.shadowed_guard_callees = shadowed;
+        self
+    }
+
+    fn with_module_vars(mut self, module_vars: FxHashSet<Name>) -> Self {
+        self.module_vars = module_vars;
         self
     }
 
@@ -701,6 +710,7 @@ impl<'db> NarrowingTransfer<'db> {
         on_change: &mut impl FnMut(&Name, &NarrowValue),
     ) {
         if self.dead_stmts.contains(&stmt_idx) {
+            *state = NarrowState::unreachable_bottom();
             return;
         }
         if self.syntactic_property_outputs {
@@ -725,21 +735,49 @@ impl<'db> NarrowingTransfer<'db> {
             });
         }
         if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
-            if let Expr::Path(name) = body.expr_idx(*target) {
-                if self.rejected_targets.contains(target) {
-                    return;
+            match body.expr_idx(*target) {
+                Expr::Path(name) => {
+                    if self.rejected_targets.contains(target) {
+                        return;
+                    }
+                    if self.form_member_targets.contains(target) {
+                        Self::set_and_notify(
+                            state,
+                            fold_name(name),
+                            NarrowValue::Opaque(Box::new([])),
+                            on_change,
+                        );
+                        return;
+                    }
+                    let next = self.infer_rhs_value(*value, state, body);
+                    Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
-                if self.form_member_targets.contains(target) {
-                    Self::set_and_notify(
-                        state,
-                        fold_name(name),
-                        NarrowValue::Opaque(Box::new([])),
-                        on_change,
-                    );
-                    return;
+                Expr::Field { base, field } if !self.module_vars.is_empty() => {
+                    if let Expr::Path(base_name) = body.expr_idx(*base) {
+                        let base_lower = base_name.as_str().fold_lower();
+                        if matches!(
+                            base_lower.as_str(),
+                            "этотобъект" | "thisobject" | "этаформа" | "thisform"
+                        ) {
+                            let field_norm = intern::NormName::intern(field.as_str());
+                            let matching: Vec<Name> = self
+                                .module_vars
+                                .iter()
+                                .filter(|mv| intern::NormName::intern(mv.as_str()) == field_norm)
+                                .cloned()
+                                .collect();
+                            for folded in matching {
+                                Self::set_and_notify(
+                                    state,
+                                    folded,
+                                    NarrowValue::Opaque(Box::new([])),
+                                    on_change,
+                                );
+                            }
+                        }
+                    }
                 }
-                let next = self.infer_rhs_value(*value, state, body);
-                Self::set_and_notify(state, fold_name(name), next, on_change);
+                _ => {}
             }
         }
     }
@@ -777,8 +815,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         }
         let mut new_state = state.clone();
         if self.dead_headers.contains(&expr_id.to_idx()) {
-            new_state.pending_guard = None;
-            return new_state;
+            return NarrowState::unreachable_bottom();
         }
         if self.syntactic_property_outputs {
             Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
@@ -838,10 +875,18 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         state: &mut NarrowState,
         body: &Body,
     ) {
-        if state.unreachable || self.dead_loop_vars.contains(&loop_var) {
+        if state.unreachable {
+            return;
+        }
+        if self.dead_loop_vars.contains(&loop_var) {
+            *state = NarrowState::unreachable_bottom();
             return;
         }
         Self::forget_name(state, &body.binding(loop_var).name);
+        state.exceptional = Some(match &state.exceptional {
+            Some(prev) => merge_narrow_maps(prev, &state.narrowed),
+            None => state.narrowed.clone(),
+        });
     }
 
     fn transfer_try_entry(
@@ -904,7 +949,7 @@ fn insert_if_informative(state: &mut NarrowState, var: &Name, arms: Box<[TypeId]
     }
 }
 
-fn arm_set_from_type_id(db: &dyn TypeKernelDb, id: TypeId) -> Box<[TypeId]> {
+fn arm_set_from_type_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> Box<[TypeId]> {
     let arms: Vec<TypeId> = match db.lookup_type(id) {
         TypeKind::Union(members) => members.iter().copied().collect(),
         TypeKind::Unknown | TypeKind::Never | TypeKind::Any => Vec::new(),
@@ -913,7 +958,7 @@ fn arm_set_from_type_id(db: &dyn TypeKernelDb, id: TypeId) -> Box<[TypeId]> {
     normalize_arms(db, arms)
 }
 
-fn normalize_arms(db: &dyn TypeKernelDb, arms: Vec<TypeId>) -> Box<[TypeId]> {
+fn normalize_arms<DB: TypeKernelDb + ?Sized>(db: &DB, arms: Vec<TypeId>) -> Box<[TypeId]> {
     let mut arms: Vec<TypeId> = arms
         .into_iter()
         .filter(|id| {
@@ -950,8 +995,8 @@ fn fold_name(n: &Name) -> Name {
 /// refinement of it (a query result carrying its columns, a batch result vs `Массив`), qualified
 /// metadata types differing only in object-name casing, and primitives differing only in
 /// qualifiers are the same runtime type.
-pub(crate) fn is_same_runtime_type(
-    db: &dyn TypeKernelDb,
+pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
     candidate: TypeId,
     proven: TypeId,
 ) -> bool {
@@ -1080,6 +1125,9 @@ impl NarrowSolution {
                     for (idx, &stmt_id) in block.statements().iter().enumerate() {
                         let pos = idx as u32;
                         stmt_pos.insert(stmt_id.to_idx(), pos);
+                        if state.unreachable {
+                            break;
+                        }
                         transfer.apply_stmt_in_place(
                             stmt_id.to_idx(),
                             &mut state,
@@ -1192,7 +1240,7 @@ pub fn narrow_body(
         dataflow::DataflowSolver::new(cfg, body.clone(), NarrowingTransfer::new(db, base_types));
     solver.set_bottom_factory(NarrowState::unreachable_bottom);
     solver.set_initial_state(NarrowState::new());
-    let result = solver.solve()?;
+    let result = solver.solve().filter(|r| r.converged())?;
     Some(NarrowSolution::new(&fold_transfer, body, result, FxHashMap::default()))
 }
 
@@ -1282,6 +1330,7 @@ pub fn narrow_query(
         .with_form_member_targets(form_member_targets.clone())
         .with_call_rebound(call_rebound.clone())
         .with_shadowed_guard_callees(shadowed_guard_callees.clone())
+        .with_module_vars(module_vars.clone())
         .with_dead_stmts(dead_stmts.clone(), body);
     let mut solver = dataflow::DataflowSolver::new(
         cfg,
@@ -1292,12 +1341,14 @@ pub fn narrow_query(
             .with_form_member_targets(form_member_targets)
             .with_call_rebound(call_rebound)
             .with_shadowed_guard_callees(shadowed_guard_callees)
+            .with_module_vars(module_vars)
             .with_dead_stmts(dead_stmts, body),
     );
     solver.set_bottom_factory(NarrowState::unreachable_bottom);
     solver.set_initial_state(NarrowState::new());
     let solved = solver
         .solve()
+        .filter(|r| r.converged())
         .map(|result| NarrowSolution::new(&fold_transfer, body, result, rebound_calls));
     let solve_ns = solve_start.elapsed().as_nanos();
 
@@ -2328,8 +2379,18 @@ impl GuardToReadRegion {
         use hir_def::body::events::EvalPoint;
 
         let same_expr_before = || {
-            !expr_covers_expr(body, call.to_idx(), read.to_idx())
-                && !crate::possible_writes::cannot_write_before_read(body, call, read)
+            let mut path = Vec::new();
+            if !path_to(body, self.read_root, read.to_idx(), &mut path) {
+                return !expr_covers_expr(body, call.to_idx(), read.to_idx())
+                    && !crate::possible_writes::cannot_write_before_read(body, call, read);
+            }
+            let mut events = Vec::new();
+            let mut all_shadowed = |_: &Name| true;
+            walk_expr_to_read(body, &path, &Name::new(""), &mut events, &mut all_shadowed);
+            events.into_iter().any(|event| match event {
+                ExprEvent::Hazard(node) => expr_covers_expr(body, node, call.to_idx()),
+                ExprEvent::Fact(..) => false,
+            })
         };
         match point {
             EvalPoint::Stmt(stmt) => {
@@ -2465,6 +2526,51 @@ pub fn apply_branch_guard(
     }
 }
 
+/// Preserves richer read-site refinements from `base` (such as `Структура` fields or `Запрос`
+/// columns) when `narrowed` only confirms the same bare runtime type.
+fn preserve_base_refinement<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    narrowed: TypeId,
+    base: TypeId,
+) -> TypeId {
+    let base_arms = arm_set_from_type_id(db, base);
+    if base_arms.is_empty() {
+        return narrowed;
+    }
+    let narrowed_arms = arm_set_from_type_id(db, narrowed);
+    if narrowed_arms.is_empty() {
+        return narrowed;
+    }
+    let mut out = Vec::with_capacity(narrowed_arms.len());
+    let mut changed = false;
+    for &arm in narrowed_arms.iter() {
+        let is_unrefined = match db.lookup_type(arm) {
+            TypeKind::Structure(f) => f.fields.is_none(),
+            TypeKind::Query { projections } => projections.is_empty(),
+            TypeKind::PlatformObject(_) => true,
+            _ => false,
+        };
+        if is_unrefined {
+            let matching: Vec<TypeId> = base_arms
+                .iter()
+                .copied()
+                .filter(|&b| b != arm && is_same_runtime_type(db, b, arm))
+                .collect();
+            if !matching.is_empty() {
+                out.extend(matching);
+                changed = true;
+                continue;
+            }
+        }
+        out.push(arm);
+    }
+    if changed {
+        narrowed_arms_type(db, &normalize_arms(db, out))
+    } else {
+        narrowed
+    }
+}
+
 pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     db: &DB,
     file_id: FileId,
@@ -2482,7 +2588,8 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     let Some(result) = db.narrow(file_id, owner) else {
         return base;
     };
-    narrowed_type_at(db, &result, body, expr_id.to_idx(), name).unwrap_or(base)
+    narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| preserve_base_refinement(db, narrowed, base))
 }
 
 /// [`narrow_or_base`] for callers that hold the body's dataflow result and
@@ -2498,7 +2605,9 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    index.narrowed_type_at(db, result, body, expr_id.to_idx(), name).unwrap_or(base)
+    index
+        .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| preserve_base_refinement(db, narrowed, base))
 }
 
 /// The vertex whose roots cover the expression, the statement of that vertex holding it when the
@@ -4797,6 +4906,42 @@ mod tests {
             "expected linear delta storage, got {}",
             result.recorded_statement_states()
         );
+    }
+
+    #[test]
+    fn non_converged_loop_does_not_publish_partial_narrowing() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let x = b.path("Х");
+        let one = b.alloc(Expr::Literal(Literal::Bool(true)));
+        let init = b.assign(x, one);
+        let a = b.path("А");
+        let read = b.path("Х");
+        let mut loop_body = vec![b.assign(a, read)];
+        for _ in 0..3400 {
+            let flag = b.path("Ф");
+            let t = b.path("Т");
+            let v = b.undefined();
+            let s = b.assign(t, v);
+            loop_body.push(b.if_then(flag, s));
+        }
+        let x2 = b.path("Х");
+        let v2 = b.undefined();
+        loop_body.push(b.assign(x2, v2));
+        let condition = b.path("Ф");
+        let w =
+            b.body.stmts_mut().alloc(Stmt::While { condition, body: loop_body.into_boxed_slice() });
+        b.set_top_level(vec![init, w]);
+        let cfg = Arc::new(
+            cfg::CfgBuilder::new().build_graph_from_hir(b.body.body_stmts_typed(), &b.body),
+        );
+        if let Some(r) = narrow_body(&db, &b.body, cfg, FxHashMap::default()) {
+            assert_ne!(
+                narrowed_type_at(&db, &r, &b.body, read, &Name::new("Х")),
+                Some(db.boolean()),
+                "an unconverged solver must not publish the first-iteration type as proven"
+            );
+        }
     }
 }
 
