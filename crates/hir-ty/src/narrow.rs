@@ -2135,7 +2135,7 @@ fn call_rebound_names(
 ///
 /// Method parameters are seeded from `binding_types` first (and marked seen even when untyped)
 /// so a later assignment in another branch cannot retroactively type an earlier untyped parameter
-/// read. Direct assignment targets are skipped because a target carries no read type; the first
+/// read. Plain assignment targets are skipped because a target carries no read type; the first
 /// read itself IS marked seen even when typed `Unknown`.
 fn build_base_types_for_body(
     db: &dyn TypeKernelDb,
