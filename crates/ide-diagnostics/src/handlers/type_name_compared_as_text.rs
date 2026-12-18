@@ -1,4 +1,4 @@
-use hir::{BinaryOp, Expr, ExprId, ExprIdx, IdConversion, Literal, LocalRange, ValueOrigin};
+use hir::{BinaryOp, Expr, ExprId, IdConversion, Literal, LocalRange, TextFact};
 
 use crate::define_metadata;
 use crate::metadata::*;
@@ -20,38 +20,67 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 
 const MESSAGE: &str = "Сравнение с текстом имени типа: текст зависит от языка интерфейса, сравнивать типы следует через Тип()";
 
-/// Reports a comparison (`=` / `<>`) of a string literal written in place with a value that is
-/// the text of a type name on EVERY path reaching the comparison. The text depends on the
-/// interface language, so the comparison silently stops matching when it changes.
-///
-/// The rule identifies nothing by the spelling of a function or a type: whether the operand is
-/// such a text is the answer of the value-origin walk (`BodyContext::value_origin`), which
-/// follows locals, branches and the functions the platform data marks as keeping the text of
-/// their argument. This file carries no name list, and a test of it keeps it so.
-///
-/// The finding is anchored on the operand when it is a call, otherwise on the comparison.
+// A type name always originates in a call in this body. Numeric search
+// comparisons are handled by the call scan, not by walking their operands.
+pub(super) fn comparison_operands(body: &hir::Body) -> Option<Vec<ExprId>> {
+    if !body.exprs_iter().any(|(_, expr)| matches!(expr, Expr::Call { .. })) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    let text_operand = |id| {
+        matches!(
+            body.expr_idx(id),
+            Expr::Path(_) | Expr::Call { .. } | Expr::Literal(Literal::String(_))
+        )
+    };
+    for (_, expr) in body.exprs_iter() {
+        if let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Eq | BinaryOp::Neq } = expr {
+            if text_operand(*lhs) && text_operand(*rhs) {
+                operands.extend([ExprId::from_idx(*lhs), ExprId::from_idx(*rhs)]);
+            }
+        }
+    }
+    Some(operands)
+}
+
+/// Comparing the text of a type name with a literal can silently stop matching after
+/// an interface language change. Both origins must be proven on every reaching path.
+/// A predicate already compares its arguments. A numeric search needs a separate
+/// comparison with a number, so only its parent can report it.
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::TypeNameComparedAsText;
-
     if ctx.is_disabled_with_metadata(code) {
         return;
     }
     let body = ctx.body();
+    let Some(operands) = comparison_operands(body) else { return };
+    let facts = ctx.text_comparison_facts(&operands);
     for (expr_id, expr) in body.exprs_iter() {
-        let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Eq | BinaryOp::Neq } = expr else { continue };
-        let operand = if is_string_literal(body, *rhs) {
-            *lhs
-        } else if is_string_literal(body, *lhs) {
-            *rhs
-        } else {
-            continue;
+        use BinaryOp::{Eq, Ge, Gt, Le, Lt, Neq};
+        let anchor = match expr {
+            Expr::Call { .. } if facts.get(&expr_id) == Some(&TextFact::PredicateSearch) => expr_id,
+            Expr::BinaryOp { lhs, rhs, op } if matches!(op, Eq | Neq | Lt | Le | Gt | Ge) => {
+                let (lhs, rhs) = (ExprId::from_idx(*lhs), ExprId::from_idx(*rhs));
+                let equality = matches!(op, Eq | Neq);
+                let anchor = |subject, other| match facts.get(&subject)? {
+                    TextFact::TypeNameText | TextFact::Prefix
+                        if equality && facts.get(&other) == Some(&TextFact::LiteralText) =>
+                    {
+                        let direct = matches!(body.expr(subject), Expr::Call { .. });
+                        Some(if direct { subject } else { expr_id })
+                    }
+                    TextFact::NumericSearch
+                        if matches!(body.expr(other), Expr::Literal(Literal::Number(_))) =>
+                    {
+                        Some(subject)
+                    }
+                    _ => None,
+                };
+                let Some(id) = anchor(lhs, rhs).or_else(|| anchor(rhs, lhs)) else { continue };
+                id
+            }
+            _ => continue,
         };
-        let operand = ExprId::from_idx(operand);
-        if !is_reportable(ctx.value_origin(operand)) {
-            continue;
-        }
-        let anchor =
-            if matches!(body.expr(operand), Expr::Call { .. }) { operand } else { expr_id };
         let Some(range) = ctx.source_map().expr_range(anchor) else { continue };
         acc.push(Diagnostic {
             code,
@@ -62,16 +91,4 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             fixes: vec![],
         });
     }
-}
-
-/// Only a proven type-name text is reported; no `Unproven` reason is. Even the weakest one,
-/// `RewriteDirectionUnknown`, leaves the value unproven: a call whose passing direction is not
-/// attested may have written something else into the local between the assignment and the
-/// comparison, so the text the comparison reads is not known to be a type name.
-fn is_reportable(origin: ValueOrigin) -> bool {
-    matches!(origin, ValueOrigin::TypeNameText)
-}
-
-fn is_string_literal(body: &hir::Body, idx: ExprIdx) -> bool {
-    matches!(body.expr(ExprId::from_idx(idx)), Expr::Literal(Literal::String(_)))
 }

@@ -210,6 +210,29 @@ impl BodyFlow {
         self.executable_reaching_defs_with_work(db, &mut |_| true)
     }
 
+    // A solution specialized to one set of preprocessor choices must not
+    // populate the shared all-environments cell.
+    pub(crate) fn compiled_reaching_defs(
+        &self,
+        db: &dyn HirDatabase,
+        choices: dataflow::reaching_defs::ExecutionChoices<'_>,
+    ) -> Option<Arc<ReachingDefsResult>> {
+        // The caller has checked jumps against the compiled labels. The
+        // generic refusal also scans jumps hidden in excluded branches.
+        if hir_def::body::events::statements_incomplete(&self.body) {
+            return None;
+        }
+        dataflow::reaching_defs::solve_executable_with_choices(
+            self.cfg(db),
+            &self.body,
+            self.events(db),
+            self.seeds_params(),
+            dataflow::reaching_defs::RecoveredBody::Solve,
+            choices,
+            &mut |_| true,
+        )
+    }
+
     /// [`BodyFlow::executable_reaching_defs`] that charges the solve's actual work
     /// to `spend` and stops when it refuses more. The index build, the entry state
     /// and every block visit are covered, so a caller's work budget also bounds a

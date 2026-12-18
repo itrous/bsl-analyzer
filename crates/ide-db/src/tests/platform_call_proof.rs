@@ -272,6 +272,86 @@ fn platform_call_proof_honors_weaving_base_siblings() {
 }
 
 #[test]
+fn text_facts_use_routed_bodies_and_base_shadowing() {
+    use crate::{AnalysisProvider, SalsaProvider};
+    use hir::{ExprId, TextFact};
+
+    let calls = "Name = String(TypeOf(1));\nPattern = NStr(\"en='D'\");\nMatch = StrStartsWith(Name, Pattern);\nPart = Left(Name, 1);";
+    for effective in [true, false] {
+        let source = if effective {
+            format!("&ИзменениеИКонтроль(\"Test\")\nФункция Changed()\n#Вставка\n{calls}\n#КонецВставки\nВозврат 0;\nКонецФункции")
+        } else {
+            format!("&Вместо(\"Test\")\nФункция Changed()\n{calls}\nВозврат 0;\nКонецФункции")
+        };
+        for shadow in ["", "Функция StrStartsWith(A, B)\nВозврат Ложь;\nКонецФункции\nФункция Left(A, B)\nВозврат A;\nКонецФункции"]
+        {
+            let mut fixture = Fixture::new(&source);
+            let base = fixture.module(
+                "base",
+                "Caller",
+                false,
+                &format!("Функция Test()\nВозврат 0;\nКонецФункции\n{shadow}"),
+            );
+            let file = fixture.caller;
+            let db = &fixture.db;
+            let provider = SalsaProvider::new(db, None);
+            let (provider, owner) = if effective {
+                (
+                    provider.with_effective(hir::EffectiveModuleId::new(db, base, file), file),
+                    fixture.owner(base, "Test"),
+                )
+            } else {
+                (
+                    provider.with_weaving(hir::WeavingModuleId::new(db, file, base), file),
+                    fixture.owner(file, "Changed"),
+                )
+            };
+            let bodies = provider.module_bodies(ModuleId::new(file));
+            let (_, body) = bodies
+                .iter_body_arcs()
+                .find(|(key, _)| DefWithBodyId::Method(*key) == owner)
+                .unwrap();
+            let call = |name| body.exprs_iter().find_map(|(id, expr)| {
+                let Expr::Call { callee, .. } = expr else { return None };
+                let Expr::Path(n) = body.expr(ExprId::from_idx(*callee)) else { return None };
+                (n.as_str() == name).then_some(id)
+            }).unwrap();
+            let predicate = call("StrStartsWith");
+            let prefix = call("Left");
+            let globals = provider.unshadowed_platform_global_calls(file, owner);
+            let facts = provider.text_comparison_facts(file, owner, body, &globals, &[prefix]);
+            for (id, fact) in [(predicate, TextFact::PredicateSearch), (prefix, TextFact::Prefix)] {
+                assert_eq!(facts.get(&id).copied(), shadow.is_empty().then_some(fact), "effective={effective} shadow={shadow} fact={fact:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_operations_leave_exception_effects_alone() {
+    for extra in ["", "XMLString(\"x\");"] {
+        let fixture = Fixture::new(&format!(
+            r#"Procedure Test()
+            Find("x", "x"); StrStartsWith("x", "x"); StrEndsWith("x", "x");
+            NStr("en='x'"); Left("x", 1); {extra}
+        EndProcedure"#
+        ));
+        let owner = fixture.owner(fixture.caller, "Test");
+        let effects =
+            hir_ty::infer::platform_call_effects(&fixture.db, fixture.caller, owner, None, None);
+        if extra.is_empty() {
+            assert!(effects.is_empty());
+        } else {
+            assert_eq!(effects.len(), 1);
+            assert_eq!(effects.values().next().unwrap().arguments_to_result, [0]);
+            let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
+            let DefWithBodyId::Method(key) = owner else { unreachable!() };
+            assert_eq!(effect_callees(bodies.body(key).unwrap(), effects), ["XMLString"]);
+        }
+    }
+}
+
+#[test]
 fn platform_call_effects_use_module_code_ids() {
     let fixture = Fixture::new("Failure = XMLString(\"failure\");\n");
     let effects = hir_ty::infer::platform_call_effects(

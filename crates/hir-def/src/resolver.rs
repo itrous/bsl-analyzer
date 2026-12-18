@@ -357,6 +357,7 @@ impl Resolver {
         };
         let mut exports = Vec::new();
         let mut gaps = Vec::new();
+        let mut torn_exports = Vec::new();
         for module_name in self.global_common_module_names(db) {
             let effective_is_global = db
                 .resolve_common_module(self_module.file_id, module_name.as_str())
@@ -381,6 +382,7 @@ impl Resolver {
             let mut seen_methods = rustc_hash::FxHashSet::default();
             let walk: crate::configs::BodySearch<()> = candidates.search(|module_id| {
                 let interface = db.module_interface_ref(module_id);
+                torn_exports.extend_from_slice(&interface.torn_exports);
                 for method in interface.exported_methods() {
                     if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
                         exports.push(GlobalExportEntry {
@@ -405,7 +407,7 @@ impl Resolver {
                 gaps.push(GlobalSurfaceGap::UnreadBody { module: module_name });
             }
         }
-        GlobalExports { entries: exports, gaps }
+        GlobalExports { entries: exports, gaps, torn_exports }
     }
 
     /// Exported methods and variables of application-context host modules visible
@@ -418,6 +420,7 @@ impl Resolver {
         };
         let mut exports = Vec::new();
         let mut gaps = Vec::new();
+        let mut torn_exports = Vec::new();
         for kind in crate::ApplicationModuleKind::ALL {
             let Some(bodies) =
                 db.resolve_application_module_file_candidates(self_module.file_id, kind)
@@ -430,6 +433,7 @@ impl Resolver {
             let walk: crate::BodySearch<()> = bodies.search_merged_surface(|module_id| {
                 let module_id = ModuleId::new(module_id);
                 let interface = db.module_interface_ref(module_id);
+                torn_exports.extend_from_slice(&interface.torn_exports);
                 for method in interface.exported_methods() {
                     if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
                         exports.push(GlobalExportEntry {
@@ -466,7 +470,7 @@ impl Resolver {
                 gaps.push(GlobalSurfaceGap::UnreadApplicationModule { kind });
             }
         }
-        GlobalExports { entries: exports, gaps }
+        GlobalExports { entries: exports, gaps, torn_exports }
     }
 
     pub fn resolve_assignment_target(
@@ -1108,6 +1112,8 @@ pub enum GlobalSurfaceGap {
 pub struct GlobalExports {
     pub entries: Vec<GlobalExportEntry>,
     pub gaps: Vec<GlobalSurfaceGap>,
+    /// Opaque exported headers can shadow a name but cannot resolve a call.
+    pub torn_exports: Vec<intern::NormName>,
 }
 
 impl GlobalExports {

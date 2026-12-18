@@ -14,12 +14,12 @@ use std::sync::Arc;
 
 use la_arena::{Arena, Idx};
 use rustc_hash::{FxHashMap, FxHashSet};
-use syntax::{Parse, SyntaxNode};
+use syntax::{Parse, SyntaxKind, SyntaxNode};
 use text_size::TextRange;
 
 use crate::conditional_tree::ConditionalTree;
 use crate::docs::{compute_variable_docs_with_node, MethodDocs, VariableDocs};
-use crate::execution_env::{conditional_env_info, EnvFlags};
+use crate::execution_env::{declaration_envs, EnvFlags, ModeEnvs};
 use crate::item_tree::{AnnotationKind, ItemTree, ModItem, Param};
 use crate::ty::doc_types::{parse_method_doc_types, MethodTypeHints};
 use crate::type_ref::TypeRef;
@@ -41,6 +41,8 @@ pub struct ModuleInterface {
     /// — name and ordinal among namesakes — is a lookup and an index.
     methods_by_name: FxHashMap<NormName, Vec<MethodSlot>>,
     variables_by_name: FxHashMap<NormName, Vec<VariableSlot>>,
+    torn_methods: FxHashSet<NormName>,
+    pub(crate) torn_exports: Vec<NormName>,
     /// Arena slot of each top-level item, indexed by the variable's positional
     /// `local_id`; `None` for a method's slot.
     variable_slots: Vec<Option<VariableSlot>>,
@@ -64,6 +66,8 @@ pub struct MethodDecl {
     /// Whether any enclosing module-level `#Если`/`#ИначеЕсли` condition is a
     /// boolean contradiction (false under every valuation of its symbols).
     pub preproc_contradiction: bool,
+    /// Availability when `Сервер` must agree between declaration and use.
+    pub preproc_modes: ModeEnvs,
     pub docs: Option<Arc<MethodDocs>>,
     pub return_type_ref: Option<TypeRef>,
 }
@@ -100,6 +104,20 @@ impl From<&Param> for ParamSymbol {
     }
 }
 
+// A shared Export may be parsed as a statement after the chosen header,
+// rather than attached to the declaration. Only trivia may separate it
+// from the group's closing directive.
+fn shared_export(
+    root: &SyntaxNode,
+    groups: &crate::conditional_tree::TornGroups,
+    range: TextRange,
+) -> bool {
+    let Some(end) = groups.overlap_end(range) else { return false };
+    std::iter::successors(root.token_at_offset(end).right_biased(), |t| t.next_token())
+        .find(|token| !token.kind().is_trivia())
+        .is_some_and(|token| token.kind() == SyntaxKind::KW_EXPORT)
+}
+
 impl ModuleInterface {
     /// Declarations of a parsed module. `conditionals` narrows each method's
     /// `preproc_env`; pass `None` when the file has no module-level `#Если`.
@@ -110,15 +128,56 @@ impl ModuleInterface {
         source_text: &str,
         conditionals: Option<&ConditionalTree>,
     ) -> Self {
-        let var_def_nodes: FxHashMap<TextRange, SyntaxNode> = parse
-            .syntax_node()
-            .descendants()
-            .filter(|n| n.kind() == syntax::SyntaxKind::VAR_DEF)
-            .map(|n| (n.text_range(), n))
-            .collect();
-        let comment_runs = syntax::comment_runs(&parse.syntax_node());
-
+        let root = parse.syntax_node();
         let mut interface = ModuleInterface::empty(module_id);
+        let mut var_def_nodes = FxHashMap::default();
+        let mut torn = None;
+        for node in root.descendants() {
+            match node.kind() {
+                SyntaxKind::VAR_DEF => {
+                    var_def_nodes.insert(node.text_range(), node);
+                }
+                SyntaxKind::PRE_TORN_IF_PART => {
+                    let groups =
+                        torn.get_or_insert_with(|| crate::conditional_tree::TornGroups::new(&root));
+                    // An omitted header has tokens but no item. Its name can
+                    // still shadow a global or supply a different signature.
+                    let mut tokens = node
+                        .descendants_with_tokens()
+                        .filter_map(|e| e.into_token())
+                        .filter(|t| !t.kind().is_trivia());
+                    let mut header = None;
+                    let mut after_parameters = false;
+                    while let Some(token) = tokens.next() {
+                        match token.kind() {
+                            SyntaxKind::KW_FUNCTION | SyntaxKind::KW_PROCEDURE => {
+                                header = tokens
+                                    .next()
+                                    .filter(|t| t.kind() == SyntaxKind::IDENT)
+                                    .map(|name| NormName::intern(name.text()));
+                                interface.torn_methods.extend(header);
+                            }
+                            SyntaxKind::KW_EXPORT if after_parameters => {
+                                interface.torn_exports.extend(header.take())
+                            }
+                            SyntaxKind::PRE_ELSIF
+                            | SyntaxKind::PRE_ELSE
+                            | SyntaxKind::PRE_END_IF
+                                if after_parameters
+                                    && header.is_some()
+                                    && shared_export(&root, groups, node.text_range()) =>
+                            {
+                                interface.torn_exports.extend(header.take());
+                            }
+                            _ => {}
+                        }
+                        after_parameters = token.kind() == SyntaxKind::R_PAREN;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let comment_runs = syntax::comment_runs(&root);
         let items = item_tree.top_level_items();
         interface.variable_slots = vec![None; items.len()];
 
@@ -128,6 +187,17 @@ impl ModuleInterface {
                 ModItem::Procedure(_) | ModItem::Function(_) => {
                     let method = item_tree.method_item(item).expect("a method item");
                     let method_id = MethodId { module: module_id, local_id: method.key() };
+                    if let Some(groups) = &torn {
+                        let signature =
+                            TextRange::new(method.source_range().start(), method.sig_end());
+                        if groups.overlaps(signature) {
+                            interface.torn_methods.insert(method.key().name);
+                        }
+                        if !method.is_export() && shared_export(&root, groups, method.name_range())
+                        {
+                            interface.torn_exports.push(method.key().name);
+                        }
+                    }
                     let docs = crate::docs::compute_method_docs(
                         &comment_runs,
                         item_tree,
@@ -184,7 +254,12 @@ impl ModuleInterface {
         is_export: bool,
         params: &[Param],
         directives: Box<[AnnotationKind]>,
-        (preproc_env, preproc_undecided, preproc_contradiction): (EnvFlags, EnvFlags, bool),
+        (preproc_env, preproc_undecided, preproc_contradiction, preproc_modes): (
+            EnvFlags,
+            EnvFlags,
+            bool,
+            ModeEnvs,
+        ),
         docs: Option<Arc<MethodDocs>>,
     ) -> MethodDecl {
         let hints = docs.as_deref().and_then(|d| parse_method_doc_types(&d.raw));
@@ -198,6 +273,7 @@ impl ModuleInterface {
             preproc_env,
             preproc_undecided,
             preproc_contradiction,
+            preproc_modes,
             return_type_ref: hints.as_ref().map(|h| h.ret.clone()),
             docs,
         }
@@ -313,7 +389,7 @@ impl ModuleInterface {
                         method.is_export(),
                         method.params(),
                         method.annotations().iter().map(|a| a.kind).collect(),
-                        (EnvFlags::ALL, EnvFlags::EMPTY, false),
+                        (EnvFlags::ALL, EnvFlags::EMPTY, false, ModeEnvs::ALL),
                         None,
                     );
                     interface.push_method(decl);
@@ -339,6 +415,8 @@ impl ModuleInterface {
     pub fn empty(module_id: ModuleId) -> Self {
         Self {
             module_id,
+            torn_methods: FxHashSet::default(),
+            torn_exports: Vec::new(),
             methods: Arena::new(),
             variables: Arena::new(),
             methods_by_name: FxHashMap::default(),
@@ -353,10 +431,10 @@ impl ModuleInterface {
 fn preproc_env(
     conditionals: Option<&ConditionalTree>,
     range: TextRange,
-) -> (EnvFlags, EnvFlags, bool) {
+) -> (EnvFlags, EnvFlags, bool, ModeEnvs) {
     match conditionals {
-        Some(tree) if !tree.is_empty() => conditional_env_info(tree, range),
-        _ => (EnvFlags::ALL, EnvFlags::EMPTY, false),
+        Some(tree) if !tree.is_empty() => declaration_envs(tree, range),
+        _ => (EnvFlags::ALL, EnvFlags::EMPTY, false, ModeEnvs::ALL),
     }
 }
 
@@ -388,6 +466,8 @@ pub(crate) fn module_interface_heap(v: &Arc<ModuleInterface>) -> usize {
 
     let i = &**v;
     let mut bytes = std::mem::size_of::<ModuleInterface>();
+    bytes += map_table_bytes::<NormName, ()>(i.torn_methods.len());
+    bytes += vec_bytes::<NormName>(i.torn_exports.len());
     bytes += vec_bytes::<Arc<MethodDecl>>(i.methods.len());
     for method in i.methods.values() {
         bytes += std::mem::size_of::<MethodDecl>();
@@ -488,6 +568,18 @@ pub fn module_misses_read_name_set_query<'db>(
 ) -> bool {
     let module_id = ModuleId::new(file_id_input.file_id(db));
     db.module_interface_ref(module_id).methods.len() <= NAME_SET_METHOD_LIMIT
+}
+
+/// Names for which conditional compilation left a method header incomplete
+/// or opaque. A reader checking for hidden declarations must not depend on
+/// the signatures of unrelated methods.
+#[salsa::tracked(heap_size = name_set_heap, returns(ref))]
+pub fn torn_method_names_query<'db>(
+    db: &'db dyn crate::DefDatabase,
+    file_id_input: base_db::FileIdInput<'db>,
+) -> Arc<FxHashSet<NormName>> {
+    let module_id = ModuleId::new(file_id_input.file_id(db));
+    Arc::new(db.module_interface_ref(module_id).torn_methods.clone())
 }
 
 /// The folded names of a module's methods.
@@ -604,6 +696,44 @@ mod tests {
             code,
             Some(&conditionals),
         )
+    }
+
+    #[test]
+    fn a_split_header_marks_both_method_names_without_adding_a_declaration() {
+        let module = interface("#If Server Then\nProcedure First(Val X)\n#Else\nProcedure Second(X)\n#EndIf\nEndProcedure\nProcedure Next()\nEndProcedure");
+        assert_eq!(
+            &module.torn_methods,
+            &FxHashSet::from_iter([NormName::intern("first"), NormName::intern("second")])
+        );
+        assert_eq!(module.method_count(), 2);
+    }
+
+    #[test]
+    fn shared_export_applies_only_to_headers_in_its_group() {
+        for condition in ["Server", "Not Server"] {
+            let code = format!(
+                "#If {condition} Then
+Procedure First(X)
+#Else
+Procedure Second(X)
+#EndIf
+// shared
+Export
+EndProcedure
+#If Server Then
+Procedure Third() Export
+#Else
+Procedure Private()
+#EndIf
+EndProcedure"
+            );
+            let module = interface(&code);
+            let mut names = module.torn_exports.clone();
+            names.extend(module.exported_methods().map(|method| method.id.local_id.name));
+            let expected = ["first", "second", "third"].map(NormName::intern);
+            assert_eq!(names.len(), expected.len(), "{condition}: {names:?}");
+            assert!(expected.iter().all(|name| names.contains(name)), "{condition}: {names:?}");
+        }
     }
 
     #[test]
