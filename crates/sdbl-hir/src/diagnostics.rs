@@ -44,6 +44,25 @@ pub enum SdblDiagnostic {
         range: TextRange,
     },
 
+    /// `ЗНАЧЕНИЕ(Вид.Объект.Имя)` naming a value the object does not have: an enumeration value
+    /// or a predefined item. The platform rejects the call with «Неверные параметры». `range`
+    /// is the name token alone.
+    UnknownPredefinedValue {
+        object_name: String,
+        value_name: String,
+        is_enum: bool,
+        range: TextRange,
+    },
+
+    /// A part of a `ОБЪЕДИНИТЬ` chain selecting a different number of columns than the first
+    /// part, which the platform rejects with «Разное количество полей в объединяемых запросах».
+    /// `range` covers the select list of the offending part.
+    UnionFieldCountMismatch {
+        expected: usize,
+        actual: usize,
+        range: TextRange,
+    },
+
     AmbiguousColumnRef {
         column_name: String,
         possible_tables: Vec<String>,
@@ -318,6 +337,12 @@ impl SdblDiagnostic {
             Self::UnknownField { table_name, field_name, .. } => {
                 format!("Поле '{}' не найдено в таблице '{}'", field_name, table_name)
             }
+            Self::UnionFieldCountMismatch { expected, actual, .. } => {
+                union_field_count_mismatch_message(*expected, *actual)
+            }
+            Self::UnknownPredefinedValue { object_name, value_name, is_enum, .. } => {
+                unknown_predefined_value_message(object_name, value_name, *is_enum)
+            }
             Self::InvalidVirtualTableParameters { table_name, problem, .. } => {
                 invalid_virtual_table_parameters_message(table_name, problem)
             }
@@ -467,6 +492,8 @@ impl SdblDiagnostic {
             Self::CalculationRegisterVirtualTableWithoutRecorder { range, .. } => *range,
             Self::InvalidVirtualTableParameters { range, .. } => *range,
             Self::UnknownField { range, .. } => *range,
+            Self::UnionFieldCountMismatch { range, .. } => *range,
+            Self::UnknownPredefinedValue { range, .. } => *range,
             Self::AmbiguousColumnRef { range, .. } => *range,
             Self::AmbiguousQualifiedHead { range, .. } => *range,
             Self::TypeMismatch { range, .. } => *range,
@@ -499,6 +526,8 @@ impl SdblDiagnostic {
         match self {
             Self::QueryToMissingMetadata { .. } => true,
             Self::UnknownField { .. } => true,
+            Self::UnionFieldCountMismatch { .. } => true,
+            Self::UnknownPredefinedValue { .. } => true,
             Self::InvalidVirtualTableParameters { .. } => true,
             Self::AmbiguousColumnRef { .. } => true,
             Self::AmbiguousQualifiedHead { .. } => true,
@@ -532,6 +561,29 @@ impl SdblDiagnostic {
             Self::UnlimitedStringUsage { .. } => true,
         }
     }
+}
+
+/// The one wording for a `ЗНАЧЕНИЕ` argument naming a value the object lacks, shared by the enum
+/// rendering and the `ide-diagnostics` handler.
+pub fn unknown_predefined_value_message(
+    object_name: &str,
+    value_name: &str,
+    is_enum: bool,
+) -> String {
+    let set = if is_enum {
+        "среди значений перечисления"
+    } else {
+        "среди предопределённых элементов"
+    };
+    format!("Значение \"{value_name}\" не найдено {set} \"{object_name}\"")
+}
+
+/// The one wording for a union part that selects a different number of columns, shared by the
+/// enum rendering and the `ide-diagnostics` handler.
+pub fn union_field_count_mismatch_message(expected: usize, actual: usize) -> String {
+    format!(
+        "Разное количество полей в объединяемых запросах: в первом запросе {expected}, в этом {actual}"
+    )
 }
 
 /// The one wording for a colliding qualifier head, shared by the enum rendering and by the

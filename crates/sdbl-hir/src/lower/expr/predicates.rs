@@ -32,11 +32,34 @@ impl LoweringContext<'_> {
                     let mut main_hir = self.lower_query(main_query, has_union_siblings, true);
                     self.scope.pop_frame();
 
+                    let mut union_hirs = Vec::new();
                     for union_query in queries.iter().skip(1) {
                         self.scope.push_frame();
                         let union_hir = self.lower_query(union_query, true, false);
                         self.scope.pop_frame();
-                        main_hir.diagnostics.extend(union_hir.diagnostics);
+                        union_hirs.push(union_hir);
+                    }
+
+                    let mismatches = {
+                        let members: Vec<&SdblHir> =
+                            std::iter::once(&main_hir).chain(union_hirs.iter()).collect();
+                        self.union_field_count_mismatches(&members)
+                    };
+                    for (index, diagnostic) in mismatches {
+                        match index.checked_sub(1) {
+                            Some(union_index) => {
+                                union_hirs[union_index].diagnostics.push(diagnostic)
+                            }
+                            None => main_hir.diagnostics.push(diagnostic),
+                        }
+                    }
+                    for union_hir in &union_hirs {
+                        let mut nested = Vec::new();
+                        crate::hir::SdblPackage::collect_diagnostics_recursive(
+                            union_hir,
+                            &mut nested,
+                        );
+                        main_hir.diagnostics.extend(nested.into_iter().cloned());
                     }
 
                     return main_hir;
@@ -49,6 +72,7 @@ impl LoweringContext<'_> {
             into_table: None,
             from: Vec::new(),
             joins: Vec::new(),
+            has_unlowered_joins: false,
             where_clause: None,
             group_by: None,
             having: None,

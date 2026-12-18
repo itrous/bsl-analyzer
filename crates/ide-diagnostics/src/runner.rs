@@ -90,6 +90,8 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnknownFieldInQuery,
+    DiagnosticCode::UnionFieldCountMismatch,
+    DiagnosticCode::UnknownPredefinedValueInQuery,
     DiagnosticCode::UnknownQueryFunction,
     DiagnosticCode::UnlimitedLengthStringUsageInQuery,
     DiagnosticCode::RefOveruse,
@@ -434,6 +436,11 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
     (DiagnosticCode::QueryToMissingMetadata, handlers::query_to_missing_metadata::dispatch),
     (DiagnosticCode::UnknownFieldInQuery, handlers::unknown_field_in_query::dispatch),
+    (DiagnosticCode::UnionFieldCountMismatch, handlers::union_field_count_mismatch::dispatch),
+    (
+        DiagnosticCode::UnknownPredefinedValueInQuery,
+        handlers::unknown_predefined_value_in_query::dispatch,
+    ),
     (DiagnosticCode::UnknownQueryFunction, handlers::unknown_query_function::dispatch),
     (
         DiagnosticCode::UnlimitedLengthStringUsageInQuery,
@@ -482,6 +489,7 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     for (sdbl_package, query_info) in sdbl_query_pairs(&sdbl_hirs, &sdbl_queries) {
         let mapper = SdblPositionMapper::from_query_info(query_info, &bsl_source, &line_starts);
+        let mut rewritten: Option<bool> = None;
 
         for hir_diag in sdbl_package.all_diagnostics() {
             if let (
@@ -498,6 +506,15 @@ fn collect_sdbl_hir_single_pass(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 ) {
                     continue;
                 }
+            }
+            if crate::sdbl_utils::suppressed_by_incomplete_fragment(hir_diag, query_info) {
+                continue;
+            }
+            if crate::sdbl_utils::verdict_depends_on_names(hir_diag)
+                && *rewritten
+                    .get_or_insert_with(|| crate::sdbl_utils::is_rewritten_text(ctx, query_info))
+            {
+                continue;
             }
             if let sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { table_name, .. } = hir_diag {
                 if handlers::query_to_missing_metadata::is_substituted_template(

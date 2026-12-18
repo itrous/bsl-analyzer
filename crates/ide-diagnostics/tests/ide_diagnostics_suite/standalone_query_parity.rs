@@ -27,6 +27,20 @@ const CORPUS: &[(&str, &str)] = &[
          ВНУТРЕННЕЕ СОЕДИНЕНИЕ (ВЫБРАТЬ 1 КАК Ч) КАК В ПО ИСТИНА",
     ),
     ("parse-error", "ВЫБРАТЬ Т.Период, Т. ИЗ РегистрСведений.РегистрСведений1 КАК Т"),
+    (
+        "union-field-count",
+        "ВЫБРАТЬ Т.Период КАК А, Т.Период КАК Б ИЗ РегистрСведений.РегистрСведений1 КАК Т \
+         ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Т.Период КАК А ИЗ РегистрСведений.РегистрСведений1 КАК Т",
+    ),
+    (
+        "missing-tabular-section",
+        "ВЫБРАТЬ Т.Реквизит1 КАК Р ИЗ Справочник.Справочник1.НетТакойТабличнойЧасти КАК Т",
+    ),
+    (
+        "temporary-table-reference-field",
+        "ВЫБРАТЬ Т.Справочник1 КАК С ПОМЕСТИТЬ ВТ ИЗ РегистрСведений.РегистрСведений1 КАК Т; \
+         ВЫБРАТЬ Б.С.НетТакогоПоля КАК П ИЗ ВТ КАК Б",
+    ),
 ];
 
 fn embedded(query_body: &str) -> Vec<Diagnostic> {
@@ -113,6 +127,9 @@ fn the_corpus_covers_every_category() {
         ("missing-table", CORPUS[1].1, "QueryToMissingMetadata"),
         ("structural", CORPUS[2].1, "JoinWithSubQuery"),
         ("parse-error", CORPUS[3].1, "QueryParseError"),
+        ("union-field-count", CORPUS[4].1, "UnionFieldCountMismatch"),
+        ("missing-tabular-section", CORPUS[5].1, "QueryToMissingMetadata"),
+        ("temporary-table-reference-field", CORPUS[6].1, "UnknownFieldInQuery"),
     ] {
         let codes = codes_for(query);
         assert!(

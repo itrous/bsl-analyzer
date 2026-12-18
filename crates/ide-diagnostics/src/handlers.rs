@@ -194,7 +194,9 @@ pub mod unavailable_in_environment;
 pub mod unbound_form_event_handler;
 pub mod uninitialized_local_variable;
 pub mod union_all;
+pub mod union_field_count_mismatch;
 pub mod unknown_field_in_query;
+pub mod unknown_predefined_value_in_query;
 pub mod unknown_preprocessor_symbol;
 pub mod unknown_query_function;
 pub mod unknown_type_in_new;
@@ -499,6 +501,10 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&calculation_register_virtual_table_without_recorder::METADATA)
         }
         DiagnosticCode::UnknownFieldInQuery => Some(&unknown_field_in_query::METADATA),
+        DiagnosticCode::UnionFieldCountMismatch => Some(&union_field_count_mismatch::METADATA),
+        DiagnosticCode::UnknownPredefinedValueInQuery => {
+            Some(&unknown_predefined_value_in_query::METADATA)
+        }
         DiagnosticCode::UnknownQueryFunction => Some(&unknown_query_function::METADATA),
         DiagnosticCode::InvalidVirtualTableParameters => {
             Some(&invalid_virtual_table_parameters::METADATA)

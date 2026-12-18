@@ -6,6 +6,8 @@ mod from_clause;
 mod join_clause;
 mod missing_row;
 #[cfg(test)]
+mod query_source_checks_tests;
+#[cfg(test)]
 mod register_table_tests;
 mod register_tables;
 mod select_fields;
@@ -81,6 +83,7 @@ fn lower_sdbl_to_hir_impl(
     } else {
         LoweringContext::new(resolver)
     };
+    ctx.syntax_clean = syntax::sdbl_query::collect_query_parse_errors(sdbl_ast).is_empty();
 
     let mut sdbl_queries = Vec::new();
     let mut parameter_sources = Vec::new();
@@ -135,15 +138,7 @@ fn lower_sdbl_to_hir_impl(
             ctx.scope.pop_frame();
 
             if let Some(ref temp_name) = query_hir.into_table {
-                let temp_fields: Vec<crate::hir::FieldDef> = query_hir
-                    .select
-                    .fields
-                    .iter()
-                    .filter_map(|f| {
-                        f.alias_or_name()
-                            .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                    })
-                    .collect();
+                let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
 
                 tracing::debug!(
                     temp_table = %temp_name,
@@ -212,15 +207,7 @@ fn lower_sdbl_to_hir_impl(
                 ctx.scope.pop_frame();
 
                 if let Some(ref temp_name) = query_hir.into_table {
-                    let temp_fields: Vec<crate::hir::FieldDef> = query_hir
-                        .select
-                        .fields
-                        .iter()
-                        .filter_map(|f| {
-                            f.alias_or_name()
-                                .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                        })
-                        .collect();
+                    let temp_fields = temp_table_fields(&query_hir, false);
 
                     tracing::debug!(
                         temp_table = %temp_name,
@@ -233,6 +220,15 @@ fn lower_sdbl_to_hir_impl(
 
                 sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
             }
+        }
+
+        let mismatches = {
+            let members: Vec<&crate::hir::SdblHir> =
+                sdbl_queries[first_member..].iter().map(|query| &query.hir).collect();
+            ctx.union_field_count_mismatches(&members)
+        };
+        for (index, diagnostic) in mismatches {
+            sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
         }
 
         collect_parameter_sources(
@@ -254,6 +250,70 @@ fn lower_sdbl_to_hir_impl(
     }
 
     crate::hir::SdblPackage { queries: sdbl_queries, parameter_sources, source_map: ctx.source_map }
+}
+
+/// The columns a `ПОМЕСТИТЬ` query leaves in its temporary table.
+///
+/// A column copied through a plain `Источник.Поле` keeps the declared type of that attribute and
+/// says so (`FieldDef::declared_type`), which is what lets a later query walk through the
+/// reference. `trust_types` is false when the table is a union: the same column of another part
+/// may be typed differently, and the first part alone would speak for all of them.
+fn temp_table_fields(hir: &SdblHir, trust_types: bool) -> Vec<crate::hir::FieldDef> {
+    hir.select
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let name = field.alias_or_name()?;
+            let def = crate::hir::FieldDef::new(name.as_str(), field.ty.clone());
+            Some(if trust_types && copies_declared_attribute(hir, &field.expr) {
+                def.with_declared_type()
+            } else {
+                def
+            })
+        })
+        .collect()
+}
+
+/// Resolves a source binding name against `hir`'s `FROM` and `JOIN` tables with the same
+/// precedence as `Scope::add_table`: an explicit alias shadows an unaliased table's short name.
+/// Returns `None` if no source matches or multiple sources collide at the winning precedence.
+pub(super) fn resolve_unique_source<'a>(
+    hir: &'a SdblHir,
+    name: &str,
+) -> Option<&'a crate::hir::TableRef> {
+    use stdx::case::CaseExt;
+
+    let wanted = name.fold_lower();
+    let mut explicit =
+        hir.all_tables().filter(|t| t.alias.as_deref().is_some_and(|a| a.fold_lower() == wanted));
+    if let Some(first) = explicit.next() {
+        return explicit.next().is_none().then_some(first);
+    }
+    let mut implicit =
+        hir.all_tables().filter(|t| t.alias.is_none() && t.binding_name().fold_lower() == wanted);
+    let first = implicit.next()?;
+    implicit.next().is_none().then_some(first)
+}
+
+/// Whether `expr` is `Источник.Поле` where the field is declared by the source: an attribute of
+/// a metadata table, or a column of an earlier temporary table that was itself copied so.
+fn copies_declared_attribute(hir: &SdblHir, expr: &crate::hir::ExprHir) -> bool {
+    use crate::hir::{ExprHir, ResolvedTable};
+
+    let ExprHir::ColumnRef { parts, .. } = expr else { return false };
+    let [source, column] = parts.as_slice() else { return false };
+    let Some(table) = resolve_unique_source(hir, source.as_str()) else {
+        return false;
+    };
+    let Some(resolved) = table.metadata.as_ref() else { return false };
+    let Some(field) = resolved.find_field(column.as_str()) else { return false };
+    if field.provisional {
+        return false;
+    }
+    match resolved {
+        ResolvedTable::Metadata { .. } | ResolvedTable::Register { .. } => true,
+        ResolvedTable::TempTable { .. } => table.subquery.is_empty() && field.declared_type,
+    }
 }
 
 /// Records the parameter sources of one batch statement. `INTO` and `TOTALS` belong to the
@@ -311,6 +371,9 @@ impl LoweringContext<'_> {
             }
         }
 
+        let has_unlowered_joins = query.from_clause().is_some_and(|from_clause| {
+            from_clause.data_sources().skip(1).any(|ds| ds.join_clauses().next().is_some())
+        });
         let joins = self.lower_joins(query);
 
         let (distinct, top, top_range) = self.extract_limitations(query.syntax());
@@ -356,6 +419,7 @@ impl LoweringContext<'_> {
             into_table,
             from,
             joins,
+            has_unlowered_joins,
             where_clause,
             group_by,
             having,
