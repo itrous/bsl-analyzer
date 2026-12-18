@@ -1167,3 +1167,121 @@ fn a_dead_preprocessor_branch_does_not_restore_checked_receiver() {
         "calls inside a dead preprocessor branch must not get checked-receiver diagnostics"
     );
 }
+
+#[test]
+fn an_indexed_write_after_reassignment_does_not_restore_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Х = Новый Массив(1);
+        Х[0] = 1;
+        Х.Добавить(2);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "an indexed write after reassignment must not restore the earlier checked type: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn a_shadowed_guard_call_in_ternary_cancels_narrowed_type_at() {
+    let text = r#"
+Функция ЗначениеЗаполнено(П)
+    П = 1;
+    Возврат Истина;
+КонецФункции
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        А = ?(ЗначениеЗаполнено(Х), Х, 0);
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "), Х, 0", "), ".len()), hir::TypeKind::Unknown),
+        "a shadowed guard call taking Х by reference must invalidate narrowed_type_at"
+    );
+}
+
+#[test]
+fn a_module_var_mutation_on_earlier_loop_iteration_cancels_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х;
+
+Функция Сменить()
+    Х = Новый Массив;
+    Возврат 0;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Для Н = 1 По 2 Цикл
+            А = ?(Н = 1, Сменить(), Х.ВГраница());
+        КонецЦикла;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "a module-variable mutation in an earlier loop iteration must cancel the checked receiver: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn a_pure_type_builtin_does_not_cancel_checked_receiver_for_a_module_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х;
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Т = Тип("Число");
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "an unshadowed pure Тип built-in cannot mutate module state"
+    );
+}
+
+#[test]
+fn a_by_ref_call_in_a_dead_preprocessor_branch_does_not_cancel_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Изменить(П)
+    П = 1;
+КонецПроцедуры
+
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+#Если Сервер И Не Сервер Тогда
+        Изменить(Х);
+#КонецЕсли
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "writes inside an uncompiled preprocessor branch must not cancel live receiver narrowing"
+    );
+}

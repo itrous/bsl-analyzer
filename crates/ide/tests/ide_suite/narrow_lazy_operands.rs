@@ -559,3 +559,39 @@ fn a_by_ref_write_in_for_lower_bound_cancels_narrowing_in_upper_bound() {
     );
     assert_eq!(count(&control), 0, "by-val lower bound preserves narrowing in upper bound");
 }
+
+#[test]
+fn a_user_property_method_taking_by_val_does_not_cancel_narrowing() {
+    let text = body(
+        "    Если ТипЗнч(Индекс) = Тип(\"Число\") Тогда\n\
+         \tР = ПервыйОбщийМодуль.Свойство(\"К\", Индекс);\n\
+         \tПервыйОбщийМодуль.Удалить(Индекс);\n\
+         КонецЕсли;\n",
+    )
+    .replace(
+        "//- /test.bsl",
+        "Функция Свойство(Знач Ключ, Знач Результат) Экспорт\n    Возврат Истина;\nКонецФункции\n//- /test.bsl",
+    );
+    let (db, id) = setup(&text);
+    assert!(
+        mismatches(&db, id).is_empty(),
+        "a resolved user Свойство taking its second parameter by value must preserve narrowing"
+    );
+}
+
+#[test]
+fn a_write_in_a_dead_preprocessor_branch_does_not_cancel_cfg_narrowing() {
+    let statements = format!(
+        "    Если {NUMBER} Тогда\n\
+         #Если Сервер И Не Сервер Тогда\n\
+         \tПервыйОбщийМодуль.Сбросить(Индекс);\n\
+         #КонецЕсли\n\
+         \tПервыйОбщийМодуль.Удалить(Индекс);\n\
+         КонецЕсли;\n"
+    );
+    assert_eq!(
+        count(&statements),
+        0,
+        "a call in a dead preprocessor branch must not drop live CFG narrowing"
+    );
+}

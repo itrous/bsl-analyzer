@@ -1973,15 +1973,28 @@ pub fn unshadowed_platform_global_calls<'db>(
 
 /// The names among `names` that a declaration of the module, of the global context, or of the
 /// implicit receiver (such as an ordinary form's main-attribute object) takes over from the
-/// platform: the inference's own answer.
+/// platform, or cannot be proven platform-owned due to unread surfaces. Reads only the owner's
+/// own body so per-method Salsa queries keep their isolation.
 pub(crate) fn shadowed_call_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
     names: &[Name],
 ) -> Vec<Name> {
-    let Some(mut context) = routed_inference_context(db, file_id, owner, None, None) else {
-        return Vec::new();
+    let mut context = match owner {
+        DefWithBodyId::Method(local_id) => {
+            let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
+            if db.interface_method(method).is_none() {
+                return Vec::new();
+            }
+            let input = MethodIdInput::new(db, method);
+            InferenceContext::new_for_method(db, input, db.method_body_ref(input))
+        }
+        DefWithBodyId::ModuleCode => {
+            let lower =
+                hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
+            InferenceContext::new_for_module_code(db, file_id, &lower.body)
+        }
     };
     names.iter().filter(|name| context.is_guard_call_shadowed(name)).cloned().collect()
 }
@@ -3486,7 +3499,47 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn is_guard_call_shadowed(&mut self, name: &Name) -> bool {
-        self.is_call_name_shadowed(name) || self.bare_receiver_shadows_global_call(name, 1)
+        self.is_call_name_shadowed(name)
+            || self.global_surface_partly_unknown
+            || self.implicit_self_surface_partly_unknown()
+            || self.bare_receiver_shadows_global_call(name, 1)
+    }
+
+    /// Whether an unread owner or form surface prevents ruling out an implicit-receiver shadow
+    /// on this module, while preserving positive platform-call narrowing in config-less buffers
+    /// whose `ModuleType` is `Unknown`.
+    fn implicit_self_surface_partly_unknown(&self) -> bool {
+        match self.implicit_self_surface() {
+            ImplicitSelfSurface::OrdinaryForm { owner, .. } => {
+                self.get_resolver().object_module_has_unread_body(self.db, owner.0, &owner.1)
+            }
+            ImplicitSelfSurface::OrdinaryFormRead { .. } => true,
+            ImplicitSelfSurface::Unreadable => self.get_resolver().module_id().is_some_and(|id| {
+                self.db.module_metadata(id).module_type != bsl_metadata::ModuleType::Unknown
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `call` may mutate module-level `Перем` state: constructors and unshadowed pure
+    /// guard built-ins (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`) cannot.
+    fn call_may_mutate_module_state(&mut self, call: ExprId) -> bool {
+        match self.body.expr(call) {
+            Expr::New { .. } => false,
+            Expr::Call { callee, .. } => {
+                let callee_name = match self.body.expr_idx(*callee) {
+                    Expr::Path(name) if crate::narrow::is_guard_builtin_name(name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                match callee_name {
+                    Some(name) => self.is_guard_call_shadowed(&name),
+                    None => true,
+                }
+            }
+            _ => true,
+        }
     }
 
     fn is_call_name_shadowed(&mut self, name: &Name) -> bool {
@@ -4742,10 +4795,15 @@ impl<'db> InferenceContext<'db> {
                 stmt.to_idx(),
             )
         };
-        for def in &reaching {
+        let mut pending = reaching;
+        let mut visited_non_rebinds: FxHashSet<StmtId> = FxHashSet::default();
+        while let Some(def) = pending.pop() {
             let id = match def.def_site {
                 DefSite::Assignment(stmt) => {
                     let stmt_id = StmtId::from_raw(stmt);
+                    if !self.body_stmt_scopes.contains_key(&stmt_id) {
+                        continue;
+                    }
                     let is_direct_rebind = matches!(
                         self.body.stmt(stmt_id),
                         Stmt::Assign { target, .. }
@@ -4754,8 +4812,19 @@ impl<'db> InferenceContext<'db> {
                                     .rejected_assignment_targets
                                     .contains(&ExprId::from_idx(*target))
                     );
-                    if is_direct_rebind && inside(&self.body, stmt_id) {
-                        return true;
+                    if is_direct_rebind {
+                        if inside(&self.body, stmt_id) {
+                            return true;
+                        }
+                    } else if inside(&self.body, stmt_id) && visited_non_rebinds.insert(stmt_id) {
+                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
+                        // definitions of the base name in reaching definitions; walk through them
+                        // to inspect the definitions and call writes that reached this statement.
+                        let Some(prior) = defs.defs_for_var_at_stmt(&key, stmt_id) else {
+                            return true;
+                        };
+                        pending.extend(prior);
+                        pending.extend(defs.possible_writes_at(EvalPoint::Stmt(stmt_id), &key));
                     }
                     continue;
                 }
@@ -4768,6 +4837,9 @@ impl<'db> InferenceContext<'db> {
                         }
                         _ => None,
                     });
+                    if loop_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
+                        continue;
+                    }
                     if loop_stmt.is_none_or(|s| inside(&self.body, s)) {
                         return true;
                     }
@@ -4776,12 +4848,22 @@ impl<'db> InferenceContext<'db> {
                 DefSite::MayWrite(id) => id,
                 _ => continue,
             };
+            let Some(write) = defs.write(id) else {
+                return true;
+            };
+            let write_stmt = match write.point {
+                EvalPoint::Stmt(stmt) => Some(stmt),
+                EvalPoint::Header(expr) => self.enclosing_stmt_of(expr),
+            };
+            if write_stmt.is_some_and(|s| !self.body_stmt_scopes.contains_key(&s)) {
+                continue;
+            }
             let rebinding = crate::possible_writes::rebinding(
                 self.db,
                 &self.body,
                 &self.call_arg_bindings,
                 &defs,
-                def,
+                &def,
             );
             let rebinds = match rebinding {
                 Some(crate::possible_writes::Rebinding::Cannot) => false,
@@ -4791,12 +4873,12 @@ impl<'db> InferenceContext<'db> {
                     // sibling argument or on a loop back-edge may not be bound yet; resolve its
                     // parameter passing directly before assuming it can rebind.
                     !matches!(
-                        defs.write(id).map(|w| w.kind),
-                        Some(dataflow::reaching_defs::WriteEventKind::Argument {
+                        write.kind,
+                        dataflow::reaching_defs::WriteEventKind::Argument {
                             call,
                             position,
                             ..
-                        }) if self.unvisited_call_arg_passing(call, position as usize)
+                        } if self.unvisited_call_arg_passing(call, position as usize)
                             == Some(bsl_platform::ParamPassing::ByVal)
                     )
                 }
@@ -4805,9 +4887,6 @@ impl<'db> InferenceContext<'db> {
             if !rebinds {
                 continue;
             }
-            let Some(write) = defs.write(id) else {
-                return true;
-            };
             let writes_after = match write.point {
                 EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
                 EvalPoint::Header(expr) => match crate::narrow::header_write_after_guard(
@@ -4817,7 +4896,7 @@ impl<'db> InferenceContext<'db> {
                     expr.to_idx(),
                 ) {
                     Some(after) => after,
-                    None => self.enclosing_stmt_of(expr).is_none_or(|s| inside(&self.body, s)),
+                    None => write_stmt.is_none_or(|s| inside(&self.body, s)),
                 },
             };
             if writes_after {
@@ -4833,34 +4912,40 @@ impl<'db> InferenceContext<'db> {
             );
         if is_module_var {
             let read_point = defs.events().point_of(read).unwrap_or(EvalPoint::Stmt(use_stmt));
-            let call_may_mutate_module_state =
-                |call: ExprId| -> bool { !matches!(self.body.expr(call), Expr::New { .. }) };
-            let mutates = defs.events().stmts().iter().any(|stmt_events| {
+            let in_inner_loop = crate::narrow::point_in_inner_loop(
+                &self.body,
+                if_stmt,
+                use_stmt.to_idx(),
+                read_point,
+            );
+            for stmt_events in defs.events().stmts() {
                 if !self.body_stmt_scopes.contains_key(&stmt_events.stmt) {
-                    return false;
+                    continue;
                 }
                 if stmt_events.execute && inside(&self.body, stmt_events.stmt) {
                     return true;
                 }
-                stmt_events.roots.iter().any(|root| {
-                    let has_call = root.calls.iter().any(|c| call_may_mutate_module_state(c.call));
-                    if !has_call {
-                        return false;
-                    }
+                for root in &stmt_events.roots {
                     if root.point == read_point {
-                        return root.calls.iter().any(|c| {
-                            call_may_mutate_module_state(c.call)
-                                && !crate::narrow::expr_covers_expr(
+                        for c in &root.calls {
+                            if !self.call_may_mutate_module_state(c.call) {
+                                continue;
+                            }
+                            if in_inner_loop
+                                || (!crate::narrow::expr_covers_expr(
                                     &self.body,
                                     c.call.to_idx(),
                                     read.to_idx(),
-                                )
-                                && !crate::possible_writes::cannot_write_before_read(
+                                ) && !crate::possible_writes::cannot_write_before_read(
                                     &self.body, c.call, read,
-                                )
-                        });
+                                ))
+                            {
+                                return true;
+                            }
+                        }
+                        continue;
                     }
-                    match root.point {
+                    let mutates_root = match root.point {
                         EvalPoint::Header(header) => {
                             if let Some(after) = crate::narrow::header_write_after_guard(
                                 &self.body,
@@ -4868,25 +4953,21 @@ impl<'db> InferenceContext<'db> {
                                 use_stmt.to_idx(),
                                 header.to_idx(),
                             ) {
-                                // Skip the guard's own condition (its callees are `ТипЗнч`/`Тип`),
-                                // only later intermediate `ИначеЕсли` headers can mutate between
-                                // the check and the branch entry.
                                 after
-                                    && !crate::narrow::is_guard_condition_header(
-                                        &self.body,
-                                        branch,
-                                        header.to_idx(),
-                                    )
                             } else {
                                 self.enclosing_stmt_of(header).is_none_or(|s| inside(&self.body, s))
                             }
                         }
                         EvalPoint::Stmt(stmt) => inside(&self.body, stmt),
+                    };
+                    if mutates_root {
+                        for c in &root.calls {
+                            if self.call_may_mutate_module_state(c.call) {
+                                return true;
+                            }
+                        }
                     }
-                })
-            });
-            if mutates {
-                return true;
+                }
             }
         }
         false
@@ -4925,6 +5006,7 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 if self.global_surface_partly_unknown
+                    || self.implicit_self_surface_partly_unknown()
                     || self.bare_receiver_shadows_global_call(&name, arg_count)
                 {
                     return None;

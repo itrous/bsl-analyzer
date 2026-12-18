@@ -400,6 +400,15 @@ pub(crate) struct NarrowingTransfer<'db> {
     /// over: a call to one is that function, not the platform's, and proves nothing. Empty when
     /// the caller cannot answer, which is the blind behaviour.
     shadowed_guard_callees: FxHashSet<Name>,
+    /// Statements in preprocessor branches no environment compiles: their writes never run.
+    dead_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions belonging to statements in `dead_stmts`.
+    dead_headers: FxHashSet<ExprIdx>,
+    /// Loop variable bindings belonging to loops in `dead_stmts`.
+    dead_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
+    /// standalone `narrow_body` when `call_rebound` from inference is unavailable).
+    syntactic_property_outputs: bool,
 }
 
 impl<'db> NarrowingTransfer<'db> {
@@ -413,6 +422,10 @@ impl<'db> NarrowingTransfer<'db> {
             call_rebound: FxHashMap::default(),
             header_rebound: FxHashMap::default(),
             shadowed_guard_callees: FxHashSet::default(),
+            dead_stmts: FxHashSet::default(),
+            dead_headers: FxHashSet::default(),
+            dead_loop_vars: FxHashSet::default(),
+            syntactic_property_outputs: true,
         }
     }
 
@@ -429,6 +442,39 @@ impl<'db> NarrowingTransfer<'db> {
     fn with_call_rebound(mut self, call_rebound: CallRebound) -> Self {
         self.call_rebound = call_rebound.stmts;
         self.header_rebound = call_rebound.headers;
+        self.syntactic_property_outputs = false;
+        self
+    }
+
+    fn with_dead_stmts(mut self, dead_stmts: FxHashSet<StmtIdx>, body: &Body) -> Self {
+        let mut dead_headers = FxHashSet::default();
+        let mut dead_loop_vars = FxHashSet::default();
+        for &stmt_idx in &dead_stmts {
+            match body.stmt_idx(stmt_idx) {
+                Stmt::If(if_stmt) => {
+                    dead_headers.insert(if_stmt.condition);
+                    for (cond, _) in if_stmt.elsif_branches.iter() {
+                        dead_headers.insert(*cond);
+                    }
+                }
+                Stmt::While { condition, .. } => {
+                    dead_headers.insert(*condition);
+                }
+                Stmt::For { var, from, to, .. } => {
+                    dead_headers.insert(*from);
+                    dead_headers.insert(*to);
+                    dead_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+                }
+                Stmt::ForEach { var, collection, .. } => {
+                    dead_headers.insert(*collection);
+                    dead_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+                }
+                _ => {}
+            }
+        }
+        self.dead_stmts = dead_stmts;
+        self.dead_headers = dead_headers;
+        self.dead_loop_vars = dead_loop_vars;
         self
     }
 
@@ -654,9 +700,14 @@ impl<'db> NarrowingTransfer<'db> {
         track_exceptional: bool,
         on_change: &mut impl FnMut(&Name, &NarrowValue),
     ) {
-        for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
-            Self::forget_property_outputs_notify(body, expr, state, on_change);
-        });
+        if self.dead_stmts.contains(&stmt_idx) {
+            return;
+        }
+        if self.syntactic_property_outputs {
+            for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
+                Self::forget_property_outputs_notify(body, expr, state, on_change);
+            });
+        }
         if let Some(names) = self.call_rebound.get(&stmt_idx) {
             for name in names.iter() {
                 Self::set_and_notify(
@@ -725,7 +776,13 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             return NarrowState::unreachable_bottom();
         }
         let mut new_state = state.clone();
-        Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+        if self.dead_headers.contains(&expr_id.to_idx()) {
+            new_state.pending_guard = None;
+            return new_state;
+        }
+        if self.syntactic_property_outputs {
+            Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+        }
         if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
             for name in names.iter() {
                 Self::forget_folded(&mut new_state, name.clone());
@@ -781,7 +838,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         state: &mut NarrowState,
         body: &Body,
     ) {
-        if state.unreachable {
+        if state.unreachable || self.dead_loop_vars.contains(&loop_var) {
             return;
         }
         Self::forget_name(state, &body.binding(loop_var).name);
@@ -994,6 +1051,8 @@ pub struct NarrowSolution {
     block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
     header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
     rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    shadowed_guards: FxHashSet<Name>,
+    syntactic_property_outputs: bool,
 }
 
 impl NarrowSolution {
@@ -1063,7 +1122,15 @@ impl NarrowSolution {
                 _ => {}
             }
         }
-        Self { result, stmt_pos, block_deltas, header_deltas, rebound_calls }
+        Self {
+            result,
+            stmt_pos,
+            block_deltas,
+            header_deltas,
+            rebound_calls,
+            shadowed_guards: transfer.shadowed_guard_callees.clone(),
+            syntactic_property_outputs: transfer.syntactic_property_outputs,
+        }
     }
 
     /// The narrowed arm slice for `name` on entry to `stmt` (in a basic block) or `root` (in a
@@ -1181,24 +1248,35 @@ pub fn narrow_query(
             _ => None,
         })
         .collect();
+    let dead_stmts: FxHashSet<StmtIdx> =
+        infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
     let module_vars = crate::infer::module_variable_names(db, file_id, body);
+    let flow = match owner {
+        DefWithBodyId::ModuleCode => {
+            crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
+        }
+        DefWithBodyId::Method(local_id) => {
+            let method = hir_def::MethodId { module: module_id, local_id };
+            crate::body_flow::BodyFlow::for_method(db, MethodIdInput::new(db, method), body_arc)
+        }
+    };
     let call_rebound = call_rebound_names(
         db,
-        file_id,
-        owner,
-        body_arc,
+        &flow,
         &infer_routed,
         &module_vars,
         &shadowed_guard_callees,
-    );
+        &dead_stmts,
+    )?;
     let rebound_calls = call_rebound.calls.clone();
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
         .with_expr_types(infer_routed.expr_types())
         .with_rejected_targets(rejected_targets.clone())
         .with_form_member_targets(form_member_targets.clone())
         .with_call_rebound(call_rebound.clone())
-        .with_shadowed_guard_callees(shadowed_guard_callees.clone());
+        .with_shadowed_guard_callees(shadowed_guard_callees.clone())
+        .with_dead_stmts(dead_stmts.clone(), body);
     let mut solver = dataflow::DataflowSolver::new(
         cfg,
         body_owned,
@@ -1207,7 +1285,8 @@ pub fn narrow_query(
             .with_rejected_targets(rejected_targets)
             .with_form_member_targets(form_member_targets)
             .with_call_rebound(call_rebound)
-            .with_shadowed_guard_callees(shadowed_guard_callees),
+            .with_shadowed_guard_callees(shadowed_guard_callees)
+            .with_dead_stmts(dead_stmts, body),
     );
     solver.set_bottom_factory(NarrowState::new);
     let solved = solver
@@ -1272,6 +1351,14 @@ pub(crate) fn shadowed_guard_callees(
     crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
 }
 
+/// Whether `name` is one of the pure guard built-ins (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`
+/// or their English equivalents).
+pub(crate) fn is_guard_builtin_name(name: &Name) -> bool {
+    is_value_filled_name(name)
+        || is_type_of_name(name)
+        || crate::method_lookup::is_platform_name(name, "Тип", "Type")
+}
+
 /// Whether `call` is an unshadowed pure guard built-in (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`)
 /// that cannot mutate module variables.
 pub(crate) fn is_unshadowed_guard_call(
@@ -1285,10 +1372,7 @@ pub(crate) fn is_unshadowed_guard_call(
     let Expr::Path(name) = body.expr_idx(*callee) else {
         return false;
     };
-    let is_guard_name = is_value_filled_name(name)
-        || is_type_of_name(name)
-        || crate::method_lookup::is_platform_name(name, "Тип", "Type");
-    is_guard_name && !is_guard_callee_shadowed(shadowed_guards, name)
+    is_guard_builtin_name(name) && !is_guard_callee_shadowed(shadowed_guards, name)
 }
 
 /// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
@@ -1311,28 +1395,18 @@ struct CallRebound {
 /// the variable as an argument.
 fn call_rebound_names(
     db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    body: &Arc<Body>,
+    flow: &crate::body_flow::BodyFlow,
     inferred: &crate::infer::InferOwnerResult,
     module_vars: &FxHashSet<Name>,
     shadowed_guards: &FxHashSet<Name>,
-) -> CallRebound {
-    use crate::body_flow::BodyFlow;
+    dead_stmts: &FxHashSet<StmtIdx>,
+) -> Option<CallRebound> {
     use crate::possible_writes::{rebinding, Rebinding};
     use dataflow::reaching_defs::{DefSite, WriteEventKind};
     use hir_def::body::events::EvalPoint;
 
-    let flow = match owner {
-        DefWithBodyId::ModuleCode => BodyFlow::for_module_code(db, file_id, body),
-        DefWithBodyId::Method(local_id) => {
-            let method = hir_def::MethodId { module: ModuleId { file_id }, local_id };
-            BodyFlow::for_method(db, MethodIdInput::new(db, method), body)
-        }
-    };
-    let Some(defs) = flow.executable_reaching_defs(db) else {
-        return CallRebound::default();
-    };
+    let body = flow.body();
+    let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
     let mut call_map: FxHashMap<ExprIdx, Vec<Name>> = FxHashMap::default();
     let mut names_at = |point: EvalPoint,
@@ -1387,6 +1461,9 @@ fn call_rebound_names(
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
+        if dead_stmts.contains(&events.stmt.to_idx()) {
+            continue;
+        }
         let stmt_roots: Vec<_> =
             events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
         let names = names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
@@ -1404,7 +1481,7 @@ fn call_rebound_names(
         }
     }
     rebound.calls = call_map.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
-    rebound
+    Some(rebound)
 }
 
 /// The first read of each name: a flow-insensitive bootstrap the flow state overrides.
@@ -1473,7 +1550,7 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     // A CFG vertex spans the whole expression tree: its input still holds the value from before
     // a rebinding call (`Свойство`, by-ref argument, or module-state call) evaluated earlier in
     // the same expression.
-    if expr_rebound_before_read(body, root, expr_idx, name, &result.rebound_calls) {
+    if expr_rebound_before_read(body, root, expr_idx, name, result) {
         return None;
     }
     Some(narrowed_arms_type(db, arms))
@@ -1526,21 +1603,23 @@ fn expr_rebound_before_read(
     root: ExprIdx,
     expr_idx: ExprIdx,
     name: &Name,
-    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
+    result: &NarrowSolution,
 ) -> bool {
     let mut path = Vec::new();
     if !path_to(body, root, expr_idx, &mut path) {
         return false;
     }
     let mut events = Vec::new();
-    let mut no_shadow = |_: &Name| false;
-    walk_expr_to_read(body, &path, name, &mut events, &mut no_shadow);
+    let mut guard_shadowed =
+        |callee: &Name| is_guard_callee_shadowed(&result.shadowed_guards, callee);
+    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
     let folded = fold_name(name);
     events.into_iter().any(|event| match event {
         ExprEvent::Hazard(node) => {
-            expression_writes_property_output(body, node, name)
-                || (!rebound_calls.is_empty()
-                    && expression_holds_rebound_call(body, node, &folded, rebound_calls))
+            (result.syntactic_property_outputs
+                && expression_writes_property_output(body, node, name))
+                || (!result.rebound_calls.is_empty()
+                    && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
         }
         ExprEvent::Fact(..) => false,
     })
@@ -2137,23 +2216,6 @@ pub(crate) fn header_write_after_guard(
     Some(write_clause >= guard_ord && write_clause <= use_branch_max)
 }
 
-/// Whether `header` is the exact condition expression of `branch.guard_clause`.
-pub(crate) fn is_guard_condition_header(
-    body: &Body,
-    branch: &BranchGuard,
-    header: ExprIdx,
-) -> bool {
-    let Stmt::If(if_stmt) = body.stmt_idx(branch.if_stmt) else {
-        return false;
-    };
-    match branch.guard_clause {
-        GuardClause::If => if_stmt.condition == header,
-        GuardClause::ElsIf(idx) => {
-            if_stmt.elsif_branches.get(idx).is_some_and(|(cond, _)| *cond == header)
-        }
-    }
-}
-
 /// Whether `target` is `root` itself or one of the statements nested in it.
 pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
     if root == target {
@@ -2281,6 +2343,74 @@ pub fn write_reaches_read_untested(
         return false;
     };
     stmts_can_flow(body, branch, target, use_stmt, false)
+}
+
+/// Whether `read_point` (in `use_stmt`) can execute more than once inside the guarded branch of
+/// `root` without re-evaluating the guard (either nested inside a loop inside that branch, or as
+/// the repeating condition of a `Пока` loop inside that branch).
+pub(crate) fn point_in_inner_loop(
+    body: &Body,
+    root: StmtIdx,
+    use_stmt: StmtIdx,
+    read_point: hir_def::body::events::EvalPoint,
+) -> bool {
+    let Some(branch) = branch_holding(body, root, use_stmt) else {
+        return false;
+    };
+    fn walk(
+        body: &Body,
+        stmts: &[StmtIdx],
+        use_stmt: StmtIdx,
+        read_point: hir_def::body::events::EvalPoint,
+        in_loop: bool,
+    ) -> bool {
+        let Some(&container) = stmts.iter().find(|s| stmt_covers_stmt(body, **s, use_stmt)) else {
+            return false;
+        };
+        if container == use_stmt {
+            if in_loop {
+                return true;
+            }
+            return matches!(
+                (body.stmt_idx(container), read_point),
+                (Stmt::While { condition, .. }, hir_def::body::events::EvalPoint::Header(h))
+                    if h.to_idx() == *condition
+            );
+        }
+        match body.stmt_idx(container) {
+            Stmt::If(if_stmt) => {
+                walk(body, &if_stmt.then_branch, use_stmt, read_point, in_loop)
+                    || if_stmt
+                        .elsif_branches
+                        .iter()
+                        .any(|(_, b)| walk(body, b, use_stmt, read_point, in_loop))
+                    || if_stmt
+                        .else_branch
+                        .as_deref()
+                        .is_some_and(|b| walk(body, b, use_stmt, read_point, in_loop))
+            }
+            Stmt::PreprocIf(pre) => {
+                walk(body, &pre.then_branch, use_stmt, read_point, in_loop)
+                    || pre
+                        .elsif_branches
+                        .iter()
+                        .any(|(_, _, b)| walk(body, b, use_stmt, read_point, in_loop))
+                    || pre
+                        .else_branch
+                        .as_deref()
+                        .is_some_and(|b| walk(body, b, use_stmt, read_point, in_loop))
+            }
+            Stmt::While { body: inner, .. }
+            | Stmt::For { body: inner, .. }
+            | Stmt::ForEach { body: inner, .. } => walk(body, inner, use_stmt, read_point, true),
+            Stmt::Try { body: inner, except } => {
+                walk(body, inner, use_stmt, read_point, in_loop)
+                    || walk(body, except, use_stmt, read_point, in_loop)
+            }
+            _ => in_loop,
+        }
+    }
+    walk(body, branch, use_stmt, read_point, false)
 }
 
 /// What `guard` on the given branch proves about `ty` held by the guarded variable.
@@ -2515,7 +2645,7 @@ impl NarrowExprIndex {
     ) -> Option<TypeId> {
         let (node, stmt, root) = self.site_of(expr_idx)?;
         let arms = result.get_arms_at(node, stmt, root, name)?;
-        if expr_rebound_before_read(body, root, expr_idx, name, &result.rebound_calls) {
+        if expr_rebound_before_read(body, root, expr_idx, name, result) {
             return None;
         }
         Some(narrowed_arms_type(db, arms))
