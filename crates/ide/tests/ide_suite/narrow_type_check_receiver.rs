@@ -1603,3 +1603,116 @@ fn a_for_loop_header_propagates_body_mutations_to_exception_handler() {
         "an exception on loop-header re-entry must carry body mutations into Исключение"
     );
 }
+
+#[test]
+fn a_self_alias_field_write_cancels_narrowing_of_an_exported_module_variable() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест() Экспорт
+    О = ЭтотОбъект;
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        О.Х = Новый Массив;
+        А = Х.ВГраница();
+        Б = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        Vec::<String>::new(),
+        "writing through an alias of ЭтотОбъект must cancel the checked Структура type on Х"
+    );
+    assert!(
+        !matches!(kind_of_name_at(text, "Б = Х;", "Б = ".len()), hir::TypeKind::Structure(_)),
+        "CFG narrowing must drop Структура after writing Х through an alias of ЭтотОбъект"
+    );
+}
+
+#[test]
+fn a_shadowed_this_form_parameter_write_does_not_cancel_module_variable_narrowing() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Перем Х Экспорт;
+
+Процедура Тест(Знач ЭтаФорма) Экспорт
+    ЭтаФорма = Новый Структура("Х", 0);
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        ЭтаФорма.Х = 1;
+        А = Х;
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "writing a shadowed ЭтаФорма parameter must not cancel checked-receiver narrowing on Х"
+    );
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Structure(_)),
+        "writing a shadowed ЭтаФорма parameter must not drop CFG narrowing on Х"
+    );
+}
+
+#[test]
+fn a_for_each_loop_that_always_returns_keeps_pre_loop_narrowing_after_loop() {
+    let text = r#"
+Процедура Тест(Х, М) Экспорт
+    Если ТипЗнч(Х) <> Тип("Структура") Тогда
+        Возврат;
+    КонецЕсли;
+    Для Каждого Х Из М Цикл
+        Возврат;
+    КонецЦикла;
+    А = Х;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Structure(_)),
+        "code after a Для Каждого loop that always returns runs only when the collection is empty"
+    );
+}
+
+#[test]
+fn an_empty_dead_preprocessor_branch_is_excluded_from_cfg_join() {
+    let text = r#"
+Процедура Тест() Экспорт
+    Х = Неопределено;
+#Если Сервер И Не Сервер Тогда
+#Иначе
+    Х = 1;
+#КонецЕсли
+    А = Х;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Number(_)),
+        "an empty dead preprocessor branch must not leak the pre-branch type into the join"
+    );
+}
+
+#[test]
+fn a_this_object_write_invalidates_a_module_variable_with_greek_final_sigma() {
+    let text = r#"
+Перем ΟΣ Экспорт;
+
+Процедура Тест() Экспорт
+    Если ТипЗнч(ΟΣ) = Тип("Структура") Тогда
+        ЭтотОбъект.ΟΣ = Новый Массив;
+        А = ΟΣ;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_ident_at(text, "ΟΣ", "А = ΟΣ;", "А = ".len()), hir::TypeKind::Unknown),
+        "writing ЭтотОбъект.ΟΣ must invalidate module variable ΟΣ with Greek final sigma"
+    );
+}

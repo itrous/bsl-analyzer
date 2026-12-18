@@ -242,16 +242,21 @@ enum NarrowValue {
 pub struct NarrowState {
     narrowed: FxHashMap<Name, NarrowValue>,
     pending_guard: Option<Guard>,
+    /// Branch decision set on a `CfgVertex::PreprocCondition` for the active compilation
+    /// environment class: `Some(true)` prunes `FalseBranch`, `Some(false)` prunes `TrueBranch`.
+    /// Consumed and cleared on every outgoing edge.
+    pending_preproc: Option<bool>,
     /// Bottom of the lattice: the state arriving over an unexecutable edge (the
-    /// fall-through from a branch every path of which returned or raised).
-    /// Joining with it is identity, so `Если Х = Неопределено Тогда Возврат
-    /// КонецЕсли` keeps the inverted guard after the block instead of being
-    /// diluted by the terminated then-branch.
+    /// fall-through from a branch every path of which returned or raised, or a
+    /// pruned preprocessor branch). Joining with it is identity.
     unreachable: bool,
     /// State accumulated from points in the current vertex that may actually raise an
     /// exception (before any direct assignment completes, skipping non-raising assignments).
     /// Consumed by `transfer_edge(CfgEdgeType::Exception)` and cleared on every edge.
     exceptional: Option<FxHashMap<Name, NarrowValue>>,
+    /// State before binding the loop variable at a `Для Каждого` header: carried along the
+    /// `FalseBranch` exit when the collection yields no further element. Cleared on every edge.
+    skipped: Option<FxHashMap<Name, NarrowValue>>,
 }
 
 impl NarrowState {
@@ -346,23 +351,29 @@ impl Lattice for NarrowState {
             return NarrowState {
                 narrowed: other.narrowed.clone(),
                 pending_guard: None,
+                pending_preproc: None,
                 unreachable: other.unreachable,
                 exceptional: None,
+                skipped: None,
             };
         }
         if other.unreachable {
             return NarrowState {
                 narrowed: self.narrowed.clone(),
                 pending_guard: None,
+                pending_preproc: None,
                 unreachable: false,
                 exceptional: None,
+                skipped: None,
             };
         }
         NarrowState {
             narrowed: merge_narrow_maps(&self.narrowed, &other.narrowed),
             pending_guard: None,
+            pending_preproc: None,
             unreachable: false,
             exceptional: None,
+            skipped: None,
         }
     }
 }
@@ -378,6 +389,9 @@ enum ArmSource {
     Bootstrap,
 }
 
+type PreprocKey = (cfg_types::LocalRange, Option<cfg_types::LocalRange>);
+
+#[derive(Clone)]
 pub(crate) struct NarrowingTransfer<'db> {
     db: &'db dyn TypeKernelDb,
     base_types: FxHashMap<Name, TypeId>,
@@ -406,9 +420,22 @@ pub(crate) struct NarrowingTransfer<'db> {
     dead_headers: FxHashSet<ExprIdx>,
     /// Loop variable bindings belonging to loops in `dead_stmts`.
     dead_loop_vars: FxHashSet<hir_def::BindingId>,
-    /// Visible module-level `Перем` names (folded via `fold_name`) referenced in the body, so
-    /// self-qualified writes (`ЭтотОбъект.<name> = ...`) invalidate their narrowing.
-    module_vars: FxHashSet<Name>,
+    /// Loop variable bindings belonging to `Для Каждого` loops (their `FalseBranch` exit does
+    /// not overwrite the loop variable).
+    for_each_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Statements/headers/loop-vars whose CFG vertex actually has an outgoing `Exception` edge:
+    /// outside protected `Попытка` regions `state.exceptional` is never built.
+    exception_stmts: FxHashSet<StmtIdx>,
+    exception_headers: FxHashSet<ExprIdx>,
+    exception_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Current-module `Перем` declarations referenced in the body, keyed by `NormName` to their
+    /// `fold_lower` spellings in `body`.
+    own_module_vars: FxHashMap<intern::NormName, Vec<Name>>,
+    /// Normalized local names that may alias the current module's self object (`ЭтотОбъект`,
+    /// `ЭтаФорма`, or local aliases assigned from them).
+    self_aliases: FxHashSet<intern::NormName>,
+    /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
+    preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
     /// standalone `narrow_body` when `call_rebound` from inference is unavailable).
     syntactic_property_outputs: bool,
@@ -428,9 +455,56 @@ impl<'db> NarrowingTransfer<'db> {
             dead_stmts: FxHashSet::default(),
             dead_headers: FxHashSet::default(),
             dead_loop_vars: FxHashSet::default(),
-            module_vars: FxHashSet::default(),
+            for_each_loop_vars: FxHashSet::default(),
+            exception_stmts: FxHashSet::default(),
+            exception_headers: FxHashSet::default(),
+            exception_loop_vars: FxHashSet::default(),
+            own_module_vars: FxHashMap::default(),
+            self_aliases: FxHashSet::default(),
+            preproc_decisions: FxHashMap::default(),
             syntactic_property_outputs: true,
         }
+    }
+
+    fn with_cfg_metadata(mut self, cfg: &cfg::ControlFlowGraph, body: &Body) -> Self {
+        for (_, stmt) in body.stmts_iter() {
+            if let Stmt::ForEach { var, .. } = stmt {
+                self.for_each_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+            }
+        }
+        for (node, vertex) in cfg.vertices() {
+            let has_exception =
+                cfg.outgoing_edges(node).any(|(_, edge)| *edge == CfgEdgeType::Exception);
+            if !has_exception {
+                continue;
+            }
+            match vertex {
+                cfg::CfgVertex::BasicBlock(bb) => {
+                    for &stmt_id in bb.statements() {
+                        self.exception_stmts.insert(stmt_id.to_idx());
+                    }
+                }
+                cfg::CfgVertex::Conditional(v) => {
+                    self.exception_headers.insert(v.condition.to_idx());
+                }
+                cfg::CfgVertex::WhileHeader(v) => {
+                    self.exception_headers.insert(v.condition.to_idx());
+                }
+                cfg::CfgVertex::LoopEntry(v) => {
+                    for &root in v.roots() {
+                        self.exception_headers.insert(root.to_idx());
+                    }
+                }
+                cfg::CfgVertex::ForHeader(v) => {
+                    self.exception_loop_vars.insert(v.loop_var);
+                }
+                cfg::CfgVertex::ForEachHeader(v) => {
+                    self.exception_loop_vars.insert(v.loop_var);
+                }
+                _ => {}
+            }
+        }
+        self
     }
 
     fn with_expr_types(mut self, expr_types: &'db FxHashMap<ExprId, TypeId>) -> Self {
@@ -443,8 +517,18 @@ impl<'db> NarrowingTransfer<'db> {
         self
     }
 
-    fn with_module_vars(mut self, module_vars: FxHashSet<Name>) -> Self {
-        self.module_vars = module_vars;
+    fn with_own_module_vars(
+        mut self,
+        own_module_vars: FxHashMap<intern::NormName, Vec<Name>>,
+        self_aliases: FxHashSet<intern::NormName>,
+    ) -> Self {
+        self.own_module_vars = own_module_vars;
+        self.self_aliases = self_aliases;
+        self
+    }
+
+    fn with_preproc_decisions(mut self, decisions: FxHashMap<PreprocKey, Option<bool>>) -> Self {
+        self.preproc_decisions = decisions;
         self
     }
 
@@ -728,7 +812,10 @@ impl<'db> NarrowingTransfer<'db> {
                 );
             }
         }
-        if track_exceptional && !dataflow::is_non_raising_assignment(body, stmt_idx) {
+        if track_exceptional
+            && self.exception_stmts.contains(&stmt_idx)
+            && !dataflow::is_non_raising_assignment(body, stmt_idx)
+        {
             state.exceptional = Some(match &state.exceptional {
                 Some(prev) => merge_narrow_maps(prev, &state.narrowed),
                 None => state.narrowed.clone(),
@@ -752,27 +839,20 @@ impl<'db> NarrowingTransfer<'db> {
                     let next = self.infer_rhs_value(*value, state, body);
                     Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
-                Expr::Field { base, field } if !self.module_vars.is_empty() => {
+                Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
                     if let Expr::Path(base_name) = body.expr_idx(*base) {
-                        let base_lower = base_name.as_str().fold_lower();
-                        if matches!(
-                            base_lower.as_str(),
-                            "этотобъект" | "thisobject" | "этаформа" | "thisform"
-                        ) {
+                        if self.self_aliases.contains(&intern::NormName::intern(base_name.as_str()))
+                        {
                             let field_norm = intern::NormName::intern(field.as_str());
-                            let matching: Vec<Name> = self
-                                .module_vars
-                                .iter()
-                                .filter(|mv| intern::NormName::intern(mv.as_str()) == field_norm)
-                                .cloned()
-                                .collect();
-                            for folded in matching {
-                                Self::set_and_notify(
-                                    state,
-                                    folded,
-                                    NarrowValue::Opaque(Box::new([])),
-                                    on_change,
-                                );
+                            if let Some(spellings) = self.own_module_vars.get(&field_norm) {
+                                for folded in spellings {
+                                    Self::set_and_notify(
+                                        state,
+                                        folded.clone(),
+                                        NarrowValue::Opaque(Box::new([])),
+                                        on_change,
+                                    );
+                                }
                             }
                         }
                     }
@@ -825,10 +905,12 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 Self::forget_folded(&mut new_state, name.clone());
             }
         }
-        new_state.exceptional = Some(match &new_state.exceptional {
-            Some(prev) => merge_narrow_maps(prev, &new_state.narrowed),
-            None => new_state.narrowed.clone(),
-        });
+        if self.exception_headers.contains(&expr_id.to_idx()) {
+            new_state.exceptional = Some(match &new_state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &new_state.narrowed),
+                None => new_state.narrowed.clone(),
+            });
+        }
         new_state.pending_guard = recognize_guard_callees(expr_id.to_idx(), body)
             .filter(|(_, callees)| {
                 !callees
@@ -843,6 +925,12 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         if !edge_kind.is_executable() || state.unreachable {
             return NarrowState::unreachable_bottom();
         }
+        match (edge_kind, state.pending_preproc) {
+            (CfgEdgeType::TrueBranch, Some(false)) | (CfgEdgeType::FalseBranch, Some(true)) => {
+                return NarrowState::unreachable_bottom();
+            }
+            _ => {}
+        }
         if edge_kind == CfgEdgeType::Exception {
             let Some(exc) = &state.exceptional else {
                 return NarrowState::unreachable_bottom();
@@ -850,15 +938,31 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             return NarrowState {
                 narrowed: exc.clone(),
                 pending_guard: None,
+                pending_preproc: None,
                 unreachable: false,
                 exceptional: None,
+                skipped: None,
             };
+        }
+        if edge_kind == CfgEdgeType::FalseBranch {
+            if let Some(skipped) = &state.skipped {
+                return NarrowState {
+                    narrowed: skipped.clone(),
+                    pending_guard: None,
+                    pending_preproc: None,
+                    unreachable: false,
+                    exceptional: None,
+                    skipped: None,
+                };
+            }
         }
         let mut new_state = NarrowState {
             narrowed: state.narrowed.clone(),
             pending_guard: state.pending_guard.clone(),
+            pending_preproc: None,
             unreachable: false,
             exceptional: None,
+            skipped: None,
         };
         let pending = new_state.pending_guard.take();
         match (edge_kind, pending) {
@@ -882,11 +986,16 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             *state = NarrowState::unreachable_bottom();
             return;
         }
+        if self.for_each_loop_vars.contains(&loop_var) {
+            state.skipped = Some(state.narrowed.clone());
+        }
         Self::forget_name(state, &body.binding(loop_var).name);
-        state.exceptional = Some(match &state.exceptional {
-            Some(prev) => merge_narrow_maps(prev, &state.narrowed),
-            None => state.narrowed.clone(),
-        });
+        if self.exception_loop_vars.contains(&loop_var) {
+            state.exceptional = Some(match &state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
+                None => state.narrowed.clone(),
+            });
+        }
     }
 
     fn transfer_try_entry(
@@ -898,6 +1007,19 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         if !state.unreachable {
             state.exceptional = Some(state.narrowed.clone());
         }
+    }
+
+    fn transfer_preproc_condition(
+        &self,
+        cond: &cfg::PreprocConditionVertex,
+        state: &mut NarrowState,
+        _body: &Body,
+    ) {
+        if state.unreachable {
+            return;
+        }
+        let key = (cond.condition_range, cond.directive_range);
+        state.pending_preproc = self.preproc_decisions.get(&key).copied().flatten();
     }
 
     fn follows_possible_failures(&self) -> bool {
@@ -1228,6 +1350,115 @@ impl std::ops::Deref for NarrowSolution {
     }
 }
 
+/// Computes the distinct preprocessor truth-vector classes for `body` under `possible_env`
+/// (or across all modelled environments when `possible_env` is unknown). Returns an empty
+/// vector when `cfg` has no `PreprocCondition` vertices so callers run a single solve.
+fn preproc_decision_classes(
+    cfg: &cfg::ControlFlowGraph,
+    body: &Body,
+    possible_env: Option<hir_def::execution_env::EnvFlags>,
+) -> Vec<FxHashMap<PreprocKey, Option<bool>>> {
+    use hir_def::execution_env::EnvFlags;
+    use hir_def::preproc_condition::PreprocCondition;
+
+    let has_preproc = cfg.vertices().any(|(_, v)| matches!(v, cfg::CfgVertex::PreprocCondition(_)));
+    if !has_preproc {
+        return Vec::new();
+    }
+    let mut conds: Vec<(PreprocKey, PreprocCondition)> = Vec::new();
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::PreprocIf(pre) = stmt {
+            conds.push(((pre.condition_range, Some(pre.directive_range)), pre.condition.clone()));
+            for (idx, (cond_range, dir_range, _)) in pre.elsif_branches.iter().enumerate() {
+                let cond =
+                    pre.elsif_conditions.get(idx).cloned().unwrap_or(PreprocCondition::Unknown);
+                conds.push(((*cond_range, Some(*dir_range)), cond));
+            }
+        }
+    }
+    if conds.is_empty() {
+        return Vec::new();
+    }
+    let envs: Vec<EnvFlags> = match possible_env {
+        Some(flags) if flags.is_empty() => return Vec::new(),
+        Some(flags) => flags.iter().collect(),
+        None => EnvFlags::ALL.iter().collect(),
+    };
+    let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
+    for env in envs {
+        let vec: Vec<Option<bool>> = conds
+            .iter()
+            .map(|(_, cond)| {
+                if cond.is_contradiction() {
+                    Some(false)
+                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                    Some(true)
+                } else {
+                    cond.eval(env)
+                }
+            })
+            .collect();
+        if !seen.contains(&vec) {
+            seen.push(vec);
+        }
+    }
+    // In a config-less file (`possible_env == None`), mobile-app runtimes outside `EnvFlags`
+    // evaluate every `EnvFlags` symbol to `false` while non-contradiction mobile-app symbols
+    // stay undecided.
+    if possible_env.is_none() {
+        let unmodelled: Vec<Option<bool>> = conds
+            .iter()
+            .enumerate()
+            .map(|(i, (_, cond))| {
+                if cond.is_contradiction() {
+                    Some(false)
+                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                    Some(true)
+                } else if seen.iter().all(|row| row[i] == Some(false)) {
+                    None
+                } else {
+                    cond.eval(EnvFlags::EMPTY)
+                }
+            })
+            .collect();
+        if !seen.contains(&unmodelled) {
+            seen.push(unmodelled);
+        }
+    }
+    seen.into_iter()
+        .map(|row| conds.iter().zip(row).map(|((key, _), verdict)| (*key, verdict)).collect())
+        .collect()
+}
+
+fn solve_narrow_dataflow(
+    cfg: Arc<cfg::ControlFlowGraph>,
+    body: &Body,
+    transfer: NarrowingTransfer<'_>,
+    possible_env: Option<hir_def::execution_env::EnvFlags>,
+) -> Option<dataflow::DataflowResult<NarrowState>> {
+    let classes = preproc_decision_classes(&cfg, body, possible_env);
+    if classes.is_empty() {
+        let mut solver = dataflow::DataflowSolver::new(cfg, body.clone(), transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(NarrowState::new());
+        return solver.solve().filter(|r| r.converged());
+    }
+    let mut merged: Option<dataflow::DataflowResult<NarrowState>> = None;
+    for decisions in classes {
+        let class_transfer = transfer.clone().with_preproc_decisions(decisions);
+        let mut solver =
+            dataflow::DataflowSolver::new(Arc::clone(&cfg), body.clone(), class_transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(NarrowState::new());
+        let part = solver.solve().filter(|r| r.converged())?;
+        match &mut merged {
+            Some(acc) => acc.join_with(&part),
+            None => merged = Some(part),
+        }
+    }
+    merged
+}
+
 /// Narrowing over `body` along `cfg`, the graph its caller holds for it.
 pub fn narrow_body(
     db: &dyn TypeKernelDb,
@@ -1235,12 +1466,9 @@ pub fn narrow_body(
     cfg: Arc<cfg::ControlFlowGraph>,
     base_types: FxHashMap<Name, TypeId>,
 ) -> Option<NarrowSolution> {
-    let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
-    let mut solver =
-        dataflow::DataflowSolver::new(cfg, body.clone(), NarrowingTransfer::new(db, base_types));
-    solver.set_bottom_factory(NarrowState::unreachable_bottom);
-    solver.set_initial_state(NarrowState::new());
-    let result = solver.solve().filter(|r| r.converged())?;
+    let transfer = NarrowingTransfer::new(db, base_types).with_cfg_metadata(&cfg, body);
+    let fold_transfer = transfer.clone();
+    let result = solve_narrow_dataflow(cfg, body, transfer, None)?;
     Some(NarrowSolution::new(&fold_transfer, body, result, FxHashMap::default()))
 }
 
@@ -1285,7 +1513,6 @@ pub fn narrow_query(
     let base_types_ns = base_types_start.elapsed().as_nanos();
 
     let body_clone_start = Instant::now();
-    let body_owned = body.clone();
     let body_clone_ns = body_clone_start.elapsed().as_nanos();
 
     let solve_start = Instant::now();
@@ -1305,7 +1532,19 @@ pub fn narrow_query(
     let dead_stmts: FxHashSet<StmtIdx> =
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
-    let module_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
+    let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
+    let own_norms: FxHashSet<intern::NormName> = shared_vars.own_by_norm.keys().copied().collect();
+    let self_aliases = if shared_vars.own_by_norm.is_empty() {
+        FxHashSet::default()
+    } else {
+        crate::infer::self_object_aliases(
+            db,
+            body,
+            &dead_stmts,
+            &own_norms,
+            Some(infer_routed.expr_types()),
+        )
+    };
     let flow = match owner {
         DefWithBodyId::ModuleCode => {
             crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
@@ -1319,36 +1558,23 @@ pub fn narrow_query(
         db,
         &flow,
         &infer_routed,
-        &module_vars,
+        &shared_vars.call_mutable,
         &shadowed_guard_callees,
         &dead_stmts,
     )?;
     let rebound_calls = call_rebound.calls.clone();
-    let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
+    let transfer = NarrowingTransfer::new(db, base_types)
+        .with_cfg_metadata(&cfg, body)
         .with_expr_types(infer_routed.expr_types())
-        .with_rejected_targets(rejected_targets.clone())
-        .with_form_member_targets(form_member_targets.clone())
-        .with_call_rebound(call_rebound.clone())
-        .with_shadowed_guard_callees(shadowed_guard_callees.clone())
-        .with_module_vars(module_vars.clone())
-        .with_dead_stmts(dead_stmts.clone(), body);
-    let mut solver = dataflow::DataflowSolver::new(
-        cfg,
-        body_owned,
-        NarrowingTransfer::new(db, base_types)
-            .with_expr_types(infer_routed.expr_types())
-            .with_rejected_targets(rejected_targets)
-            .with_form_member_targets(form_member_targets)
-            .with_call_rebound(call_rebound)
-            .with_shadowed_guard_callees(shadowed_guard_callees)
-            .with_module_vars(module_vars)
-            .with_dead_stmts(dead_stmts, body),
-    );
-    solver.set_bottom_factory(NarrowState::unreachable_bottom);
-    solver.set_initial_state(NarrowState::new());
-    let solved = solver
-        .solve()
-        .filter(|r| r.converged())
+        .with_rejected_targets(rejected_targets)
+        .with_form_member_targets(form_member_targets)
+        .with_call_rebound(call_rebound)
+        .with_shadowed_guard_callees(shadowed_guard_callees)
+        .with_own_module_vars(shared_vars.own_by_norm, self_aliases)
+        .with_dead_stmts(dead_stmts, body);
+    let fold_transfer = transfer.clone();
+    let possible_env = crate::infer::owner_possible_env(db, file_id, owner);
+    let solved = solve_narrow_dataflow(cfg, body, transfer, possible_env)
         .map(|result| NarrowSolution::new(&fold_transfer, body, result, rebound_calls));
     let solve_ns = solve_start.elapsed().as_nanos();
 
@@ -4941,6 +5167,43 @@ mod tests {
                 Some(db.boolean()),
                 "an unconverged solver must not publish the first-iteration type as proven"
             );
+        }
+    }
+
+    #[test]
+    fn straight_line_calls_outside_try_do_not_populate_exceptional_state() {
+        let mut b = ExprBuilder::new();
+        let mut stmts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let lhs = b.path(&format!("А{i}"));
+            let callee = b.path("Вызов");
+            let call = b.call(callee, vec![]);
+            stmts.push(b.assign(lhs, call));
+        }
+        b.set_top_level(stmts);
+        let db = kdb();
+        let cfg = Arc::new(
+            cfg::CfgBuilder::new().build_graph_from_hir(b.body.body_stmts_typed(), &b.body),
+        );
+        let transfer =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_cfg_metadata(&cfg, &b.body);
+        let mut solver = dataflow::DataflowSolver::new(Arc::clone(&cfg), b.body.clone(), transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(NarrowState::new());
+        let solved = solver.solve().expect("straight-line block must converge");
+        for (idx, _) in cfg.vertices() {
+            if let Some(st) = solved.block_in(idx) {
+                assert!(
+                    st.exceptional.is_none(),
+                    "block_in({idx:?}) must not track exceptional outside Try"
+                );
+            }
+            if let Some(st) = solved.block_out(idx) {
+                assert!(
+                    st.exceptional.is_none(),
+                    "block_out({idx:?}) must not track exceptional outside Try"
+                );
+            }
         }
     }
 }

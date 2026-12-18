@@ -1999,20 +1999,53 @@ pub(crate) fn shadowed_call_names(
     names.iter().filter(|name| context.is_guard_call_shadowed(name)).cloned().collect()
 }
 
-/// Folded names of module-level `Перем` declarations actually referenced in `body` and not
-/// shadowed by a parameter or a live local binding (ignoring bindings declared only inside
-/// uncompiled preprocessor branches). Reads `module_variable_names_query` so per-method Salsa
-/// queries do not take a whole-file `item_tree` dependency.
+/// Visible module-level and application-module exported `Перем` variables referenced in a body.
+#[derive(Default, Clone)]
+pub(crate) struct SharedModuleVars {
+    /// Folded (`fold_lower`) spellings referenced in `body` for both current-module `Перем` and
+    /// application-module exported `Перем` (invalidated by any mutating call or `Выполнить`).
+    pub(crate) call_mutable: FxHashSet<Name>,
+    /// Current-module `Перем` declarations referenced in `body`, keyed by their `NormName` to
+    /// their `fold_lower` spellings in `body` (also invalidated by self-object field writes).
+    pub(crate) own_by_norm: FxHashMap<NormName, Vec<Name>>,
+}
+
+/// Possible execution environments of `owner` in `file_id`, or `None` when the module's
+/// environment is unknown (such as a standalone file without configuration metadata).
+pub(crate) fn owner_possible_env(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+) -> Option<hir_def::execution_env::EnvFlags> {
+    let opts = db.env_options_for_file(file_id);
+    match owner {
+        DefWithBodyId::Method(local_id) => crate::method_environment::possible_method_env(
+            db,
+            hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id },
+            &opts,
+        ),
+        DefWithBodyId::ModuleCode => {
+            let metadata = db.module_metadata(hir_def::ModuleId { file_id });
+            Some(db.file_compilation_context(file_id).map_or_else(
+                || hir_def::execution_env::possible_module_code_env(&metadata, &opts),
+                |context| context.possible_module_environment(&metadata),
+            ))
+            .filter(|env| !env.is_empty())
+        }
+    }
+}
+
+/// Folded names of module-level `Перем` declarations and application-module exported variables
+/// actually referenced in `body` and not shadowed by a parameter or a live local binding
+/// (ignoring bindings declared only inside uncompiled preprocessor branches). Reads
+/// `module_variable_names_query` and application-module interfaces so per-method Salsa queries
+/// do not take a whole-file `item_tree` or `module_bodies` dependency.
 pub(crate) fn module_variable_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     body: &Body,
     dead_stmts: &FxHashSet<StmtIdx>,
-) -> FxHashSet<Name> {
-    let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
-    if declared.is_empty() {
-        return FxHashSet::default();
-    }
+) -> SharedModuleVars {
     let mut live_locals: FxHashSet<NormName> =
         body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
     for (stmt_id, stmt) in body.stmts_iter() {
@@ -2041,15 +2074,126 @@ pub(crate) fn module_variable_names(
             }
         }
     }
-    let mut vars = FxHashSet::default();
+    if referenced.is_empty() {
+        return SharedModuleVars::default();
+    }
+    let mut out = SharedModuleVars::default();
+    let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
     for var_name in declared.iter() {
         if !live_locals.contains(var_name) {
             if let Some(spellings) = referenced.get(var_name) {
-                vars.extend(spellings.iter().cloned());
+                out.call_mutable.extend(spellings.iter().cloned());
+                out.own_by_norm.insert(*var_name, spellings.clone());
             }
         }
     }
-    vars
+    let resolver = hir_def::resolver::Resolver::for_module(hir_def::ModuleId::new(file_id));
+    let app_exports = resolver.application_module_exports(db);
+    for entry in app_exports.entries {
+        if entry.capabilities.readable_as_value == Some(true)
+            && matches!(entry.definition, hir_def::resolver::GlobalExportDefinition::Variable(_))
+        {
+            let norm = NormName::intern(entry.name.as_str());
+            if !live_locals.contains(&norm) {
+                if let Some(spellings) = referenced.get(&norm) {
+                    out.call_mutable.extend(spellings.iter().cloned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalized local names in `body` that may alias the current module's self object
+/// (`ЭтотОбъект` / `ThisObject` / `ЭтаФорма` / `ThisForm`), excluding self-names shadowed by
+/// parameters, live local bindings, live assignments, or module-level `Перем`, and following
+/// transitive assignments (`О = ЭтотОбъект; П = О;`) as well as `TypeKind::ThisObject`.
+pub(crate) fn self_object_aliases(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    dead_stmts: &FxHashSet<StmtIdx>,
+    own_module_var_norms: &FxHashSet<NormName>,
+    expr_types: Option<&FxHashMap<ExprId, TypeId>>,
+) -> FxHashSet<NormName> {
+    let mut shadowed: FxHashSet<NormName> =
+        body.params().map(|id| NormName::intern(body.binding(id).name.as_str())).collect();
+    for (stmt_id, stmt) in body.stmts_iter() {
+        if dead_stmts.contains(&stmt_id.to_idx()) {
+            continue;
+        }
+        match stmt {
+            Stmt::VarDecl { bindings } => {
+                for &b in bindings.iter() {
+                    shadowed.insert(NormName::intern(body.binding_idx(b).name.as_str()));
+                }
+            }
+            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
+                shadowed.insert(NormName::intern(body.binding_idx(*var).name.as_str()));
+            }
+            Stmt::Assign { target, .. } => {
+                if let Expr::Path(name) = body.expr_idx(*target) {
+                    shadowed.insert(NormName::intern(name.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    shadowed.extend(own_module_var_norms.iter().copied());
+
+    let mut aliases: FxHashSet<NormName> = FxHashSet::default();
+    for raw in ["этотобъект", "thisobject", "этаформа", "thisform"] {
+        let norm = NormName::intern(raw);
+        if !shadowed.contains(&norm) {
+            aliases.insert(norm);
+        }
+    }
+    if let Some(types) = expr_types {
+        for (expr_id, expr) in body.exprs_iter() {
+            if let Expr::Path(name) = expr {
+                if let Some(&ty) = types.get(&expr_id) {
+                    let has_this_object = match db.lookup_type(ty) {
+                        TypeKind::ThisObject { .. } => true,
+                        TypeKind::Union(arms) => arms
+                            .iter()
+                            .any(|&arm| matches!(db.lookup_type(arm), TypeKind::ThisObject { .. })),
+                        _ => false,
+                    };
+                    if has_this_object {
+                        aliases.insert(NormName::intern(name.as_str()));
+                    }
+                }
+            }
+        }
+    }
+    fn expr_may_alias_self(body: &Body, expr: ExprIdx, aliases: &FxHashSet<NormName>) -> bool {
+        match body.expr_idx(expr) {
+            Expr::Path(name) => aliases.contains(&NormName::intern(name.as_str())),
+            Expr::Ternary { then_expr, else_expr, .. } => {
+                expr_may_alias_self(body, *then_expr, aliases)
+                    || expr_may_alias_self(body, *else_expr, aliases)
+            }
+            _ => false,
+        }
+    }
+    loop {
+        let mut grew = false;
+        for (stmt_id, stmt) in body.stmts_iter() {
+            if dead_stmts.contains(&stmt_id.to_idx()) {
+                continue;
+            }
+            if let Stmt::Assign { target, value } = stmt {
+                if let Expr::Path(lhs) = body.expr_idx(*target) {
+                    if expr_may_alias_self(body, *value, &aliases) {
+                        grew |= aliases.insert(NormName::intern(lhs.as_str()));
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    aliases
 }
 
 /// Value flow through calls whose platform signature and receiver type are proved for this body.
@@ -2263,25 +2407,8 @@ impl<'db> InferenceContext<'db> {
                 Some(NormName::intern(name.as_str()))
             })
             .collect();
-        let possible_env = if !with_body_env {
-            None
-        } else {
-            match owner {
-                DefWithBodyId::Method(local_id) => crate::method_environment::possible_method_env(
-                    db,
-                    hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id },
-                    &opts,
-                ),
-                DefWithBodyId::ModuleCode => {
-                    let metadata = db.module_metadata(hir_def::ModuleId { file_id });
-                    Some(db.file_compilation_context(file_id).map_or_else(
-                        || hir_def::execution_env::possible_module_code_env(&metadata, &opts),
-                        |context| context.possible_module_environment(&metadata),
-                    ))
-                    .filter(|env| !env.is_empty())
-                }
-            }
-        };
+        let possible_env =
+            if !with_body_env { None } else { owner_possible_env(db, file_id, owner) };
         let body_env = if !with_body_env {
             hir_def::execution_env::EnvFlags::EMPTY
         } else {
@@ -4956,13 +5083,43 @@ impl<'db> InferenceContext<'db> {
                 return true;
             }
         }
-        // A module variable (even one sharing a name with a platform built-in) can be mutated by
-        // any call, `Выполнить`, or `ЭтотОбъект.<name> = ...` write along an executable path
-        // between the guard and the read.
-        let is_module_var = !self.live_body_declares_binding_at(name, read_scope)
+        // A module-level `Перем` or application-module exported variable (even one sharing a name
+        // with a platform built-in) can be mutated by any call or `Выполнить` along an executable
+        // path between the guard and the read; a current-module `Перем` can also be written
+        // through `ЭтотОбъект.<name>` or a local alias of `ЭтотОбъект`.
+        let shadowed_by_local = self.live_body_declares_binding_at(name, read_scope);
+        let is_own_module_var = !shadowed_by_local
             && self.get_resolver().resolve_module_variable(self.db, name).is_some();
-        if is_module_var {
+        let is_app_global_var =
+            !shadowed_by_local && !is_own_module_var && self.global_read_export(name).is_some();
+        if is_own_module_var || is_app_global_var {
             let target_norm = NormName::intern(name.as_str());
+            let self_aliases = if is_own_module_var {
+                let dead_stmts: FxHashSet<StmtIdx> = self
+                    .body
+                    .stmts_iter()
+                    .filter_map(|(stmt_id, _)| {
+                        (!stmt_may_coexist(&self.body_stmt_scopes, stmt_id))
+                            .then_some(stmt_id.to_idx())
+                    })
+                    .collect();
+                let own_norms: FxHashSet<NormName> = hir_def::module_variable_names_query(
+                    self.db,
+                    base_db::FileIdInput::new(self.db, self.context_file_id),
+                )
+                .iter()
+                .copied()
+                .collect();
+                self_object_aliases(
+                    self.db,
+                    &self.body,
+                    &dead_stmts,
+                    &own_norms,
+                    Some(&self.expr_types),
+                )
+            } else {
+                FxHashSet::default()
+            };
             for stmt_events in defs.events().stmts() {
                 if !stmt_may_coexist(&self.body_stmt_scopes, stmt_events.stmt) {
                     continue;
@@ -4970,14 +5127,16 @@ impl<'db> InferenceContext<'db> {
                 if stmt_events.execute && region.stmt_can_precede_read(&cfg, stmt_events.stmt) {
                     return true;
                 }
-                if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
-                    if let Expr::Field { base, field } = self.body.expr_idx(*target) {
-                        if let Expr::Path(base_name) = self.body.expr_idx(*base) {
-                            if is_self_name(&base_name.as_str().fold_lower())
-                                && NormName::intern(field.as_str()) == target_norm
-                                && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
-                            {
-                                return true;
+                if is_own_module_var {
+                    if let Stmt::Assign { target, .. } = self.body.stmt(stmt_events.stmt) {
+                        if let Expr::Field { base, field } = self.body.expr_idx(*target) {
+                            if let Expr::Path(base_name) = self.body.expr_idx(*base) {
+                                if self_aliases.contains(&NormName::intern(base_name.as_str()))
+                                    && NormName::intern(field.as_str()) == target_norm
+                                    && region.stmt_can_precede_read(&cfg, stmt_events.stmt)
+                                {
+                                    return true;
+                                }
                             }
                         }
                     }

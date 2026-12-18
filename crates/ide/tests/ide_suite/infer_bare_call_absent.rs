@@ -1095,3 +1095,40 @@ fn disjoint_preprocessor_compile_envs_do_not_cancel_checked_receiver() {
         "a write in #Если ТонкийКлиент must not cancel checked-receiver narrowing in #Если ВебКлиент"
     );
 }
+
+#[test]
+fn disjoint_preprocessor_compile_envs_do_not_cancel_cfg_narrowing() {
+    use ide_db::base_db::RootQueryDb;
+
+    let text = "Процедура Сменить(П)\n\
+                \tП = 1;\n\
+                КонецПроцедуры\n\
+                Процедура Тест(Х) Экспорт\n\
+                \tЕсли ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+                #Если ТонкийКлиент Тогда\n\
+                \t\tСменить(Х);\n\
+                #КонецЕсли\n\
+                #Если ВебКлиент Тогда\n\
+                \t\tА = Х;\n\
+                #КонецЕсли\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let (db, id) = setup_at(CLIENT_COMMON_MODULE, text);
+    let marker = "А = Х;";
+    let start = text.find(marker).expect("marker") + "А = ".len();
+    let node = db
+        .parse(id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == "Х"
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("Х expression");
+    let ty = hir::Semantics::new(&db).type_of_expr(id, &node);
+    assert!(
+        matches!(hir::Type::from_id(&db, id, ty).kind(), hir::TypeKind::Structure(_)),
+        "a write in #Если ТонкийКлиент must not cancel CFG narrowing in #Если ВебКлиент"
+    );
+}

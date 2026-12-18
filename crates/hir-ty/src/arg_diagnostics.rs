@@ -163,7 +163,7 @@ fn body_arg_diagnostics(
                 module_vars.get_or_insert_with(|| {
                     let dead_set: FxHashSet<hir_def::hir::StmtIdx> =
                         dead_stmts.iter().map(|s| s.to_idx()).collect();
-                    crate::infer::module_variable_names(db, file_id, body, &dead_set)
+                    crate::infer::module_variable_names(db, file_id, body, &dead_set).call_mutable
                 });
                 narrow = Some(db.narrow(file_id, owner).map(|result| {
                     let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());

@@ -132,6 +132,15 @@ pub trait Transfer<L: Lattice> {
     /// protected point; this hook is for an analysis that does not, and still needs what the
     /// protected prefix has certainly done by the time the handler runs.
     fn transfer_exception_edge(&self, _try_stmt: hir_def::StmtId, _state: &mut L, _body: &Body) {}
+
+    /// Transfer through a `#Если` / `#ИначеЕсли` preprocessor condition vertex.
+    fn transfer_preproc_condition(
+        &self,
+        _cond: &cfg::PreprocConditionVertex,
+        _state: &mut L,
+        _body: &Body,
+    ) {
+    }
 }
 
 pub struct DataflowSolver<L: Lattice, T: Transfer<L>> {
@@ -714,6 +723,15 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 Some(state)
             }
 
+            CfgVertex::PreprocCondition(cond) => {
+                let mut state = in_state.clone();
+                if !spend_for_state(spend, &state) {
+                    return None;
+                }
+                self.transfer.transfer_preproc_condition(cond, &mut state, &self.body);
+                Some(state)
+            }
+
             _ => Some(in_state.clone()),
         }
     }
@@ -746,6 +764,24 @@ impl<L: Lattice> DataflowResult<L> {
     /// `false` when the iteration budget ran out and the states are a partial solution.
     pub fn converged(&self) -> bool {
         self.converged
+    }
+
+    /// Pointwise lattice join of two solutions computed over the same CFG (e.g. different
+    /// conditional-compilation environment classes).
+    pub fn join_with(&mut self, other: &Self) {
+        self.converged &= other.converged;
+        for (&node, state) in &other.block_in {
+            self.block_in
+                .entry(node)
+                .and_modify(|existing| existing.join_in_place(state))
+                .or_insert_with(|| state.clone());
+        }
+        for (&node, state) in &other.block_out {
+            self.block_out
+                .entry(node)
+                .and_modify(|existing| existing.join_in_place(state))
+                .or_insert_with(|| state.clone());
+        }
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (NodeIndex, &L, &L)> {
