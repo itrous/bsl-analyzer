@@ -5,7 +5,7 @@
 //! inside an expression, so these tests pin the lexical refinement that covers the gap, next to
 //! the `Если`-in-`Если` form it must agree with, and next to the shapes that carry NO guarantee.
 
-use hir::{HirDatabase, InferenceDiagnostic, TypeId};
+use hir::{Builders, HirDatabase, InferenceDiagnostic, TypeId};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
 use std::path::PathBuf;
@@ -306,4 +306,77 @@ fn a_by_value_call_ahead_of_the_read_in_the_right_operand_keeps_the_guard() {
 #[test]
 fn a_write_after_the_read_in_the_right_operand_keeps_the_guard() {
     assert_eq!(condition(&format!("{NUMBER} И ({USE}) = ({WRITE} = Истина)")), 0);
+}
+
+// A guard that is not a type check fixes the type of a value that carries no union: in the branch
+// of `Индекс = Неопределено` the value IS `Неопределено`, whatever it was typed as before.
+
+/// `Индекс` is a plain `Число`, so nothing in it can lose an arm.
+fn plain_body(statements: &str) -> String {
+    format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Процедура Тест(Флаг)\n\
+    Индекс = 5;\n\
+{statements}\
+КонецПроцедуры\n"
+    )
+}
+
+fn plain_mismatches(statements: &str) -> Vec<(TypeId, TypeId)> {
+    let (db, file_id) = setup(&plain_body(statements));
+    mismatches(&db, file_id)
+}
+
+fn undefined_type() -> TypeId {
+    let (db, _) = setup(&plain_body(""));
+    db.undefined()
+}
+
+#[test]
+fn a_comparison_with_undefined_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!(
+        "    Если Индекс = Неопределено Тогда\n        Если {USE} Тогда\n        КонецЕсли;\n    КонецЕсли;\n"
+    ));
+    assert_eq!(found.len(), 1, "the branch holds Неопределено, which a number slot rejects");
+    assert_eq!(found[0].1, undefined_type());
+}
+
+#[test]
+fn a_comparison_with_undefined_in_a_lazy_operand_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!(
+        "    Если Индекс = Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, undefined_type());
+}
+
+#[test]
+fn a_comparison_with_undefined_in_a_ternary_arm_fixes_the_type_of_a_plain_value() {
+    let found = plain_mismatches(&format!("    Х = ?(Индекс = Неопределено, {USE}, Ложь);\n"));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, undefined_type());
+}
+
+/// Control: a guard on ANOTHER variable changes nothing for a plain value.
+#[test]
+fn a_comparison_of_another_variable_leaves_a_plain_value_alone() {
+    assert!(plain_mismatches(&format!(
+        "    Если Флаг = Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ))
+    .is_empty());
+    assert!(plain_mismatches(&format!("    Х = ?(Флаг = Неопределено, {USE}, Ложь);\n")).is_empty());
+}
+
+/// Control: a plain value under `<> Неопределено` has no `Неопределено` to lose, and the type
+/// carried before the check is what stands, in a lazy operand and in a ternary alike.
+#[test]
+fn an_inequality_with_undefined_leaves_a_plain_value_alone() {
+    assert!(plain_mismatches(&format!(
+        "    Если Индекс <> Неопределено И {USE} Тогда\n    КонецЕсли;\n"
+    ))
+    .is_empty());
+    assert!(
+        plain_mismatches(&format!("    Х = ?(Индекс <> Неопределено, {USE}, Ложь);\n")).is_empty()
+    );
 }

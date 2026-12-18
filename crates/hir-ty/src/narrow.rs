@@ -768,9 +768,9 @@ fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) ->
 /// side and a guard written in `Усл` never reaches them. The enclosing ternaries are therefore
 /// walked lexically here.
 ///
-/// Runs per call argument on hot bodies, so a type no guard could change is returned before any
-/// subtree walk: only a union can lose an arm, and only a body that actually spells a ternary is
-/// scanned.
+/// Runs per call argument on hot bodies; the indexed form returns before any subtree walk when the
+/// body spells no ternary, which is a cost guard. The kind of `base` is not one: a guard can fix
+/// the type of a value that is not a union (`Флаг = Неопределено`).
 pub fn refine_by_ternary_guard(
     db: &dyn TypeKernelDb,
     body: &Body,
@@ -778,10 +778,6 @@ pub fn refine_by_ternary_guard(
     name: &Name,
     base: TypeId,
 ) -> TypeId {
-    if !matches!(db.lookup_type(base), TypeKind::Union(_)) {
-        return base;
-    }
-
     let mut refined = base;
     for (_, expr) in body.exprs_iter() {
         let Expr::Ternary { condition, then_expr, else_expr } = expr else {
@@ -935,13 +931,6 @@ fn refine_through_short_circuits(
 
     let mut refined = base;
     for (guard, holds) in surviving.into_iter().rev() {
-        // Only a union can lose an arm, the way the ternary reads it; a type check also
-        // fixes the type of a value that carries one, and a check on a name nothing
-        // resolves must not leave the type from before it standing.
-        let is_type_check = matches!(guard, Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. });
-        if !is_type_check && !matches!(db.lookup_type(refined), TypeKind::Union(_)) {
-            continue;
-        }
         refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
     refined
@@ -1663,7 +1652,7 @@ impl NarrowExprIndex {
         name: &Name,
         base: TypeId,
     ) -> TypeId {
-        if self.ternaries.is_empty() || !matches!(db.lookup_type(base), TypeKind::Union(_)) {
+        if self.ternaries.is_empty() {
             return base;
         }
         let mut refined = base;
