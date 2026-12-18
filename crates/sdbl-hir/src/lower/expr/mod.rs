@@ -180,19 +180,24 @@ impl LoweringContext<'_> {
             if parts.len() >= 3 {
                 if let Some(alias) = table_alias_str {
                     // Provenance: the first hop's type must come from a declared attribute of a
-                    // metadata table. A temporary table, a nested query or the select-list outputs
-                    // carry types inferred from expressions (`ВЫРАЗИТЬ(... КАК Т).Поле` is typed as
+                    // metadata table, or from a temporary-table column copied from one by a plain
+                    // column reference (`FieldDef::declared_type`). A nested query or the
+                    // select-list outputs, and a temporary-table column typed by any other
+                    // expression, carry types inferred from expressions (`ВЫРАЗИТЬ(... КАК Т).Поле` is typed as
                     // `Т`, not as `Поле`), and walking from such a type lands on the wrong object.
                     let declared_first_hop = self
                         .scope
                         .find_table(alias)
                         .and_then(|table| table.metadata.as_ref())
-                        .is_some_and(|m| {
-                            matches!(
-                                m,
-                                crate::hir::ResolvedTable::Metadata { .. }
-                                    | crate::hir::ResolvedTable::Register { .. }
-                            ) && !m.column_is_provisional(column_name_str)
+                        .is_some_and(|m| match m {
+                            crate::hir::ResolvedTable::Metadata { .. }
+                            | crate::hir::ResolvedTable::Register { .. } => {
+                                !m.column_is_provisional(column_name_str)
+                            }
+                            crate::hir::ResolvedTable::TempTable { fields, .. } => fields
+                                .iter()
+                                .find(|f| f.matches_name(column_name_str))
+                                .is_some_and(|f| f.declared_type && !f.provisional),
                         });
                     if declared_first_hop {
                         if let Some(diagnostic) =
@@ -761,6 +766,29 @@ impl LoweringContext<'_> {
                 } else {
                     true
                 };
+
+                // An enumeration that lists no values at all is not proof that it has none, so only a
+                // non-empty list can show a value to be absent; a catalog or chart is proven by
+                // `predefined_set_known`, which the verdict above already required.
+                let proven_absent = !is_valid
+                    && !self.graph_only
+                    && self
+                        .resolver
+                        .and_then(|r| r.resolve_metadata_object(mdo_type, object_name))
+                        .is_some_and(|obj| {
+                            obj.object_belonging() != bsl_metadata::ObjectBelonging::Adopted
+                                && (mdo_type != bsl_metadata::MdoType::Enum
+                                    || !obj.enum_values.is_empty())
+                        });
+                if proven_absent {
+                    let head = ident_ranges.first().map(|(_, head)| head.as_str()).unwrap_or("");
+                    self.diagnostics.push(SdblDiagnostic::UnknownPredefinedValue {
+                        object_name: format!("{head}.{object_name}"),
+                        value_name: value_name.to_string(),
+                        is_enum: mdo_type == bsl_metadata::MdoType::Enum,
+                        range: *range,
+                    });
+                }
 
                 let category = if is_valid {
                     crate::source_map::TokenCategory::FieldName

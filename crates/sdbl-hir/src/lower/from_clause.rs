@@ -1,5 +1,5 @@
 use crate::diagnostics::SdblDiagnostic;
-use crate::hir::{FieldDef, Name, ParameterSource, ResolvedTable, TableRef};
+use crate::hir::{FieldDef, Name, ParameterSource, ResolvedTable, SdblHir, TableRef};
 use crate::standard_fields::{
     is_parameterized_virtual_table, register_has_open_table_set, register_table_kinds,
     register_table_of_path, virtual_table_parameters, ParameterSlot, VirtualTableType,
@@ -132,6 +132,14 @@ impl LoweringContext<'_> {
 
             if all_hirs.is_empty() {
                 return TableRef::missing(ds.syntax().text_range());
+            }
+
+            let mismatches = {
+                let members: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
+                self.union_field_count_mismatches(&members)
+            };
+            for (index, diagnostic) in mismatches {
+                all_hirs[index].diagnostics.push(diagnostic);
             }
 
             let alias_name = ds.alias().and_then(|a| a.name().map(|n| Name::from(n.as_str())));
@@ -521,6 +529,41 @@ impl LoweringContext<'_> {
             }
         } else {
             tracing::debug!("No metadata available for validation");
+        }
+
+        // The third segment of these kinds is a tabular section or, past the list below, a table
+        // the platform adds itself (`Изменения`). A name that is neither is a missing source.
+        // Other kinds are not judged: a chart of accounts or calculation types, an exchange plan,
+        // a business process or a task name further tables of their own that the model does not
+        // list.
+        if let (Some(resolver), Some(section)) = (self.resolver, tabular_section_name) {
+            let section_is_closed_set = matches!(
+                mdo_type,
+                MdoType::Catalog | MdoType::Document | MdoType::ChartOfCharacteristicTypes
+            ) && !eq_ignore_case(section, "Изменения")
+                && !eq_ignore_case(section, "Changes");
+            let parent_lacks_section = section_is_closed_set
+                && resolver.resolve_metadata_object(mdo_type, object_name).is_some_and(|parent| {
+                    parent.object_belonging() != bsl_metadata::ObjectBelonging::Adopted
+                        && parent.find_tabular_section(section).is_none()
+                });
+            if parent_lacks_section {
+                if !self.graph_only {
+                    self.diagnostics.push(SdblDiagnostic::QueryToMissingMetadata {
+                        table_name: parts.join("."),
+                        range,
+                    });
+                }
+                return (
+                    Some(mdo_type),
+                    Some(ResolvedTable::Metadata {
+                        mdo_type,
+                        name: object_name.clone(),
+                        fields: Vec::new(),
+                        field_model_complete: false,
+                    }),
+                );
+            }
         }
 
         let full_name_for_logging = parts.join(".");
@@ -1148,6 +1191,7 @@ impl LoweringContext<'_> {
                         "Added metadata fields to object"
                     );
                     !obj.common_attributes_open
+                        && obj.object_belonging() != bsl_metadata::ObjectBelonging::Adopted
                 } else {
                     tracing::debug!(
                         full_name = %full_name,

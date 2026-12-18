@@ -18,6 +18,11 @@ pub struct SdblHir {
 
     pub joins: Vec<JoinHir>,
 
+    /// `lower_joins` lowers joins attached to the first `FROM` source only; when a later
+    /// comma-separated source carries its own `JOIN` clauses, `from` + `joins` is not the
+    /// complete source set of the query.
+    pub has_unlowered_joins: bool,
+
     pub where_clause: Option<ExprHir>,
 
     pub group_by: Option<GroupByHir>,
@@ -40,6 +45,7 @@ impl SdblHir {
             into_table: None,
             from: Vec::new(),
             joins: Vec::new(),
+            has_unlowered_joins: false,
             where_clause: None,
             group_by: None,
             having: None,
@@ -796,6 +802,12 @@ pub struct FieldDef {
     /// itself declared or standard. A query reading the derived field reads that member, so
     /// the graph links the read to it rather than to a name the configuration never declares.
     pub source: Option<String>,
+
+    /// A temporary-table column whose `ty` is the declared type of an attribute of a metadata
+    /// table, copied through a plain column reference. A walk through the fields of the
+    /// referenced object is sound from such a column; from a column typed by any other
+    /// expression (`ВЫРАЗИТЬ(...)`, a union of differently typed parts) it is not.
+    pub declared_type: bool,
 }
 
 impl FieldDef {
@@ -807,6 +819,7 @@ impl FieldDef {
             is_standard: false,
             provisional: false,
             source: None,
+            declared_type: false,
         }
     }
 
@@ -818,6 +831,7 @@ impl FieldDef {
             is_standard: true,
             provisional: false,
             source: None,
+            declared_type: false,
         }
     }
 
@@ -837,7 +851,21 @@ impl FieldDef {
         ty: SdblType,
         is_standard: bool,
     ) -> Self {
-        Self { name, name_en, ty, is_standard, provisional: false, source: None }
+        Self {
+            name,
+            name_en,
+            ty,
+            is_standard,
+            provisional: false,
+            source: None,
+            declared_type: false,
+        }
+    }
+
+    /// See [`FieldDef::declared_type`].
+    pub fn with_declared_type(mut self) -> Self {
+        self.declared_type = true;
+        self
     }
 
     /// A field a virtual table derives from the declared member `source`.
@@ -1309,7 +1337,7 @@ impl SdblPackage {
         all.into_iter()
     }
 
-    fn collect_diagnostics_recursive<'a>(
+    pub(crate) fn collect_diagnostics_recursive<'a>(
         hir: &'a SdblHir,
         diagnostics: &mut Vec<&'a crate::diagnostics::SdblDiagnostic>,
     ) {
@@ -1320,12 +1348,18 @@ impl SdblPackage {
         }
 
         for table in &hir.from {
+            for param in &table.virtual_table_params {
+                Self::collect_expr_diagnostics(param, diagnostics);
+            }
             for subquery in &table.subquery {
                 Self::collect_diagnostics_recursive(subquery, diagnostics);
             }
         }
 
         for join in &hir.joins {
+            for param in &join.table.virtual_table_params {
+                Self::collect_expr_diagnostics(param, diagnostics);
+            }
             for subquery in &join.table.subquery {
                 Self::collect_diagnostics_recursive(subquery, diagnostics);
             }

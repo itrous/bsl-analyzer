@@ -28,6 +28,7 @@ mod query_nested_fields_routes;
 mod query_nested_in_select_list;
 mod register_recorder_field_in_query;
 mod register_records_element_member_checks;
+mod rewritten_query_text;
 mod standalone_query_parity;
 mod standards_rules_show_warning_in_editor;
 mod unresolved_metadata_path;

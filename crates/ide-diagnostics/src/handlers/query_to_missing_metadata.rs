@@ -65,13 +65,7 @@ pub(crate) fn is_substituted_template(
     literal_range: TextRange,
     table_name: &str,
 ) -> bool {
-    let Some(literal) = root
-        .covering_element(literal_range)
-        .ancestors()
-        .find(|node| node.kind() == SyntaxKind::LITERAL && node.text_range() == literal_range)
-    else {
-        return false;
-    };
+    let Some(literal) = literal_node(root, literal_range) else { return false };
     let text = enclosing_text(&literal);
     let Some(parent) = text.parent() else { return false };
     let calls: Vec<SyntaxNode> = match parent.kind() {
@@ -108,6 +102,461 @@ pub(crate) fn is_substituted_template(
             table_name.split('.').any(|segment| segment == search)
                 && argument(call, 2).and_then(|arg| string_literal(&arg)).as_ref() != Some(&search)
         })
+}
+
+fn literal_node(root: &SyntaxNode, literal_range: TextRange) -> Option<SyntaxNode> {
+    root.covering_element(literal_range)
+        .ancestors()
+        .find(|node| node.kind() == SyntaxKind::LITERAL && node.text_range() == literal_range)
+}
+
+/// Whether the query text written by the literal at `literal_range` is not the text that runs:
+/// the same method later assigns the same holder (from `holder = "..."` or `Запрос = Новый
+/// Запрос("...")`) from an expression that reads the holder (`Запрос.Текст = СтрЗаменить(...)`,
+/// `Текст = Текст + ...`) before the original text is executed or otherwise read.
+///
+/// The check is intentionally structural and conservative (no symbolic execution of loops,
+/// aliases or dataflow): it climbs enclosing statement lists so mutually exclusive branches of
+/// an `Если` are never visited, stops if the holder or its query object is read/executed or
+/// overwritten before a rewrite, and ignores statically no-op rewrites (self-assignment,
+/// empty concatenation, or `СтрЗаменить` whose literal search string cannot match `query_text`
+/// or equals its literal replacement).
+// shortcut: does not track variable aliases or loop-carried rewrites; upgrade to HIR dataflow if real modules need it
+pub(crate) fn is_rewritten_from_itself(
+    root: &SyntaxNode,
+    literal_range: TextRange,
+    query_text: &str,
+) -> bool {
+    let Some(literal) = literal_node(root, literal_range) else { return false };
+    let text = enclosing_text(&literal);
+    let Some((assignment, holder)) = extract_rewrite_holder(&text) else { return false };
+    let target = RewriteTarget::new(&holder);
+    let scope = assignment
+        .ancestors()
+        .find(|node| matches!(node.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+        .unwrap_or_else(|| root.clone());
+
+    let mut current = assignment;
+    loop {
+        let Some(parent) = current.parent() else { return false };
+        match parent.kind() {
+            SyntaxKind::STMT_LIST
+            | SyntaxKind::PRE_INSERT_DIR
+            | SyntaxKind::PRE_ELSIF_CLAUSE
+            | SyntaxKind::PRE_ELSE_CLAUSE => {
+                let following = active_children(&parent).skip_while(|c| c != &current).skip(1);
+                match scan_stmts(following, &target, query_text) {
+                    ScanOutcome::Rewritten => return true,
+                    ScanOutcome::Used | ScanOutcome::Overwritten => return false,
+                    ScanOutcome::Continue => {}
+                }
+            }
+            SyntaxKind::PRE_IF_DIR
+                if !matches!(
+                    current.kind(),
+                    SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
+                ) =>
+            {
+                let following = active_children(&parent)
+                    .skip_while(|c| c != &current)
+                    .skip(1)
+                    .take_while(|c| {
+                        !matches!(
+                            c.kind(),
+                            SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
+                        )
+                    });
+                match scan_stmts(following, &target, query_text) {
+                    ScanOutcome::Rewritten => return true,
+                    ScanOutcome::Used | ScanOutcome::Overwritten => return false,
+                    ScanOutcome::Continue => {}
+                }
+            }
+            _ => {}
+        }
+        if parent == scope {
+            return false;
+        }
+        current = parent;
+    }
+}
+
+struct RewriteTarget {
+    holders: Vec<String>,
+    owner: String,
+    has_owner: bool,
+}
+
+impl RewriteTarget {
+    fn new(holder: &str) -> Self {
+        let mut holders = vec![holder.to_string()];
+        for (from, to) in [(".текст", ".text"), (".text", ".текст")] {
+            if let Some(stem) = holder.strip_suffix(from) {
+                holders.push(format!("{stem}{to}"));
+            }
+        }
+        let owner = holder.split('.').next().unwrap_or(holder).to_string();
+        let has_owner = owner != holder;
+        Self { holders, owner, has_owner }
+    }
+
+    fn is_holder(&self, folded_name: &str) -> bool {
+        self.holders.iter().any(|h| h == folded_name)
+    }
+
+    fn is_owner(&self, folded_name: &str) -> bool {
+        self.has_owner && self.owner == folded_name
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanOutcome {
+    Continue,
+    Rewritten,
+    Overwritten,
+    Used,
+}
+
+/// Extracts `(enclosing ASSIGN_STMT, folded holder)` from either `holder = text` or
+/// `query = Новый Запрос(text)` / `New Query(text)`.
+fn extract_rewrite_holder(text: &SyntaxNode) -> Option<(SyntaxNode, String)> {
+    let parent = text.parent()?;
+    match parent.kind() {
+        SyntaxKind::ASSIGN_STMT => {
+            let mut sides = active_children(&parent);
+            let (target, value) = (sides.next()?, sides.next()?);
+            (value == *text).then(|| (parent, folded(&target)))
+        }
+        SyntaxKind::ARG_LIST if active_children(&parent).next().as_ref() == Some(text) => {
+            let new_expr = parent.parent().filter(|n| n.kind() == SyntaxKind::NEW_EXPR)?;
+            if !is_query_constructor(&new_expr) {
+                return None;
+            }
+            let wrapped = unwrap_up(&new_expr);
+            let assignment = wrapped.parent().filter(|p| p.kind() == SyntaxKind::ASSIGN_STMT)?;
+            let mut sides = active_children(&assignment);
+            let (target, value) = (sides.next()?, sides.next()?);
+            (value == wrapped).then(|| (assignment, format!("{}.текст", folded(&target))))
+        }
+        _ => None,
+    }
+}
+
+fn is_query_constructor(new_expr: &SyntaxNode) -> bool {
+    new_expr
+        .children_with_tokens()
+        .filter_map(|el| el.into_token())
+        .find(|tok| tok.kind() == SyntaxKind::IDENT)
+        .is_some_and(|tok| matches!(tok.text().fold_lower().as_str(), "запрос" | "query"))
+}
+
+fn scan_stmts(
+    stmts: impl Iterator<Item = SyntaxNode>,
+    target: &RewriteTarget,
+    query_text: &str,
+) -> ScanOutcome {
+    for stmt in stmts {
+        match scan_stmt(&stmt, target, query_text) {
+            ScanOutcome::Continue => {}
+            outcome => return outcome,
+        }
+    }
+    ScanOutcome::Continue
+}
+
+fn scan_stmt(stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
+    match stmt.kind() {
+        SyntaxKind::ASSIGN_STMT => {
+            let mut sides = active_children(stmt);
+            let (Some(lhs), Some(rhs)) = (sides.next(), sides.next()) else {
+                return ScanOutcome::Continue;
+            };
+            let lhs_name = folded(&lhs);
+            if target.is_holder(&lhs_name) {
+                if reads_holder(&rhs, target) {
+                    if is_noop_rewrite(&rhs, target, query_text) {
+                        ScanOutcome::Continue
+                    } else {
+                        ScanOutcome::Rewritten
+                    }
+                } else if mentions_owner(&rhs, target) {
+                    ScanOutcome::Used
+                } else {
+                    ScanOutcome::Overwritten
+                }
+            } else if target.is_owner(&lhs_name) {
+                if mentions_owner(&rhs, target) {
+                    ScanOutcome::Used
+                } else {
+                    ScanOutcome::Overwritten
+                }
+            } else if mentions_owner(&rhs, target) {
+                ScanOutcome::Used
+            } else {
+                ScanOutcome::Continue
+            }
+        }
+        SyntaxKind::CALL_STMT => {
+            if is_benign_owner_call(stmt, target) {
+                ScanOutcome::Continue
+            } else if mentions_owner(stmt, target) {
+                ScanOutcome::Used
+            } else {
+                ScanOutcome::Continue
+            }
+        }
+        SyntaxKind::IF_STMT => scan_if_stmt(stmt, target, query_text),
+        SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT | SyntaxKind::FOR_EACH_STMT => {
+            // Check header expressions before the body; a rewrite inside a loop may not run on
+            // zero iterations, while an overwrite inside does not guarantee killing the holder.
+            for child in active_children(stmt) {
+                if child.kind() == SyntaxKind::STMT_LIST {
+                    match scan_stmts(active_children(&child), target, query_text) {
+                        ScanOutcome::Rewritten => return ScanOutcome::Rewritten,
+                        ScanOutcome::Used => return ScanOutcome::Used,
+                        ScanOutcome::Overwritten | ScanOutcome::Continue => {}
+                    }
+                } else if mentions_owner(&child, target) {
+                    return ScanOutcome::Used;
+                }
+            }
+            ScanOutcome::Continue
+        }
+        SyntaxKind::TRY_STMT => {
+            let mut saw_rewritten = false;
+            for child in active_children(stmt) {
+                let outcome = match child.kind() {
+                    SyntaxKind::STMT_LIST => {
+                        scan_stmts(active_children(&child), target, query_text)
+                    }
+                    SyntaxKind::EXCEPT_CLAUSE => child
+                        .children()
+                        .find(|c| c.kind() == SyntaxKind::STMT_LIST)
+                        .map_or(ScanOutcome::Continue, |list| {
+                            scan_stmts(active_children(&list), target, query_text)
+                        }),
+                    _ => ScanOutcome::Continue,
+                };
+                match outcome {
+                    ScanOutcome::Used => return ScanOutcome::Used,
+                    ScanOutcome::Rewritten => saw_rewritten = true,
+                    ScanOutcome::Overwritten | ScanOutcome::Continue => {}
+                }
+            }
+            if saw_rewritten {
+                ScanOutcome::Rewritten
+            } else {
+                ScanOutcome::Continue
+            }
+        }
+        SyntaxKind::PRE_IF_DIR => scan_pre_if_dir(stmt, target, query_text),
+        SyntaxKind::PRE_INSERT_DIR | SyntaxKind::STMT_LIST => {
+            scan_stmts(active_children(stmt), target, query_text)
+        }
+        SyntaxKind::PRE_REGION_DIR | SyntaxKind::EMPTY_STMT | SyntaxKind::LABEL_STMT => {
+            ScanOutcome::Continue
+        }
+        _ => {
+            if mentions_owner(stmt, target) {
+                ScanOutcome::Used
+            } else {
+                ScanOutcome::Continue
+            }
+        }
+    }
+}
+
+fn scan_if_stmt(if_stmt: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
+    let mut saw_rewritten = false;
+    let mut has_else = false;
+    let mut all_overwritten = true;
+
+    for child in active_children(if_stmt) {
+        match child.kind() {
+            SyntaxKind::STMT_LIST => {
+                match scan_stmts(active_children(&child), target, query_text) {
+                    ScanOutcome::Used => return ScanOutcome::Used,
+                    ScanOutcome::Rewritten => {
+                        saw_rewritten = true;
+                        all_overwritten = false;
+                    }
+                    ScanOutcome::Overwritten => {}
+                    ScanOutcome::Continue => all_overwritten = false,
+                }
+            }
+            SyntaxKind::ELSIF_CLAUSE => {
+                for part in active_children(&child) {
+                    if part.kind() == SyntaxKind::STMT_LIST {
+                        match scan_stmts(active_children(&part), target, query_text) {
+                            ScanOutcome::Used => return ScanOutcome::Used,
+                            ScanOutcome::Rewritten => {
+                                saw_rewritten = true;
+                                all_overwritten = false;
+                            }
+                            ScanOutcome::Overwritten => {}
+                            ScanOutcome::Continue => all_overwritten = false,
+                        }
+                    } else if mentions_owner(&part, target) {
+                        return ScanOutcome::Used;
+                    }
+                }
+            }
+            SyntaxKind::ELSE_CLAUSE => {
+                has_else = true;
+                let outcome = active_children(&child)
+                    .find(|c| c.kind() == SyntaxKind::STMT_LIST)
+                    .map_or(ScanOutcome::Continue, |list| {
+                        scan_stmts(active_children(&list), target, query_text)
+                    });
+                match outcome {
+                    ScanOutcome::Used => return ScanOutcome::Used,
+                    ScanOutcome::Rewritten => {
+                        saw_rewritten = true;
+                        all_overwritten = false;
+                    }
+                    ScanOutcome::Overwritten => {}
+                    ScanOutcome::Continue => all_overwritten = false,
+                }
+            }
+            _ => {
+                if mentions_owner(&child, target) {
+                    return ScanOutcome::Used;
+                }
+            }
+        }
+    }
+
+    if saw_rewritten {
+        ScanOutcome::Rewritten
+    } else if has_else && all_overwritten {
+        ScanOutcome::Overwritten
+    } else {
+        ScanOutcome::Continue
+    }
+}
+
+fn scan_pre_if_dir(pre_if: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> ScanOutcome {
+    let mut saw_rewritten = false;
+    let mut main_stmts = Vec::new();
+    let mut branches = Vec::new();
+    for child in active_children(pre_if) {
+        match child.kind() {
+            SyntaxKind::PRE_EXPR => {}
+            SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE => branches.push(child),
+            _ => main_stmts.push(child),
+        }
+    }
+    match scan_stmts(main_stmts.into_iter(), target, query_text) {
+        ScanOutcome::Used => return ScanOutcome::Used,
+        ScanOutcome::Rewritten => saw_rewritten = true,
+        ScanOutcome::Overwritten | ScanOutcome::Continue => {}
+    }
+    for branch in branches {
+        let stmts = active_children(&branch).filter(|c| c.kind() != SyntaxKind::PRE_EXPR);
+        match scan_stmts(stmts, target, query_text) {
+            ScanOutcome::Used => return ScanOutcome::Used,
+            ScanOutcome::Rewritten => saw_rewritten = true,
+            ScanOutcome::Overwritten | ScanOutcome::Continue => {}
+        }
+    }
+    if saw_rewritten {
+        ScanOutcome::Rewritten
+    } else {
+        ScanOutcome::Continue
+    }
+}
+
+/// `Запрос.УстановитьПараметр(...)` / `SetParameter(...)` configures parameters without executing
+/// or reading `Запрос.Текст`, unless an argument itself reads the holder/owner.
+fn is_benign_owner_call(call_stmt: &SyntaxNode, target: &RewriteTarget) -> bool {
+    if !target.has_owner {
+        return false;
+    }
+    let Some(call) = active_children(call_stmt)
+        .next()
+        .map(|n| unwrap_down(&n))
+        .filter(|n| n.kind() == SyntaxKind::CALL_EXPR)
+    else {
+        return false;
+    };
+    let Some(callee) = active_children(&call).next() else { return false };
+    let callee_name = folded(&unwrap_down(&callee));
+    let is_set_param = callee_name == format!("{}.установитьпараметр", target.owner)
+        || callee_name == format!("{}.setparameter", target.owner);
+    if !is_set_param {
+        return false;
+    }
+    active_children(&call)
+        .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+        .is_none_or(|args| !mentions_owner(&args, target))
+}
+
+fn reads_holder(expr: &SyntaxNode, target: &RewriteTarget) -> bool {
+    expr.descendants().any(|node| {
+        target.is_holder(&folded(&node))
+            && node.first_token().is_none_or(|first| !is_member_name(&first))
+    })
+}
+
+fn mentions_owner(node: &SyntaxNode, target: &RewriteTarget) -> bool {
+    node.descendants_with_tokens().filter_map(|el| el.into_token()).any(|tok| {
+        tok.kind().is_name_token()
+            && tok.text().fold_lower() == target.owner
+            && !is_member_name(&tok)
+    })
+}
+
+/// Recognises statically no-op rewrites so they do not hide real query diagnostics:
+/// - `holder = holder`
+/// - `holder = holder + ""` / `"" + holder`
+/// - `holder = СтрЗаменить(holder, search, replacement)` where `search` is a literal that is
+///   empty, equals literal `replacement`, or does not occur (case-sensitively) in `query_text`.
+fn is_noop_rewrite(rhs: &SyntaxNode, target: &RewriteTarget, query_text: &str) -> bool {
+    let expr = unwrap_down(rhs);
+    if target.is_holder(&folded(&expr)) {
+        return true;
+    }
+    if is_str_replace(&expr)
+        && argument(&expr, 0).is_some_and(|arg| target.is_holder(&folded(&arg)))
+    {
+        if let Some(search) = argument(&expr, 1).and_then(|arg| string_literal(&arg)) {
+            if search.is_empty() || !query_text.contains(&search) {
+                return true;
+            }
+            if argument(&expr, 2).and_then(|arg| string_literal(&arg)).as_ref() == Some(&search) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if is_concatenation(&expr) {
+        let mut operands = Vec::new();
+        collect_concat_operands(&expr, &mut operands);
+        let mut holder_count = 0usize;
+        let all_holder_or_empty = operands.iter().all(|op| {
+            if target.is_holder(&folded(op)) {
+                holder_count += 1;
+                true
+            } else {
+                string_literal(op).is_some_and(|s| s.is_empty())
+            }
+        });
+        if all_holder_or_empty && holder_count == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_concat_operands(concat: &SyntaxNode, out: &mut Vec<SyntaxNode>) {
+    for child in active_children(concat) {
+        let op = unwrap_down(&child);
+        if is_concatenation(&op) {
+            collect_concat_operands(&op, out);
+        } else {
+            out.push(op);
+        }
+    }
 }
 
 fn string_literal(node: &SyntaxNode) -> Option<String> {
