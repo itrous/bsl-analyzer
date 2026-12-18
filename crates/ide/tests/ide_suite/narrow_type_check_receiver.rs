@@ -804,3 +804,82 @@ fn a_read_before_a_by_reference_call_in_the_same_block_keeps_the_checked_type() 
     let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
     assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
 }
+
+/// `body` stands in the branch of a check that fixes `Х` to `Структура`; the module also holds a
+/// function that takes its argument by reference and one that takes it by value, so a call can
+/// stand in a condition.
+fn function_call_in_branch(body: &str) -> String {
+    format!(
+        r#"
+Функция ПоСсылке(П)
+    П = 1;
+    Возврат Истина;
+КонецФункции
+
+Функция ПоЗначению(Знач П)
+    П = 1;
+    Возврат Истина;
+КонецФункции
+
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+{body}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+/// A by-reference call in the condition of an `Если` writes before the branch runs, so a read in
+/// that branch does not carry the checked type.
+#[test]
+fn a_read_after_a_by_reference_call_in_an_if_condition_drops_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = function_call_in_branch(
+        "        Если ПоСсылке(Х) Тогда\n            А = Х;\n        КонецЕсли;",
+    );
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(!matches!(kind, hir::TypeKind::Structure(_)), "the checked type survived: {kind:?}");
+}
+
+/// Control: a `Знач` parameter in the same condition is not a write.
+#[test]
+fn a_read_after_a_by_value_call_in_an_if_condition_keeps_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = function_call_in_branch(
+        "        Если ПоЗначению(Х) Тогда\n            А = Х;\n        КонецЕсли;",
+    );
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}
+
+/// The condition of an `ИначеЕсли` is a header point too: the call runs before its branch.
+#[test]
+fn a_read_after_a_by_reference_call_in_an_elsif_condition_drops_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = function_call_in_branch(
+        "        Если Ложь Тогда\n        ИначеЕсли ПоСсылке(Х) Тогда\n            А = Х;\n        КонецЕсли;",
+    );
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(!matches!(kind, hir::TypeKind::Structure(_)), "the checked type survived: {kind:?}");
+}
+
+/// Control: a `Знач` parameter in the same `ИначеЕсли` condition is not a write.
+#[test]
+fn a_read_after_a_by_value_call_in_an_elsif_condition_keeps_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = function_call_in_branch(
+        "        Если Ложь Тогда\n        ИначеЕсли ПоЗначению(Х) Тогда\n            А = Х;\n        КонецЕсли;",
+    );
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}

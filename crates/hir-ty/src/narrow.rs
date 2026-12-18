@@ -225,6 +225,9 @@ pub(crate) struct NarrowingTransfer<'db> {
     /// may write the name back changes its value as surely as an assignment does, so the state
     /// must forget it there. Empty when the caller cannot answer, which is the blind behaviour.
     call_rebound: FxHashMap<StmtIdx, Box<[Name]>>,
+    /// The same, for the header expressions (`Если`, `Пока`, `Для` conditions and bounds), which
+    /// the dataflow evaluates through `transfer_expr` and not through a statement.
+    header_rebound: FxHashMap<ExprIdx, Box<[Name]>>,
 }
 
 impl<'db> NarrowingTransfer<'db> {
@@ -234,11 +237,13 @@ impl<'db> NarrowingTransfer<'db> {
             base_types,
             global_targets: FxHashSet::default(),
             call_rebound: FxHashMap::default(),
+            header_rebound: FxHashMap::default(),
         }
     }
 
-    fn with_call_rebound(mut self, call_rebound: FxHashMap<StmtIdx, Box<[Name]>>) -> Self {
-        self.call_rebound = call_rebound;
+    fn with_call_rebound(mut self, call_rebound: CallRebound) -> Self {
+        self.call_rebound = call_rebound.stmts;
+        self.header_rebound = call_rebound.headers;
         self
     }
 
@@ -457,6 +462,11 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
     fn transfer_expr(&self, expr_id: ExprId, state: &NarrowState, body: &Body) -> NarrowState {
         let mut new_state = state.clone();
         Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+        if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
+            for name in names.iter() {
+                new_state.narrowed.remove(name);
+            }
+        }
         new_state.pending_guard = recognize_guard(expr_id.to_idx(), body);
         new_state
     }
@@ -683,17 +693,16 @@ impl std::ops::Deref for NarrowSolution {
 /// Narrowing over `body` along `cfg`, the graph its caller holds for it.
 pub fn narrow_body(
     db: &dyn TypeKernelDb,
-    body: Body,
+    body: &Body,
     cfg: Arc<cfg::ControlFlowGraph>,
     base_types: FxHashMap<Name, TypeId>,
 ) -> Option<NarrowSolution> {
-    let fold_body = body.clone();
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
     let mut solver =
-        dataflow::DataflowSolver::new(cfg, body, NarrowingTransfer::new(db, base_types));
+        dataflow::DataflowSolver::new(cfg, body.clone(), NarrowingTransfer::new(db, base_types));
     solver.set_bottom_factory(NarrowState::new);
     let result = solver.solve()?;
-    Some(NarrowSolution::new(&fold_transfer, &fold_body, result))
+    Some(NarrowSolution::new(&fold_transfer, body, result))
 }
 
 pub fn narrow_query(
@@ -710,10 +719,10 @@ pub fn narrow_query(
     // fold here would tie every caller keyed by the method to the whole file.
     let method_body;
     let module_bodies;
-    let (body, cfg): (&Body, _) = match owner {
+    let (body_arc, cfg): (&Arc<Body>, _) = match owner {
         DefWithBodyId::ModuleCode => {
             module_bodies = db.module_bodies(module_id);
-            (module_bodies.module_code()?, db.module_code_cfg(file_id))
+            (module_bodies.module_code_arc()?, db.module_code_cfg(file_id))
         }
         DefWithBodyId::Method(local_id) => {
             let method = hir_def::MethodId { module: module_id, local_id };
@@ -723,6 +732,7 @@ pub fn narrow_query(
             (&method_body, db.method_cfg(input))
         }
     };
+    let body: &Body = body_arc;
     let resolve_ns = resolve_start.elapsed().as_nanos();
 
     let infer_start = Instant::now();
@@ -740,7 +750,7 @@ pub fn narrow_query(
 
     let solve_start = Instant::now();
     let global_targets = global_property_targets(&infer_routed);
-    let call_rebound = call_rebound_names(db, file_id, owner, body, &infer_routed);
+    let call_rebound = call_rebound_names(db, file_id, owner, body_arc, &infer_routed);
     let fold_transfer = NarrowingTransfer::new(db, base_types.clone())
         .with_global_targets(global_targets.clone())
         .with_call_rebound(call_rebound.clone());
@@ -813,44 +823,68 @@ fn global_property_targets(inferred: &crate::infer::InferOwnerResult) -> FxHashS
         .collect()
 }
 
-/// For each statement, the names a call in it, or `Выполнить`, may write back.
+/// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
+#[derive(Default, Clone)]
+struct CallRebound {
+    /// Per statement, for the expressions a statement evaluates itself.
+    stmts: FxHashMap<StmtIdx, Box<[Name]>>,
+    /// Per header expression: the condition of `Если`, `ИначеЕсли` and `Пока`, the bounds of
+    /// `Для`, the collection of `Для Каждого`.
+    headers: FxHashMap<ExprIdx, Box<[Name]>>,
+}
+
+/// The names a call in each evaluation point, or `Выполнить`, may write back.
 ///
 /// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
-/// ask: a `Знач` parameter and a constructor argument are not writes. Without a reaching
-/// definitions solution nothing can be enumerated and the answer is empty.
+/// ask: a `Знач` parameter and a constructor argument are not writes. The reaching definitions are
+/// the executable solution, the one the inference and the argument diagnostics read, so the three
+/// readers agree on which writes exist. Without it nothing can be enumerated and the answer is
+/// empty.
 fn call_rebound_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
-    body: &Body,
+    body: &Arc<Body>,
     inferred: &crate::infer::InferOwnerResult,
-) -> FxHashMap<StmtIdx, Box<[Name]>> {
+) -> CallRebound {
+    use crate::body_flow::BodyFlow;
     use crate::possible_writes::{rebinding, Rebinding};
     use hir_def::body::events::EvalPoint;
 
-    let defs = match owner {
-        DefWithBodyId::ModuleCode => db.module_code_reaching_definitions(file_id),
+    let flow = match owner {
+        DefWithBodyId::ModuleCode => BodyFlow::for_module_code(db, file_id, body),
         DefWithBodyId::Method(local_id) => {
             let method = hir_def::MethodId { module: ModuleId { file_id }, local_id };
-            db.method_reaching_definitions(MethodIdInput::new(db, method))
+            BodyFlow::for_method(db, MethodIdInput::new(db, method), body)
         }
     };
-    let Some(defs) = defs else {
-        return FxHashMap::default();
+    let Some(defs) = flow.executable_reaching_defs(db) else {
+        return CallRebound::default();
     };
     let bindings = inferred.call_arg_bindings();
-    let mut rebound = FxHashMap::default();
-    for events in defs.events().stmts() {
-        let names: Box<[Name]> = defs
-            .writes_at_point(EvalPoint::Stmt(events.stmt))
+    let names_at = |point: EvalPoint| -> Box<[Name]> {
+        defs.writes_at_point(point)
             .filter(|def| {
                 rebinding(db, body, bindings, &defs, def)
                     .is_some_and(|rebinding| rebinding != Rebinding::Cannot)
             })
             .map(|def| Name::new(&def.var_name))
-            .collect();
+            .collect()
+    };
+    let mut rebound = CallRebound::default();
+    for events in defs.events().stmts() {
+        let names = names_at(EvalPoint::Stmt(events.stmt));
         if !names.is_empty() {
-            rebound.insert(events.stmt.to_idx(), names);
+            rebound.stmts.insert(events.stmt.to_idx(), names);
+        }
+        for root in events.roots.iter() {
+            if !matches!(root.point, EvalPoint::Header(_)) {
+                continue;
+            }
+            let names = names_at(root.point);
+            if !names.is_empty() {
+                rebound.headers.insert(root.root.to_idx(), names);
+            }
         }
     }
     rebound
@@ -1894,7 +1928,7 @@ mod tests {
     ) -> Option<NarrowSolution> {
         let cfg =
             Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
-        narrow_body(db, body, cfg, base_types)
+        narrow_body(db, &body, cfg, base_types)
     }
 
     fn kdb() -> InMemoryDb {
@@ -3108,6 +3142,39 @@ mod tests {
         let tr = transfer_no_bases(&db);
         let state = tr.transfer_expr(ExprId::from_idx(condition), &initial, &b.body);
         assert!(state.pending_guard.is_none());
+    }
+
+    /// A header expression is evaluated through `transfer_expr`: the condition of an `Если`, a
+    /// `Пока`, the bounds of a `Для`. A call in it that may write the name back forgets it there.
+    #[test]
+    fn transfer_expr_forgets_a_name_its_header_may_write_back() {
+        let mut b = ExprBuilder::new();
+        let condition = b.path("Условие");
+        let db = kdb();
+        let state_in = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut headers = FxHashMap::default();
+        headers.insert(condition, vec![fold_name(&Name::new("Х"))].into_boxed_slice());
+        let rebound = CallRebound { headers, ..CallRebound::default() };
+        let tr = transfer_no_bases(&db).with_call_rebound(rebound);
+        let out = tr.transfer_expr(ExprId::from_idx(condition), &state_in, &b.body);
+        assert_eq!(out.get(&Name::new("Х")), None);
+    }
+
+    /// Control: a header with no write keeps the name, and so does another header of a body that
+    /// has one.
+    #[test]
+    fn transfer_expr_keeps_a_name_no_header_write_names() {
+        let mut b = ExprBuilder::new();
+        let condition = b.path("Условие");
+        let other = b.path("Другое");
+        let db = kdb();
+        let state_in = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut headers = FxHashMap::default();
+        headers.insert(condition, vec![fold_name(&Name::new("Х"))].into_boxed_slice());
+        let rebound = CallRebound { headers, ..CallRebound::default() };
+        let tr = transfer_no_bases(&db).with_call_rebound(rebound);
+        let out = tr.transfer_expr(ExprId::from_idx(other), &state_in, &b.body);
+        assert_eq!(out.get(&Name::new("Х")), Some(&[db.string(None, false)][..]));
     }
 
     #[test]
