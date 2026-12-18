@@ -9,17 +9,28 @@ pub(crate) fn for_resolved_method(
     primary_method: MethodId,
     primary_return: TypeId,
 ) -> Result<CallCandidateSet, DuplicateCandidateId> {
-    let options = db.env_options_for_file(primary_method.module.file_id);
-    let candidates: Vec<CallSignature> = db
-        .interface_method(primary_method)
-        .into_iter()
-        .map(|method| {
+    for_resolved_methods(db, &[(primary_method, primary_return)])
+}
+
+pub(crate) fn for_resolved_methods(
+    db: &dyn HirDatabase,
+    resolved: &[(MethodId, TypeId)],
+) -> Result<CallCandidateSet, DuplicateCandidateId> {
+    let mut candidates: Vec<CallSignature> = Vec::with_capacity(resolved.len());
+    for &(method_id, return_ty) in resolved {
+        let options = db.env_options_for_file(method_id.module.file_id);
+        if let Some(method) = db.interface_method(method_id) {
             let signature =
                 crate::method_resolution::materialise_signature_enriched(db, method.id, &method);
             let environment =
                 crate::method_environment::effective_method_env(db, method.id, &options);
-            CallSignature::from_user_method(&method, &signature, primary_return, environment)
-        })
-        .collect();
+            candidates.push(CallSignature::from_user_method(
+                &method,
+                &signature,
+                return_ty,
+                environment,
+            ));
+        }
+    }
     CallCandidateSet::try_from(candidates)
 }

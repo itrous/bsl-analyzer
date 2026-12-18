@@ -642,3 +642,29 @@ fn negated_mobile_app_preprocessor_branch_keeps_unmodified_mobile_path() {
         "in a config-less file, MobileAppClient skips #Если Не МобильноеПриложениеКлиент so Индекс can remain Неопределено"
     );
 }
+
+#[test]
+fn local_var_in_preproc_branch_shadows_module_var_for_lazy_argument_check() {
+    use hir::Builders;
+
+    let text = format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+Перем Индекс;\n\
+Функция Сменить()\n\
+    Индекс = 1;\n\
+    Возврат Истина;\n\
+КонецФункции\n\
+Процедура Тест()\n\
+#Если Сервер Тогда\n\
+    Перем Индекс;\n\
+    Если Индекс = Неопределено И Сменить() И {USE} Тогда\n\
+    КонецЕсли;\n\
+#КонецЕсли\n\
+КонецПроцедуры\n"
+    );
+    let (db, id) = setup(&text);
+    let got = mismatches(&db, id);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1, db.undefined());
+}

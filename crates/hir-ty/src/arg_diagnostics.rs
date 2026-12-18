@@ -238,8 +238,9 @@ fn narrow_arg(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
+    let narrow_solution = narrow.map(|(result, _)| result.as_ref());
     let mut rebound = |name: &Name, within: ExprIdx| {
-        values.rebound_within(expr_id, name, within, module_vars, shadowed_guards)
+        values.rebound_within(expr_id, name, within, module_vars, shadowed_guards, narrow_solution)
     };
     let mut guard_shadowed =
         |callee: &Name| crate::narrow::is_guard_callee_shadowed(shadowed_guards, callee);
@@ -427,6 +428,7 @@ impl<'a> DocumentedValues<'a> {
         within: ExprIdx,
         module_vars: &FxHashSet<Name>,
         shadowed_guards: &FxHashSet<Name>,
+        narrow_solution: Option<&NarrowSolution>,
     ) -> bool {
         use dataflow::reaching_defs::WriteEventKind;
 
@@ -512,6 +514,8 @@ impl<'a> DocumentedValues<'a> {
                                     c.call,
                                     shadowed_guards,
                                 )
+                                && narrow_solution
+                                    .is_none_or(|sol| sol.call_may_rebind(c.call.to_idx(), name))
                                 && crate::narrow::expr_covers_expr(
                                     self.body,
                                     within,

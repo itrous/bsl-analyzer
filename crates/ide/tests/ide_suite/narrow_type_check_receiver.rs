@@ -2223,3 +2223,103 @@ fn a_by_ref_call_on_final_sigma_parameter_does_not_cancel_checked_receiver_on_di
         "passing distinct parameter ος (U+03C2) by reference must not cancel checked receiver ΟΣ (U+03A3)"
     );
 }
+
+#[test]
+fn a_shared_call_with_both_by_val_and_by_ref_preproc_overloads_cancels_narrowing() {
+    let text = r#"
+#Если Сервер Тогда
+Процедура Сменить(Знач П)
+КонецПроцедуры
+#Иначе
+Процедура Сменить(П)
+    П = Новый Массив;
+КонецПроцедуры
+#КонецЕсли
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        Сменить(Х);
+#Если Не Сервер Тогда
+        А = Х;
+#КонецЕсли
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(kind_of_name_at(text, "А = Х;", "А = ".len()), hir::TypeKind::Unknown),
+        "when both Знач and by-ref #Если overloads are reachable at the call site, narrowing must be dropped"
+    );
+}
+
+#[test]
+fn reassigning_documented_structure_parameter_to_empty_new_structure_does_not_leak_param_fields() {
+    let text = r#"
+// Параметры:
+//   Х - Структура:
+//    * Адрес - Строка - адрес.
+Процедура Тест(Х) Экспорт
+    Х = Новый Структура;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+        А = Х;
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        matches!(
+            kind_of_name_at(text, "А = Х;", "А = ".len()),
+            hir::TypeKind::Structure(f) if f.fields.is_none()
+        ),
+        "fresh Новый Структура must not inherit fields from the parameter's documentation"
+    );
+}
+
+#[test]
+fn unreachable_else_inside_same_server_preproc_branch_does_not_diagnose_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+#Если Сервер Тогда
+#Если Сервер Тогда
+        А = 1;
+#Иначе
+        Х.НесуществующийМетод();
+#КонецЕсли
+#КонецЕсли
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert!(
+        unresolved(text).is_empty(),
+        "nested #Иначе after #Если Сервер inside #Если Сервер is unreachable in every consistent mode: {:?}",
+        unresolved(text)
+    );
+}
+
+#[test]
+fn write_inside_impossible_nested_server_mode_does_not_cancel_live_checked_receiver() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = r#"
+Процедура Сменить(П)
+    П = 1;
+КонецПроцедуры
+Процедура Тест(Х) Экспорт
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+#Если Сервер Тогда
+#Если Не Сервер Тогда
+        Сменить(Х);
+#КонецЕсли
+#КонецЕсли
+        Х.НесуществующийМетод();
+    КонецЕсли;
+КонецПроцедуры
+"#;
+    assert_eq!(
+        unresolved(text),
+        vec![MISS_ON_CHECKED_TYPE.to_string()],
+        "a call inside #Если Сервер / #Если Не Сервер cannot run and must not cancel live narrowing"
+    );
+}

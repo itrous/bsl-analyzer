@@ -785,6 +785,18 @@ impl<'db> NarrowingTransfer<'db> {
                     NarrowValue::Opaque(Box::new([]))
                 }
             }
+            Expr::New { .. } => {
+                let id = crate::structure_keys::materialize_constructor(
+                    self.db,
+                    body,
+                    ExprId::from_idx(value),
+                )
+                .or_else(|| {
+                    self.expr_types.and_then(|map| map.get(&ExprId::from_idx(value)).copied())
+                });
+                let arms = id.map(|tid| arm_set_from_type_id(self.db, tid)).unwrap_or_default();
+                NarrowValue::Opaque(arms)
+            }
             _ => {
                 let arms = self
                     .expr_types
@@ -890,41 +902,7 @@ impl<'db> NarrowingTransfer<'db> {
                         );
                         return;
                     }
-                    let mut next = self.infer_rhs_value(*value, state, body);
-                    // `structure_keys` attaches literal constructor fields to reads of the local
-                    // rather than to the `Новый Структура(...)` expression itself; carry them onto
-                    // the freshly constructed `Opaque` arms so a confirming `ТипЗнч` check keeps
-                    // them while a subsequent by-ref call still drops them to `Opaque([])`.
-                    if matches!(body.expr_idx(*value), Expr::New { .. }) {
-                        if let NarrowValue::Opaque(ref arms) = next {
-                            if let [bare] = arms.as_ref() {
-                                if matches!(
-                                    self.db.lookup_type(*bare),
-                                    TypeKind::Structure(f) if f.fields.is_none()
-                                ) {
-                                    if let Some(&base) = self.base_types.get(&fold_name(name)) {
-                                        let refined: Vec<TypeId> =
-                                            arm_set_from_type_id(self.db, base)
-                                                .iter()
-                                                .copied()
-                                                .filter(|&a| {
-                                                    matches!(
-                                                        self.db.lookup_type(a),
-                                                        TypeKind::Structure(f)
-                                                            if f.fields.is_some()
-                                                    )
-                                                })
-                                                .collect();
-                                        if !refined.is_empty() {
-                                            next = NarrowValue::Opaque(normalize_arms(
-                                                self.db, refined,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let next = self.infer_rhs_value(*value, state, body);
                     Self::set_and_notify(state, fold_name(name), next, on_change);
                 }
                 Expr::Field { base, field } if !self.own_module_vars.is_empty() => {
@@ -1595,6 +1573,12 @@ impl NarrowSolution {
         }
         let val = self.result.block_in(vertex)?.narrowed.get(&folded)?;
         narrow_value_arms(val)
+    }
+
+    /// Whether `call` may rebind `name` (by-reference argument or active module-level variable).
+    pub(crate) fn call_may_rebind(&self, call: ExprIdx, name: &Name) -> bool {
+        let folded = fold_name(name);
+        self.rebound_calls.get(&call).is_some_and(|names| names.iter().any(|n| n == &folded))
     }
 
     /// Total number of per-variable statement delta entries retained across basic blocks.

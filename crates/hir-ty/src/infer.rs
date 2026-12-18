@@ -333,10 +333,14 @@ struct CompileEnvScope {
     possible: Option<hir_def::execution_env::EnvFlags>,
     server_true: hir_def::execution_env::EnvFlags,
     server_false: hir_def::execution_env::EnvFlags,
+    dead_mode: bool,
 }
 
 impl CompileEnvScope {
     fn may_overlap(self, other: Self) -> bool {
+        if self.dead_mode || other.dead_mode {
+            return false;
+        }
         let envs_overlap = self.definite.intersects(other.definite)
             || match (self.possible, other.possible) {
                 (Some(left), Some(right)) => left.intersects(right),
@@ -361,6 +365,7 @@ impl CompileEnvScope {
             possible: None,
             server_true: hir_def::execution_env::EnvFlags::EMPTY,
             server_false: hir_def::execution_env::EnvFlags::EMPTY,
+            dead_mode: false,
         }
     }
 }
@@ -396,6 +401,7 @@ struct PreprocBranchState {
 struct PreprocBranchCursor {
     parent_possible: hir_def::execution_env::EnvFlags,
     parent_has_modes: bool,
+    all_prior_modelled: bool,
     parent_dead: bool,
     parent_dead_mode: bool,
     remaining_definite: hir_def::execution_env::EnvFlags,
@@ -416,6 +422,7 @@ impl PreprocBranchCursor {
         Self {
             parent_possible,
             parent_has_modes: !(parent_server_true.is_empty() && parent_server_false.is_empty()),
+            all_prior_modelled: true,
             parent_dead,
             parent_dead_mode,
             remaining_definite: parent_definite,
@@ -455,6 +462,7 @@ impl PreprocBranchCursor {
                     )
                 }
             };
+        self.all_prior_modelled &= modelled;
         // `contradiction` covers a body whose environment is unknown: a
         // condition false under every valuation of its symbols
         // (`Сервер И Не Сервер`) is dropped whatever the environment.
@@ -485,7 +493,12 @@ impl PreprocBranchCursor {
         // compiled, so it takes whatever is left.
         let in_dead_branch = self.parent_dead
             || (!self.parent_possible.is_empty() && self.remaining_possible.is_empty());
-        let in_dead_mode = self.parent_dead_mode || in_dead_branch;
+        let in_dead_mode = self.parent_dead_mode
+            || in_dead_branch
+            || (self.parent_has_modes
+                && self.all_prior_modelled
+                && self.remaining_server_true.is_empty()
+                && self.remaining_server_false.is_empty());
         PreprocBranchState {
             definite: self.remaining_definite,
             possible: self.remaining_possible,
@@ -513,6 +526,7 @@ fn collect_body_compile_scopes(
                     possible: (!state.possible.is_empty()).then_some(state.possible),
                     server_true: state.server_true,
                     server_false: state.server_false,
+                    dead_mode: state.in_dead_mode,
                 },
             );
         }
@@ -5093,7 +5107,7 @@ impl<'db> InferenceContext<'db> {
                 let Some(write_scope) = scopes.get(&stmt).copied() else {
                     return false;
                 };
-                read_scope.is_none_or(|rs| write_scope.may_overlap(rs))
+                read_scope.map_or(!write_scope.dead_mode, |rs| write_scope.may_overlap(rs))
             };
         let target_norm = NormName::intern(name.as_str());
         let is_fast_ident = name
@@ -9498,26 +9512,38 @@ impl<'db> InferenceContext<'db> {
         args: &[ExprId],
         callee: ExprId,
     ) -> Option<TypeId> {
-        let method =
-            self.find_reachable_local_method(name).or_else(|| self.find_local_method(name))?;
+        let mut methods = self.find_reachable_local_methods(name);
+        if methods.is_empty() {
+            methods.push(self.find_local_method(name)?);
+        }
+        let primary = &methods[0];
 
         // Weaving-base fallbacks resolve into another file whose item tree does
         // not match `context_file_id` — the local directive check only makes
         // sense for true siblings.
-        if method.id.module.file_id == self.context_file_id {
-            let method_name = method.name.clone();
-            let local_id = method.id.local_id;
+        if primary.id.module.file_id == self.context_file_id {
+            let method_name = primary.name.clone();
+            let local_id = primary.id.local_id;
             self.check_local_callee_env(callee, &method_name, local_id);
         }
-        // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
-        // body's return over the base-keyed query, so inserted code that consumes
-        // a changed sibling's result types correctly.
-        let effective_ret = self.effective_local_return(method.id);
-        let sig =
-            crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
-        let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
-        let Ok(candidates) =
-            crate::user_call_candidates::for_resolved_method(self.db, method.id, return_ty)
+        // Include every reachable `#Если` overload so call binding and by-ref
+        // rebinding see all declarations that can compile at this call site.
+        let resolved: Vec<(hir_def::MethodId, TypeId)> = methods
+            .iter()
+            .map(|method| {
+                // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
+                // body's return over the base-keyed query, so inserted code that consumes
+                // a changed sibling's result types correctly.
+                let effective_ret = self.effective_local_return(method.id);
+                let sig = crate::method_resolution::materialise_signature_enriched(
+                    self.db, method.id, method,
+                );
+                let return_ty =
+                    effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
+                (method.id, return_ty)
+            })
+            .collect();
+        let Ok(candidates) = crate::user_call_candidates::for_resolved_methods(self.db, &resolved)
         else {
             return Some(self.db.unknown());
         };
