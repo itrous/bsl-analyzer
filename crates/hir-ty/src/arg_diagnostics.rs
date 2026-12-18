@@ -24,7 +24,7 @@ use crate::call_resolution::{
 };
 use crate::db::HirDatabase;
 use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
-use crate::narrow::{refine_by_short_circuit_guard, refine_by_ternary_guard, NarrowState};
+use crate::narrow::{refine_by_short_circuit_guard, refine_by_ternary_guard, NarrowSolution};
 
 #[cfg(test)]
 mod tests;
@@ -135,9 +135,7 @@ fn body_arg_diagnostics(
 
     // Narrowing is asked for once per body, and only once a call passes a
     // bare name as an argument — the only shape narrowing can refine.
-    let mut narrow: Option<
-        Option<(Arc<dataflow::DataflowResult<NarrowState>>, crate::narrow::NarrowExprIndex)>,
-    > = None;
+    let mut narrow: Option<Option<(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
     let mut out = Vec::new();
     for binding in bindings {
@@ -193,7 +191,7 @@ fn body_arg_diagnostics(
 fn narrow_arg(
     db: &dyn HirDatabase,
     narrowing_enabled: bool,
-    narrow: Option<&(Arc<dataflow::DataflowResult<NarrowState>>, crate::narrow::NarrowExprIndex)>,
+    narrow: Option<&(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>,
     body: &Body,
     expr_id: ExprId,
     base: TypeId,

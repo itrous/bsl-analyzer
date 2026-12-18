@@ -649,3 +649,70 @@ fn a_loop_binding_the_name_after_the_read_does_not_kill_the_narrowing() {
     let got = unresolved(&loop_source(&branch, "        Сообщить(\"-\");"));
     assert_eq!(got, vec![MISS_ON_CHECKED_TYPE.to_string()], "the loop runs after the read");
 }
+
+/// `body` stands in the branch of a check that fixes `Х` to `Структура`.
+fn assignment_in_branch(body: &str) -> String {
+    format!(
+        r#"
+Процедура Тест() Экспорт
+    Х = ЭтотОбъект;
+    Если ТипЗнч(Х) = Тип("Структура") Тогда
+{body}
+    КонецЕсли;
+КонецПроцедуры
+"#
+    )
+}
+
+fn kind_of_name_at(text: &str, marker: &str, shift: usize) -> hir::TypeKind {
+    let (db, file_id) = setup(text);
+    let start = text.find(marker).expect("marker is in the source") + shift;
+    let node = db
+        .parse(file_id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == "Х"
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("the name is an expression at the marker");
+    let id = hir::Semantics::new(&db).type_of_expr(file_id, &node);
+    hir::Type::from_id(&db, file_id, id).kind().clone()
+}
+
+/// A read standing after an assignment of the same basic block sees the assigned type, not the
+/// type the block was entered with.
+#[test]
+fn a_read_after_an_assignment_in_the_same_block_sees_the_assigned_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = assignment_in_branch("        Х = 1;\n        А = Х;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Number(_)), "got {kind:?}");
+}
+
+/// Control: the same block without the assignment keeps the checked type, so the fixture does
+/// reach the narrowing.
+#[test]
+fn a_read_in_a_block_without_an_assignment_sees_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = assignment_in_branch("        Б = 1;\n        А = Х;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}
+
+/// Control: a read standing before the assignment of the same block still has the block-entry
+/// type.
+#[test]
+fn a_read_before_an_assignment_in_the_same_block_sees_the_checked_type() {
+    if !has_platform_data() {
+        return;
+    }
+    let text = assignment_in_branch("        А = Х;\n        Х = 1;");
+    let kind = kind_of_name_at(&text, "А = Х;", "А = ".len());
+    assert!(matches!(kind, hir::TypeKind::Structure(_)), "got {kind:?}");
+}

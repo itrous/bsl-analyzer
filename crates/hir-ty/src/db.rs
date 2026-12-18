@@ -7,7 +7,7 @@ use vfs::FileId;
 use crate::infer::{
     BodyInferenceResult, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
 };
-use crate::narrow::NarrowState;
+use crate::narrow::NarrowSolution;
 use crate::proc_signature::ProcSignature;
 
 #[salsa::db]
@@ -16,11 +16,7 @@ pub trait HirDatabase: ConfigsDatabase + bsl_types::intern::TypeKernelDb {
 
     fn type_of_expr(&self, file_id: FileId, owner: DefWithBodyId, expr: ExprId) -> TypeId;
 
-    fn narrow(
-        &self,
-        file_id: FileId,
-        owner: DefWithBodyId,
-    ) -> Option<Arc<dataflow::DataflowResult<NarrowState>>>;
+    fn narrow(&self, file_id: FileId, owner: DefWithBodyId) -> Option<Arc<NarrowSolution>>;
 
     /// Argument-shape diagnostics of one method; see `arg_diagnostics`.
     fn method_arg_diagnostics(&self, method: MethodIdInput<'_>) -> Arc<Vec<InferenceDiagnostic>>;

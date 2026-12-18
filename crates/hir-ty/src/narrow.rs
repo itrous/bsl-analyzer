@@ -582,24 +582,94 @@ fn ty_difference_array_aware(db: &dyn TypeKernelDb, arms: &[TypeId]) -> Box<[Typ
     normalize_arms(db, remaining)
 }
 
+/// The narrowing of one body: the per-block dataflow result together with the state at the
+/// entry of the statements the block states do not describe.
+///
+/// A basic block has a single entry state, so a read that stands after an assignment of the
+/// same block would see the type from before it. The states at the statements are computed
+/// once here, by folding the transfer function over each block, and the readers take them
+/// from the result instead of replaying the block per lookup (a straight-line body is one
+/// block, and the readers are called per expression).
+///
+/// A statement gets a recorded state only when the fold has changed the state before it,
+/// that is when the state there differs from the block entry. A statement every predecessor
+/// of which in the block left the state alone shares the block entry state and costs
+/// nothing, so in ordinary code, where most statements do not touch a narrowed name, the map
+/// stays small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowSolution {
+    result: dataflow::DataflowResult<NarrowState>,
+    statement_entry: FxHashMap<StmtIdx, NarrowState>,
+}
+
+impl NarrowSolution {
+    fn new(
+        transfer: &NarrowingTransfer<'_>,
+        body: &Body,
+        result: dataflow::DataflowResult<NarrowState>,
+    ) -> Self {
+        let mut statement_entry = FxHashMap::default();
+        for (node, vertex) in result.cfg().vertices() {
+            let cfg::CfgVertex::BasicBlock(block) = vertex else {
+                continue;
+            };
+            let Some(block_in) = result.block_in(node) else {
+                continue;
+            };
+            let mut state = block_in.clone();
+            for &stmt_id in block.statements() {
+                if state != *block_in {
+                    statement_entry.insert(stmt_id.to_idx(), state.clone());
+                }
+                transfer.transfer_stmt_in_place(stmt_id.into_raw(), &mut state, body);
+            }
+        }
+        Self { result, statement_entry }
+    }
+
+    /// The state a read standing in `stmt` of the block `vertex` sees: the state at the entry
+    /// of the statement when it differs from the block entry, else the block entry.
+    fn state_at(&self, vertex: cfg::NodeIndex, stmt: Option<StmtIdx>) -> Option<&NarrowState> {
+        stmt.and_then(|stmt| self.statement_entry.get(&stmt))
+            .or_else(|| self.result.block_in(vertex))
+    }
+
+    /// How many statements carry a state of their own, as opposed to sharing the entry
+    /// state of their block.
+    pub fn recorded_statement_states(&self) -> usize {
+        self.statement_entry.len()
+    }
+}
+
+impl std::ops::Deref for NarrowSolution {
+    type Target = dataflow::DataflowResult<NarrowState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
 /// Narrowing over `body` along `cfg`, the graph its caller holds for it.
 pub fn narrow_body(
     db: &dyn TypeKernelDb,
     body: Body,
     cfg: Arc<cfg::ControlFlowGraph>,
     base_types: FxHashMap<Name, TypeId>,
-) -> Option<dataflow::DataflowResult<NarrowState>> {
+) -> Option<NarrowSolution> {
+    let fold_body = body.clone();
+    let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
     let mut solver =
         dataflow::DataflowSolver::new(cfg, body, NarrowingTransfer::new(db, base_types));
     solver.set_bottom_factory(NarrowState::new);
-    solver.solve()
+    let result = solver.solve()?;
+    Some(NarrowSolution::new(&fold_transfer, &fold_body, result))
 }
 
 pub fn narrow_query(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
-) -> Option<Arc<dataflow::DataflowResult<NarrowState>>> {
+) -> Option<Arc<NarrowSolution>> {
     let _span = tracing::info_span!("narrow_query", ?file_id, ?owner).entered();
     let total_start = Instant::now();
 
@@ -638,10 +708,11 @@ pub fn narrow_query(
     let body_clone_ns = body_clone_start.elapsed().as_nanos();
 
     let solve_start = Instant::now();
+    let fold_transfer = NarrowingTransfer::new(db, base_types.clone());
     let mut solver =
         dataflow::DataflowSolver::new(cfg, body_owned, NarrowingTransfer::new(db, base_types));
     solver.set_bottom_factory(NarrowState::new);
-    let solved = solver.solve();
+    let solved = solver.solve().map(|result| NarrowSolution::new(&fold_transfer, body, result));
     let solve_ns = solve_start.elapsed().as_nanos();
 
     let stages = NarrowQueryStages {
@@ -717,14 +788,14 @@ fn build_base_types_for_body(
 
 pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     db: &DB,
-    result: &dataflow::DataflowResult<NarrowState>,
+    result: &NarrowSolution,
     body: &Body,
     expr_idx: ExprIdx,
     name: &Name,
 ) -> Option<TypeId> {
     let cfg = result.cfg();
-    let node = containing_vertex(body, cfg, expr_idx)?;
-    let arms = result.block_in(node)?.get(name)?;
+    let (node, stmt) = containing_vertex(body, cfg, expr_idx)?;
+    let arms = result.state_at(node, stmt)?.get(name)?;
     // A CFG vertex spans the whole condition: its input still holds the value from
     // before an output write on the left of a short-circuit expression.
     if body.exprs_iter().any(|(_, expr)| {
@@ -1466,7 +1537,7 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
 pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     db: &DB,
     body: &Body,
-    result: &dataflow::DataflowResult<NarrowState>,
+    result: &NarrowSolution,
     index: &NarrowExprIndex,
     expr_id: ExprId,
     base: TypeId,
@@ -1475,26 +1546,33 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
         return base;
     };
     let narrowed = || -> Option<TypeId> {
-        let node = index.vertex_of(expr_id.to_idx())?;
-        let arms = result.block_in(node)?.get(name)?;
+        let (node, stmt) = index.site_of(expr_id.to_idx())?;
+        let arms = result.state_at(node, stmt)?.get(name)?;
         Some(narrowed_arms_type(db, arms))
     };
     narrowed().unwrap_or(base)
 }
 
+/// The vertex whose roots cover the expression, and the statement of that vertex holding it
+/// when the vertex is a basic block.
 fn containing_vertex(
     body: &Body,
     cfg: &cfg::ControlFlowGraph,
     expr_idx: ExprIdx,
-) -> Option<cfg::NodeIndex> {
+) -> Option<(cfg::NodeIndex, Option<StmtIdx>)> {
     use cfg::CfgVertex;
 
     for (node_idx, vertex) in cfg.vertices() {
+        let mut stmt = None;
         let covers = match vertex {
-            CfgVertex::BasicBlock(bb) => bb
-                .statements()
-                .iter()
-                .any(|stmt_id| stmt_covers_expr(body, stmt_id.to_idx(), expr_idx)),
+            CfgVertex::BasicBlock(bb) => {
+                stmt = bb
+                    .statements()
+                    .iter()
+                    .map(|stmt_id| stmt_id.to_idx())
+                    .find(|stmt_idx| stmt_covers_expr(body, *stmt_idx, expr_idx));
+                stmt.is_some()
+            }
             CfgVertex::Conditional(v) => expr_covers_expr(body, v.condition.to_idx(), expr_idx),
             CfgVertex::WhileHeader(v) => expr_covers_expr(body, v.condition.to_idx(), expr_idx),
             CfgVertex::LoopEntry(v) => {
@@ -1507,7 +1585,7 @@ fn containing_vertex(
             | CfgVertex::Exit => false,
         };
         if covers {
-            return Some(node_idx);
+            return Some((node_idx, stmt));
         }
     }
     None
@@ -1536,13 +1614,16 @@ pub(crate) fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> b
     found
 }
 
+/// A vertex and, in a basic block, the statement holding the expression.
+type VertexSite = (cfg::NodeIndex, Option<StmtIdx>);
+
 /// Inverted [`containing_vertex`]: every expression of a body mapped to its
 /// CFG vertex in one pass. `containing_vertex` walks all vertices per lookup,
 /// which is fine for a one-off query but quadratic when a caller resolves
 /// narrowed types for every path expression of a body (semantic
 /// highlighting).
 pub struct NarrowExprIndex {
-    expr_to_vertex: FxHashMap<ExprIdx, cfg::NodeIndex>,
+    expr_to_vertex: FxHashMap<ExprIdx, VertexSite>,
     short_circuit_ops: Vec<ShortCircuit>,
     ternaries: Vec<(ExprIdx, ExprIdx, ExprIdx)>,
 }
@@ -1556,12 +1637,20 @@ impl NarrowExprIndex {
         let mut expr_to_vertex = FxHashMap::default();
         for (node_idx, vertex) in cfg.vertices() {
             let mut add_tree = |root: ExprIdx| {
-                collect_expr_tree(body, root, node_idx, &mut expr_to_vertex);
+                collect_expr_tree(body, root, (node_idx, None), &mut expr_to_vertex);
             };
             match vertex {
                 CfgVertex::BasicBlock(bb) => {
                     for stmt_id in bb.statements() {
-                        for_each_stmt_expr_root(body, stmt_id.to_idx(), &mut add_tree);
+                        let stmt_idx = stmt_id.to_idx();
+                        for_each_stmt_expr_root(body, stmt_idx, &mut |root| {
+                            collect_expr_tree(
+                                body,
+                                root,
+                                (node_idx, Some(stmt_idx)),
+                                &mut expr_to_vertex,
+                            );
+                        });
                     }
                 }
                 CfgVertex::Conditional(v) => add_tree(v.condition.to_idx()),
@@ -1595,6 +1684,10 @@ impl NarrowExprIndex {
     }
 
     pub fn vertex_of(&self, expr: ExprIdx) -> Option<cfg::NodeIndex> {
+        self.expr_to_vertex.get(&expr).map(|(node, _)| *node)
+    }
+
+    fn site_of(&self, expr: ExprIdx) -> Option<VertexSite> {
         self.expr_to_vertex.get(&expr).copied()
     }
 
@@ -1603,13 +1696,13 @@ impl NarrowExprIndex {
     pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
         &self,
         db: &DB,
-        result: &dataflow::DataflowResult<NarrowState>,
+        result: &NarrowSolution,
         body: &Body,
         expr_idx: ExprIdx,
         name: &Name,
     ) -> Option<TypeId> {
-        let node = self.vertex_of(expr_idx)?;
-        let arms = result.block_in(node)?.get(name)?;
+        let (node, stmt) = self.site_of(expr_idx)?;
+        let arms = result.state_at(node, stmt)?.get(name)?;
         if self.short_circuit_ops.iter().any(|(lhs, rhs, _)| {
             expr_covers_expr(body, *rhs, expr_idx)
                 && expression_writes_property_output(body, *lhs, name)
@@ -1679,8 +1772,8 @@ impl NarrowExprIndex {
 fn collect_expr_tree(
     body: &Body,
     root: ExprIdx,
-    node: cfg::NodeIndex,
-    out: &mut FxHashMap<ExprIdx, cfg::NodeIndex>,
+    node: VertexSite,
+    out: &mut FxHashMap<ExprIdx, VertexSite>,
 ) {
     out.entry(root).or_insert(node);
     for_each_expr_child(body, root, &mut |child| collect_expr_tree(body, child, node, out));
@@ -1697,7 +1790,7 @@ mod tests {
         db: &dyn TypeKernelDb,
         body: Body,
         base_types: FxHashMap<Name, TypeId>,
-    ) -> Option<dataflow::DataflowResult<NarrowState>> {
+    ) -> Option<NarrowSolution> {
         let cfg =
             Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
         narrow_body(db, body, cfg, base_types)
@@ -3324,7 +3417,7 @@ mod tests {
 
     struct NarrowProbe {
         db: InMemoryDb,
-        result: dataflow::DataflowResult<NarrowState>,
+        result: NarrowSolution,
         body: Body,
         then_body_path: ExprIdx,
         else_body_path: Option<ExprIdx>,

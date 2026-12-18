@@ -4165,7 +4165,7 @@ impl hir::HirDatabase for RootDatabaseImpl {
         &self,
         file_id: FileId,
         owner: hir::DefWithBodyId,
-    ) -> Option<Arc<hir::dataflow::DataflowResult<hir::NarrowState>>> {
+    ) -> Option<Arc<hir::NarrowSolution>> {
         hir::narrow_query(self, file_id, owner)
     }
 
