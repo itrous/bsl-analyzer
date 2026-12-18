@@ -59,3 +59,79 @@ class CloudBaseline(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as target:
                 json.dump(doc, target)
             self.assertEqual(gate.Baseline(path).invalid("graph_ready_s"), "baseline_invalid:graph_ready_s")
+
+
+SMALL_KEYS = ("graph_ready_s", "graph_resolve_s", "diagnostics_workspace_s",
+              "graph_ready_cpu_s", "hwm_kb")
+SEED_CANDIDATE = "d8399442a8780dfbd22529cb5d509b34cf5a5a15"
+SEED_FINISHED_AT = "2026-12-17T00:06:48+00:00"
+SEED_SUMMARY = "remote/control-3c-20261216T224352Z/summary.json"
+EXPECTED_PROFILES = {
+    "doc3": {
+        "config_sha256": "d2c662e11e01e0506de221fbf3796a4ffb08fe198edf370aafcd127dafdaf8ae",
+        "cpu_model": "Intel Xeon Processor (Icelake)",
+        "gate_schema": 1,
+        "harness_schema": 1,
+        "kernel": "6.8.0-134-generic",
+        "mem_total": "31 GiB",
+        "nproc": 16,
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "source_commit": "117b7afbf27a5afb83583b6c0637aa7552e81752",
+    },
+    "crm": {
+        "config_sha256": "f32e2b766d212046f129ccabd43a1a182276d54c7ed5ac7bf9667e0b40480f25",
+        "cpu_model": "Intel Xeon Processor (Icelake)",
+        "gate_schema": 1,
+        "harness_schema": 1,
+        "kernel": "6.8.0-134-generic",
+        "mem_total": "31 GiB",
+        "nproc": 16,
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "source_commit": "cf4ece7e8f45df537f5e077d389183aad4a18bd3",
+    },
+}
+
+
+def small_baseline_path(corpus_id):
+    return os.path.join(os.path.dirname(gate.__file__), f"baseline-vkcloud-{corpus_id}.json")
+
+
+class CloudSmallBaselines(unittest.TestCase):
+    def test_small_records_pass_s3_contract_for_their_own_id(self):
+        for corpus_id in ("doc3", "crm"):
+            with self.subTest(corpus_id=corpus_id):
+                baseline = gate.Baseline(small_baseline_path(corpus_id))
+                self.assertEqual(baseline.reasons, [])
+                self.assertEqual(set(baseline.metrics), set(SMALL_KEYS))
+                profile = EXPECTED_PROFILES[corpus_id]
+                protocol = gate._extra_protocol(corpus_id)
+                self.assertTrue(gate._same_json_value(baseline.profile, profile))
+                self.assertTrue(gate._same_json_value(baseline.protocol, protocol))
+                self.assertEqual(baseline.incomparable(profile, protocol, strict=True), [])
+                self.assertEqual(gate._extra_baseline_reasons(baseline, profile, protocol), [])
+                runs = [f"{corpus_id}/A-c1", f"{corpus_id}/A-c2", f"{corpus_id}/A-c3"]
+                for key in SMALL_KEYS:
+                    entry = baseline.metrics[key]
+                    # Small records carry no home-measured tolerance: S3 checks
+                    # them with `invalid` and `noise_absent`, not `problem`.
+                    self.assertIsNone(baseline.invalid(key), key)
+                    self.assertNotIn("noise", entry)
+                    self.assertEqual((entry["unit"], entry["aggregate"]), verdict.GATE_RECORD[key])
+                    self.assertEqual(entry["record_sha"], SEED_CANDIDATE)
+                    self.assertEqual(entry["measured_at"], SEED_FINISHED_AT)
+                    self.assertEqual(entry["evidence"], {
+                        "kind": "initial", "summary": SEED_SUMMARY, "role": "candidate",
+                        "series": "A", "runs": runs, "confirmation": None,
+                    })
+
+    def test_swapping_doc3_and_crm_records_is_rejected(self):
+        for own, other in (("doc3", "crm"), ("crm", "doc3")):
+            with self.subTest(own=own, other=other):
+                baseline = gate.Baseline(small_baseline_path(own))
+                self.assertEqual(baseline.reasons, [])
+                reasons = gate._extra_baseline_reasons(
+                    baseline, EXPECTED_PROFILES[other], gate._extra_protocol(other))
+                self.assertTrue(any(reason.startswith("record_profile_mismatch:") for reason in reasons),
+                                reasons)
+                self.assertTrue(any(reason.startswith("record_protocol_mismatch:") for reason in reasons),
+                                reasons)
