@@ -226,6 +226,20 @@ impl<'a> BodyContext<'a> {
         self.analysis.provider().value_origin(self.file_id, self.owner(), expr)
     }
 
+    /// Text facts of the requested comparison operands, proven in this body.
+    pub fn text_comparison_facts(
+        &self,
+        operands: &[hir::ExprId],
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::TextFact> {
+        self.analysis.provider().text_comparison_facts(
+            self.file_id,
+            self.owner(),
+            self.body_arc(),
+            self.unshadowed_platform_global_calls(),
+            operands,
+        )
+    }
+
     pub fn arg_diagnostics(&self) -> Arc<Vec<hir::InferenceDiagnostic>> {
         self.analysis.arg_diagnostics_of(self.owner)
     }

@@ -429,6 +429,13 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     result.extend(handlers::missing_notify_handler::check(ctx));
     result.extend(handlers::unused_local_variable::check(ctx));
     result.extend(handlers::create_query_in_cycle::check(ctx));
+    // The base can shadow a platform call even when the extension alone cannot.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::TypeNameComparedAsText) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::type_name_compared_as_text::check_body,
+        ));
+    }
     result
 }
 

@@ -2982,7 +2982,179 @@ fn assert_call_value_effects(corpus: &[u8]) {
             "{name}"
         );
     }
-    assert_eq!(snapshot.call_value_effects.len(), 17);
+    assert_text_operations(&snapshot);
+    assert_eq!(snapshot.call_value_effects.len(), 22);
+}
+
+fn assert_text_operations(snapshot: &crate::PlatformSnapshot) {
+    use crate::CallValueEffect::{LocalizedText, TextPrefix, TextSearch};
+    use crate::CallValueEffectTarget::GlobalFunction;
+
+    let search = TextSearch { text: 0, needle: 1 };
+    for (ru, en, expected) in [
+        ("Найти", "Find", search),
+        ("СтрНачинаетсяС", "StrStartsWith", search),
+        ("СтрЗаканчиваетсяНа", "StrEndsWith", search),
+        ("НСтр", "NStr", LocalizedText(0)),
+        ("Лев", "Left", TextPrefix(0)),
+    ] {
+        let functions = &snapshot.global_functions;
+        let function = functions.iter().find(|f| f.name == ru).unwrap();
+        assert_eq!(function.id, functions.iter().find(|f| f.english_name == en).unwrap().id);
+        assert_eq!(snapshot.call_value_effects[&GlobalFunction(function.id)], [expected], "{en}");
+        assert!(!function.parameters[0].result_follows_argument_text);
+    }
+}
+
+#[test]
+fn text_operation_overlays_load_the_documented_example() {
+    let blocks = documented_overlay_blocks(include_str!("../data/OVERLAYS.md"));
+    let example = blocks.iter().find(|block| block.contains("\"text_search\"")).unwrap();
+    let snapshot = crate::PlatformSnapshot::from_corpus_json_with_overlays(
+        include_bytes!("../data/platform_facts.json"),
+        example,
+    )
+    .unwrap();
+    assert_text_operations(&snapshot);
+    assert_eq!(snapshot.call_value_effects.len(), 5);
+}
+
+#[test]
+fn text_operation_overlays_bind_roles_and_reject_conflicts_by_signature() {
+    use crate::CallValueEffect::{ArgumentToResult, TextSearch};
+    use crate::CallValueEffectTarget::GlobalFunction;
+
+    let load = |corpus: &Value, effects: Value| {
+        crate::PlatformSnapshot::from_corpus_json_with_overlays(
+            corpus.to_string().as_bytes(),
+            &json!({"schema_version":1, "method_parameter_overrides":[], "call_value_effects":effects}).to_string(),
+        )
+    };
+    let function = json!({"id":9, "name":"Проба", "english_name":"Probe", "parameters":[{"name":"А"},{"name":"Б"}]});
+    let corpus = json!({"global_functions":[function]});
+    let search = json!({"target":{"kind":"function", "name":"Probe"}, "effect":"text_search",
+        "parameter_index":0, "needle_index":1, "evidence_source":"Source", "rationale":"Roles"});
+    let mut reversed = search.clone();
+    reversed["parameter_index"] = json!(1);
+    reversed["needle_index"] = json!(0);
+    let key = GlobalFunction(9);
+    assert_eq!(
+        load(&corpus, json!([reversed])).unwrap().call_value_effects[&key],
+        [TextSearch { text: 1, needle: 0 }]
+    );
+
+    let mut transfer = search.clone();
+    transfer["effect"] = json!("argument_to_result");
+    transfer.as_object_mut().unwrap().remove("needle_index");
+    for entries in [json!([transfer, search]), json!([search, transfer])] {
+        let snapshot = load(&corpus, entries).unwrap();
+        let effects = &snapshot.call_value_effects[&key];
+        assert_eq!(effects.len(), 2);
+        assert!(effects.contains(&ArgumentToResult(0)));
+        assert!(effects.contains(&TextSearch { text: 0, needle: 1 }));
+    }
+    let mut alias = search.clone();
+    alias["target"]["name"] = json!("Проба");
+    assert!(load(&corpus, json!([search, alias])).is_err());
+    alias["effect"] = json!("localized_text");
+    alias.as_object_mut().unwrap().remove("needle_index");
+    assert!(load(&corpus, json!([alias, search])).is_err());
+    alias["effect"] = json!("text_prefix");
+    assert!(load(&corpus, json!([search, alias])).is_err());
+
+    let mut duplicate = function.clone();
+    duplicate["id"] = json!(10);
+    duplicate["name"] = json!("Другая");
+    let mut variant = function.clone();
+    variant["variants"] = json!([{"variant_name":"Другой", "parameters":[{"name":"А"}]}]);
+    let mut short = function.clone();
+    short["parameters"] = json!([{"name":"А"}]);
+    let mut variadic = function.clone();
+    variadic["parameters"][1]["is_variadic"] = json!(true);
+    for functions in [
+        json!([]),
+        json!([function, duplicate]),
+        json!([variant]),
+        json!([short]),
+        json!([variadic]),
+    ] {
+        let snapshot =
+            load(&json!({"global_functions":functions}), json!([search, reversed])).unwrap();
+        assert!(snapshot.call_value_effects.is_empty(), "{functions}");
+    }
+}
+
+#[test]
+fn text_operation_overlays_require_a_fixed_prefix_length_slot() {
+    let overlay = json!({"schema_version":1, "method_parameter_overrides":[],
+        "call_value_effects":[{
+            "target":{"kind":"function", "name":"Left"}, "effect":"text_prefix",
+            "parameter_index":0, "evidence_source":"Source", "rationale":"Prefix"
+        }]
+    })
+    .to_string();
+    for parameters in [
+        json!([{"name":"Строка"}]),
+        json!([{"name":"Строка"}, {"name":"Хвост", "is_variadic":true}]),
+        json!([{"name":"Строка"}, {"name":"Значение1,...,ЗначениеN"}]),
+        json!([{"name":"Строка"}, {"name":"Value1-Value10"}]),
+    ] {
+        let corpus = json!({"global_functions":[{
+            "id":9, "name":"Лев", "english_name":"Left", "parameters":parameters
+        }]});
+        let snapshot = crate::PlatformSnapshot::from_corpus_json_with_overlays(
+            corpus.to_string().as_bytes(),
+            &overlay,
+        )
+        .unwrap();
+        assert!(snapshot.call_value_effects.is_empty(), "{parameters}");
+    }
+}
+
+#[test]
+fn text_operation_overlays_validate_before_target_lookup() {
+    let search = json!({"target":{"kind":"function","name":"Probe"}, "effect":"text_search",
+        "parameter_index":0, "needle_index":1, "evidence_source":"Source", "rationale":"Roles"});
+    let load = |entry: &Value| {
+        crate::PlatformSnapshot::from_corpus_json_with_overlays(
+        b"{}", &json!({"schema_version":1,"method_parameter_overrides":[],"call_value_effects":[entry]}).to_string(),
+    )
+    };
+    assert!(load(&search).is_ok());
+    let mut prefix = search.clone();
+    prefix["effect"] = json!("text_prefix");
+    prefix.as_object_mut().unwrap().remove("needle_index");
+    assert!(load(&prefix).is_ok());
+    prefix["parameter_index"] = json!(1);
+    assert!(load(&prefix).is_err());
+    for field in ["parameter_index", "needle_index", "evidence_source", "rationale"] {
+        let mut entry = search.clone();
+        entry.as_object_mut().unwrap().remove(field);
+        assert!(load(&entry).is_err(), "{entry}");
+    }
+    for field in ["parameter_index", "needle_index"] {
+        for value in [json!(-1), json!(0.5), Value::Null] {
+            let mut entry = search.clone();
+            entry[field] = value;
+            assert!(load(&entry).is_err(), "{entry}");
+        }
+    }
+    for (field, value) in [
+        ("target", json!({"kind":"method","type":"T","name":"Probe"})),
+        ("unknown", Value::Null),
+        ("effect", json!("unknown")),
+        ("needle_index", json!(0)),
+        ("parameter_count", json!(2)),
+        ("effect", json!("localized_text")),
+        ("effect", json!("text_prefix")),
+        ("effect", json!("argument_to_result")),
+        ("evidence_source", json!(" ")),
+        ("rationale", json!("")),
+    ] {
+        let mut entry = search.clone();
+        entry[field] = value;
+        assert!(load(&entry).is_err(), "{entry}");
+    }
 }
 
 #[test]
