@@ -75,6 +75,16 @@ pub struct Configuration {
     #[serde(rename = "documentJournals", default, skip_serializing_if = "Option::is_none")]
     document_journals: Option<Vec<String>>,
 
+    /// Whether `document_journals` is exhaustive. A merged chain with an unscanned side
+    /// keeps its known names but stops being complete: it can still prove a name present
+    /// while leaving an unknown name unknown.
+    #[serde(
+        rename = "documentJournalsComplete",
+        default = "document_journals_complete_default",
+        skip_serializing_if = "is_true"
+    )]
+    document_journals_complete: bool,
+
     #[serde(rename = "httpServices", default)]
     http_services: Vec<HTTPService>,
 
@@ -157,6 +167,7 @@ impl PartialEq for Configuration {
             && self.subsystems == other.subsystems
             && self.read_objects == other.read_objects
             && self.document_journals == other.document_journals
+            && self.document_journals_complete == other.document_journals_complete
             && self.http_services == other.http_services
             && self.web_services == other.web_services
             && self.integration_services == other.integration_services
@@ -188,6 +199,7 @@ impl Configuration {
             subsystems: Vec::new(),
             read_objects: Vec::new(),
             document_journals: None,
+            document_journals_complete: false,
             uri_to_module: HashMap::new(),
             uri_lower_to_common_module: HashMap::new(),
             name_to_common_module: FxHashMap::default(),
@@ -614,19 +626,24 @@ impl Configuration {
         }
 
         // A union is only provable when both sides were scanned; otherwise the merged set
-        // would claim to be exhaustive while missing the unscanned side's journals.
-        self.document_journals = match (self.document_journals.take(), &extension.document_journals)
-        {
-            (Some(mut base), Some(ext)) => {
-                for name in ext {
-                    if !base.iter().any(|known| stdx::case::eq_ignore_case(known, name)) {
-                        base.push(name.clone());
-                    }
+        // keeps the names it knows but stops claiming to be exhaustive.
+        let (base_journals, ext_journals) =
+            (self.document_journals.take(), &extension.document_journals);
+        let complete = self.document_journals_complete
+            && extension.document_journals_complete
+            && base_journals.is_some()
+            && ext_journals.is_some();
+        let known = base_journals.is_some() || ext_journals.is_some();
+        let mut merged = base_journals.unwrap_or_default();
+        if let Some(ext) = ext_journals {
+            for name in ext {
+                if !merged.iter().any(|known| stdx::case::eq_ignore_case(known, name)) {
+                    merged.push(name.clone());
                 }
-                Some(base)
             }
-            _ => None,
-        };
+        }
+        self.document_journals = known.then_some(merged);
+        self.document_journals_complete = complete;
 
         for object in &extension.read_objects {
             if let Some(base) = self.read_objects.iter_mut().find(|base| object.adopts(base)) {
@@ -792,13 +809,20 @@ impl Configuration {
     /// Record the document journals this root declares (see the field for what `None` means).
     pub fn set_document_journals(&mut self, names: Vec<String>) {
         self.document_journals = Some(names);
+        self.document_journals_complete = true;
     }
 
     /// Whether the document journal `name` exists, or `None` when the root was never
-    /// scanned for journals and the answer is unknown.
+    /// scanned for journals, or the merged chain had an unscanned side and does not list it.
     pub fn has_document_journal(&self, name: &str) -> Option<bool> {
         let names = self.document_journals.as_ref()?;
-        Some(names.iter().any(|known| stdx::case::eq_ignore_case(known, name)))
+        if names.iter().any(|known| stdx::case::eq_ignore_case(known, name)) {
+            Some(true)
+        } else if self.document_journals_complete {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     pub fn read_objects(&self) -> &[crate::read_object::ReadObject] {
@@ -953,6 +977,10 @@ impl Configuration {
                 .iter()
                 .map(crate::read_object::ReadObject::estimated_heap_size)
                 .sum::<usize>();
+        bytes += self.document_journals.as_ref().map_or(0, |names| {
+            stdx::heap::vec_bytes::<String>(names.len())
+                + names.iter().map(String::capacity).sum::<usize>()
+        });
 
         bytes += stdx::heap::vec_bytes::<CommonModule>(self.common_modules.len())
             + self.common_modules.iter().map(CommonModule::estimated_heap_size).sum::<usize>();
@@ -2478,6 +2506,25 @@ mod tests {
 
         let merged = base.merged_with_extension(&Configuration::new("Unscanned"), None, None);
 
+        assert_eq!(merged.has_document_journal("ЖурналПродаж"), Some(true));
         assert_eq!(merged.has_document_journal("НетТакого"), None);
     }
+
+    #[test]
+    fn configuration_heap_counts_document_journal_names() {
+        let mut config = Configuration::new("JournalHeap");
+        let before = config.estimated_heap_size();
+        let name = "J".repeat(1024);
+        let delta = std::mem::size_of::<String>() + name.capacity();
+        config.set_document_journals(vec![name]);
+        assert_eq!(config.estimated_heap_size() - before, delta);
+    }
+}
+
+fn document_journals_complete_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
