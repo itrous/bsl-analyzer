@@ -691,6 +691,14 @@ mod tests {
             preproc_env: hir_def::execution_env::EnvFlags::ALL,
             preproc_undecided: hir_def::execution_env::EnvFlags::EMPTY,
             preproc_contradiction: false,
+            preproc_server_true: hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            )
+            .0,
+            preproc_server_false: hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            )
+            .1,
             preproc_modes: hir_def::execution_env::ModeEnvs::ALL,
             docs: Some(std::sync::Arc::new(docs)),
             return_type_ref: None,

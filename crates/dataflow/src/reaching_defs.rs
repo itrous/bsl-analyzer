@@ -13,7 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::sync::Arc;
-use stdx::case::CaseExt;
+use stdx::case::fold_lower_per_char;
 
 use crate::{DataflowResult, DataflowSolver, Lattice, Transfer, DEFAULT_MAX_ITERATIONS};
 
@@ -71,7 +71,7 @@ pub struct Definition {
 
 impl Definition {
     pub fn new(var_name: SmolStr, def_site: DefSite) -> Self {
-        let var_name = SmolStr::new(var_name.fold_lower());
+        let var_name = SmolStr::new(fold_lower_per_char(&var_name));
         Self { var_name, def_site }
     }
 
@@ -279,7 +279,7 @@ impl DefinitionIndex {
                         }
                         index.add_write(
                             root.point,
-                            &name.as_str().fold_lower(),
+                            &fold_lower_per_char(name.as_str()),
                             WriteEventKind::Argument {
                                 call: call.call,
                                 arg: ExprId::from_idx(arg),
@@ -318,7 +318,7 @@ impl DefinitionIndex {
 
     #[inline]
     pub fn defs_for_var(&self, var_name: &str) -> &[u32] {
-        let normalized = var_name.fold_lower();
+        let normalized = fold_lower_per_char(var_name);
         self.var_to_defs.get(normalized.as_str()).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
@@ -340,10 +340,10 @@ impl DefinitionIndex {
 
 fn extract_var_name_from_expr(expr_id: hir_def::ExprId, body: &Body) -> Option<SmolStr> {
     match body.expr(expr_id) {
-        Expr::Path(name) => Some(SmolStr::new(name.as_str().fold_lower())),
+        Expr::Path(name) => Some(SmolStr::new(fold_lower_per_char(name.as_str()))),
         Expr::Field { base, field } => {
             let base_name = extract_var_name_from_expr(hir_def::ExprId::from_idx(*base), body)?;
-            Some(SmolStr::new(format!("{}.{}", base_name, field.as_str().fold_lower())))
+            Some(SmolStr::new(format!("{}.{}", base_name, fold_lower_per_char(field.as_str()))))
         }
         Expr::Index { base, .. } => {
             extract_var_name_from_expr(hir_def::ExprId::from_idx(*base), body)
@@ -805,7 +805,7 @@ fn entry_definitions_with_work(
             return None;
         }
         entry.insert(&Definition::parameter(name, *binding_id));
-        param_names.insert(name.as_str().fold_lower());
+        param_names.insert(fold_lower_per_char(name.as_str()));
     }
     for name in events.names() {
         if !spend(1) {
@@ -1153,7 +1153,7 @@ impl ReachingDefsResult {
 
     /// The possible writes of `var_name` that the evaluation at `point` makes itself.
     pub fn possible_writes_at(&self, point: EvalPoint, var_name: &str) -> Vec<Definition> {
-        let var_name = var_name.fold_lower();
+        let var_name = fold_lower_per_char(var_name);
         self.writes_at_point(point).filter(|def| def.var_name == var_name).cloned().collect()
     }
 
@@ -1274,7 +1274,7 @@ impl StatementReadIndex {
         let pos = *self.positions.get(&stmt)?;
         let mut ids = Vec::new();
         let mut killed = false;
-        if let Some(history) = self.writes.get(&(block, SmolStr::new(name.fold_lower()))) {
+        if let Some(history) = self.writes.get(&(block, SmolStr::new(fold_lower_per_char(name)))) {
             let end = history.partition_point(|&(at, _)| at < pos);
             for &(_, id) in history[..end].iter().rev() {
                 ids.push(id);
@@ -1667,7 +1667,9 @@ impl Transfer<ExecutableDefs> for ExecutableReachingDefsTransfer {
         let def_index = input.def_index();
         let loop_def = def_index.loop_defs.get(&loop_var).copied();
         let writes: SmallVec<[(SmolStr, u32); 1]> = loop_def
-            .map(|idx| (SmolStr::new(body.binding(loop_var).name.as_str().fold_lower()), idx))
+            .map(|idx| {
+                (SmolStr::new(fold_lower_per_char(body.binding(loop_var).name.as_str())), idx)
+            })
             .into_iter()
             .collect();
         let mut out = Self::evaluate(input, &[], &writes);

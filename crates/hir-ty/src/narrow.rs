@@ -4,7 +4,6 @@ use hir_def::body::events::{for_each_expr_child, for_each_stmt_expr_root};
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, Literal, Stmt};
 use hir_def::{DefWithBodyId, ExprId, IdConversion, MethodIdInput, ModuleId, Name};
-use stdx::case::CaseExt;
 
 use bsl_types::builders::Builders;
 use bsl_types::facet::DateComponent;
@@ -13,7 +12,7 @@ use bsl_types::kind::{TypeId, TypeKind};
 
 use crate::lower::builtin_names::bare_name_to_typeid;
 use la_arena::{Idx, RawIdx};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use vfs::FileId;
@@ -25,16 +24,41 @@ type StmtIdx = Idx<Stmt>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Guard {
-    TypeCheck { var: Name, type_name: String },
+    TypeCheck {
+        var: Name,
+        type_name: String,
+    },
 
-    IsUndefined { var: Name },
+    /// `ТипЗнч(Х) <> Тип("Т")`: the same fact as [`Guard::TypeCheck`] with the branches swapped.
+    NotTypeCheck {
+        var: Name,
+        type_name: String,
+    },
 
-    IsNotUndefined { var: Name },
+    IsUndefined {
+        var: Name,
+    },
 
-    ValueFilled { var: Name },
+    IsNotUndefined {
+        var: Name,
+    },
+
+    ValueFilled {
+        var: Name,
+    },
 }
 
 pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
+    recognize_guard_callees(expr, body).map(|(guard, _)| guard)
+}
+
+/// The names a guard is recognized by: callees that are the platform's functions only while no
+/// nearer declaration takes the name over. The recognition below is by name alone and has no
+/// scope to ask, so the callees are handed to whoever has one.
+pub type GuardCallees = Vec<Name>;
+
+/// [`recognize_guard`] together with the callee names the recognition rested on.
+pub fn recognize_guard_callees(expr: ExprIdx, body: &Body) -> Option<(Guard, GuardCallees)> {
     match body.expr_idx(expr) {
         Expr::BinaryOp { lhs, rhs, op } => match op {
             BinaryOp::Eq => recognize_eq_guard(*lhs, *rhs, body, false),
@@ -43,12 +67,9 @@ pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
         },
         Expr::Call { callee, args } => {
             let callee_name = path_name(*callee, body)?;
-            if callee_name.eq_ignore_case(&Name::new("ЗначениеЗаполнено"))
-                || callee_name.eq_ignore_case(&Name::new("ValueIsFilled"))
-                || callee_name.eq_ignore_case(&Name::new("ValueFilled"))
-            {
+            if is_value_filled_name(&callee_name) {
                 let var = single_path_arg(args, body)?;
-                return Some(Guard::ValueFilled { var });
+                return Some((Guard::ValueFilled { var }, vec![callee_name]));
             }
             None
         }
@@ -56,7 +77,65 @@ pub fn recognize_guard(expr: ExprIdx, body: &Body) -> Option<Guard> {
     }
 }
 
-fn recognize_eq_guard(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) -> Option<Guard> {
+/// [`recognize_guard`] for a guard whose callees are still the platform's: `shadowed` answers,
+/// for a callee as it is written, whether a declaration takes the name over. Such a guard is
+/// no guard at all, the way the dataflow's own recognition treats it.
+fn recognize_unshadowed_guard(
+    expr: ExprIdx,
+    body: &Body,
+    shadowed: &mut dyn FnMut(&Name) -> bool,
+) -> Option<Guard> {
+    let (guard, callees) = recognize_guard_callees(expr, body)?;
+    if callees.iter().any(&mut *shadowed) {
+        return None;
+    }
+    Some(guard)
+}
+
+/// Whether `callee` is among the already folded `shadowed` names, as
+/// [`shadowed_guard_callees`] returns them.
+pub(crate) fn is_guard_callee_shadowed(shadowed: &FxHashSet<Name>, callee: &Name) -> bool {
+    shadowed.contains(&fold_name(callee))
+}
+
+fn is_value_filled_name(name: &Name) -> bool {
+    name.eq_ignore_case(&Name::new("ЗначениеЗаполнено"))
+        || name.eq_ignore_case(&Name::new("ValueIsFilled"))
+        || name.eq_ignore_case(&Name::new("ValueFilled"))
+}
+
+fn is_type_of_name(name: &Name) -> bool {
+    name.eq_ignore_case(&Name::new("ТипЗнч")) || name.eq_ignore_case(&Name::new("TypeOf"))
+}
+
+/// The names a call must keep for a guard to be recognized in `body`, as they are written.
+/// Asking the scope about them is the caller's business; a body that calls none of them has
+/// nothing to ask.
+pub(crate) fn guard_callee_names_used(body: &Body) -> Vec<Name> {
+    let mut used: Vec<Name> = Vec::new();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else {
+            continue;
+        };
+        let Expr::Path(name) = body.expr_idx(*callee) else {
+            continue;
+        };
+        let is_guard_name = is_value_filled_name(name)
+            || is_type_of_name(name)
+            || crate::method_lookup::is_platform_name(name, "Тип", "Type");
+        if is_guard_name && !used.iter().any(|seen| seen.eq_ignore_case(name)) {
+            used.push(name.clone());
+        }
+    }
+    used
+}
+
+fn recognize_eq_guard(
+    lhs: ExprIdx,
+    rhs: ExprIdx,
+    body: &Body,
+    negated: bool,
+) -> Option<(Guard, GuardCallees)> {
     if let Some(g) =
         try_type_check(lhs, rhs, body, negated).or_else(|| try_type_check(rhs, lhs, body, negated))
     {
@@ -66,23 +145,28 @@ fn recognize_eq_guard(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) ->
     if let Some(var) =
         try_undefined_compare(lhs, rhs, body).or_else(|| try_undefined_compare(rhs, lhs, body))
     {
-        return Some(if negated {
-            Guard::IsNotUndefined { var }
-        } else {
-            Guard::IsUndefined { var }
-        });
+        let guard =
+            if negated { Guard::IsNotUndefined { var } } else { Guard::IsUndefined { var } };
+        return Some((guard, Vec::new()));
     }
 
     None
 }
 
-fn try_type_check(lhs: ExprIdx, rhs: ExprIdx, body: &Body, negated: bool) -> Option<Guard> {
-    if negated {
-        return None;
-    }
-    let var = type_of_arg(lhs, body)?;
-    let type_name = type_literal_arg(rhs, body)?;
-    Some(Guard::TypeCheck { var, type_name })
+fn try_type_check(
+    lhs: ExprIdx,
+    rhs: ExprIdx,
+    body: &Body,
+    negated: bool,
+) -> Option<(Guard, GuardCallees)> {
+    let (var, type_of) = type_of_arg(lhs, body)?;
+    let (type_name, type_ctor) = type_literal_arg(rhs, body)?;
+    let guard = if negated {
+        Guard::NotTypeCheck { var, type_name }
+    } else {
+        Guard::TypeCheck { var, type_name }
+    };
+    Some((guard, vec![type_of, type_ctor]))
 }
 
 fn try_undefined_compare(lhs: ExprIdx, rhs: ExprIdx, body: &Body) -> Option<Name> {
@@ -93,18 +177,17 @@ fn try_undefined_compare(lhs: ExprIdx, rhs: ExprIdx, body: &Body) -> Option<Name
     }
 }
 
-fn type_of_arg(expr: ExprIdx, body: &Body) -> Option<Name> {
+fn type_of_arg(expr: ExprIdx, body: &Body) -> Option<(Name, Name)> {
     let (callee_name, args) = call_parts(expr, body)?;
-    if !callee_name.eq_ignore_case(&Name::new("ТипЗнч"))
-        && !callee_name.eq_ignore_case(&Name::new("TypeOf"))
-    {
+    if !is_type_of_name(&callee_name) {
         return None;
     }
-    single_path_arg(args, body)
+    Some((single_path_arg(args, body)?, callee_name))
 }
 
-fn type_literal_arg(expr: ExprIdx, body: &Body) -> Option<String> {
-    crate::type_literal::type_ctor_literal(body, expr).map(|(_, text)| text.to_owned())
+fn type_literal_arg(expr: ExprIdx, body: &Body) -> Option<(String, Name)> {
+    crate::type_literal::type_ctor_literal(body, expr)
+        .map(|(callee, text)| (text.to_owned(), callee.clone()))
 }
 
 fn call_parts(expr: ExprIdx, body: &Body) -> Option<(Name, &[ExprIdx])> {
@@ -131,16 +214,52 @@ fn single_path_arg(args: &[ExprIdx], body: &Body) -> Option<Name> {
     path_name(args[0], body)
 }
 
+/// What the flow currently knows about one variable.
+///
+/// Ordered as a finite-height join-semilattice with `Opaque([])` at the top:
+/// - `Narrowed(A) ⊔ Narrowed(B) = Narrowed(A ∪ B)`
+/// - `Narrowed(_) ⊔ Unknown = Unknown`
+/// - `(Narrowed(_) | Unknown) ⊔ Absent = Absent`
+/// - `Opaque(A) ⊔ Narrowed(B) = Opaque(A ∪ B)` (when `A` is non-empty)
+/// - `Opaque(A) ⊔ Opaque(B) = Opaque(A ∪ B)` (when both are non-empty)
+/// - `Opaque(_) ⊔ (Unknown | Absent | Opaque([])) = Opaque([])`
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NarrowValue {
+    /// Flow-proven runtime arms; surfaced by `narrowed_type_at`.
+    Narrowed(Box<[TypeId]>),
+    /// Checked against an unresolvable type name; surfaced as `db.unknown()`.
+    Unknown,
+    /// Unmodified entry type seeded from `base_types`: never surfaced as a narrowing on its own,
+    /// copied to `Narrowed(arms)` on direct assignment (`Х = Y`), and joined with one-sided writes
+    /// into `Opaque(base ∪ assigned)` so overwrites never collapse back to the stale base type.
+    Base(Box<[TypeId]>),
+    /// Overwritten by an expression whose type narrowing does not project directly
+    /// (constructor, call, loop variable, by-ref call, property output, form property).
+    /// Never surfaced by `narrowed_type_at`, never copied as a narrowed type, and blocks
+    /// fallback to the flow-insensitive `base_types`; non-empty arms carry the known runtime
+    /// arms so a subsequent guard can confirm or subtract against them.
+    Opaque(Box<[TypeId]>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NarrowState {
-    narrowed: FxHashMap<Name, Box<[TypeId]>>,
+    narrowed: FxHashMap<Name, NarrowValue>,
     pending_guard: Option<Guard>,
+    /// Branch decision set on a `CfgVertex::PreprocCondition` for the active compilation
+    /// environment class: `Some(true)` prunes `FalseBranch`, `Some(false)` prunes `TrueBranch`.
+    /// Consumed and cleared on every outgoing edge.
+    pending_preproc: Option<bool>,
     /// Bottom of the lattice: the state arriving over an unexecutable edge (the
-    /// fall-through from a branch every path of which returned or raised).
-    /// Joining with it is identity, so `Если Х = Неопределено Тогда Возврат
-    /// КонецЕсли` keeps the inverted guard after the block instead of being
-    /// diluted by the terminated then-branch.
+    /// fall-through from a branch every path of which returned or raised, or a
+    /// pruned preprocessor branch). Joining with it is identity.
     unreachable: bool,
+    /// State accumulated from points in the current vertex that may actually raise an
+    /// exception (before any direct assignment completes, skipping non-raising assignments).
+    /// Consumed by `transfer_edge(CfgEdgeType::Exception)` and cleared on every edge.
+    exceptional: Option<FxHashMap<Name, NarrowValue>>,
+    /// State before binding the loop variable at a `Для Каждого` header: carried along the
+    /// `FalseBranch` exit when the collection yields no further element. Cleared on every edge.
+    skipped: Option<FxHashMap<Name, NarrowValue>>,
 }
 
 impl NarrowState {
@@ -148,20 +267,104 @@ impl NarrowState {
         Self::default()
     }
 
+    fn from_base_types(db: &dyn TypeKernelDb, base_types: &FxHashMap<Name, TypeId>) -> Self {
+        let mut state = Self::new();
+        for (name, &tid) in base_types {
+            let arms = arm_set_from_type_id(db, tid);
+            if !arms.is_empty() {
+                state.narrowed.insert(name.clone(), NarrowValue::Base(arms));
+            }
+        }
+        state
+    }
+
     fn unreachable_bottom() -> Self {
         Self { unreachable: true, ..Self::default() }
     }
 
     pub fn get(&self, name: &Name) -> Option<&[TypeId]> {
-        self.narrowed.get(&fold_name(name)).map(|arms| &arms[..])
+        narrow_value_arms(self.narrowed.get(&fold_name(name))?)
     }
 
     pub fn len(&self) -> usize {
-        self.narrowed.len()
+        self.narrowed
+            .values()
+            .filter(|v| !matches!(v, NarrowValue::Opaque(_) | NarrowValue::Base(_)))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.narrowed.is_empty()
+        self.len() == 0
+    }
+}
+
+fn narrow_value_arms(val: &NarrowValue) -> Option<&[TypeId]> {
+    match val {
+        NarrowValue::Narrowed(arms) => Some(&arms[..]),
+        NarrowValue::Unknown => Some(&[]),
+        NarrowValue::Base(_) | NarrowValue::Opaque(_) => None,
+    }
+}
+
+fn merge_narrow_maps(
+    a: &FxHashMap<Name, NarrowValue>,
+    b: &FxHashMap<Name, NarrowValue>,
+) -> FxHashMap<Name, NarrowValue> {
+    let mut narrowed = FxHashMap::default();
+    for (k, v_a) in a {
+        if let Some(joined) = join_narrow_values(Some(v_a), b.get(k)) {
+            narrowed.insert(k.clone(), joined);
+        }
+    }
+    for (k, v_b) in b {
+        if !a.contains_key(k) {
+            if let Some(joined) = join_narrow_values(None, Some(v_b)) {
+                narrowed.insert(k.clone(), joined);
+            }
+        }
+    }
+    narrowed
+}
+
+fn join_narrow_values(a: Option<&NarrowValue>, b: Option<&NarrowValue>) -> Option<NarrowValue> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)), None)
+        | (None, Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)))
+        | (Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)), Some(NarrowValue::Unknown))
+        | (Some(NarrowValue::Unknown), Some(NarrowValue::Opaque(_) | NarrowValue::Base(_))) => {
+            Some(NarrowValue::Opaque(Box::new([])))
+        }
+        (Some(NarrowValue::Base(x)), Some(NarrowValue::Base(y))) => {
+            Some(NarrowValue::Base(merge_arm_sets(x, y)))
+        }
+        (
+            Some(NarrowValue::Opaque(x) | NarrowValue::Base(x)),
+            Some(NarrowValue::Opaque(y) | NarrowValue::Base(y)),
+        ) => {
+            if x.is_empty() || y.is_empty() {
+                Some(NarrowValue::Opaque(Box::new([])))
+            } else {
+                Some(NarrowValue::Opaque(merge_arm_sets(x, y)))
+            }
+        }
+        (Some(NarrowValue::Opaque(o) | NarrowValue::Base(o)), Some(NarrowValue::Narrowed(n)))
+        | (Some(NarrowValue::Narrowed(n)), Some(NarrowValue::Opaque(o) | NarrowValue::Base(o))) => {
+            if o.is_empty() {
+                Some(NarrowValue::Opaque(Box::new([])))
+            } else {
+                Some(NarrowValue::Opaque(merge_arm_sets(o, n)))
+            }
+        }
+        (Some(NarrowValue::Narrowed(x)), Some(NarrowValue::Narrowed(y))) => {
+            Some(NarrowValue::Narrowed(merge_arm_sets(x, y)))
+        }
+        (Some(NarrowValue::Unknown), Some(NarrowValue::Narrowed(_) | NarrowValue::Unknown))
+        | (Some(NarrowValue::Narrowed(_)), Some(NarrowValue::Unknown)) => {
+            Some(NarrowValue::Unknown)
+        }
+        (Some(NarrowValue::Narrowed(_) | NarrowValue::Unknown), None)
+        | (None, Some(NarrowValue::Narrowed(_) | NarrowValue::Unknown)) => None,
     }
 }
 
@@ -171,34 +374,256 @@ impl Lattice for NarrowState {
             return NarrowState {
                 narrowed: other.narrowed.clone(),
                 pending_guard: None,
+                pending_preproc: None,
                 unreachable: other.unreachable,
+                exceptional: None,
+                skipped: None,
             };
         }
         if other.unreachable {
             return NarrowState {
                 narrowed: self.narrowed.clone(),
                 pending_guard: None,
+                pending_preproc: None,
                 unreachable: false,
+                exceptional: None,
+                skipped: None,
             };
         }
-        let mut narrowed = FxHashMap::default();
-        for (k, arms_self) in &self.narrowed {
-            if let Some(arms_other) = other.narrowed.get(k) {
-                narrowed.insert(k.clone(), merge_arm_sets(arms_self, arms_other));
-            }
+        NarrowState {
+            narrowed: merge_narrow_maps(&self.narrowed, &other.narrowed),
+            pending_guard: None,
+            pending_preproc: None,
+            unreachable: false,
+            exceptional: None,
+            skipped: None,
         }
-        NarrowState { narrowed, pending_guard: None, unreachable: false }
     }
 }
 
+/// Who answered a request for the arms a variable carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmSource {
+    /// The dataflow state: a narrowed or unknown type at this point, authoritative.
+    Flow,
+    /// An opaque write at this point whose RHS type is known from inference.
+    Opaque,
+    /// The flow-insensitive first read of the name; it may describe another value.
+    Bootstrap,
+}
+
+type PreprocKey = (cfg_types::LocalRange, Option<cfg_types::LocalRange>);
+
+#[derive(Clone)]
 pub(crate) struct NarrowingTransfer<'db> {
     db: &'db dyn TypeKernelDb,
     base_types: FxHashMap<Name, TypeId>,
+    /// Expression types from inference for RHS of opaque assignments (`Новый`, calls, etc.).
+    expr_types: Option<&'db FxHashMap<ExprId, TypeId>>,
+    /// Assignment targets the platform refuses to rebind (unwritable global-context properties
+    /// and read-only form-self properties).
+    rejected_targets: FxHashSet<ExprIdx>,
+    /// Assignment targets resolved to writable form-self properties: writing them invalidates
+    /// prior narrowing without substituting the property's type with the RHS.
+    form_member_targets: FxHashSet<ExprIdx>,
+    /// The names, folded, that a call or `Выполнить` in a statement may write back. A call that
+    /// may write the name back changes its value as surely as an assignment does, so the state
+    /// must forget it there. Empty when the caller cannot answer, which is the blind behaviour.
+    call_rebound: FxHashMap<StmtIdx, Box<[Name]>>,
+    /// The same, for the header expressions (`Если`, `Пока`, `Для` conditions and bounds), which
+    /// the dataflow evaluates through `transfer_expr` and not through a statement.
+    header_rebound: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// The guard callees, folded, that a declaration of the module or of the global context takes
+    /// over: a call to one is that function, not the platform's, and proves nothing. Empty when
+    /// the caller cannot answer, which is the blind behaviour.
+    shadowed_guard_callees: FxHashSet<Name>,
+    /// Statements in preprocessor branches no environment compiles: their writes never run.
+    dead_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions belonging to statements in `dead_stmts`.
+    dead_headers: FxHashSet<ExprIdx>,
+    /// Loop variable bindings belonging to loops in `dead_stmts`.
+    dead_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Loop variable bindings belonging to `Для Каждого` loops (their `FalseBranch` exit does
+    /// not overwrite the loop variable).
+    for_each_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Statements/headers/loop-vars whose CFG vertex actually has an outgoing `Exception` edge:
+    /// outside protected `Попытка` regions `state.exceptional` is never built.
+    exception_stmts: FxHashSet<StmtIdx>,
+    exception_headers: FxHashSet<ExprIdx>,
+    exception_loop_vars: FxHashSet<hir_def::BindingId>,
+    /// Current-module `Перем` declarations referenced in the body.
+    own_module_vars: FxHashSet<intern::NormName>,
+    /// Module-level and application-module exported `Перем` variables invalidated by any
+    /// mutating call or `Выполнить` (filtered per compilation-environment class).
+    call_mutable_module_vars: Vec<Name>,
+    /// Statements containing a non-constructor, non-guard call or `Выполнить` that can mutate
+    /// module state.
+    module_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a non-constructor, non-guard call that can mutate module
+    /// state.
+    module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
+    preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
+    /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
+    /// standalone `narrow_body` when `call_rebound` from inference is unavailable).
+    syntactic_property_outputs: bool,
 }
 
 impl<'db> NarrowingTransfer<'db> {
     pub(crate) fn new(db: &'db dyn TypeKernelDb, base_types: FxHashMap<Name, TypeId>) -> Self {
-        Self { db, base_types }
+        Self {
+            db,
+            base_types,
+            expr_types: None,
+            rejected_targets: FxHashSet::default(),
+            form_member_targets: FxHashSet::default(),
+            call_rebound: FxHashMap::default(),
+            header_rebound: FxHashMap::default(),
+            shadowed_guard_callees: FxHashSet::default(),
+            dead_stmts: FxHashSet::default(),
+            dead_headers: FxHashSet::default(),
+            dead_loop_vars: FxHashSet::default(),
+            for_each_loop_vars: FxHashSet::default(),
+            exception_stmts: FxHashSet::default(),
+            exception_headers: FxHashSet::default(),
+            exception_loop_vars: FxHashSet::default(),
+            own_module_vars: FxHashSet::default(),
+            call_mutable_module_vars: Vec::new(),
+            module_mutating_stmts: FxHashSet::default(),
+            module_mutating_headers: FxHashSet::default(),
+            preproc_decisions: FxHashMap::default(),
+            syntactic_property_outputs: true,
+        }
+    }
+
+    fn with_cfg_metadata(mut self, cfg: &cfg::ControlFlowGraph, body: &Body) -> Self {
+        for (_, stmt) in body.stmts_iter() {
+            if let Stmt::ForEach { var, .. } = stmt {
+                self.for_each_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+            }
+        }
+        for (node, vertex) in cfg.vertices() {
+            let has_exception =
+                cfg.outgoing_edges(node).any(|(_, edge)| *edge == CfgEdgeType::Exception);
+            if !has_exception {
+                continue;
+            }
+            match vertex {
+                cfg::CfgVertex::BasicBlock(bb) => {
+                    for &stmt_id in bb.statements() {
+                        self.exception_stmts.insert(stmt_id.to_idx());
+                    }
+                }
+                cfg::CfgVertex::Conditional(v) => {
+                    self.exception_headers.insert(v.condition.to_idx());
+                }
+                cfg::CfgVertex::WhileHeader(v) => {
+                    self.exception_headers.insert(v.condition.to_idx());
+                }
+                cfg::CfgVertex::LoopEntry(v) => {
+                    for &root in v.roots() {
+                        self.exception_headers.insert(root.to_idx());
+                    }
+                }
+                cfg::CfgVertex::ForHeader(v) => {
+                    self.exception_loop_vars.insert(v.loop_var);
+                }
+                cfg::CfgVertex::ForEachHeader(v) => {
+                    self.exception_loop_vars.insert(v.loop_var);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    fn with_expr_types(mut self, expr_types: &'db FxHashMap<ExprId, TypeId>) -> Self {
+        self.expr_types = Some(expr_types);
+        self
+    }
+
+    fn with_shadowed_guard_callees(mut self, shadowed: FxHashSet<Name>) -> Self {
+        self.shadowed_guard_callees = shadowed;
+        self
+    }
+
+    fn with_shared_module_vars(mut self, shared: crate::infer::SharedModuleVars) -> Self {
+        self.own_module_vars = shared.own_by_norm;
+        self.call_mutable_module_vars = shared.call_mutable.into_iter().collect();
+        self
+    }
+
+    fn with_preproc_decisions(
+        mut self,
+        decisions: FxHashMap<PreprocKey, Option<bool>>,
+        class_locals: &FxHashSet<intern::NormName>,
+    ) -> Self {
+        if !class_locals.is_empty() {
+            self.own_module_vars.retain(|norm| !class_locals.contains(norm));
+            self.call_mutable_module_vars
+                .retain(|name| !class_locals.contains(&intern::NormName::intern(name.as_str())));
+        }
+        self.preproc_decisions = decisions;
+        self
+    }
+
+    fn with_call_rebound(mut self, call_rebound: CallRebound) -> Self {
+        self.call_rebound = call_rebound.stmts;
+        self.header_rebound = call_rebound.headers;
+        self.module_mutating_stmts = call_rebound.module_mutating_stmts;
+        self.module_mutating_headers = call_rebound.module_mutating_headers;
+        self.syntactic_property_outputs = false;
+        self
+    }
+
+    fn with_dead_stmts(mut self, dead_stmts: FxHashSet<StmtIdx>, body: &Body) -> Self {
+        let mut dead_headers = FxHashSet::default();
+        let mut dead_loop_vars = FxHashSet::default();
+        for &stmt_idx in &dead_stmts {
+            match body.stmt_idx(stmt_idx) {
+                Stmt::If(if_stmt) => {
+                    dead_headers.insert(if_stmt.condition);
+                    for (cond, _) in if_stmt.elsif_branches.iter() {
+                        dead_headers.insert(*cond);
+                    }
+                }
+                Stmt::While { condition, .. } => {
+                    dead_headers.insert(*condition);
+                }
+                Stmt::For { var, from, to, .. } => {
+                    dead_headers.insert(*from);
+                    dead_headers.insert(*to);
+                    dead_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+                }
+                Stmt::ForEach { var, collection, .. } => {
+                    dead_headers.insert(*collection);
+                    dead_loop_vars.insert(hir_def::BindingId::from_idx(*var));
+                }
+                _ => {}
+            }
+        }
+        self.dead_stmts = dead_stmts;
+        self.dead_headers = dead_headers;
+        self.dead_loop_vars = dead_loop_vars;
+        self
+    }
+
+    fn with_rejected_targets(mut self, rejected_targets: FxHashSet<ExprIdx>) -> Self {
+        self.rejected_targets = rejected_targets;
+        self
+    }
+
+    fn with_form_member_targets(mut self, form_member_targets: FxHashSet<ExprIdx>) -> Self {
+        self.form_member_targets = form_member_targets;
+        self
+    }
+
+    fn forget_folded(state: &mut NarrowState, folded: Name) {
+        state.narrowed.insert(folded, NarrowValue::Opaque(Box::new([])));
+    }
+
+    fn forget_name(state: &mut NarrowState, name: &Name) {
+        Self::forget_folded(state, fold_name(name));
     }
 
     fn forget_property_outputs(body: &Body, expr: ExprIdx, state: &mut NarrowState) {
@@ -206,44 +631,52 @@ impl<'db> NarrowingTransfer<'db> {
             Self::forget_property_outputs(body, child, state);
         });
         if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
-            state.narrowed.remove(&fold_name(output));
+            Self::forget_name(state, output);
         }
     }
 
     fn apply_guard(&self, state: &mut NarrowState, guard: &Guard, on_true: bool) {
         match guard {
             Guard::TypeCheck { var, type_name } => {
-                let matched = bare_name_to_typeid(self.db, type_name);
-                let arms = if on_true {
-                    self.refine_matched_with_base(matched, var)
-                } else {
-                    self.complement_of(state, var, matched)
-                };
-                insert_if_informative(state, var, arms);
+                self.apply_type_check(state, var, type_name, on_true);
+            }
+            Guard::NotTypeCheck { var, type_name } => {
+                self.apply_type_check(state, var, type_name, !on_true);
             }
             Guard::IsUndefined { var } => {
-                let arms = if on_true {
-                    arm_set_from_type_id(self.db, self.db.undefined())
-                } else {
-                    self.complement_of(state, var, self.db.undefined())
-                };
-                insert_if_informative(state, var, arms);
+                if on_true {
+                    insert_if_informative(
+                        state,
+                        var,
+                        arm_set_from_type_id(self.db, self.db.undefined()),
+                    );
+                } else if let Some(val) = self.complement_of(state, var, self.db.undefined()) {
+                    state.narrowed.insert(fold_name(var), val);
+                }
             }
             Guard::IsNotUndefined { var } => {
-                let arms = if on_true {
-                    self.complement_of(state, var, self.db.undefined())
+                if on_true {
+                    if let Some(val) = self.complement_of(state, var, self.db.undefined()) {
+                        state.narrowed.insert(fold_name(var), val);
+                    }
                 } else {
-                    arm_set_from_type_id(self.db, self.db.undefined())
-                };
-                insert_if_informative(state, var, arms);
+                    insert_if_informative(
+                        state,
+                        var,
+                        arm_set_from_type_id(self.db, self.db.undefined()),
+                    );
+                }
             }
             Guard::ValueFilled { var } => {
                 if on_true {
-                    let Some(&base) = self.base_types.get(&fold_name(var)) else {
+                    let Some((current, _)) = self.current_arms(state, var) else {
                         return;
                     };
-                    let residual = ty_difference_unfilled_witnesses(self.db, base);
-                    if *residual != *arm_set_from_type_id(self.db, base) {
+                    if is_unknown_arms(&current) {
+                        return;
+                    }
+                    let residual = ty_difference_unfilled_witnesses(self.db, &current);
+                    if *residual != *current {
                         insert_if_informative(state, var, residual);
                     }
                 }
@@ -251,52 +684,76 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
 
-    fn refine_matched_with_base(&self, matched: TypeId, var: &Name) -> Box<[TypeId]> {
-        if !is_array_kind(self.db, matched) {
-            return arm_set_from_type_id(self.db, matched);
-        }
-        let Some(&base) = self.base_types.get(&fold_name(var)) else {
-            return arm_set_from_type_id(self.db, matched);
-        };
-        match self.db.lookup_type(base) {
-            TypeKind::Array(_) => arm_set_from_type_id(self.db, base),
-            TypeKind::Union(members) => {
-                let array_arms: Vec<TypeId> =
-                    members.iter().copied().filter(|id| is_array_kind(self.db, *id)).collect();
-                if array_arms.is_empty() {
-                    arm_set_from_type_id(self.db, matched)
-                } else {
-                    normalize_arms(self.db, array_arms)
-                }
+    /// `holds`: the branch is the one where `ТипЗнч(var)` IS the named type.
+    fn apply_type_check(&self, state: &mut NarrowState, var: &Name, type_name: &str, holds: bool) {
+        let Some(matched) = checked_type_by_name(self.db, type_name) else {
+            // A name nothing resolves is a gap, and a gap must never surface as the stale type
+            // the variable carried before the check. Where the value IS that type it is of no
+            // known type; where it is NOT, the excluded type is unknown too, so nothing can be
+            // subtracted and the type before the check is what is left.
+            if holds {
+                state.narrowed.insert(fold_name(var), NarrowValue::Unknown);
             }
-            _ => arm_set_from_type_id(self.db, matched),
+            return;
+        };
+        if holds {
+            let confirmed = self
+                .current_arms(state, var)
+                .map(|(current, _)| confirmed_arms(self.db, &current, matched))
+                .unwrap_or_default();
+            let arms = if confirmed.is_empty() {
+                arm_set_from_type_id(self.db, matched)
+            } else {
+                confirmed
+            };
+            insert_if_informative(state, var, arms);
+        } else if let Some(val) = self.complement_of(state, var, matched) {
+            state.narrowed.insert(fold_name(var), val);
         }
     }
 
-    fn complement_of(&self, state: &NarrowState, var: &Name, matched: TypeId) -> Box<[TypeId]> {
-        // The tracked arm set is the flow-sensitive type at this point —
-        // subtract from it when it actually carries the matched arm (the
-        // first-occurrence base below may be a single assignment's type and
-        // miss arms that joined in later).
-        if !is_array_kind(self.db, matched) {
-            if let Some(arms) = state.narrowed.get(&fold_name(var)) {
-                if arms.contains(&matched) {
-                    let remaining: Vec<TypeId> =
-                        arms.iter().copied().filter(|m| *m != matched).collect();
-                    return normalize_arms(self.db, remaining);
-                }
+    /// The type `var` carries at this point, with the source that answered: the flow-sensitive
+    /// arm set when the state holds one, an opaque write's own RHS arms when known, and the
+    /// first-read base only when the variable has not been overwritten on this path.
+    fn current_arms(&self, state: &NarrowState, var: &Name) -> Option<(Box<[TypeId]>, ArmSource)> {
+        let folded = fold_name(var);
+        match state.narrowed.get(&folded) {
+            Some(NarrowValue::Narrowed(arms)) => Some((arms.clone(), ArmSource::Flow)),
+            Some(NarrowValue::Unknown) => Some((unknown_arms(), ArmSource::Flow)),
+            Some(NarrowValue::Base(arms)) => Some((arms.clone(), ArmSource::Bootstrap)),
+            Some(NarrowValue::Opaque(arms)) => {
+                (!arms.is_empty()).then(|| (arms.clone(), ArmSource::Opaque))
+            }
+            None => {
+                let &base = self.base_types.get(&folded)?;
+                Some((arm_set_from_type_id(self.db, base), ArmSource::Bootstrap))
             }
         }
-        let Some(&base) = self.base_types.get(&fold_name(var)) else {
-            return Box::new([]);
-        };
-        if is_array_kind(self.db, matched) {
-            return ty_difference_array_aware(self.db, base);
-        }
-        ty_difference(self.db, base, matched)
     }
 
-    fn infer_rhs_type(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> Box<[TypeId]> {
+    /// What is left of `var` once `matched` is excluded.
+    ///
+    /// A flow-sensitive narrowed set that does not carry `matched` stays as it is. A bootstrap
+    /// or opaque set that does not carry it proves nothing new, so the answer is `None`.
+    fn complement_of(
+        &self,
+        state: &NarrowState,
+        var: &Name,
+        matched: TypeId,
+    ) -> Option<NarrowValue> {
+        let (arms, source) = self.current_arms(state, var)?;
+        if is_unknown_arms(&arms) {
+            return Some(NarrowValue::Unknown);
+        }
+        let carries_matched = arms.iter().any(|arm| is_same_runtime_type(self.db, *arm, matched));
+        if source != ArmSource::Flow && !carries_matched {
+            return None;
+        }
+        let remaining = ty_difference(self.db, &arms, matched);
+        (!remaining.is_empty()).then_some(NarrowValue::Narrowed(remaining))
+    }
+
+    fn infer_rhs_value(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> NarrowValue {
         match body.expr_idx(value) {
             Expr::Literal(lit) => {
                 let id = match lit {
@@ -307,57 +764,298 @@ impl<'db> NarrowingTransfer<'db> {
                     Literal::Undefined => self.db.undefined(),
                     Literal::Null => self.db.null(),
                 };
-                arm_set_from_type_id(self.db, id)
+                NarrowValue::Narrowed(arm_set_from_type_id(self.db, id))
             }
             Expr::Path(name) => {
                 let folded = fold_name(name);
-                if let Some(arms) = state.narrowed.get(&folded) {
-                    arms.clone()
+                if let Some(val) = state.narrowed.get(&folded) {
+                    match val {
+                        NarrowValue::Base(arms) => NarrowValue::Narrowed(arms.clone()),
+                        other => other.clone(),
+                    }
                 } else if let Some(&base) = self.base_types.get(&folded) {
-                    arm_set_from_type_id(self.db, base)
+                    let arms = arm_set_from_type_id(self.db, base);
+                    if arms.is_empty() {
+                        NarrowValue::Opaque(Box::new([]))
+                    } else {
+                        NarrowValue::Narrowed(arms)
+                    }
                 } else {
-                    Box::new([])
+                    NarrowValue::Opaque(Box::new([]))
                 }
             }
-            _ => Box::new([]),
+            _ => {
+                let arms = self
+                    .expr_types
+                    .and_then(|map| map.get(&ExprId::from_idx(value)).copied())
+                    .map(|tid| arm_set_from_type_id(self.db, tid))
+                    .unwrap_or_default();
+                NarrowValue::Opaque(arms)
+            }
+        }
+    }
+    fn set_and_notify(
+        state: &mut NarrowState,
+        folded: Name,
+        val: NarrowValue,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        if state.narrowed.get(&folded) != Some(&val) {
+            on_change(&folded, &val);
+            state.narrowed.insert(folded, val);
+        }
+    }
+
+    fn forget_property_outputs_notify(
+        body: &Body,
+        expr: ExprIdx,
+        state: &mut NarrowState,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        for_each_expr_child(body, expr, &mut |child| {
+            Self::forget_property_outputs_notify(body, child, state, on_change);
+        });
+        if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
+            Self::set_and_notify(
+                state,
+                fold_name(output),
+                NarrowValue::Opaque(Box::new([])),
+                on_change,
+            );
+        }
+    }
+
+    /// Applies one statement to `state` in place, reporting each variable whose entry changed.
+    fn apply_stmt_in_place(
+        &self,
+        stmt_idx: StmtIdx,
+        state: &mut NarrowState,
+        body: &Body,
+        track_exceptional: bool,
+        on_change: &mut impl FnMut(&Name, &NarrowValue),
+    ) {
+        if self.dead_stmts.contains(&stmt_idx) {
+            *state = NarrowState::unreachable_bottom();
+            return;
+        }
+        if self.syntactic_property_outputs {
+            for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
+                Self::forget_property_outputs_notify(body, expr, state, on_change);
+            });
+        }
+        if let Some(names) = self.call_rebound.get(&stmt_idx) {
+            for name in names.iter() {
+                Self::set_and_notify(
+                    state,
+                    name.clone(),
+                    NarrowValue::Opaque(Box::new([])),
+                    on_change,
+                );
+            }
+        }
+        if !self.call_mutable_module_vars.is_empty()
+            && self.module_mutating_stmts.contains(&stmt_idx)
+        {
+            for name in &self.call_mutable_module_vars {
+                Self::set_and_notify(
+                    state,
+                    name.clone(),
+                    NarrowValue::Opaque(Box::new([])),
+                    on_change,
+                );
+            }
+        }
+        if track_exceptional
+            && self.exception_stmts.contains(&stmt_idx)
+            && !dataflow::is_non_raising_assignment(body, stmt_idx)
+        {
+            state.exceptional = Some(match &state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
+                None => state.narrowed.clone(),
+            });
+        }
+        if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
+            match body.expr_idx(*target) {
+                Expr::Path(name) => {
+                    if self.rejected_targets.contains(target) {
+                        return;
+                    }
+                    if self.form_member_targets.contains(target) {
+                        Self::set_and_notify(
+                            state,
+                            fold_name(name),
+                            NarrowValue::Opaque(Box::new([])),
+                            on_change,
+                        );
+                        return;
+                    }
+                    let next = self.infer_rhs_value(*value, state, body);
+                    Self::set_and_notify(state, fold_name(name), next, on_change);
+                }
+                _ if !self.own_module_vars.is_empty() => {
+                    if let Some((base, write_target)) =
+                        crate::infer::classify_self_write_target(body, *target)
+                    {
+                        if !self.base_ruled_out_as_module_self(base, state, body) {
+                            match write_target {
+                                crate::infer::SelfWriteTarget::Name(var_norm) => {
+                                    if self.own_module_vars.contains(&var_norm) {
+                                        Self::set_and_notify(
+                                            state,
+                                            Name::new(var_norm.as_str()),
+                                            NarrowValue::Opaque(Box::new([])),
+                                            on_change,
+                                        );
+                                    }
+                                }
+                                crate::infer::SelfWriteTarget::AnyDynamic => {
+                                    for &var_norm in &self.own_module_vars {
+                                        Self::set_and_notify(
+                                            state,
+                                            Name::new(var_norm.as_str()),
+                                            NarrowValue::Opaque(Box::new([])),
+                                            on_change,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn base_ruled_out_as_module_self(
+        &self,
+        base: ExprIdx,
+        state: &NarrowState,
+        body: &Body,
+    ) -> bool {
+        match body.expr_idx(base) {
+            Expr::New { .. } | Expr::Literal(_) => true,
+            Expr::Path(base_name) => state.narrowed.get(&fold_name(base_name)).is_some_and(|v| {
+                let arms = match v {
+                    NarrowValue::Narrowed(a) | NarrowValue::Base(a) | NarrowValue::Opaque(a) => a,
+                    NarrowValue::Unknown => return false,
+                };
+                !arms.is_empty()
+                    && arms.iter().all(|&arm| !crate::infer::type_may_be_module_self(self.db, arm))
+            }),
+            _ => false,
         }
     }
 }
 
 impl Transfer<NarrowState> for NarrowingTransfer<'_> {
+    /// The narrowing follows a local: an assignment refused by the platform (unwritable global
+    /// property or read-only form property) rebinds nothing, and a write to a writable form
+    /// property drops any prior narrowing without substituting the property's type.
     fn transfer_stmt(&self, stmt_id: RawIdx, state: &NarrowState, body: &Body) -> NarrowState {
-        let mut new_state = state.clone();
-        let stmt_idx: StmtIdx = Idx::from_raw(stmt_id);
-        for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
-            Self::forget_property_outputs(body, expr, &mut new_state);
-        });
-        if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
-            if let Expr::Path(name) = body.expr_idx(*target) {
-                let new_arms = self.infer_rhs_type(*value, &new_state, body);
-                let folded = fold_name(name);
-                if new_arms.is_empty() {
-                    new_state.narrowed.remove(&folded);
-                } else {
-                    new_state.narrowed.insert(folded, new_arms);
-                }
-            }
+        if state.unreachable {
+            return NarrowState::unreachable_bottom();
         }
+        let mut new_state = state.clone();
+        self.apply_stmt_in_place(
+            Idx::from_raw(stmt_id),
+            &mut new_state,
+            body,
+            true,
+            &mut |_, _| {},
+        );
         new_state
     }
 
+    fn transfer_stmt_in_place(&self, stmt_id: RawIdx, state: &mut NarrowState, body: &Body) {
+        if state.unreachable {
+            return;
+        }
+        self.apply_stmt_in_place(Idx::from_raw(stmt_id), state, body, true, &mut |_, _| {});
+    }
+
     fn transfer_expr(&self, expr_id: ExprId, state: &NarrowState, body: &Body) -> NarrowState {
+        if state.unreachable {
+            return NarrowState::unreachable_bottom();
+        }
         let mut new_state = state.clone();
-        Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
-        new_state.pending_guard = recognize_guard(expr_id.to_idx(), body);
+        if self.dead_headers.contains(&expr_id.to_idx()) {
+            return NarrowState::unreachable_bottom();
+        }
+        if self.syntactic_property_outputs {
+            Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+        }
+        if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
+            for name in names.iter() {
+                Self::forget_folded(&mut new_state, name.clone());
+            }
+        }
+        if !self.call_mutable_module_vars.is_empty()
+            && self.module_mutating_headers.contains(&expr_id.to_idx())
+        {
+            for name in &self.call_mutable_module_vars {
+                Self::forget_folded(&mut new_state, name.clone());
+            }
+        }
+        if self.exception_headers.contains(&expr_id.to_idx()) {
+            new_state.exceptional = Some(match &new_state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &new_state.narrowed),
+                None => new_state.narrowed.clone(),
+            });
+        }
+        new_state.pending_guard = recognize_guard_callees(expr_id.to_idx(), body)
+            .filter(|(_, callees)| {
+                !callees
+                    .iter()
+                    .any(|callee| self.shadowed_guard_callees.contains(&fold_name(callee)))
+            })
+            .map(|(guard, _)| guard);
         new_state
     }
 
     fn transfer_edge(&self, edge_kind: CfgEdgeType, state: &NarrowState) -> NarrowState {
-        if !edge_kind.is_executable() {
+        if !edge_kind.is_executable() || state.unreachable {
             return NarrowState::unreachable_bottom();
         }
-        let mut new_state = state.clone();
-        new_state.unreachable = false;
+        match (edge_kind, state.pending_preproc) {
+            (CfgEdgeType::TrueBranch, Some(false)) | (CfgEdgeType::FalseBranch, Some(true)) => {
+                return NarrowState::unreachable_bottom();
+            }
+            _ => {}
+        }
+        if edge_kind == CfgEdgeType::Exception {
+            let Some(exc) = &state.exceptional else {
+                return NarrowState::unreachable_bottom();
+            };
+            return NarrowState {
+                narrowed: exc.clone(),
+                pending_guard: None,
+                pending_preproc: None,
+                unreachable: false,
+                exceptional: None,
+                skipped: None,
+            };
+        }
+        if edge_kind == CfgEdgeType::FalseBranch {
+            if let Some(skipped) = &state.skipped {
+                return NarrowState {
+                    narrowed: skipped.clone(),
+                    pending_guard: None,
+                    pending_preproc: None,
+                    unreachable: false,
+                    exceptional: None,
+                    skipped: None,
+                };
+            }
+        }
+        let mut new_state = NarrowState {
+            narrowed: state.narrowed.clone(),
+            pending_guard: state.pending_guard.clone(),
+            pending_preproc: None,
+            unreachable: false,
+            exceptional: None,
+            skipped: None,
+        };
         let pending = new_state.pending_guard.take();
         match (edge_kind, pending) {
             (CfgEdgeType::TrueBranch, Some(g)) => self.apply_guard(&mut new_state, &g, true),
@@ -366,15 +1064,95 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         }
         new_state
     }
+
+    fn transfer_loop_var_bind(
+        &self,
+        loop_var: hir_def::BindingId,
+        state: &mut NarrowState,
+        body: &Body,
+    ) {
+        if state.unreachable {
+            return;
+        }
+        if self.dead_loop_vars.contains(&loop_var) {
+            *state = NarrowState::unreachable_bottom();
+            return;
+        }
+        if self.for_each_loop_vars.contains(&loop_var) {
+            state.skipped = Some(state.narrowed.clone());
+        }
+        Self::forget_name(state, &body.binding(loop_var).name);
+        if self.exception_loop_vars.contains(&loop_var) {
+            state.exceptional = Some(match &state.exceptional {
+                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
+                None => state.narrowed.clone(),
+            });
+        }
+    }
+
+    fn transfer_preproc_condition(
+        &self,
+        cond: &cfg::PreprocConditionVertex,
+        state: &mut NarrowState,
+        _body: &Body,
+    ) {
+        if state.unreachable {
+            return;
+        }
+        let key = (cond.condition_range, cond.directive_range);
+        state.pending_preproc = self.preproc_decisions.get(&key).copied().flatten();
+    }
+
+    fn follows_possible_failures(&self) -> bool {
+        true
+    }
+}
+
+/// The arm set of a variable known to be of no known type here.
+///
+/// A tracked variable with no arm at all is not "no information" (that is an absent key): the
+/// branch fixed its type to one the analysis cannot name, and the type it carried before the
+/// check must not be read as its type any more.
+fn unknown_arms() -> Box<[TypeId]> {
+    Box::new([])
+}
+
+fn is_unknown_arms(arms: &[TypeId]) -> bool {
+    arms.is_empty()
+}
+
+/// The type a `Тип("Имя")` literal names, or `None` when the name is a gap in resolution.
+///
+/// A name the platform, the configuration and the curated tables do not recognise lowers to
+/// `Unknown`, and an abstract family spelling (`Произвольный`, `ЛюбаяСсылка`, bare
+/// `СправочникСсылка`) lowers to `Any` / `AnyRef` / `AnyMetadataRef`; none of them names a
+/// single concrete runtime type that `ТипЗнч` can return.
+pub(crate) fn checked_type_by_name(db: &dyn TypeKernelDb, name: &str) -> Option<TypeId> {
+    let name = name.trim();
+    let builtin = bare_name_to_typeid(db, name);
+    let id = if builtin != db.unknown() {
+        builtin
+    } else {
+        crate::lower::type_string::lower_constructed_type_name_typeid(db, name)
+    };
+    (!matches!(
+        db.lookup_type(id),
+        TypeKind::Unknown
+            | TypeKind::Never
+            | TypeKind::Any
+            | TypeKind::AnyRef
+            | TypeKind::AnyMetadataRef { .. }
+    ))
+    .then_some(id)
 }
 
 fn insert_if_informative(state: &mut NarrowState, var: &Name, arms: Box<[TypeId]>) {
     if !arms.is_empty() {
-        state.narrowed.insert(fold_name(var), arms);
+        state.narrowed.insert(fold_name(var), NarrowValue::Narrowed(arms));
     }
 }
 
-fn arm_set_from_type_id(db: &dyn TypeKernelDb, id: TypeId) -> Box<[TypeId]> {
+fn arm_set_from_type_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> Box<[TypeId]> {
     let arms: Vec<TypeId> = match db.lookup_type(id) {
         TypeKind::Union(members) => members.iter().copied().collect(),
         TypeKind::Unknown | TypeKind::Never | TypeKind::Any => Vec::new(),
@@ -383,7 +1161,7 @@ fn arm_set_from_type_id(db: &dyn TypeKernelDb, id: TypeId) -> Box<[TypeId]> {
     normalize_arms(db, arms)
 }
 
-fn normalize_arms(db: &dyn TypeKernelDb, arms: Vec<TypeId>) -> Box<[TypeId]> {
+fn normalize_arms<DB: TypeKernelDb + ?Sized>(db: &DB, arms: Vec<TypeId>) -> Box<[TypeId]> {
     let mut arms: Vec<TypeId> = arms
         .into_iter()
         .filter(|id| {
@@ -396,6 +1174,11 @@ fn normalize_arms(db: &dyn TypeKernelDb, arms: Vec<TypeId>) -> Box<[TypeId]> {
 }
 
 fn merge_arm_sets(a: &[TypeId], b: &[TypeId]) -> Box<[TypeId]> {
+    // A path on which the variable is of no known type leaves the join unknown: the arms of the
+    // other path would read as a precise type the first path never promised.
+    if is_unknown_arms(a) || is_unknown_arms(b) {
+        return unknown_arms();
+    }
     let mut merged: Vec<TypeId> = Vec::with_capacity(a.len() + b.len());
     merged.extend_from_slice(a);
     merged.extend_from_slice(b);
@@ -404,69 +1187,628 @@ fn merge_arm_sets(a: &[TypeId], b: &[TypeId]) -> Box<[TypeId]> {
     merged.into_boxed_slice()
 }
 
-fn is_array_kind(db: &dyn TypeKernelDb, id: TypeId) -> bool {
-    matches!(db.lookup_type(id), TypeKind::Array(_))
-}
-
 fn fold_name(n: &Name) -> Name {
-    Name::new(&n.as_str().fold_lower())
+    Name::new(intern::NormName::intern(n.as_str()).as_str())
 }
 
-fn ty_difference(db: &dyn TypeKernelDb, base: TypeId, matched: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| *m != matched).collect();
-            normalize_arms(db, remaining)
-        }
-        _ => Box::new([]),
+/// Whether a check proving `proven` proves the value is exactly `candidate`.
+///
+/// This is not assignability: `Null` flows into every reference, `Never` into everything, and a
+/// metadata reference into anything, none of which a type check proves. A platform object and a
+/// refinement of it (a query result carrying its columns, a batch result vs `Массив`), qualified
+/// metadata types differing only in object-name casing, and primitives differing only in
+/// qualifiers are the same runtime type.
+pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    candidate: TypeId,
+    proven: TypeId,
+) -> bool {
+    if candidate == proven {
+        return true;
     }
+    match (db.lookup_type(candidate), db.lookup_type(proven)) {
+        (TypeKind::Number(_), TypeKind::Number(_))
+        | (TypeKind::String(_), TypeKind::String(_))
+        | (TypeKind::Date(_), TypeKind::Date(_)) => return true,
+        (TypeKind::MetadataRef(a), TypeKind::MetadataRef(b)) => {
+            return a.kind == b.kind && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (TypeKind::ThisObject { owner, .. }, TypeKind::MetadataRef(b))
+        | (TypeKind::MetadataRef(b), TypeKind::ThisObject { owner, .. }) => {
+            return hir_def::ty::MetadataKind::object_kind_for(owner.mdo_type) == Some(b.kind)
+                && stdx::case::eq_ignore_case(&owner.name, &b.name);
+        }
+        (TypeKind::ThisObject { owner: a, .. }, TypeKind::ThisObject { owner: b, .. }) => {
+            return a.mdo_type == b.mdo_type && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (TypeKind::MetadataObject(a), TypeKind::MetadataObject(b)) => {
+            return a.kind == b.kind && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (TypeKind::ObjectManager(a), TypeKind::ObjectManager(b)) => {
+            return a.mdo == b.mdo && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (TypeKind::ThisManager { owner, .. }, TypeKind::ObjectManager(b))
+        | (TypeKind::ObjectManager(b), TypeKind::ThisManager { owner, .. }) => {
+            return owner.mdo_type == b.mdo && stdx::case::eq_ignore_case(&owner.name, &b.name);
+        }
+        (TypeKind::ThisManager { owner: a, .. }, TypeKind::ThisManager { owner: b, .. }) => {
+            return a.mdo_type == b.mdo_type && stdx::case::eq_ignore_case(&a.name, &b.name);
+        }
+        (
+            TypeKind::MetadataReference { kind: ka, name: na },
+            TypeKind::MetadataReference { kind: kb, name: nb },
+        ) => {
+            return ka == kb && stdx::case::eq_ignore_case(na, nb);
+        }
+        (
+            TypeKind::TabularSection { parent: pa, name: na },
+            TypeKind::TabularSection { parent: pb, name: nb },
+        )
+        | (
+            TypeKind::TabularSectionRow { parent: pa, name: na },
+            TypeKind::TabularSectionRow { parent: pb, name: nb },
+        ) => {
+            return pa.kind == pb.kind
+                && stdx::case::eq_ignore_case(&pa.name, &pb.name)
+                && stdx::case::eq_ignore_case(na, nb);
+        }
+        _ => {}
+    }
+    let (Some(own), Some(other)) = (
+        crate::method_lookup::platform_type_key_id(db, candidate),
+        crate::method_lookup::platform_type_key_id(db, proven),
+    ) else {
+        return false;
+    };
+    if stdx::case::eq_ignore_case(&own, &other) {
+        return true;
+    }
+    let platform = bsl_platform::PlatformData::instance();
+    if let (Some(a), Some(b)) = (platform.get_type(&own), platform.get_type(&other)) {
+        return std::ptr::eq(a, b);
+    }
+    false
 }
 
-fn ty_difference_unfilled_witnesses(db: &dyn TypeKernelDb, base: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| !is_unfilled_witness(db, *m)).collect();
-            normalize_arms(db, remaining)
-        }
-        _ => Box::new([]),
-    }
+/// The arms of `arms` that a check proving `proven` leaves standing; empty when none does.
+pub(crate) fn confirmed_arms(
+    db: &dyn TypeKernelDb,
+    arms: &[TypeId],
+    proven: TypeId,
+) -> Box<[TypeId]> {
+    let kept: Vec<TypeId> =
+        arms.iter().copied().filter(|arm| is_same_runtime_type(db, *arm, proven)).collect();
+    normalize_arms(db, kept)
+}
+
+/// `arms` without `matched`; an arm set that does not carry it is returned as it is, since
+/// there is nothing to subtract.
+fn ty_difference(db: &dyn TypeKernelDb, arms: &[TypeId], matched: TypeId) -> Box<[TypeId]> {
+    let remaining: Vec<TypeId> =
+        arms.iter().copied().filter(|m| !is_same_runtime_type(db, *m, matched)).collect();
+    normalize_arms(db, remaining)
+}
+
+fn ty_difference_unfilled_witnesses(db: &dyn TypeKernelDb, arms: &[TypeId]) -> Box<[TypeId]> {
+    let remaining: Vec<TypeId> =
+        arms.iter().copied().filter(|m| !is_unfilled_witness(db, *m)).collect();
+    normalize_arms(db, remaining)
 }
 
 fn is_unfilled_witness(db: &dyn TypeKernelDb, id: TypeId) -> bool {
     matches!(db.lookup_type(id), TypeKind::Undefined | TypeKind::Null)
 }
 
-fn ty_difference_array_aware(db: &dyn TypeKernelDb, base: TypeId) -> Box<[TypeId]> {
-    match db.lookup_type(base) {
-        TypeKind::Union(members) => {
-            let remaining: Vec<TypeId> =
-                members.iter().copied().filter(|m| !is_array_kind(db, *m)).collect();
-            normalize_arms(db, remaining)
+/// The narrowing of one body: the per-block dataflow result together with per-variable
+/// statement deltas inside basic blocks, multi-root header deltas (`Для` lower→upper bound),
+/// and the call expressions that may rebind variables within a single expression tree.
+///
+/// Storing only per-variable change points keeps memory linear in the number of mutations
+/// inside straight-line blocks (instead of quadratic full-map snapshots).
+type BlockVarDeltas = FxHashMap<Name, Box<[(u32, NarrowValue)]>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowSolution {
+    result: dataflow::DataflowResult<NarrowState>,
+    stmt_pos: FxHashMap<StmtIdx, u32>,
+    block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
+    header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
+    rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    shadowed_guards: FxHashSet<Name>,
+    syntactic_property_outputs: bool,
+}
+
+impl NarrowSolution {
+    fn new(
+        transfer: &NarrowingTransfer<'_>,
+        body: &Body,
+        result: dataflow::DataflowResult<NarrowState>,
+        arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
+        module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    ) -> Self {
+        let mut stmt_pos = FxHashMap::default();
+        let mut block_deltas = FxHashMap::default();
+        let mut header_deltas = FxHashMap::default();
+        let mut rebound_call_sets: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
+        for (node, vertex) in result.cfg().vertices() {
+            let Some(block_in) = result.block_in(node) else {
+                continue;
+            };
+            if block_in.unreachable {
+                continue;
+            }
+            if !transfer.call_mutable_module_vars.is_empty() {
+                if let Some(calls) = module_mutating_calls.get(&node) {
+                    for &call in calls {
+                        rebound_call_sets
+                            .entry(call)
+                            .or_default()
+                            .extend(transfer.call_mutable_module_vars.iter().cloned());
+                    }
+                }
+            }
+            match vertex {
+                cfg::CfgVertex::BasicBlock(block) => {
+                    let mut state = block_in.clone();
+                    let mut per_var: FxHashMap<Name, Vec<(u32, NarrowValue)>> =
+                        FxHashMap::default();
+                    for (idx, &stmt_id) in block.statements().iter().enumerate() {
+                        let pos = idx as u32;
+                        stmt_pos.insert(stmt_id.to_idx(), pos);
+                        if state.unreachable {
+                            break;
+                        }
+                        transfer.apply_stmt_in_place(
+                            stmt_id.to_idx(),
+                            &mut state,
+                            body,
+                            false,
+                            &mut |folded, val| {
+                                per_var.entry(folded.clone()).or_default().push((pos, val.clone()));
+                            },
+                        );
+                    }
+                    if !per_var.is_empty() {
+                        let boxed =
+                            per_var.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
+                        block_deltas.insert(node, boxed);
+                    }
+                }
+                cfg::CfgVertex::LoopEntry(entry) if entry.roots().len() > 1 => {
+                    let mut state = block_in.clone();
+                    for (idx, &root_id) in entry.roots().iter().enumerate() {
+                        if idx > 0 {
+                            let mut changed = FxHashMap::default();
+                            for (k, v) in &state.narrowed {
+                                if block_in.narrowed.get(k) != Some(v) {
+                                    changed.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if !changed.is_empty() {
+                                header_deltas.insert(root_id.to_idx(), changed);
+                            }
+                        }
+                        transfer.transfer_expr_in_place(root_id, &mut state, body);
+                    }
+                }
+                _ => {}
+            }
         }
-        _ => Box::new([]),
+        for (&call, names) in arg_rebound_calls {
+            rebound_call_sets.entry(call).or_default().extend(names.iter().cloned());
+        }
+        let rebound_calls = rebound_call_sets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect::<Vec<_>>().into_boxed_slice()))
+            .collect();
+        Self {
+            result,
+            stmt_pos,
+            block_deltas,
+            header_deltas,
+            rebound_calls,
+            shadowed_guards: transfer.shadowed_guard_callees.clone(),
+            syntactic_property_outputs: transfer.syntactic_property_outputs,
+        }
     }
+
+    fn join_with(&mut self, other: Self) {
+        self.stmt_pos.extend(other.stmt_pos);
+        let nodes: Vec<(cfg::NodeIndex, Vec<ExprIdx>)> = self
+            .result
+            .cfg()
+            .vertices()
+            .filter_map(|(node, v)| match v {
+                cfg::CfgVertex::BasicBlock(_) => Some((node, Vec::new())),
+                cfg::CfgVertex::LoopEntry(entry) if entry.roots().len() > 1 => {
+                    Some((node, entry.roots().iter().skip(1).map(|r| r.to_idx()).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (node, loop_roots) in nodes {
+            let a_in = self.result.block_in(node).filter(|s| !s.unreachable);
+            let b_in = other.result.block_in(node).filter(|s| !s.unreachable);
+            match (a_in, b_in) {
+                (_, None) => {}
+                (None, Some(_)) => {
+                    if let Some(deltas) = other.block_deltas.get(&node) {
+                        self.block_deltas.insert(node, deltas.clone());
+                    }
+                    for root in loop_roots {
+                        if let Some(h) = other.header_deltas.get(&root) {
+                            self.header_deltas.insert(root, h.clone());
+                        }
+                    }
+                }
+                (Some(a_state), Some(b_state)) => {
+                    let a_map = self.block_deltas.get(&node);
+                    let b_map = other.block_deltas.get(&node);
+                    if a_map.is_some() || b_map.is_some() {
+                        let mut vars: FxHashSet<Name> = FxHashSet::default();
+                        if let Some(m) = a_map {
+                            vars.extend(m.keys().cloned());
+                        }
+                        if let Some(m) = b_map {
+                            vars.extend(m.keys().cloned());
+                        }
+                        let mut merged_node: BlockVarDeltas = FxHashMap::default();
+                        for var in vars {
+                            let a_entries =
+                                a_map.and_then(|m| m.get(&var)).map(|s| &s[..]).unwrap_or(&[]);
+                            let b_entries =
+                                b_map.and_then(|m| m.get(&var)).map(|s| &s[..]).unwrap_or(&[]);
+                            let mut positions: Vec<u32> =
+                                Vec::with_capacity(a_entries.len() + b_entries.len());
+                            positions.extend(a_entries.iter().map(|(p, _)| *p));
+                            positions.extend(b_entries.iter().map(|(p, _)| *p));
+                            positions.sort_unstable();
+                            positions.dedup();
+                            fn val_at<'a>(
+                                entries: &'a [(u32, NarrowValue)],
+                                init: Option<&'a NarrowValue>,
+                                pos: u32,
+                            ) -> Option<&'a NarrowValue> {
+                                let idx = entries.partition_point(|(p, _)| *p <= pos);
+                                if idx > 0 {
+                                    Some(&entries[idx - 1].1)
+                                } else {
+                                    init
+                                }
+                            }
+                            let mut out: Vec<(u32, NarrowValue)> = Vec::new();
+                            let mut prev = join_narrow_values(
+                                a_state.narrowed.get(&var),
+                                b_state.narrowed.get(&var),
+                            );
+                            for pos in positions {
+                                let joined = join_narrow_values(
+                                    val_at(a_entries, a_state.narrowed.get(&var), pos),
+                                    val_at(b_entries, b_state.narrowed.get(&var), pos),
+                                );
+                                if joined != prev {
+                                    out.push((
+                                        pos,
+                                        joined
+                                            .clone()
+                                            .unwrap_or_else(|| NarrowValue::Opaque(Box::new([]))),
+                                    ));
+                                    prev = joined;
+                                }
+                            }
+                            if !out.is_empty() {
+                                merged_node.insert(var, out.into_boxed_slice());
+                            }
+                        }
+                        if merged_node.is_empty() {
+                            self.block_deltas.remove(&node);
+                        } else {
+                            self.block_deltas.insert(node, merged_node);
+                        }
+                    }
+                    for root in loop_roots {
+                        let a_h = self.header_deltas.get(&root);
+                        let b_h = other.header_deltas.get(&root);
+                        if a_h.is_none() && b_h.is_none() {
+                            continue;
+                        }
+                        let mut vars: FxHashSet<Name> = FxHashSet::default();
+                        if let Some(m) = a_h {
+                            vars.extend(m.keys().cloned());
+                        }
+                        if let Some(m) = b_h {
+                            vars.extend(m.keys().cloned());
+                        }
+                        let mut merged_h: FxHashMap<Name, NarrowValue> = FxHashMap::default();
+                        for var in vars {
+                            let av = a_h
+                                .and_then(|m| m.get(&var))
+                                .or_else(|| a_state.narrowed.get(&var));
+                            let bv = b_h
+                                .and_then(|m| m.get(&var))
+                                .or_else(|| b_state.narrowed.get(&var));
+                            let joined = join_narrow_values(av, bv)
+                                .unwrap_or_else(|| NarrowValue::Opaque(Box::new([])));
+                            merged_h.insert(var, joined);
+                        }
+                        if !merged_h.is_empty() {
+                            self.header_deltas.insert(root, merged_h);
+                        }
+                    }
+                }
+            }
+        }
+        for (call, names) in other.rebound_calls {
+            match self.rebound_calls.entry(call) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(names);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let mut set: FxHashSet<Name> = slot.get().iter().cloned().collect();
+                    set.extend(names.iter().cloned());
+                    *slot.get_mut() = set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+                }
+            }
+        }
+        self.result.join_with(&other.result);
+    }
+
+    /// The narrowed arm slice for `name` on entry to `stmt` (in a basic block) or `root` (in a
+    /// multi-root loop entry) of `vertex`.
+    fn get_arms_at(
+        &self,
+        vertex: cfg::NodeIndex,
+        stmt: Option<StmtIdx>,
+        root: ExprIdx,
+        name: &Name,
+    ) -> Option<&[TypeId]> {
+        let folded = fold_name(name);
+        if let Some(stmt) = stmt {
+            if let Some(pos) = self.stmt_pos.get(&stmt).copied() {
+                if let Some(entries) =
+                    self.block_deltas.get(&vertex).and_then(|map| map.get(&folded))
+                {
+                    let idx = entries.partition_point(|(write_pos, _)| *write_pos < pos);
+                    if idx > 0 {
+                        return narrow_value_arms(&entries[idx - 1].1);
+                    }
+                }
+            }
+        } else if let Some(val) = self.header_deltas.get(&root).and_then(|map| map.get(&folded)) {
+            return narrow_value_arms(val);
+        }
+        let val = self.result.block_in(vertex)?.narrowed.get(&folded)?;
+        narrow_value_arms(val)
+    }
+
+    /// Whether any call inside `within` recorded in `self.rebound_calls` for `name` may run
+    /// before `read`.
+    pub(crate) fn expr_has_rebound_call_before_read(
+        &self,
+        body: &Body,
+        within: ExprIdx,
+        read: ExprId,
+        name: &Name,
+    ) -> bool {
+        if self.rebound_calls.is_empty() {
+            return false;
+        }
+        let folded = fold_name(name);
+        expr_has_matching_call_before_read(body, within, within, read, &|expr| {
+            self.rebound_calls.get(&expr).is_some_and(|names| names.iter().any(|n| n == &folded))
+        })
+    }
+
+    /// Total number of per-variable statement delta entries retained across basic blocks.
+    pub fn recorded_statement_states(&self) -> usize {
+        self.block_deltas.values().flat_map(|m| m.values()).map(|v| v.len()).sum()
+    }
+
+    /// Number of call expressions retained for intra-expression invalidation.
+    pub fn recorded_rebound_calls(&self) -> usize {
+        self.rebound_calls.len()
+    }
+}
+
+impl std::ops::Deref for NarrowSolution {
+    type Target = dataflow::DataflowResult<NarrowState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.result
+    }
+}
+
+/// Computes the distinct preprocessor truth-vector classes for `body` under
+/// `(possible_env, server_true, server_false)`. Returns an empty vector when `cfg` has no
+/// `PreprocCondition` vertices so callers run a single solve.
+fn preproc_decision_classes(
+    cfg: &cfg::ControlFlowGraph,
+    body: &Body,
+    possible_env: Option<hir_def::execution_env::EnvFlags>,
+    server_true: hir_def::execution_env::EnvFlags,
+    server_false: hir_def::execution_env::EnvFlags,
+) -> Vec<FxHashMap<PreprocKey, Option<bool>>> {
+    use hir_def::execution_env::EnvFlags;
+    use hir_def::preproc_condition::PreprocCondition;
+
+    let has_preproc = cfg.vertices().any(|(_, v)| matches!(v, cfg::CfgVertex::PreprocCondition(_)));
+    if !has_preproc {
+        return Vec::new();
+    }
+    let mut conds: Vec<(PreprocKey, PreprocCondition)> = Vec::new();
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::PreprocIf(pre) = stmt {
+            conds.push(((pre.condition_range, Some(pre.directive_range)), pre.condition.clone()));
+            for (idx, (cond_range, dir_range, _)) in pre.elsif_branches.iter().enumerate() {
+                let cond =
+                    pre.elsif_conditions.get(idx).cloned().unwrap_or(PreprocCondition::Unknown);
+                conds.push(((*cond_range, Some(*dir_range)), cond));
+            }
+        }
+    }
+    if conds.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs: Vec<(EnvFlags, bool)> = Vec::new();
+    for env in server_true.iter() {
+        pairs.push((env, true));
+    }
+    for env in server_false.iter() {
+        pairs.push((env, false));
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
+    for (env, server) in pairs {
+        let vec: Vec<Option<bool>> = conds
+            .iter()
+            .map(|(_, cond)| {
+                if cond.is_contradiction() {
+                    Some(false)
+                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                    Some(true)
+                } else {
+                    cond.eval_with(env, Some(server))
+                }
+            })
+            .collect();
+        if !seen.contains(&vec) {
+            seen.push(vec);
+        }
+    }
+    // In a config-less file (`possible_env == None`), also evaluate mobile-application runtimes
+    // outside `EnvFlags` whenever a condition mentions one of those symbols.
+    if possible_env.is_none() && conds.iter().any(|(_, c)| c.mentions_mobile_app()) {
+        use hir_def::preproc_condition::PreprocSymbol;
+
+        let mut mobile_runtimes = Vec::new();
+        if !server_false.is_empty() {
+            mobile_runtimes.push(PreprocSymbol::MobileAppClient);
+        }
+        if !server_true.is_empty() {
+            mobile_runtimes.push(PreprocSymbol::MobileAppServer);
+            mobile_runtimes.push(PreprocSymbol::MobileStandaloneServer);
+        }
+        for runtime in mobile_runtimes {
+            let row: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, cond)| {
+                    if cond.is_contradiction() {
+                        Some(false)
+                    } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
+                        Some(true)
+                    } else {
+                        cond.eval_mobile_app(runtime)
+                    }
+                })
+                .collect();
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
+        }
+    }
+    seen.into_iter()
+        .map(|row| conds.iter().zip(row).map(|((key, _), verdict)| (*key, verdict)).collect())
+        .collect()
+}
+
+fn solve_narrow_solution(
+    cfg: Arc<cfg::ControlFlowGraph>,
+    body: &Body,
+    transfer: NarrowingTransfer<'_>,
+    env_modes: (
+        Option<hir_def::execution_env::EnvFlags>,
+        hir_def::execution_env::EnvFlags,
+        hir_def::execution_env::EnvFlags,
+    ),
+    arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
+    module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    body_clone_ns: &mut u128,
+) -> Option<NarrowSolution> {
+    let (possible_env, server_true, server_false) = env_modes;
+    let initial = if server_true.is_empty() && server_false.is_empty() {
+        NarrowState::unreachable_bottom()
+    } else {
+        NarrowState::from_base_types(transfer.db, &transfer.base_types)
+    };
+    let classes = preproc_decision_classes(&cfg, body, possible_env, server_true, server_false);
+    if classes.is_empty() {
+        let fold_transfer = transfer.clone();
+        let clone_start = Instant::now();
+        let body_cloned = body.clone();
+        *body_clone_ns += clone_start.elapsed().as_nanos();
+        let mut solver = dataflow::DataflowSolver::new(cfg, body_cloned, transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(initial);
+        let result = solver.solve().filter(|r| r.converged())?;
+        return Some(NarrowSolution::new(
+            &fold_transfer,
+            body,
+            result,
+            arg_rebound_calls,
+            module_mutating_calls,
+        ));
+    }
+    let mut merged: Option<NarrowSolution> = None;
+    for decisions in classes {
+        let class_locals = crate::infer::active_local_bindings_for_preproc(
+            body,
+            &transfer.dead_stmts,
+            Some(&decisions),
+        );
+        let class_transfer = transfer.clone().with_preproc_decisions(decisions, &class_locals);
+        let fold_transfer = class_transfer.clone();
+        let clone_start = Instant::now();
+        let body_cloned = body.clone();
+        *body_clone_ns += clone_start.elapsed().as_nanos();
+        let mut solver =
+            dataflow::DataflowSolver::new(Arc::clone(&cfg), body_cloned, class_transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(initial.clone());
+        let part_result = solver.solve().filter(|r| r.converged())?;
+        let part = NarrowSolution::new(
+            &fold_transfer,
+            body,
+            part_result,
+            arg_rebound_calls,
+            module_mutating_calls,
+        );
+        match &mut merged {
+            Some(acc) => acc.join_with(part),
+            None => merged = Some(part),
+        }
+    }
+    merged
 }
 
 /// Narrowing over `body` along `cfg`, the graph its caller holds for it.
 pub fn narrow_body(
     db: &dyn TypeKernelDb,
-    body: Body,
+    body: &Body,
     cfg: Arc<cfg::ControlFlowGraph>,
     base_types: FxHashMap<Name, TypeId>,
-) -> Option<dataflow::DataflowResult<NarrowState>> {
-    let mut solver =
-        dataflow::DataflowSolver::new(cfg, body, NarrowingTransfer::new(db, base_types));
-    solver.set_bottom_factory(NarrowState::new);
-    solver.solve()
+) -> Option<NarrowSolution> {
+    let transfer = NarrowingTransfer::new(db, base_types).with_cfg_metadata(&cfg, body);
+    let (st, sf) =
+        hir_def::execution_env::initial_server_mode_envs(hir_def::execution_env::EnvFlags::ALL);
+    let mut body_clone_ns = 0u128;
+    solve_narrow_solution(
+        cfg,
+        body,
+        transfer,
+        (None, st, sf),
+        &FxHashMap::default(),
+        &FxHashMap::default(),
+        &mut body_clone_ns,
+    )
 }
 
 pub fn narrow_query(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
-) -> Option<Arc<dataflow::DataflowResult<NarrowState>>> {
+) -> Option<Arc<NarrowSolution>> {
     let _span = tracing::info_span!("narrow_query", ?file_id, ?owner).entered();
     let total_start = Instant::now();
 
@@ -476,10 +1818,10 @@ pub fn narrow_query(
     // fold here would tie every caller keyed by the method to the whole file.
     let method_body;
     let module_bodies;
-    let (body, cfg): (&Body, _) = match owner {
+    let (body_arc, cfg): (&Arc<Body>, _) = match owner {
         DefWithBodyId::ModuleCode => {
             module_bodies = db.module_bodies(module_id);
-            (module_bodies.module_code()?, db.module_code_cfg(file_id))
+            (module_bodies.module_code_arc()?, db.module_code_cfg(file_id))
         }
         DefWithBodyId::Method(local_id) => {
             let method = hir_def::MethodId { module: module_id, local_id };
@@ -489,6 +1831,7 @@ pub fn narrow_query(
             (&method_body, db.method_cfg(input))
         }
     };
+    let body: &Body = body_arc;
     let resolve_ns = resolve_start.elapsed().as_nanos();
 
     let infer_start = Instant::now();
@@ -497,19 +1840,70 @@ pub fn narrow_query(
     let infer_ns = infer_start.elapsed().as_nanos();
 
     let base_types_start = Instant::now();
-    let base_types = build_base_types_for_body(body, per_body_types);
+    let base_types =
+        build_base_types_for_body(db, body, per_body_types, Some(infer_routed.binding_types()));
     let base_types_ns = base_types_start.elapsed().as_nanos();
 
-    let body_clone_start = Instant::now();
-    let body_owned = body.clone();
-    let body_clone_ns = body_clone_start.elapsed().as_nanos();
+    let mut body_clone_ns = 0u128;
 
     let solve_start = Instant::now();
-    let mut solver =
-        dataflow::DataflowSolver::new(cfg, body_owned, NarrowingTransfer::new(db, base_types));
-    solver.set_bottom_factory(NarrowState::new);
-    let solved = solver.solve();
-    let solve_ns = solve_start.elapsed().as_nanos();
+    let rejected_targets: FxHashSet<ExprIdx> =
+        infer_routed.rejected_assignment_targets().iter().map(|id| id.to_idx()).collect();
+    let form_member_targets: FxHashSet<ExprIdx> = infer_routed
+        .assignment_target_resolutions()
+        .iter()
+        .filter_map(|(expr_id, resolution)| match resolution {
+            crate::infer::BareNameResolution::Resolved {
+                origin: crate::infer::BareNameOrigin::FormMember,
+                ..
+            } => Some(expr_id.to_idx()),
+            _ => None,
+        })
+        .collect();
+    let dead_stmts: FxHashSet<StmtIdx> =
+        infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
+    let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
+    let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
+    let flow = match owner {
+        DefWithBodyId::ModuleCode => {
+            crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
+        }
+        DefWithBodyId::Method(local_id) => {
+            let method = hir_def::MethodId { module: module_id, local_id };
+            crate::body_flow::BodyFlow::for_method(db, MethodIdInput::new(db, method), body_arc)
+        }
+    };
+    let call_rebound = call_rebound_names(
+        db,
+        &flow,
+        &cfg,
+        &infer_routed,
+        &shared_vars.call_mutable,
+        &shadowed_guard_callees,
+        &dead_stmts,
+    )?;
+    let arg_rebound_calls = call_rebound.arg_calls.clone();
+    let module_mutating_calls = call_rebound.module_mutating_calls.clone();
+    let transfer = NarrowingTransfer::new(db, base_types)
+        .with_cfg_metadata(&cfg, body)
+        .with_expr_types(infer_routed.expr_types())
+        .with_rejected_targets(rejected_targets)
+        .with_form_member_targets(form_member_targets)
+        .with_call_rebound(call_rebound)
+        .with_shadowed_guard_callees(shadowed_guard_callees)
+        .with_shared_module_vars(shared_vars)
+        .with_dead_stmts(dead_stmts, body);
+    let env_modes = crate::infer::owner_possible_env_modes(db, file_id, owner);
+    let solved = solve_narrow_solution(
+        cfg,
+        body,
+        transfer,
+        env_modes,
+        &arg_rebound_calls,
+        &module_mutating_calls,
+        &mut body_clone_ns,
+    );
+    let solve_ns = solve_start.elapsed().as_nanos().saturating_sub(body_clone_ns);
 
     let stages = NarrowQueryStages {
         total_ns: total_start.elapsed().as_nanos(),
@@ -551,18 +1945,239 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
     );
 }
 
+/// The guard callees of `body`, folded, that a declaration takes over from the platform.
+///
+/// The question is the inference's own, so the answer is the one it gives for every other call
+/// of the same name; a body calling none of the guard names does not start it.
+pub(crate) fn shadowed_guard_callees(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    body: &Body,
+) -> FxHashSet<Name> {
+    let used = guard_callee_names_used(body);
+    if used.is_empty() {
+        return FxHashSet::default();
+    }
+    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
+}
+
+/// Whether `name` is one of the pure guard built-ins (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`
+/// or their English equivalents).
+pub(crate) fn is_guard_builtin_name(name: &Name) -> bool {
+    is_value_filled_name(name)
+        || is_type_of_name(name)
+        || crate::method_lookup::is_platform_name(name, "Тип", "Type")
+}
+
+/// Whether `call` is an unshadowed pure guard built-in (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`)
+/// that cannot mutate module variables.
+pub(crate) fn is_unshadowed_guard_call(
+    body: &Body,
+    call: ExprId,
+    shadowed_guards: &FxHashSet<Name>,
+) -> bool {
+    let Expr::Call { callee, .. } = body.expr(call) else {
+        return false;
+    };
+    let Expr::Path(name) = body.expr_idx(*callee) else {
+        return false;
+    };
+    is_guard_builtin_name(name) && !is_guard_callee_shadowed(shadowed_guards, name)
+}
+
+/// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
+#[derive(Default, Clone)]
+struct CallRebound {
+    /// Per statement, for the expressions a statement evaluates itself.
+    stmts: FxHashMap<StmtIdx, Box<[Name]>>,
+    /// Per header expression: the condition of `Если`, `ИначеЕсли` and `Пока`, the bounds of
+    /// `Для`, the collection of `Для Каждого`.
+    headers: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Per call expression, argument-rebound names for intra-expression invalidation.
+    arg_calls: FxHashMap<ExprIdx, Vec<Name>>,
+    /// Per CFG vertex, non-constructor/non-guard calls that can mutate module variables
+    /// (resolved per compilation-environment class in `NarrowSolution::new`).
+    module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    /// Statements containing a non-constructor, non-guard call or `Выполнить`.
+    module_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a non-constructor, non-guard call.
+    module_mutating_headers: FxHashSet<ExprIdx>,
+}
+
+/// The names a call in each evaluation point, or `Выполнить`, may write back.
+///
+/// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
+/// ask: a `Знач` parameter and a constructor argument are not writes. For module-level `Перем`
+/// variables, any non-constructor, non-guard call can also overwrite module state without naming
+/// the variable as an argument.
+fn call_rebound_names(
+    db: &dyn HirDatabase,
+    flow: &crate::body_flow::BodyFlow,
+    cfg: &cfg::ControlFlowGraph,
+    inferred: &crate::infer::InferOwnerResult,
+    module_vars: &FxHashSet<Name>,
+    shadowed_guards: &FxHashSet<Name>,
+    dead_stmts: &FxHashSet<StmtIdx>,
+) -> Option<CallRebound> {
+    use crate::possible_writes::{rebinding, Rebinding};
+    use dataflow::reaching_defs::{DefSite, WriteEventKind};
+    use hir_def::body::events::EvalPoint;
+
+    let body = flow.body();
+    let defs = flow.executable_reaching_defs(db)?;
+    let bindings = inferred.call_arg_bindings();
+
+    let mut stmt_to_node: FxHashMap<StmtIdx, cfg::NodeIndex> = FxHashMap::default();
+    let mut header_to_node: FxHashMap<ExprIdx, cfg::NodeIndex> = FxHashMap::default();
+    if !module_vars.is_empty() {
+        for (node, vertex) in cfg.vertices() {
+            match vertex {
+                cfg::CfgVertex::BasicBlock(bb) => {
+                    for &s in bb.statements() {
+                        stmt_to_node.insert(s.to_idx(), node);
+                    }
+                }
+                cfg::CfgVertex::Conditional(v) => {
+                    header_to_node.insert(v.condition.to_idx(), node);
+                }
+                cfg::CfgVertex::WhileHeader(v) => {
+                    header_to_node.insert(v.condition.to_idx(), node);
+                }
+                cfg::CfgVertex::LoopEntry(v) => {
+                    for &r in v.roots() {
+                        header_to_node.insert(r.to_idx(), node);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut arg_call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
+    let mut module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> = FxHashMap::default();
+    let mut names_at = |point: EvalPoint,
+                        roots: &[&hir_def::body::events::EvalRoot],
+                        exec: bool|
+     -> (Box<[Name]>, bool) {
+        let mut names: FxHashSet<Name> = FxHashSet::default();
+        for def in defs.writes_at_point(point) {
+            if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
+                continue;
+            }
+            // `reaching_defs` folds keys with `fold_lower_per_char`, which matches `NormName`.
+            let folded = Name::new(def.var_name.as_str());
+            names.insert(folded.clone());
+            if let DefSite::MayWrite(id) = def.def_site {
+                if let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind)
+                {
+                    arg_call_map.entry(call.to_idx()).or_default().insert(folded);
+                }
+            }
+        }
+        let mut has_mutating_call = false;
+        if !module_vars.is_empty() {
+            has_mutating_call = exec;
+            let owner_node = match point {
+                EvalPoint::Stmt(s) => stmt_to_node.get(&s.to_idx()).copied(),
+                EvalPoint::Header(h) => header_to_node.get(&h.to_idx()).copied(),
+            };
+            for root in roots {
+                for c in root.calls.iter() {
+                    if !matches!(body.expr(c.call), Expr::New { .. })
+                        && !is_unshadowed_guard_call(body, c.call, shadowed_guards)
+                    {
+                        has_mutating_call = true;
+                        if let Some(node) = owner_node {
+                            module_mutating_calls.entry(node).or_default().push(c.call.to_idx());
+                        }
+                    }
+                }
+            }
+        }
+        (names.into_iter().collect::<Vec<_>>().into_boxed_slice(), has_mutating_call)
+    };
+    let mut rebound = CallRebound::default();
+    for events in defs.events().stmts() {
+        if dead_stmts.contains(&events.stmt.to_idx()) {
+            continue;
+        }
+        let stmt_roots: Vec<_> =
+            events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
+        let (names, mutates_module) =
+            names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
+        if !names.is_empty() {
+            rebound.stmts.insert(events.stmt.to_idx(), names);
+        }
+        if mutates_module {
+            rebound.module_mutating_stmts.insert(events.stmt.to_idx());
+        }
+        for root in events.roots.iter() {
+            if !matches!(root.point, EvalPoint::Header(_)) {
+                continue;
+            }
+            let (names, mutates_module) = names_at(root.point, &[root], false);
+            if !names.is_empty() {
+                rebound.headers.insert(root.root.to_idx(), names);
+            }
+            if mutates_module {
+                rebound.module_mutating_headers.insert(root.root.to_idx());
+            }
+        }
+    }
+    rebound.arg_calls =
+        arg_call_map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
+    rebound.module_mutating_calls = module_mutating_calls;
+    Some(rebound)
+}
+
+/// The first read of each name: a flow-insensitive bootstrap the flow state overrides.
+///
+/// Method parameters are seeded from `binding_types` first (and marked seen even when untyped)
+/// so a later assignment in another branch cannot retroactively type an earlier untyped parameter
+/// read. Plain assignment targets are skipped because a target carries no read type; the first
+/// read itself IS marked seen even when typed `Unknown`.
 fn build_base_types_for_body(
+    db: &dyn TypeKernelDb,
     body: &Body,
     per_body_types: Option<&FxHashMap<hir_def::ExprId, TypeId>>,
+    binding_types: Option<&FxHashMap<hir_def::BindingId, TypeId>>,
 ) -> FxHashMap<Name, TypeId> {
+    let unknown = db.unknown();
     let mut base_types: FxHashMap<Name, TypeId> = FxHashMap::default();
+    let mut seen: FxHashSet<Name> = FxHashSet::default();
+    if let Some(binding_types) = binding_types {
+        for param_id in body.params() {
+            let folded = fold_name(&body.binding(param_id).name);
+            seen.insert(folded.clone());
+            if let Some(&tid) = binding_types.get(&param_id) {
+                if tid != unknown {
+                    base_types.insert(folded, tid);
+                }
+            }
+        }
+    }
     let Some(per_body) = per_body_types else {
         return base_types;
     };
+    let assign_targets: FxHashSet<ExprId> = body
+        .stmts_iter()
+        .filter_map(|(_, stmt)| match stmt {
+            Stmt::Assign { target, .. } => Some(ExprId::from_idx(*target)),
+            _ => None,
+        })
+        .collect();
     for (expr_id, expr) in body.exprs_iter() {
+        if assign_targets.contains(&expr_id) {
+            continue;
+        }
         if let Expr::Path(name) = expr {
-            if let Some(tid) = per_body.get(&expr_id).copied() {
-                base_types.entry(fold_name(name)).or_insert(tid);
+            let Some(tid) = per_body.get(&expr_id).copied() else {
+                continue;
+            };
+            let folded = fold_name(name);
+            if seen.insert(folded.clone()) && tid != unknown {
+                base_types.insert(folded, tid);
             }
         }
     }
@@ -571,29 +2186,30 @@ fn build_base_types_for_body(
 
 pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     db: &DB,
-    result: &dataflow::DataflowResult<NarrowState>,
+    result: &NarrowSolution,
     body: &Body,
     expr_idx: ExprIdx,
     name: &Name,
 ) -> Option<TypeId> {
     let cfg = result.cfg();
-    let node = containing_vertex(body, cfg, expr_idx)?;
-    let arms = result.block_in(node)?.get(name)?;
-    if arms.is_empty() {
+    let (node, stmt, root) = containing_vertex(body, cfg, expr_idx)?;
+    let arms = result.get_arms_at(node, stmt, root, name)?;
+    // A CFG vertex spans the whole expression tree: its input still holds the value from before
+    // a rebinding call (`Свойство`, by-ref argument, or module-state call) evaluated earlier in
+    // the same expression or in a sibling root of the same statement.
+    if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
         return None;
     }
-    // A CFG vertex spans the whole condition: its input still holds the value from
-    // before an output write on the left of a short-circuit expression.
-    if body.exprs_iter().any(|(_, expr)| {
-        let Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } = expr else {
-            return false;
-        };
-        expr_covers_expr(body, *rhs, expr_idx)
-            && expression_writes_property_output(body, *lhs, name)
-    }) {
-        return None;
+    Some(narrowed_arms_type(db, arms))
+}
+
+/// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
+fn narrowed_arms_type<DB: TypeKernelDb + ?Sized>(db: &DB, arms: &[TypeId]) -> TypeId {
+    if is_unknown_arms(arms) {
+        db.unknown()
+    } else {
+        db.union(arms.to_vec())
     }
-    Some(db.union(arms.to_vec()))
 }
 
 fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) -> bool {
@@ -609,67 +2225,456 @@ fn expression_writes_property_output(body: &Body, expr: ExprIdx, name: &Name) ->
     writes
 }
 
+/// Whether `within` contains a non-constructor, non-guard call that may run before `read`
+/// (fallback when a converged [`NarrowSolution`] is not available).
+pub(crate) fn expr_has_mutating_call_before_read(
+    body: &Body,
+    within: ExprIdx,
+    read: ExprId,
+    shadowed_guards: &FxHashSet<Name>,
+) -> bool {
+    expr_has_matching_call_before_read(body, within, within, read, &|expr| {
+        matches!(body.expr_idx(expr), Expr::Call { .. } | Expr::MethodCall { .. })
+            && !is_unshadowed_guard_call(body, ExprId::from_idx(expr), shadowed_guards)
+    })
+}
+
+fn expr_has_matching_call_before_read(
+    body: &Body,
+    within: ExprIdx,
+    node: ExprIdx,
+    read: ExprId,
+    predicate: &impl Fn(ExprIdx) -> bool,
+) -> bool {
+    if predicate(node)
+        && !expr_covers_expr(body, node, read.to_idx())
+        && !crate::possible_writes::cannot_write_before_read_in_expr(
+            body,
+            within,
+            ExprId::from_idx(node),
+            read,
+        )
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, node, &mut |child| {
+        if !found {
+            found = expr_has_matching_call_before_read(body, within, child, read, predicate);
+        }
+    });
+    found
+}
+
+fn expression_holds_rebound_call(
+    body: &Body,
+    expr: ExprIdx,
+    folded_name: &Name,
+    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
+) -> bool {
+    if rebound_calls.get(&expr).is_some_and(|names| names.iter().any(|n| n == folded_name)) {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = expression_holds_rebound_call(body, child, folded_name, rebound_calls);
+        }
+    });
+    found
+}
+
+/// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
+/// may run before `expr_idx` inside the expression tree `root` or in a sibling expression root
+/// of the same statement (whose evaluation order relative to `root` is unspecified).
+fn expr_rebound_before_read(
+    body: &Body,
+    stmt: Option<StmtIdx>,
+    root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    result: &NarrowSolution,
+) -> bool {
+    let folded = fold_name(name);
+    let node_rebinds = |node: ExprIdx| {
+        (result.syntactic_property_outputs && expression_writes_property_output(body, node, name))
+            || (!result.rebound_calls.is_empty()
+                && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
+    };
+    if let Some(stmt_idx) = stmt {
+        let mut sibling_rebinds = false;
+        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
+            if !sibling_rebinds && other_root != root && node_rebinds(other_root) {
+                sibling_rebinds = true;
+            }
+        });
+        if sibling_rebinds {
+            return true;
+        }
+    }
+    let mut path = Vec::new();
+    if !path_to(body, root, expr_idx, &mut path) {
+        return false;
+    }
+    let mut events = Vec::new();
+    let mut guard_shadowed =
+        |callee: &Name| is_guard_callee_shadowed(&result.shadowed_guards, callee);
+    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
+    events.into_iter().any(|event| match event {
+        ExprEvent::Hazard(node) => node_rebinds(node),
+        ExprEvent::Fact(..) => false,
+    })
+}
+
+/// Applies guards from enclosing `?(Усл, А, Б)` and lazy `И`/`ИЛИ` expressions to `expr_idx`,
+/// cancelling earlier guards (and the incoming CFG narrowing) whenever a call-bearing subtree
+/// evaluated before `expr_idx` may have rebound `name`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller supplies flow/base types and the two predicates directly"
+)]
+pub(crate) fn refine_by_expr_guards(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    expr_root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    flow_ty: TypeId,
+    raw_base: TypeId,
+    may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+) -> TypeId {
+    let mut path = Vec::new();
+    if !path_to(body, expr_root, expr_idx, &mut path) {
+        return flow_ty;
+    }
+    let mut events = Vec::new();
+    walk_expr_to_read(body, &path, name, &mut events, guard_shadowed);
+    if events.is_empty() {
+        return flow_ty;
+    }
+    let mut surviving: Vec<(&Guard, bool)> = Vec::new();
+    let mut invalidated_input = false;
+    for event in events.iter().rev() {
+        match event {
+            ExprEvent::Fact(guard, holds) => surviving.push((guard, *holds)),
+            ExprEvent::Hazard(node) => {
+                if may_have_been_rebound(name, *node) {
+                    invalidated_input = true;
+                    break;
+                }
+            }
+        }
+    }
+    if invalidated_input && surviving.is_empty() {
+        return raw_base;
+    }
+    let mut refined = if invalidated_input { db.unknown() } else { flow_ty };
+    for (guard, holds) in surviving.into_iter().rev() {
+        refined = refine_type_by_guard(db, guard, holds, name, refined);
+    }
+    refined
+}
+
+/// Finds the outermost expression tree in `body` that holds `expr_idx` (fallback when no
+/// [`NarrowExprIndex`] is available).
+pub(crate) fn containing_expr_root(body: &Body, expr_idx: ExprIdx) -> ExprIdx {
+    let mut best_root = expr_idx;
+    let mut best_len = 1usize;
+    let consider = |root: ExprIdx, best_root: &mut ExprIdx, best_len: &mut usize| {
+        let mut path = Vec::new();
+        if path_to(body, root, expr_idx, &mut path) && path.len() > *best_len {
+            *best_len = path.len();
+            *best_root = root;
+        }
+    };
+    for (_, stmt) in body.stmts_iter() {
+        match stmt {
+            Stmt::Expr(e) => consider(*e, &mut best_root, &mut best_len),
+            Stmt::Assign { target, value } => {
+                consider(*target, &mut best_root, &mut best_len);
+                consider(*value, &mut best_root, &mut best_len);
+            }
+            Stmt::Return { value } | Stmt::Raise { value } => {
+                if let Some(v) = value {
+                    consider(*v, &mut best_root, &mut best_len);
+                }
+            }
+            Stmt::Execute { expr } => consider(*expr, &mut best_root, &mut best_len),
+            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                consider(*event, &mut best_root, &mut best_len);
+                consider(*handler, &mut best_root, &mut best_len);
+            }
+            Stmt::If(if_stmt) => {
+                consider(if_stmt.condition, &mut best_root, &mut best_len);
+                for (cond, _) in if_stmt.elsif_branches.iter() {
+                    consider(*cond, &mut best_root, &mut best_len);
+                }
+            }
+            Stmt::While { condition, .. } => consider(*condition, &mut best_root, &mut best_len),
+            Stmt::For { from, to, .. } => {
+                consider(*from, &mut best_root, &mut best_len);
+                consider(*to, &mut best_root, &mut best_len);
+            }
+            Stmt::ForEach { collection, .. } => {
+                consider(*collection, &mut best_root, &mut best_len);
+            }
+            _ => {}
+        }
+    }
+    // Unit tests may build expression trees without attaching them to statements.
+    if best_root == expr_idx {
+        for (id, _) in body.exprs_iter() {
+            consider(id.to_idx(), &mut best_root, &mut best_len);
+        }
+    }
+    best_root
+}
+
 /// Applies a guard from an enclosing `?(Усл, А, Б)` to an expression sitting in one of its arms.
-///
-/// Narrowing is a dataflow over the CFG, and the CFG does not branch inside an expression: both
-/// arms live in the vertex that holds the condition, so the dataflow state is identical on either
-/// side and a guard written in `Усл` never reaches them. The enclosing ternaries are therefore
-/// walked lexically here.
-///
-/// Runs per call argument on hot bodies, so a type no guard could change is returned before any
-/// subtree walk: only a union can lose an arm, and only a body that actually spells a ternary is
-/// scanned.
 pub fn refine_by_ternary_guard(
     db: &dyn TypeKernelDb,
     body: &Body,
     expr_idx: ExprIdx,
     name: &Name,
     base: TypeId,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
 ) -> TypeId {
-    if !matches!(db.lookup_type(base), TypeKind::Union(_)) {
-        return base;
+    let root = containing_expr_root(body, expr_idx);
+    let mut never_rebound = |_: &Name, _: ExprIdx| false;
+    refine_by_expr_guards(
+        db,
+        body,
+        root,
+        expr_idx,
+        name,
+        base,
+        base,
+        &mut never_rebound,
+        guard_shadowed,
+    )
+}
+
+/// `ty`, the type of `name`, after the branch of `guard` that `on_true` names.
+fn refine_type_by_guard(
+    db: &dyn TypeKernelDb,
+    guard: &Guard,
+    on_true: bool,
+    name: &Name,
+    ty: TypeId,
+) -> TypeId {
+    let mut base_types = FxHashMap::default();
+    base_types.insert(fold_name(name), ty);
+    let transfer = NarrowingTransfer::new(db, base_types);
+    let mut state = NarrowState::new();
+    // `ty` is the type under consideration, not a bootstrap guess, so the state carries it.
+    insert_if_informative(&mut state, name, arm_set_from_type_id(db, ty));
+    transfer.apply_guard(&mut state, guard, on_true);
+    state.get(name).map_or(ty, |arms| narrowed_arms_type(db, arms))
+}
+
+/// Applies the guards the earlier operands of lazy `И` / `ИЛИ` (and enclosing ternaries) prove
+/// for an expression sitting inside them.
+pub fn refine_by_short_circuit_guard(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    expr_idx: ExprIdx,
+    name: &Name,
+    base: TypeId,
+    may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+) -> TypeId {
+    let root = containing_expr_root(body, expr_idx);
+    refine_by_expr_guards(
+        db,
+        body,
+        root,
+        expr_idx,
+        name,
+        base,
+        base,
+        may_have_been_rebound,
+        guard_shadowed,
+    )
+}
+
+/// What the walk to a read meets, in the order the platform evaluates it.
+enum ExprEvent {
+    /// A guard an enclosing lazy operand or ternary condition proves when this branch is reached.
+    Fact(Guard, bool),
+    /// A sub-expression evaluated before (or unordered with) the read that may rebind the name.
+    Hazard(ExprIdx),
+}
+
+/// The expressions from `root` down to `target`, both included; whether `root` covers it.
+fn path_to(body: &Body, root: ExprIdx, target: ExprIdx, path: &mut Vec<ExprIdx>) -> bool {
+    path.push(root);
+    if root == target {
+        return true;
     }
-
-    let mut refined = base;
-    for (_, expr) in body.exprs_iter() {
-        let Expr::Ternary { condition, then_expr, else_expr } = expr else {
-            continue;
-        };
-        let on_true = if expr_covers_expr(body, *then_expr, expr_idx) {
-            true
-        } else if expr_covers_expr(body, *else_expr, expr_idx) {
-            false
-        } else {
-            continue;
-        };
-        let Some(guard) = recognize_guard(*condition, body) else {
-            continue;
-        };
-        if !guard_var(&guard).eq_ignore_case(name) {
-            continue;
+    let mut found = false;
+    for_each_expr_child(body, root, &mut |child| {
+        if !found {
+            found = path_to(body, child, target, path);
         }
+    });
+    if !found {
+        path.pop();
+    }
+    found
+}
 
-        let mut base_types = FxHashMap::default();
-        base_types.insert(fold_name(name), refined);
-        let transfer = NarrowingTransfer::new(db, base_types);
-        let mut state = NarrowState::new();
-        transfer.apply_guard(&mut state, &guard, on_true);
-        if let Some(arms) = state.get(name) {
-            if !arms.is_empty() {
-                refined = db.union(arms.to_vec());
+/// Whether evaluating `expr` can put another value into a name: it holds a call.
+fn holds_call(body: &Body, expr: ExprIdx) -> bool {
+    if matches!(body.expr_idx(expr), Expr::Call { .. } | Expr::MethodCall { .. } | Expr::New { .. })
+    {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = holds_call(body, child);
+        }
+    });
+    found
+}
+
+fn push_hazard(body: &Body, node: ExprIdx, events: &mut Vec<ExprEvent>) {
+    if holds_call(body, node) {
+        events.push(ExprEvent::Hazard(node));
+    }
+}
+
+/// Walks the path from an expression root down to the read in evaluation order, emitting facts
+/// from lazy `И`/`ИЛИ` left operands and ternary conditions, and hazards for sub-expressions that
+/// may run before (or unordered with) the read.
+fn walk_expr_to_read(
+    body: &Body,
+    path: &[ExprIdx],
+    name: &Name,
+    events: &mut Vec<ExprEvent>,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+) {
+    let [expr, next, ..] = path else {
+        return;
+    };
+    match body.expr_idx(*expr) {
+        Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } => {
+            if *next == *rhs {
+                operand_events(body, *lhs, *op == BinaryOp::And, name, events, guard_shadowed);
+            }
+            walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            if *next == *then_expr {
+                operand_events(body, *condition, true, name, events, guard_shadowed);
+            } else if *next == *else_expr {
+                operand_events(body, *condition, false, name, events, guard_shadowed);
+            }
+            // The opposite branch of `?` never runs on the path to `*next`.
+            walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+        }
+        Expr::Call { callee, args } => {
+            if *next != *callee {
+                push_hazard(body, *callee, events);
+                // Sibling argument evaluation order is unspecified: any other argument may run first.
+                for &arg in args.iter() {
+                    if arg != *next {
+                        push_hazard(body, arg, events);
+                    }
+                }
+            }
+            walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            if *next != *receiver {
+                push_hazard(body, *receiver, events);
+                for &arg in args.iter() {
+                    if arg != *next {
+                        push_hazard(body, arg, events);
+                    }
+                }
+            }
+            walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+        }
+        Expr::New { args, .. } => {
+            for &arg in args.iter() {
+                if arg != *next {
+                    push_hazard(body, arg, events);
+                }
+            }
+            walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+        }
+        _ => {
+            let mut children = Vec::new();
+            for_each_expr_child(body, *expr, &mut |child| children.push(child));
+            for child in children {
+                if child == *next {
+                    walk_expr_to_read(body, &path[1..], name, events, guard_shadowed);
+                    return;
+                }
+                push_hazard(body, child, events);
             }
         }
     }
-    refined
+}
+
+/// What the operand `cond` proves when it evaluates to `truth`, with the hazards inside it, in
+/// the order it is evaluated.
+fn operand_events(
+    body: &Body,
+    cond: ExprIdx,
+    truth: bool,
+    name: &Name,
+    events: &mut Vec<ExprEvent>,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+) {
+    if let Some(guard) = recognize_unshadowed_guard(cond, body, guard_shadowed) {
+        if guard_var(&guard).eq_ignore_case(name) {
+            events.push(ExprEvent::Fact(guard, truth));
+        }
+        return;
+    }
+    if let Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } =
+        body.expr_idx(cond)
+    {
+        let both = if *op == BinaryOp::And { truth } else { !truth };
+        if both {
+            operand_events(body, *lhs, truth, name, events, guard_shadowed);
+            operand_events(body, *rhs, truth, name, events, guard_shadowed);
+            return;
+        }
+    }
+    push_hazard(body, cond, events);
 }
 
 /// The variable a guard talks about.
 pub fn guard_var(guard: &Guard) -> &Name {
     match guard {
         Guard::TypeCheck { var, .. }
+        | Guard::NotTypeCheck { var, .. }
         | Guard::IsUndefined { var }
         | Guard::IsNotUndefined { var }
         | Guard::ValueFilled { var } => var,
+    }
+}
+
+/// Which clause of an `Если` statement proved a [`BranchGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardClause {
+    If,
+    ElsIf(usize),
+}
+
+impl GuardClause {
+    fn condition_expr(self, body: &Body, if_stmt: StmtIdx) -> Option<ExprIdx> {
+        let Stmt::If(if_stmt) = body.stmt_idx(if_stmt) else {
+            return None;
+        };
+        match self {
+            GuardClause::If => Some(if_stmt.condition),
+            GuardClause::ElsIf(index) => if_stmt.elsif_branches.get(index).map(|(cond, _)| *cond),
+        }
     }
 }
 
@@ -682,6 +2687,22 @@ pub struct BranchGuard {
     /// The `Если` that proves it. A definition made inside this statement is
     /// not the value the condition tested, so the guard says nothing about it.
     pub if_stmt: StmtIdx,
+    /// Which condition clause (`Если` vs `ИначеЕсли[i]`) proved this guard.
+    pub guard_clause: GuardClause,
+    /// The callees the guard was recognized by; see [`GuardCallees`].
+    pub callees: GuardCallees,
+}
+
+impl BranchGuard {
+    /// The type name the branch proves the guarded variable has exactly: the branch where
+    /// `ТипЗнч(Х) = Тип("Т")` holds, or where `ТипЗнч(Х) <> Тип("Т")` does not.
+    pub fn exact_type_name(&self) -> Option<&str> {
+        match (&self.guard, self.on_true) {
+            (Guard::TypeCheck { type_name, .. }, true)
+            | (Guard::NotTypeCheck { type_name, .. }, false) => Some(type_name),
+            _ => None,
+        }
+    }
 }
 
 /// What a branch guard proves about a candidate type of the variable it guards.
@@ -834,26 +2855,29 @@ fn push_branch_guards(
     if contains_label(body, branch_stmts(if_stmt, branch)) {
         return;
     }
-    let push = |condition: ExprIdx, on_true: bool, acc: &mut Vec<BranchGuard>| {
-        if let Some(guard) = recognize_guard(condition, body) {
-            acc.push(BranchGuard { guard, on_true, if_stmt: if_stmt_idx });
+    let push = |condition: ExprIdx,
+                on_true: bool,
+                guard_clause: GuardClause,
+                acc: &mut Vec<BranchGuard>| {
+        if let Some((guard, callees)) = recognize_guard_callees(condition, body) {
+            acc.push(BranchGuard { guard, on_true, if_stmt: if_stmt_idx, guard_clause, callees });
         }
     };
     match branch {
-        IfBranch::Then => push(if_stmt.condition, true, acc),
+        IfBranch::Then => push(if_stmt.condition, true, GuardClause::If, acc),
         IfBranch::ElsIf(index) => {
-            push(if_stmt.condition, false, acc);
+            push(if_stmt.condition, false, GuardClause::If, acc);
             for (earlier, (condition, _)) in if_stmt.elsif_branches.iter().enumerate() {
-                push(*condition, earlier == index, acc);
+                push(*condition, earlier == index, GuardClause::ElsIf(earlier), acc);
                 if earlier == index {
                     break;
                 }
             }
         }
         IfBranch::Else => {
-            push(if_stmt.condition, false, acc);
-            for (condition, _) in if_stmt.elsif_branches.iter() {
-                push(*condition, false, acc);
+            push(if_stmt.condition, false, GuardClause::If, acc);
+            for (earlier, (condition, _)) in if_stmt.elsif_branches.iter().enumerate() {
+                push(*condition, false, GuardClause::ElsIf(earlier), acc);
             }
         }
     }
@@ -881,6 +2905,228 @@ pub fn stmt_covers_stmt(body: &Body, root: StmtIdx, target: StmtIdx) -> bool {
         | Stmt::ForEach { body: inner, .. } => covers(inner),
         Stmt::Try { body: inner, except } => covers(inner) || covers(except),
         _ => false,
+    }
+}
+
+/// The executable CFG subgraph between a [`BranchGuard`]'s taken edge and a read site,
+/// stopping before any re-evaluation of the guard condition itself.
+pub(crate) struct GuardToReadRegion {
+    pub(crate) read_node: cfg::NodeIndex,
+    pub(crate) read_stmt: Option<StmtIdx>,
+    pub(crate) read_root: ExprIdx,
+    pub(crate) between: FxHashSet<cfg::NodeIndex>,
+    /// True when an executable cycle inside the guarded region can reach `read_node` from itself
+    /// without re-evaluating the guard condition (an inner loop inside the branch).
+    pub(crate) read_loops_in_guard: bool,
+}
+
+impl GuardToReadRegion {
+    pub(crate) fn compute(
+        body: &Body,
+        cfg: &cfg::ControlFlowGraph,
+        branch: &BranchGuard,
+        read: ExprId,
+    ) -> Option<Self> {
+        use std::collections::VecDeque;
+
+        let guard_cond = branch.guard_clause.condition_expr(body, branch.if_stmt)?;
+        let guard_node = cfg.vertices().find_map(|(node, vertex)| match vertex {
+            cfg::CfgVertex::Conditional(v) if v.condition.to_idx() == guard_cond => Some(node),
+            _ => None,
+        })?;
+        let expected_edge =
+            if branch.on_true { CfgEdgeType::TrueBranch } else { CfgEdgeType::FalseBranch };
+
+        let mut reachable = FxHashSet::default();
+        let mut queue = VecDeque::new();
+        for (target, edge) in cfg.outgoing_edges(guard_node) {
+            if *edge == expected_edge && target != guard_node && reachable.insert(target) {
+                queue.push_back(target);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for (v, edge) in cfg.outgoing_edges(u) {
+                if edge.is_executable() && v != guard_node && reachable.insert(v) {
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        let (read_node, read_stmt, read_root) = containing_vertex(body, cfg, read.to_idx())?;
+        if !reachable.contains(&read_node) {
+            return None;
+        }
+
+        let mut between = FxHashSet::default();
+        between.insert(read_node);
+        queue.push_back(read_node);
+        let mut read_loops_in_guard = false;
+        while let Some(v) = queue.pop_front() {
+            for (u, edge) in cfg.incoming_edges(v) {
+                if !edge.is_executable() || u == guard_node || !reachable.contains(&u) {
+                    continue;
+                }
+                if u == read_node {
+                    read_loops_in_guard = true;
+                }
+                if between.insert(u) {
+                    queue.push_back(u);
+                }
+            }
+        }
+
+        Some(Self { read_node, read_stmt, read_root, between, read_loops_in_guard })
+    }
+
+    /// Whether a statement-level effect (`Assign` target or `Execute`) at `stmt` can run on an
+    /// executable path from the guard to the read without re-testing the guard.
+    pub(crate) fn stmt_can_precede_read(
+        &self,
+        cfg: &cfg::ControlFlowGraph,
+        stmt: hir_def::StmtId,
+    ) -> bool {
+        let Some((node, pos)) = self.between.iter().find_map(|&node| match cfg.vertex(node) {
+            Some(cfg::CfgVertex::BasicBlock(bb)) => {
+                bb.statements().iter().position(|&s| s == stmt).map(|pos| (node, pos))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        if node != self.read_node || self.read_loops_in_guard {
+            return true;
+        }
+        let Some(cfg::CfgVertex::BasicBlock(bb)) = cfg.vertex(self.read_node) else {
+            return true;
+        };
+        let Some(read_stmt) = self.read_stmt else {
+            return true;
+        };
+        let Some(read_pos) = bb.statements().iter().position(|s| s.to_idx() == read_stmt) else {
+            return true;
+        };
+        pos < read_pos
+    }
+
+    /// Whether a call at `point` can execute before `read` without re-testing the guard.
+    pub(crate) fn call_can_precede_read(
+        &self,
+        body: &Body,
+        cfg: &cfg::ControlFlowGraph,
+        point: hir_def::body::events::EvalPoint,
+        call: ExprId,
+        read: ExprId,
+    ) -> bool {
+        use hir_def::body::events::EvalPoint;
+
+        let same_expr_before = || {
+            let mut path = Vec::new();
+            if !path_to(body, self.read_root, read.to_idx(), &mut path) {
+                return !expr_covers_expr(body, call.to_idx(), read.to_idx())
+                    && !crate::possible_writes::cannot_write_before_read_in_expr(
+                        body,
+                        self.read_root,
+                        call,
+                        read,
+                    );
+            }
+            let mut events = Vec::new();
+            let mut all_shadowed = |_: &Name| true;
+            walk_expr_to_read(body, &path, &Name::new(""), &mut events, &mut all_shadowed);
+            events.into_iter().any(|event| match event {
+                ExprEvent::Hazard(node) => expr_covers_expr(body, node, call.to_idx()),
+                ExprEvent::Fact(..) => false,
+            })
+        };
+        match point {
+            EvalPoint::Stmt(stmt) => {
+                let Some((node, pos)) =
+                    self.between.iter().find_map(|&node| match cfg.vertex(node) {
+                        Some(cfg::CfgVertex::BasicBlock(bb)) => {
+                            bb.statements().iter().position(|&s| s == stmt).map(|pos| (node, pos))
+                        }
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                if node != self.read_node || self.read_loops_in_guard {
+                    return true;
+                }
+                let Some(cfg::CfgVertex::BasicBlock(bb)) = cfg.vertex(self.read_node) else {
+                    return true;
+                };
+                let Some(read_stmt) = self.read_stmt else {
+                    return true;
+                };
+                let Some(read_pos) = bb.statements().iter().position(|s| s.to_idx() == read_stmt)
+                else {
+                    return true;
+                };
+                if pos < read_pos {
+                    return true;
+                }
+                if pos > read_pos {
+                    return false;
+                }
+                // Same statement: a call in a sibling expression root has unspecified order vs
+                // `read_root`, while a call in `read_root` follows expression evaluation order.
+                if expr_covers_expr(body, self.read_root, call.to_idx()) {
+                    same_expr_before()
+                } else {
+                    true
+                }
+            }
+            EvalPoint::Header(header) => {
+                let Some((node, header_root_idx)) =
+                    self.between.iter().find_map(|&node| match cfg.vertex(node) {
+                        Some(cfg::CfgVertex::Conditional(v)) if v.condition == header => {
+                            Some((node, 0usize))
+                        }
+                        Some(cfg::CfgVertex::WhileHeader(v)) if v.condition == header => {
+                            Some((node, 0usize))
+                        }
+                        Some(cfg::CfgVertex::LoopEntry(v)) => {
+                            v.roots().iter().position(|&r| r == header).map(|idx| (node, idx))
+                        }
+                        _ => None,
+                    })
+                else {
+                    return false;
+                };
+                if node != self.read_node || self.read_loops_in_guard {
+                    return true;
+                }
+                if let Some(cfg::CfgVertex::LoopEntry(v)) = cfg.vertex(self.read_node) {
+                    let Some(read_idx) =
+                        v.roots().iter().position(|r| r.to_idx() == self.read_root)
+                    else {
+                        return true;
+                    };
+                    if header_root_idx < read_idx {
+                        return true;
+                    }
+                    if header_root_idx > read_idx {
+                        return false;
+                    }
+                }
+                same_expr_before()
+            }
+        }
+    }
+
+    /// Whether the `Для` / `Для Каждого` header binding `binding` lies on a path from the guard
+    /// to the read without re-testing the guard.
+    pub(crate) fn loop_binding_in_region(
+        &self,
+        cfg: &cfg::ControlFlowGraph,
+        binding: hir_def::BindingId,
+    ) -> bool {
+        self.between.iter().any(|&node| match cfg.vertex(node) {
+            Some(cfg::CfgVertex::ForHeader(v)) => v.loop_var == binding,
+            Some(cfg::CfgVertex::ForEachHeader(v)) => v.loop_var == binding,
+            _ => false,
+        })
     }
 }
 
@@ -912,7 +3158,8 @@ pub fn apply_branch_guard(
         (Guard::ValueFilled { .. }, true) => {
             arms.iter().copied().filter(|id| !is_unfilled_witness(db, *id)).collect()
         }
-        (Guard::ValueFilled { .. }, false) | (Guard::TypeCheck { .. }, _) => {
+        (Guard::ValueFilled { .. }, false)
+        | (Guard::TypeCheck { .. } | Guard::NotTypeCheck { .. }, _) => {
             return GuardVerdict::NoInformation
         }
     };
@@ -922,6 +3169,33 @@ pub fn apply_branch_guard(
         GuardVerdict::NoInformation
     } else {
         GuardVerdict::Narrowed(db.union(survivors))
+    }
+}
+
+/// A confirming `ТипЗнч(Х) = Тип("Структура")` / `Тип("Запрос")` narrows to a bare container
+/// without keys or query projections; when inference already resolved `base` at this exact read
+/// to a literal `Структура` with `structure_keys` fields (soft when conditional, closed when
+/// whole-body proven) or a `Запрос` with `query_text_dataflow` projections, keep that projection
+/// instead of downgrading it, while leaving `DocComment` parameter types behind after rebinding.
+pub(crate) fn prefer_refined_base<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    narrowed: TypeId,
+    base: TypeId,
+) -> TypeId {
+    match (db.lookup_type(narrowed), db.lookup_type(base)) {
+        (TypeKind::Structure(nf), TypeKind::Structure(bf))
+            if nf.fields.is_none()
+                && bf.fields.is_some()
+                && bf.origin == Some(bsl_types::kind::TypeOrigin::BslLiteral) =>
+        {
+            base
+        }
+        (TypeKind::Query { projections: np }, TypeKind::Query { projections: bp })
+            if np.iter().all(Option::is_none) && bp.iter().any(Option::is_some) =>
+        {
+            base
+        }
+        _ => narrowed,
     }
 }
 
@@ -942,7 +3216,8 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     let Some(result) = db.narrow(file_id, owner) else {
         return base;
     };
-    narrowed_type_at(db, &result, body, expr_id.to_idx(), name).unwrap_or(base)
+    narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
 }
 
 /// [`narrow_or_base`] for callers that hold the body's dataflow result and
@@ -950,7 +3225,7 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
 pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     db: &DB,
     body: &Body,
-    result: &dataflow::DataflowResult<NarrowState>,
+    result: &NarrowSolution,
     index: &NarrowExprIndex,
     expr_id: ExprId,
     base: TypeId,
@@ -958,59 +3233,79 @@ pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    let narrowed = || -> Option<TypeId> {
-        let node = index.vertex_of(expr_id.to_idx())?;
-        let arms = result.block_in(node)?.get(name)?;
-        if arms.is_empty() {
-            return None;
-        }
-        Some(db.union(arms.to_vec()))
-    };
-    narrowed().unwrap_or(base)
+    index
+        .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
+        .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
 }
 
+/// The vertex whose roots cover the expression, the statement of that vertex holding it when the
+/// vertex is a basic block, and the root expression of that evaluation tree.
 fn containing_vertex(
     body: &Body,
     cfg: &cfg::ControlFlowGraph,
     expr_idx: ExprIdx,
-) -> Option<cfg::NodeIndex> {
+) -> Option<(cfg::NodeIndex, Option<StmtIdx>, ExprIdx)> {
     use cfg::CfgVertex;
 
     for (node_idx, vertex) in cfg.vertices() {
-        let covers = match vertex {
-            CfgVertex::BasicBlock(bb) => bb
-                .statements()
-                .iter()
-                .any(|stmt_id| stmt_covers_expr(body, stmt_id.to_idx(), expr_idx)),
-            CfgVertex::Conditional(v) => expr_covers_expr(body, v.condition.to_idx(), expr_idx),
-            CfgVertex::WhileHeader(v) => expr_covers_expr(body, v.condition.to_idx(), expr_idx),
+        let mut stmt = None;
+        let mut matched_root = None;
+        match vertex {
+            CfgVertex::BasicBlock(bb) => {
+                for stmt_id in bb.statements() {
+                    let stmt_idx = stmt_id.to_idx();
+                    if let Some(root) = stmt_root_covering_expr(body, stmt_idx, expr_idx) {
+                        stmt = Some(stmt_idx);
+                        matched_root = Some(root);
+                        break;
+                    }
+                }
+            }
+            CfgVertex::Conditional(v) => {
+                let root = v.condition.to_idx();
+                if expr_covers_expr(body, root, expr_idx) {
+                    matched_root = Some(root);
+                }
+            }
+            CfgVertex::WhileHeader(v) => {
+                let root = v.condition.to_idx();
+                if expr_covers_expr(body, root, expr_idx) {
+                    matched_root = Some(root);
+                }
+            }
             CfgVertex::LoopEntry(v) => {
-                v.roots().iter().any(|root| expr_covers_expr(body, root.to_idx(), expr_idx))
+                for root_id in v.roots() {
+                    let root = root_id.to_idx();
+                    if expr_covers_expr(body, root, expr_idx) {
+                        matched_root = Some(root);
+                        break;
+                    }
+                }
             }
             CfgVertex::ForHeader(_)
             | CfgVertex::ForEachHeader(_)
             | CfgVertex::Try
             | CfgVertex::PreprocCondition(_)
-            | CfgVertex::Exit => false,
-        };
-        if covers {
-            return Some(node_idx);
+            | CfgVertex::Exit => {}
+        }
+        if let Some(root) = matched_root {
+            return Some((node_idx, stmt, root));
         }
     }
     None
 }
 
-fn stmt_covers_expr(body: &Body, stmt_idx: StmtIdx, target: ExprIdx) -> bool {
-    let mut found = false;
+fn stmt_root_covering_expr(body: &Body, stmt_idx: StmtIdx, target: ExprIdx) -> Option<ExprIdx> {
+    let mut found = None;
     for_each_stmt_expr_root(body, stmt_idx, &mut |root| {
-        if !found {
-            found = expr_covers_expr(body, root, target);
+        if found.is_none() && expr_covers_expr(body, root, target) {
+            found = Some(root);
         }
     });
     found
 }
 
-fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
+pub(crate) fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
     if root == target {
         return true;
     }
@@ -1023,15 +3318,16 @@ fn expr_covers_expr(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
     found
 }
 
+/// A vertex, the statement holding the expression in a basic block, and its root expression.
+type VertexSite = (cfg::NodeIndex, Option<StmtIdx>, ExprIdx);
+
 /// Inverted [`containing_vertex`]: every expression of a body mapped to its
-/// CFG vertex in one pass. `containing_vertex` walks all vertices per lookup,
+/// CFG vertex and evaluation root in one pass. `containing_vertex` walks all vertices per lookup,
 /// which is fine for a one-off query but quadratic when a caller resolves
 /// narrowed types for every path expression of a body (semantic
 /// highlighting).
 pub struct NarrowExprIndex {
-    expr_to_vertex: FxHashMap<ExprIdx, cfg::NodeIndex>,
-    short_circuit_ops: Vec<(ExprIdx, ExprIdx)>,
-    ternaries: Vec<(ExprIdx, ExprIdx, ExprIdx)>,
+    expr_to_vertex: FxHashMap<ExprIdx, VertexSite>,
 }
 
 impl NarrowExprIndex {
@@ -1043,12 +3339,20 @@ impl NarrowExprIndex {
         let mut expr_to_vertex = FxHashMap::default();
         for (node_idx, vertex) in cfg.vertices() {
             let mut add_tree = |root: ExprIdx| {
-                collect_expr_tree(body, root, node_idx, &mut expr_to_vertex);
+                collect_expr_tree(body, root, (node_idx, None, root), &mut expr_to_vertex);
             };
             match vertex {
                 CfgVertex::BasicBlock(bb) => {
                     for stmt_id in bb.statements() {
-                        for_each_stmt_expr_root(body, stmt_id.to_idx(), &mut add_tree);
+                        let stmt_idx = stmt_id.to_idx();
+                        for_each_stmt_expr_root(body, stmt_idx, &mut |root| {
+                            collect_expr_tree(
+                                body,
+                                root,
+                                (node_idx, Some(stmt_idx), root),
+                                &mut expr_to_vertex,
+                            );
+                        });
                     }
                 }
                 CfgVertex::Conditional(v) => add_tree(v.condition.to_idx()),
@@ -1065,24 +3369,23 @@ impl NarrowExprIndex {
                 | CfgVertex::Exit => {}
             }
         }
-        let mut short_circuit_ops = Vec::new();
-        let mut ternaries = Vec::new();
-        for (_, expr) in body.exprs_iter() {
-            match expr {
-                Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
-                    short_circuit_ops.push((*lhs, *rhs));
-                }
-                Expr::Ternary { condition, then_expr, else_expr } => {
-                    ternaries.push((*condition, *then_expr, *else_expr));
-                }
-                _ => {}
-            }
-        }
-        Self { expr_to_vertex, short_circuit_ops, ternaries }
+        Self { expr_to_vertex }
     }
 
     pub fn vertex_of(&self, expr: ExprIdx) -> Option<cfg::NodeIndex> {
+        self.expr_to_vertex.get(&expr).map(|(node, _, _)| *node)
+    }
+
+    fn site_of(&self, expr: ExprIdx) -> Option<VertexSite> {
         self.expr_to_vertex.get(&expr).copied()
+    }
+
+    /// Whether `expr_idx` sits in a CFG vertex proven unreachable in every compilation class.
+    pub(crate) fn is_unreachable(&self, result: &NarrowSolution, expr_idx: ExprIdx) -> bool {
+        let Some((node, _, _)) = self.site_of(expr_idx) else {
+            return false;
+        };
+        result.result.block_in(node).is_some_and(|state| state.unreachable)
     }
 
     /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the
@@ -1090,72 +3393,58 @@ impl NarrowExprIndex {
     pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
         &self,
         db: &DB,
-        result: &dataflow::DataflowResult<NarrowState>,
+        result: &NarrowSolution,
         body: &Body,
         expr_idx: ExprIdx,
         name: &Name,
     ) -> Option<TypeId> {
-        let node = self.vertex_of(expr_idx)?;
-        let arms = result.block_in(node)?.get(name)?;
-        if arms.is_empty() {
+        let (node, stmt, root) = self.site_of(expr_idx)?;
+        let arms = result.get_arms_at(node, stmt, root, name)?;
+        if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
             return None;
         }
-        if self.short_circuit_ops.iter().any(|(lhs, rhs)| {
-            expr_covers_expr(body, *rhs, expr_idx)
-                && expression_writes_property_output(body, *lhs, name)
-        }) {
-            return None;
-        }
-        Some(db.union(arms.to_vec()))
+        Some(narrowed_arms_type(db, arms))
     }
 
-    /// Indexed equivalent of [`refine_by_ternary_guard`].
-    pub fn refine_by_ternary_guard(
+    /// Indexed equivalent of [`refine_by_expr_guards`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the caller supplies flow/base types and the two predicates directly"
+    )]
+    pub(crate) fn refine_by_expr_guards(
         &self,
         db: &dyn TypeKernelDb,
         body: &Body,
         expr_idx: ExprIdx,
         name: &Name,
-        base: TypeId,
+        flow_ty: TypeId,
+        raw_base: TypeId,
+        may_have_been_rebound: &mut dyn FnMut(&Name, ExprIdx) -> bool,
+        guard_shadowed: &mut dyn FnMut(&Name) -> bool,
     ) -> TypeId {
-        if self.ternaries.is_empty() || !matches!(db.lookup_type(base), TypeKind::Union(_)) {
-            return base;
-        }
-        let mut refined = base;
-        for &(condition, then_expr, else_expr) in &self.ternaries {
-            let on_true = if expr_covers_expr(body, then_expr, expr_idx) {
-                true
-            } else if expr_covers_expr(body, else_expr, expr_idx) {
-                false
-            } else {
-                continue;
-            };
-            let Some(guard) = recognize_guard(condition, body) else {
-                continue;
-            };
-            if !guard_var(&guard).eq_ignore_case(name) {
-                continue;
-            }
-            let mut base_types = FxHashMap::default();
-            base_types.insert(fold_name(name), refined);
-            let transfer = NarrowingTransfer::new(db, base_types);
-            let mut state = NarrowState::new();
-            transfer.apply_guard(&mut state, &guard, on_true);
-            if let Some(arms) = state.get(name) {
-                if !arms.is_empty() {
-                    refined = db.union(arms.to_vec());
-                }
-            }
-        }
-        refined
+        let root = self
+            .site_of(expr_idx)
+            .map(|(_, _, root)| root)
+            .unwrap_or_else(|| containing_expr_root(body, expr_idx));
+        refine_by_expr_guards(
+            db,
+            body,
+            root,
+            expr_idx,
+            name,
+            flow_ty,
+            raw_base,
+            may_have_been_rebound,
+            guard_shadowed,
+        )
     }
 }
 
 fn collect_expr_tree(
     body: &Body,
     root: ExprIdx,
-    node: cfg::NodeIndex,
-    out: &mut FxHashMap<ExprIdx, cfg::NodeIndex>,
+    node: VertexSite,
+    out: &mut FxHashMap<ExprIdx, VertexSite>,
 ) {
     out.entry(root).or_insert(node);
     for_each_expr_child(body, root, &mut |child| collect_expr_tree(body, child, node, out));
@@ -1172,10 +3461,10 @@ mod tests {
         db: &dyn TypeKernelDb,
         body: Body,
         base_types: FxHashMap<Name, TypeId>,
-    ) -> Option<dataflow::DataflowResult<NarrowState>> {
+    ) -> Option<NarrowSolution> {
         let cfg =
             Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
-        narrow_body(db, body, cfg, base_types)
+        narrow_body(db, &body, cfg, base_types)
     }
 
     fn kdb() -> InMemoryDb {
@@ -1441,7 +3730,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_recognize_negated_type_check() {
+    fn recognizes_negated_type_check_as_its_own_guard() {
         let mut b = ExprBuilder::new();
         let x = b.path("Х");
         let typznc_callee = b.path("ТипЗнч");
@@ -1451,7 +3740,12 @@ mod tests {
         let rhs = b.call(tip_callee, vec![s]);
         let guard = b.bin(lhs, rhs, BinaryOp::Neq);
 
-        assert_eq!(recognize_guard(guard, &b.body), None);
+        assert_eq!(
+            recognize_guard(guard, &b.body),
+            Some(Guard::NotTypeCheck {
+                var: Name::new("Х"), type_name: "Строка".to_string()
+            })
+        );
     }
 
     #[test]
@@ -1608,7 +3902,7 @@ mod tests {
         for (n, id) in entries {
             let arms = arm_set(db, vec![*id]);
             if !arms.is_empty() {
-                s.narrowed.insert(fold_name(&Name::new(n)), arms);
+                s.narrowed.insert(fold_name(&Name::new(n)), NarrowValue::Narrowed(arms));
             }
         }
         s
@@ -1861,6 +4155,262 @@ mod tests {
         );
     }
 
+    const UNRESOLVABLE: &str = "НесуществующийТипДляПроверки";
+
+    #[test]
+    fn checked_type_by_name_separates_types_from_gaps() {
+        let db = kdb();
+        assert_eq!(checked_type_by_name(&db, "Число"), Some(db.number(None, None)));
+        assert_eq!(checked_type_by_name(&db, " Строка "), Some(db.string(None, false)));
+        assert_eq!(checked_type_by_name(&db, UNRESOLVABLE), None);
+        assert_eq!(checked_type_by_name(&db, ""), None);
+        // A bare metadata-kind spelling names "any value of this kind", not one type.
+        assert_eq!(checked_type_by_name(&db, "СправочникСсылка"), None);
+        let object = checked_type_by_name(&db, "СправочникОбъект.Справочник1");
+        assert!(object.is_some_and(|id| id != db.unknown()), "a qualified name resolves");
+    }
+
+    #[test]
+    fn apply_guard_type_check_true_on_unresolvable_name_drops_the_prior_type() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = state_with(&db, &[("Х", db.string(None, false))]);
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: UNRESOLVABLE.to_string() },
+            true,
+        );
+        assert_eq!(s.get(&Name::new("Х")), Some(&[][..]), "tracked, with no known type");
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.unknown()));
+    }
+
+    #[test]
+    fn apply_guard_type_check_false_on_unresolvable_name_keeps_the_prior_type() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = state_with(&db, &[("Х", db.string(None, false))]);
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: UNRESOLVABLE.to_string() },
+            false,
+        );
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+    }
+
+    #[test]
+    fn apply_guard_type_check_false_after_unknown_stays_unknown() {
+        let db = kdb();
+        let tr = transfer_with_bases(&db, &[("Х", db.string(None, false))]);
+        let mut s = NarrowState::new();
+        s.narrowed.insert(fold_name(&Name::new("Х")), NarrowValue::Unknown);
+        tr.apply_guard(
+            &mut s,
+            &Guard::TypeCheck { var: Name::new("Х"), type_name: "Строка".to_string() },
+            false,
+        );
+        assert_eq!(s.get(&Name::new("Х")), Some(&[][..]));
+    }
+
+    #[test]
+    fn lattice_join_with_an_unknown_path_is_unknown() {
+        let db = kdb();
+        let known = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut unknown = NarrowState::new();
+        unknown.narrowed.insert(fold_name(&Name::new("Х")), NarrowValue::Unknown);
+        assert_eq!(known.join(&unknown).get(&Name::new("Х")), Some(&[][..]));
+        assert_eq!(unknown.join(&known).get(&Name::new("Х")), Some(&[][..]));
+    }
+
+    #[test]
+    fn apply_guard_not_type_check_is_the_type_check_with_the_branches_swapped() {
+        let db = kdb();
+        let base = db.union(vec![db.number(None, None), db.string(None, false)]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let guard =
+            Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Число".to_string() };
+
+        let mut when_false = NarrowState::new();
+        tr.apply_guard(&mut when_false, &guard, false);
+        assert_eq!(overlay_type_id(&db, &when_false, "Х"), Some(db.number(None, None)));
+
+        let mut when_true = NarrowState::new();
+        tr.apply_guard(&mut when_true, &guard, true);
+        assert_eq!(overlay_type_id(&db, &when_true, "Х"), Some(db.string(None, false)));
+    }
+
+    /// `ТипЗнч(Х) = Тип("Т")` / `<>` over the variable `Х`.
+    fn type_check(b: &mut ExprBuilder, var: &str, type_name: &str, op: BinaryOp) -> ExprIdx {
+        let x = b.path(var);
+        let type_of = b.path("ТипЗнч");
+        let lhs = b.call(type_of, vec![x]);
+        let ctor = b.path("Тип");
+        let literal = b.string_lit(type_name);
+        let rhs = b.call(ctor, vec![literal]);
+        b.bin(lhs, rhs, op)
+    }
+
+    /// `Ф(Х)`: the use the lazy operators are asked about.
+    fn use_of(b: &mut ExprBuilder, var: &str) -> (ExprIdx, ExprIdx) {
+        let x = b.path(var);
+        let callee = b.path("Ф");
+        (b.call(callee, vec![x]), x)
+    }
+
+    fn number_or_undefined(db: &dyn TypeKernelDb) -> TypeId {
+        db.union(vec![db.number(None, None), db.undefined()])
+    }
+
+    fn refined_use(db: &dyn TypeKernelDb, b: &ExprBuilder, x: ExprIdx, base: TypeId) -> TypeId {
+        refine_by_short_circuit_guard(
+            db,
+            &b.body,
+            x,
+            &Name::new("Х"),
+            base,
+            &mut |_, _| false,
+            &mut |_| false,
+        )
+    }
+
+    #[test]
+    fn or_right_operand_sees_the_left_operand_false() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn and_right_operand_sees_the_left_operand_true() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn a_chain_composes_every_operand_to_the_left() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Х = Неопределено ИЛИ ТипЗнч(Х) <> Тип("Строка") ИЛИ Ф(Х): the third operand is reached
+        // only when both operands failed, so the value is not undefined and IS a string.
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let not_string = type_check(&mut b, "Х", "Строка", BinaryOp::Neq);
+        let head = b.bin(is_undefined, not_string, BinaryOp::Or);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(head, call, BinaryOp::Or);
+        let base = db.union(vec![db.number(None, None), db.string(None, false), db.undefined()]);
+        assert_eq!(refined_use(&db, &b, x, base), db.string(None, false));
+    }
+
+    #[test]
+    fn a_guard_in_a_nested_group_reaches_through_both_operators() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Х = Неопределено ИЛИ ТипЗнч(Х) = Тип("Число") И Ф(Х): `И` binds tighter.
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        let and = b.bin(check, call, BinaryOp::And);
+        b.bin(is_undefined, and, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.number(None, None));
+    }
+
+    #[test]
+    fn a_positive_check_joined_by_or_proves_nothing_for_the_right_operand() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(
+            refined_use(&db, &b, x, base),
+            db.undefined(),
+            "reached only when the value is NOT a number"
+        );
+    }
+
+    #[test]
+    fn a_negated_check_joined_by_and_proves_nothing_for_the_right_operand() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), db.undefined());
+    }
+
+    #[test]
+    fn the_left_operand_and_an_unrelated_variable_are_not_refined() {
+        let db = kdb();
+        let base = number_or_undefined(&db);
+
+        let mut b = ExprBuilder::new();
+        let (call, x) = use_of(&mut b, "Х");
+        let check = type_check(&mut b, "Х", "Число", BinaryOp::Eq);
+        b.bin(call, check, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, base), base, "the operand BEFORE the guard");
+
+        let mut b = ExprBuilder::new();
+        let other = type_check(&mut b, "У", "Число", BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(other, call, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, base), base, "a guard on another variable");
+    }
+
+    #[test]
+    fn a_false_and_proves_nothing_about_its_parts() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        // Флаг И Х = Неопределено ИЛИ Ф(Х): the `ИЛИ` right operand is reached when the `И`
+        // is false, which says nothing about `Х`.
+        let flag = b.path("Флаг");
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Eq);
+        let and = b.bin(flag, is_undefined, BinaryOp::And);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(and, call, BinaryOp::Or);
+        let base = number_or_undefined(&db);
+        assert_eq!(refined_use(&db, &b, x, base), base);
+    }
+
+    #[test]
+    fn a_check_on_an_unresolvable_name_leaves_the_right_operand_unknown() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let check = type_check(&mut b, "Х", UNRESOLVABLE, BinaryOp::Eq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(check, call, BinaryOp::And);
+        // Not a union: a type check still fixes the type of a value that carries one.
+        assert_eq!(refined_use(&db, &b, x, db.number(None, None)), db.unknown());
+    }
+
+    #[test]
+    fn a_non_union_is_left_alone_by_a_guard_that_cannot_change_it() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let x0 = b.path("Х");
+        let undefined = b.undefined();
+        let is_undefined = b.bin(x0, undefined, BinaryOp::Neq);
+        let (call, x) = use_of(&mut b, "Х");
+        b.bin(is_undefined, call, BinaryOp::And);
+        assert_eq!(refined_use(&db, &b, x, db.number(None, None)), db.number(None, None));
+    }
+
     #[test]
     fn apply_guard_is_undefined_true_maps_to_undefined() {
         let db = kdb();
@@ -1948,12 +4498,65 @@ mod tests {
     }
 
     #[test]
+    fn apply_guard_value_filled_true_after_narrowing_subtracts_from_the_narrowed_set() {
+        let db = kdb();
+        let base = db.union(vec![db.string(None, false), db.undefined(), db.null()]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let mut s = NarrowState::new();
+        // An earlier check already ruled `Null` out; the base still carries it.
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            NarrowValue::Narrowed(arm_set(&db, vec![db.string(None, false), db.undefined()])),
+        );
+        tr.apply_guard(&mut s, &Guard::ValueFilled { var: Name::new("Х") }, true);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+
+        // The narrowed set has no witness left: the base must not bring them back.
+        let mut s = NarrowState::new();
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            NarrowValue::Narrowed(arm_set(&db, vec![db.string(None, false)])),
+        );
+        tr.apply_guard(&mut s, &Guard::ValueFilled { var: Name::new("Х") }, true);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
+    }
+
+    #[test]
+    fn apply_guard_not_equal_check_on_an_arm_already_absent_keeps_the_current_arms() {
+        let db = kdb();
+        let base = db.union(vec![db.number(None, None), db.string(None, false), db.undefined()]);
+        let tr = transfer_with_bases(&db, &[("Х", base)]);
+        let mut s = NarrowState::new();
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            NarrowValue::Narrowed(arm_set(
+                &db,
+                vec![db.number(None, None), db.string(None, false)],
+            )),
+        );
+        tr.apply_guard(&mut s, &Guard::IsNotUndefined { var: Name::new("Х") }, true);
+        let expected = db.union(vec![db.number(None, None), db.string(None, false)]);
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(expected));
+
+        // The same holds for a type check on a name the current set does not carry.
+        tr.apply_guard(
+            &mut s,
+            &Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Дата".to_string() },
+            true,
+        );
+        assert_eq!(overlay_type_id(&db, &s, "Х"), Some(expected));
+    }
+
+    #[test]
     fn apply_guard_value_filled_true_preserves_prior_overlay_when_no_witness() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
         let tr = transfer_with_bases(&db, &[("Х", base)]);
         let mut s = NarrowState::new();
-        s.narrowed.insert(fold_name(&Name::new("Х")), arm_set(&db, vec![db.string(None, false)]));
+        s.narrowed.insert(
+            fold_name(&Name::new("Х")),
+            NarrowValue::Narrowed(arm_set(&db, vec![db.string(None, false)])),
+        );
         tr.apply_guard(&mut s, &Guard::ValueFilled { var: Name::new("Х") }, true);
         assert_eq!(overlay_type_id(&db, &s, "Х"), Some(db.string(None, false)));
     }
@@ -1962,7 +4565,7 @@ mod tests {
     fn ty_difference_union_minus_member_collapses_to_singleton() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let arms = ty_difference(&db, base, db.string(None, false));
+        let arms = ty_difference(&db, &arm_set_from_type_id(&db, base), db.string(None, false));
         assert_eq!(type_id_of_arms(&db, &arms), db.number(None, None));
     }
 
@@ -1970,7 +4573,8 @@ mod tests {
     fn ty_difference_union_minus_missing_member_returns_whole_union() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let arms = ty_difference(&db, base, db.date(DateComponent::DateTime));
+        let arms =
+            ty_difference(&db, &arm_set_from_type_id(&db, base), db.date(DateComponent::DateTime));
         assert_eq!(type_id_of_arms(&db, &arms), base);
     }
 
@@ -1982,7 +4586,7 @@ mod tests {
             db.string(None, false),
             db.date(DateComponent::DateTime),
         ]);
-        let arms = ty_difference(&db, base, db.string(None, false));
+        let arms = ty_difference(&db, &arm_set_from_type_id(&db, base), db.string(None, false));
         let expected = db.union(vec![db.number(None, None), db.date(DateComponent::DateTime)]);
         assert_eq!(type_id_of_arms(&db, &arms), expected);
     }
@@ -1992,8 +4596,10 @@ mod tests {
         let db = kdb();
         let s = db.string(None, false);
         let n = db.number(None, None);
-        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, s, s)), db.unknown());
-        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, s, n)), db.unknown());
+        let arms = arm_set_from_type_id(&db, s);
+        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, &arms, s)), db.unknown());
+        // Nothing to subtract: the arm set stays as it is rather than collapsing to unknown.
+        assert_eq!(type_id_of_arms(&db, &ty_difference(&db, &arms, n)), s);
     }
 
     #[test]
@@ -2001,7 +4607,10 @@ mod tests {
         let db = kdb();
         let base = db.union(vec![db.string(None, false), db.undefined(), db.null()]);
         assert_eq!(
-            type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, base)),
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, base))
+            ),
             db.string(None, false)
         );
     }
@@ -2016,16 +4625,28 @@ mod tests {
             db.null(),
         ]);
         let expected = db.union(vec![db.number(None, None), db.string(None, false)]);
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, base)), expected);
+        assert_eq!(
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, base))
+            ),
+            expected
+        );
     }
 
     #[test]
-    fn ty_difference_unfilled_witnesses_non_union_collapses_to_unknown() {
+    fn ty_difference_unfilled_witnesses_single_arm_keeps_filled_and_drops_witness() {
         let db = kdb();
         let s = db.string(None, false);
         let u = db.undefined();
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, s)), db.unknown());
-        assert_eq!(type_id_of_arms(&db, &ty_difference_unfilled_witnesses(&db, u)), db.unknown());
+        let unfilled = |id| {
+            type_id_of_arms(
+                &db,
+                &ty_difference_unfilled_witnesses(&db, &arm_set_from_type_id(&db, id)),
+            )
+        };
+        assert_eq!(unfilled(s), s);
+        assert_eq!(unfilled(u), db.unknown());
     }
 
     #[test]
@@ -2042,11 +4663,50 @@ mod tests {
     fn ty_difference_chain_to_exhaustion_stays_sound() {
         let db = kdb();
         let base = db.union(vec![db.number(None, None), db.string(None, false)]);
-        let step1 = ty_difference(&db, base, db.number(None, None));
+        let step1 = ty_difference(&db, &arm_set_from_type_id(&db, base), db.number(None, None));
         assert_eq!(type_id_of_arms(&db, &step1), db.string(None, false));
-        let step1_id = db.union(step1.to_vec());
-        let step2 = ty_difference(&db, step1_id, db.string(None, false));
+        let step2 = ty_difference(&db, &step1, db.string(None, false));
         assert_eq!(type_id_of_arms(&db, &step2), db.unknown());
+    }
+
+    fn shadowed(names: &[&str]) -> FxHashSet<Name> {
+        names.iter().map(|name| fold_name(&Name::new(name))).collect()
+    }
+
+    /// `ТипЗнч(Х) = Тип("Структура")` and `ЗначениеЗаполнено(Х)`: the guards the callees name.
+    #[test]
+    fn a_guard_whose_callee_a_declaration_takes_over_is_not_stashed() {
+        let mut b = ExprBuilder::new();
+        let x = b.path("Х");
+        let type_of = b.path("ТипЗнч");
+        let lhs = b.call(type_of, vec![x]);
+        let type_ctor = b.path("Тип");
+        let literal = b.string_lit("Структура");
+        let rhs = b.call(type_ctor, vec![literal]);
+        let type_check = b.bin(lhs, rhs, BinaryOp::Eq);
+        let y = b.path("Х");
+        let filled = b.path("ЗначениеЗаполнено");
+        let value_filled = b.call(filled, vec![y]);
+
+        let db = kdb();
+        let stash = |tr: &NarrowingTransfer<'_>, expr: ExprIdx| {
+            tr.transfer_expr(ExprId::from_idx(expr), &NarrowState::new(), &b.body).pending_guard
+        };
+        let blind = transfer_no_bases(&db);
+        assert!(stash(&blind, type_check).is_some());
+        assert!(stash(&blind, value_filled).is_some());
+
+        // Either callee of the type check being taken over is enough, and the name is matched
+        // in any spelling of its case.
+        for names in [&["типзнч"][..], &["Тип"][..]] {
+            let tr = transfer_no_bases(&db).with_shadowed_guard_callees(shadowed(names));
+            assert_eq!(stash(&tr, type_check), None, "{names:?}");
+            assert!(stash(&tr, value_filled).is_some(), "{names:?}");
+        }
+        let tr =
+            transfer_no_bases(&db).with_shadowed_guard_callees(shadowed(&["ЗначениеЗаполнено"]));
+        assert_eq!(stash(&tr, value_filled), None);
+        assert!(stash(&tr, type_check).is_some());
     }
 
     #[test]
@@ -2075,6 +4735,39 @@ mod tests {
         let tr = transfer_no_bases(&db);
         let state = tr.transfer_expr(ExprId::from_idx(condition), &initial, &b.body);
         assert!(state.pending_guard.is_none());
+    }
+
+    /// A header expression is evaluated through `transfer_expr`: the condition of an `Если`, a
+    /// `Пока`, the bounds of a `Для`. A call in it that may write the name back forgets it there.
+    #[test]
+    fn transfer_expr_forgets_a_name_its_header_may_write_back() {
+        let mut b = ExprBuilder::new();
+        let condition = b.path("Условие");
+        let db = kdb();
+        let state_in = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut headers = FxHashMap::default();
+        headers.insert(condition, vec![fold_name(&Name::new("Х"))].into_boxed_slice());
+        let rebound = CallRebound { headers, ..CallRebound::default() };
+        let tr = transfer_no_bases(&db).with_call_rebound(rebound);
+        let out = tr.transfer_expr(ExprId::from_idx(condition), &state_in, &b.body);
+        assert_eq!(out.get(&Name::new("Х")), None);
+    }
+
+    /// Control: a header with no write keeps the name, and so does another header of a body that
+    /// has one.
+    #[test]
+    fn transfer_expr_keeps_a_name_no_header_write_names() {
+        let mut b = ExprBuilder::new();
+        let condition = b.path("Условие");
+        let other = b.path("Другое");
+        let db = kdb();
+        let state_in = state_with(&db, &[("Х", db.string(None, false))]);
+        let mut headers = FxHashMap::default();
+        headers.insert(condition, vec![fold_name(&Name::new("Х"))].into_boxed_slice());
+        let rebound = CallRebound { headers, ..CallRebound::default() };
+        let tr = transfer_no_bases(&db).with_call_rebound(rebound);
+        let out = tr.transfer_expr(ExprId::from_idx(other), &state_in, &b.body);
+        assert_eq!(out.get(&Name::new("Х")), Some(&[db.string(None, false)][..]));
     }
 
     #[test]
@@ -2485,7 +5178,7 @@ mod tests {
 
     struct NarrowProbe {
         db: InMemoryDb,
-        result: dataflow::DataflowResult<NarrowState>,
+        result: NarrowSolution,
         body: Body,
         then_body_path: ExprIdx,
         else_body_path: Option<ExprIdx>,
@@ -2762,6 +5455,182 @@ mod tests {
             Some(db.string(None, false)),
             "while-body Х must see the TrueBranch narrowing to Строка"
         );
+    }
+
+    #[test]
+    fn copying_after_opaque_reassignment_does_not_inherit_prior_narrowed_type() {
+        let mut b = ExprBuilder::new();
+        let x1 = b.path("Х");
+        let num = b.alloc(Expr::Literal(Literal::Number(1.0.try_into().unwrap())));
+        let s1 = b.assign(x1, num);
+
+        let x2 = b.path("Х");
+        let ctor = b
+            .alloc(Expr::New {
+                type_name: Some(Name::new("Структура")), args: Box::new([])
+            });
+        let s2 = b.assign(x2, ctor);
+
+        let y = b.path("У");
+        let x3 = b.path("Х");
+        let s3 = b.assign(y, x3);
+
+        let y_read = b.path("У");
+        let s4 = b.body.stmts_mut().alloc(Stmt::Expr(y_read));
+        b.set_top_level(vec![s1, s2, s3, s4]);
+
+        let db = kdb();
+        let mut bases = FxHashMap::default();
+        bases.insert(fold_name(&Name::new("Х")), db.number(None, None));
+        let result = narrow_own_graph(&db, b.body.clone(), bases).expect("converges");
+        assert_eq!(narrowed_type_at(&db, &result, &b.body, y_read, &Name::new("У")), None);
+    }
+
+    #[test]
+    fn subtracting_after_opaque_reassignment_does_not_resurrect_base_union() {
+        let db = kdb();
+        let union = db.union(vec![db.number(None, None), db.string(None, false)]);
+        let tr = transfer_with_bases(&db, &[("Х", union)]);
+        let mut s = NarrowState::new();
+        NarrowingTransfer::forget_name(&mut s, &Name::new("Х"));
+        tr.apply_guard(
+            &mut s,
+            &Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Число".to_string() },
+            true,
+        );
+        assert_eq!(s.get(&Name::new("Х")), None);
+    }
+
+    #[test]
+    fn same_runtime_type_folds_metadata_ref_case_and_matches_batch_query_result_with_array() {
+        let db = kdb();
+        let cfg = bsl_types::testing::RootConfigCtx;
+        let upper =
+            db.metadata_ref(bsl_types::kind::MetadataKind::CatalogRef, "Номенклатура".into(), &cfg);
+        let lower =
+            db.metadata_ref(bsl_types::kind::MetadataKind::CatalogRef, "номенклатура".into(), &cfg);
+        assert!(is_same_runtime_type(&db, upper, lower));
+
+        let union = db.union(vec![upper, db.string(None, false)]);
+        let diff = ty_difference(&db, &arm_set_from_type_id(&db, union), lower);
+        assert_eq!(type_id_of_arms(&db, &diff), db.string(None, false));
+
+        let batch = db.intern_type(TypeKind::QueryBatchResult { per_query: Arc::from([None]) });
+        let arr = db.array(None);
+        assert!(is_same_runtime_type(&db, batch, arr));
+        let batch_union = db.union(vec![batch, db.undefined()]);
+        let batch_diff = ty_difference(&db, &arm_set_from_type_id(&db, batch_union), arr);
+        assert_eq!(type_id_of_arms(&db, &batch_diff), db.undefined());
+
+        assert_eq!(checked_type_by_name(&db, "ЛюбаяСсылка"), None);
+    }
+
+    #[test]
+    fn straight_line_block_retains_linear_delta_entries() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let mut stmts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let x = b.path(&format!("Х{i}"));
+            let v = b.alloc(Expr::Literal(Literal::Undefined));
+            stmts.push(b.assign(x, v));
+        }
+        b.set_top_level(stmts);
+        let result = narrow_own_graph(&db, b.body, FxHashMap::default()).expect("converges");
+        assert!(
+            result.recorded_statement_states() <= 512,
+            "expected linear delta storage, got {}",
+            result.recorded_statement_states()
+        );
+    }
+
+    #[test]
+    fn non_converged_loop_does_not_publish_partial_narrowing() {
+        let db = kdb();
+        let mut b = ExprBuilder::new();
+        let x = b.path("Х");
+        let one = b.alloc(Expr::Literal(Literal::Bool(true)));
+        let init = b.assign(x, one);
+        let a = b.path("А");
+        let read = b.path("Х");
+        let mut loop_body = vec![b.assign(a, read)];
+        for _ in 0..3400 {
+            let flag = b.path("Ф");
+            let t = b.path("Т");
+            let v = b.undefined();
+            let s = b.assign(t, v);
+            loop_body.push(b.if_then(flag, s));
+        }
+        let x2 = b.path("Х");
+        let v2 = b.undefined();
+        loop_body.push(b.assign(x2, v2));
+        let condition = b.path("Ф");
+        let w =
+            b.body.stmts_mut().alloc(Stmt::While { condition, body: loop_body.into_boxed_slice() });
+        b.set_top_level(vec![init, w]);
+        let cfg = Arc::new(
+            cfg::CfgBuilder::new().build_graph_from_hir(b.body.body_stmts_typed(), &b.body),
+        );
+        if let Some(r) = narrow_body(&db, &b.body, cfg, FxHashMap::default()) {
+            assert_ne!(
+                narrowed_type_at(&db, &r, &b.body, read, &Name::new("Х")),
+                Some(db.boolean()),
+                "an unconverged solver must not publish the first-iteration type as proven"
+            );
+        }
+    }
+
+    #[test]
+    fn straight_line_calls_outside_try_do_not_populate_exceptional_state() {
+        let mut b = ExprBuilder::new();
+        let mut stmts = Vec::with_capacity(512);
+        for i in 0..512 {
+            let lhs = b.path(&format!("А{i}"));
+            let callee = b.path("Вызов");
+            let call = b.call(callee, vec![]);
+            stmts.push(b.assign(lhs, call));
+        }
+        b.set_top_level(stmts);
+        let db = kdb();
+        let cfg = Arc::new(
+            cfg::CfgBuilder::new().build_graph_from_hir(b.body.body_stmts_typed(), &b.body),
+        );
+        let transfer =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_cfg_metadata(&cfg, &b.body);
+        let mut solver = dataflow::DataflowSolver::new(Arc::clone(&cfg), b.body.clone(), transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(NarrowState::new());
+        let solved = solver.solve().expect("straight-line block must converge");
+        for (idx, _) in cfg.vertices() {
+            if let Some(st) = solved.block_in(idx) {
+                assert!(
+                    st.exceptional.is_none(),
+                    "block_in({idx:?}) must not track exceptional outside Try"
+                );
+            }
+            if let Some(st) = solved.block_out(idx) {
+                assert!(
+                    st.exceptional.is_none(),
+                    "block_out({idx:?}) must not track exceptional outside Try"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ty_difference_subtracts_this_object_for_matching_metadata_object_type() {
+        let db = kdb();
+        let obj = db.mk_this_object(
+            bsl_types::kind::ConfigId::Root,
+            bsl_types::facet::MdoRefFacet::new(
+                bsl_metadata::MdoType::Catalog,
+                "Номенклатура".to_string(),
+            ),
+        );
+        let checked = checked_type_by_name(&db, "СправочникОбъект.Номенклатура")
+            .expect("catalog object type must resolve");
+        let n = db.number(None, None);
+        assert_eq!(ty_difference(&db, &[obj, n], checked).as_ref(), &[n]);
     }
 }
 

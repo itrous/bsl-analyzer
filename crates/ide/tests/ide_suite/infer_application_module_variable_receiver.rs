@@ -159,3 +159,39 @@ fn a_misspelled_receiver_and_an_undeclared_bare_call_are_still_reported() {
     assert_eq!(unresolved_method_calls(&db, file_id), vec!["глМояПеремення.Метод".to_string()]);
     assert_eq!(absent_bare_calls(&db, file_id), vec!["ПроцедураПрилжения".to_string()]);
 }
+
+#[test]
+fn an_argumentless_call_cancels_narrowing_of_an_application_module_variable() {
+    use ide_db::base_db::RootQueryDb;
+
+    let text = "Процедура Тест() Экспорт\n\
+                \tЕсли ТипЗнч(глНастройки) = Тип(\"Структура\") Тогда\n\
+                \t\tПроцедураПриложения();\n\
+                \t\tА = глНастройки.ВГраница();\n\
+                \t\tБ = глНастройки;\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let (db, file_id) = setup_at(CLIENT_COMMON_MODULE, text);
+    assert!(
+        unresolved_method_calls(&db, file_id).is_empty(),
+        "an argumentless call can overwrite an exported application-module variable: {:?}",
+        unresolved_method_calls(&db, file_id)
+    );
+    let marker = "Б = глНастройки;";
+    let start = text.find(marker).expect("marker") + "Б = ".len();
+    let node = db
+        .parse(file_id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == "глНастройки"
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("глНастройки expression");
+    let ty = hir::Semantics::new(&db).type_of_expr(file_id, &node);
+    assert!(
+        !matches!(hir::Type::from_id(&db, file_id, ty).kind(), hir::TypeKind::Structure(_)),
+        "CFG narrowing must drop Структура on an application-module variable after a call"
+    );
+}

@@ -647,7 +647,7 @@ impl<'a> ValueOriginWalk<'a> {
         let Some(reaching) = self.reaching() else {
             return Proof::OPAQUE;
         };
-        let Some(defs) = self.read_definitions(&reaching, expr, &key) else {
+        let Some(defs) = self.read_definitions(&reaching, expr, name) else {
             return Proof::OPAQUE;
         };
         let mut met: Option<Proof> = None;

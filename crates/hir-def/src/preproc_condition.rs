@@ -212,8 +212,61 @@ impl PreprocCondition {
 
     /// Evaluate a single environment, fixing `Сервер` where its value depends
     /// on the infobase mode. Use the same mode for every directive in a body.
-    fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
+    pub fn eval_with(&self, env: EnvFlags, server: Option<bool>) -> Option<bool> {
         self.eval_with_symbol(&|sym| sym.eval(env, server))
+    }
+
+    /// Whether every symbol in this condition is modelled by `(EnvFlags, server)` (no
+    /// mobile-app-only, unrecognized, or malformed sub-expressions).
+    pub fn is_env_modelled(&self) -> bool {
+        match self {
+            PreprocCondition::Symbol(sym) => !matches!(
+                sym,
+                PreprocSymbol::MobileAppClient
+                    | PreprocSymbol::MobileAppServer
+                    | PreprocSymbol::MobileStandaloneServer
+                    | PreprocSymbol::Unrecognized
+            ),
+            PreprocCondition::Not(inner) => inner.is_env_modelled(),
+            PreprocCondition::And(lhs, rhs) | PreprocCondition::Or(lhs, rhs) => {
+                lhs.is_env_modelled() && rhs.is_env_modelled()
+            }
+            PreprocCondition::Unknown => false,
+        }
+    }
+
+    /// Whether this condition mentions any mobile-application runtime symbol outside `EnvFlags`.
+    pub fn mentions_mobile_app(&self) -> bool {
+        match self {
+            PreprocCondition::Symbol(sym) => matches!(
+                sym,
+                PreprocSymbol::MobileAppClient
+                    | PreprocSymbol::MobileAppServer
+                    | PreprocSymbol::MobileStandaloneServer
+            ),
+            PreprocCondition::Not(inner) => inner.mentions_mobile_app(),
+            PreprocCondition::And(lhs, rhs) | PreprocCondition::Or(lhs, rhs) => {
+                lhs.mentions_mobile_app() || rhs.mentions_mobile_app()
+            }
+            PreprocCondition::Unknown => false,
+        }
+    }
+
+    /// Evaluates this condition in one of the mobile-application runtimes outside `EnvFlags`
+    /// (`MobileAppClient`, `MobileAppServer`, or `MobileStandaloneServer`).
+    pub fn eval_mobile_app(&self, runtime: PreprocSymbol) -> Option<bool> {
+        self.eval_with_symbol(&|sym| match sym {
+            PreprocSymbol::Unrecognized => None,
+            PreprocSymbol::Client => Some(runtime == PreprocSymbol::MobileAppClient),
+            PreprocSymbol::Server => Some(matches!(
+                runtime,
+                PreprocSymbol::MobileAppServer | PreprocSymbol::MobileStandaloneServer
+            )),
+            PreprocSymbol::MobileAppClient
+            | PreprocSymbol::MobileAppServer
+            | PreprocSymbol::MobileStandaloneServer => Some(sym == runtime),
+            _ => Some(false),
+        })
     }
 
     /// The condition is false under every valuation of its symbols, whatever
@@ -280,6 +333,23 @@ impl PreprocCondition {
         let mut mask = EnvFlags::EMPTY;
         for env in remaining.iter() {
             match self.eval_in_mode(env, server) {
+                Some(true) => {
+                    mask = mask | env;
+                    *remaining = remaining.without(env);
+                }
+                Some(false) => {}
+                None => mask = mask | env,
+            }
+        }
+        mask
+    }
+
+    /// Like [`Self::possible_branch`], evaluated under a fixed infobase mode
+    /// (`server = true` for file-mode server execution or `server = false`).
+    pub fn possible_branch_in_mode(&self, remaining: &mut EnvFlags, server: bool) -> EnvFlags {
+        let mut mask = EnvFlags::EMPTY;
+        for env in remaining.iter() {
+            match self.eval_with(env, Some(server)) {
                 Some(true) => {
                     mask = mask | env;
                     *remaining = remaining.without(env);

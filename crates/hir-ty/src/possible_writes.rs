@@ -10,7 +10,7 @@ use bsl_platform::ParamPassing;
 use dataflow::reaching_defs::{DefSite, Definition, ReachingDefsResult, WriteEventKind};
 use hir_def::body::events::{for_each_expr_child, EvalPoint};
 use hir_def::body::Body;
-use hir_def::hir::Expr;
+use hir_def::hir::{Expr, ExprIdx};
 use hir_def::{ExprId, IdConversion, StmtId};
 
 use crate::db::HirDatabase;
@@ -62,9 +62,18 @@ pub(crate) fn argument_rebinding(passing: Option<ParamPassing>) -> Rebinding {
 }
 
 /// Whether a possible write made at the point that evaluates `read` may happen before it.
-/// The calls of one point are not ordered, so any call may write first, except one holding
-/// the read: it writes only after its arguments are read. `Выполнить` runs after its own
-/// expression.
+/// The calls of one point are not ordered, so any call may write first, with four exceptions:
+/// 1. A call holding the read writes only after its arguments are read.
+/// 2. A call sitting in the arguments of a call whose RECEIVER holds the read runs after the read:
+///    measured in a live 8.3.27 server context, `ТЗ.Добавить().Установить(0, ТЗ.Количество())`
+///    stores 1, so the row the receiver call added already existed when the argument was
+///    evaluated, while taking the count into a variable beforehand stores 0. Nothing is measured
+///    about the order among the arguments of one call, so a read in an argument still treats its
+///    sibling arguments as possibly written first.
+/// 3. In lazy `И`/`ИЛИ`, a call in the right operand runs only after the left operand.
+/// 4. In `?(Усл, А, Б)`, calls in `А`/`Б` run only after `Усл`, and `А` and `Б` never both run.
+///
+/// `Выполнить` runs after its own expression.
 pub(crate) fn may_write_before(
     body: &Body,
     defs: &ReachingDefsResult,
@@ -75,20 +84,127 @@ pub(crate) fn may_write_before(
         return false;
     };
     match defs.write(id).map(|write| write.kind) {
-        Some(WriteEventKind::Argument { call, .. }) => !expr_contains(body, call, read),
+        Some(WriteEventKind::Argument { call, .. }) => {
+            !expr_contains(body, call, read) && !cannot_write_before_read(body, call, read)
+        }
         Some(WriteEventKind::Execute) | None => false,
     }
 }
 
-fn expr_contains(body: &Body, root: ExprId, target: ExprId) -> bool {
+/// Whether `call` cannot run before `read` within the same evaluation point:
+/// - `call` sits in the arguments of a method call whose receiver holds `read`;
+/// - `call` sits in the right operand of `И`/`ИЛИ` whose left operand holds `read`;
+/// - `call` sits in a branch of `?` whose condition or opposite branch holds `read`.
+///
+/// Computed in a single linear post-order walk over the expression root covering `read`.
+pub(crate) fn cannot_write_before_read(body: &Body, call: ExprId, read: ExprId) -> bool {
+    let root = crate::narrow::containing_expr_root(body, read.to_idx());
+    cannot_write_before_read_in_expr(body, root, call, read)
+}
+
+/// Linear post-order variant of [`cannot_write_before_read`] when the caller already knows
+/// the expression subtree `root` covering `read`.
+pub(crate) fn cannot_write_before_read_in_expr(
+    body: &Body,
+    root: ExprIdx,
+    call: ExprId,
+    read: ExprId,
+) -> bool {
+    scan_eval_order(body, root, call.to_idx(), read.to_idx()).2
+}
+
+/// Returns `(contains_call, contains_read, call_strictly_after_read)` for `node`.
+fn scan_eval_order(body: &Body, node: ExprIdx, call: ExprIdx, read: ExprIdx) -> (bool, bool, bool) {
+    use hir_def::hir::BinaryOp;
+
+    let mut has_call = node == call;
+    let mut has_read = node == read;
+    let mut ordered = false;
+
+    match body.expr_idx(node) {
+        Expr::MethodCall { receiver, args, .. } => {
+            let (rc, rr, ro) = scan_eval_order(body, *receiver, call, read);
+            has_call |= rc;
+            has_read |= rr;
+            ordered |= ro;
+            let mut args_call = false;
+            for &arg in args.iter() {
+                let (ac, ar, ao) = scan_eval_order(body, arg, call, read);
+                args_call |= ac;
+                has_call |= ac;
+                has_read |= ar;
+                ordered |= ao;
+            }
+            if rr && args_call {
+                ordered = true;
+            }
+        }
+        Expr::Call { callee, args } => {
+            let (cc, cr, co, base_has_read) = match body.expr_idx(*callee) {
+                Expr::Field { base, .. } => {
+                    let (bc, br, bo) = scan_eval_order(body, *base, call, read);
+                    (bc || *callee == call, br || *callee == read, bo, br)
+                }
+                _ => {
+                    let (cc, cr, co) = scan_eval_order(body, *callee, call, read);
+                    (cc, cr, co, false)
+                }
+            };
+            has_call |= cc;
+            has_read |= cr;
+            ordered |= co;
+            let mut args_call = false;
+            for &arg in args.iter() {
+                let (ac, ar, ao) = scan_eval_order(body, arg, call, read);
+                args_call |= ac;
+                has_call |= ac;
+                has_read |= ar;
+                ordered |= ao;
+            }
+            if base_has_read && args_call {
+                ordered = true;
+            }
+        }
+        Expr::BinaryOp { lhs, rhs, op: BinaryOp::And | BinaryOp::Or } => {
+            let (lc, lr, lo) = scan_eval_order(body, *lhs, call, read);
+            let (rc, rr, ro) = scan_eval_order(body, *rhs, call, read);
+            has_call |= lc | rc;
+            has_read |= lr | rr;
+            ordered |= lo | ro | (lr && rc);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            let (cc, cr, co) = scan_eval_order(body, *condition, call, read);
+            let (tc, tr, to) = scan_eval_order(body, *then_expr, call, read);
+            let (ec, er, eo) = scan_eval_order(body, *else_expr, call, read);
+            has_call |= cc | tc | ec;
+            has_read |= cr | tr | er;
+            ordered |= co | to | eo | (cr && (tc || ec)) | (tr && ec) | (er && tc);
+        }
+        _ => {
+            for_each_expr_child(body, node, &mut |child| {
+                let (cc, cr, co) = scan_eval_order(body, child, call, read);
+                has_call |= cc;
+                has_read |= cr;
+                ordered |= co;
+            });
+        }
+    }
+    (has_call, has_read, ordered)
+}
+
+fn expr_contains_idx(body: &Body, root: ExprIdx, target: ExprIdx) -> bool {
     if root == target {
         return true;
     }
     let mut found = false;
-    for_each_expr_child(body, root.to_idx(), &mut |child| {
-        found = found || expr_contains(body, ExprId::from_idx(child), target);
+    for_each_expr_child(body, root, &mut |child| {
+        found = found || expr_contains_idx(body, child, target);
     });
     found
+}
+
+fn expr_contains(body: &Body, root: ExprId, target: ExprId) -> bool {
+    expr_contains_idx(body, root.to_idx(), target.to_idx())
 }
 
 /// The definitions of `key` that reach `read` in statement `stmt`, with the possible writes its

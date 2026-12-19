@@ -1089,7 +1089,7 @@ fn dataflow_writes_point_scan_answers_what_per_name_queries_ask() {
         asked.sort();
         assert_eq!(scanned, asked, "the point scan and the per-name queries agree");
         assert!(
-            scanned.iter().all(|var| var.as_str() == var.fold_lower()),
+            scanned.iter().all(|var| var.as_str() == fold_lower_per_char(var)),
             "the scan hands out folded keys"
         );
     }

@@ -10,7 +10,7 @@
 
 use cfg_types::{BindingId, ExprId, IdConversion, StmtId};
 use rustc_hash::{FxHashMap, FxHashSet};
-use stdx::case::CaseExt;
+use stdx::case::fold_lower_per_char;
 
 use crate::body::Body;
 use crate::hir::{Expr, ExprIdx, Stmt, StmtIdx};
@@ -127,10 +127,12 @@ impl BodyEvents {
         let mut names: Vec<String> = body
             .exprs_iter()
             .filter_map(|(_, expr)| match expr {
-                Expr::Path(name) => Some(name.as_str().fold_lower()),
+                Expr::Path(name) => Some(fold_lower_per_char(name.as_str())),
                 _ => None,
             })
-            .chain(body.bindings_iter().map(|(_, binding)| binding.name.as_str().fold_lower()))
+            .chain(
+                body.bindings_iter().map(|(_, binding)| fold_lower_per_char(binding.name.as_str())),
+            )
             .collect();
         names.sort_unstable();
         names.dedup();

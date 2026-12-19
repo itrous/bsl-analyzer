@@ -514,7 +514,7 @@ fn lookup_on_form_control(
     })
 }
 
-pub fn platform_type_key_id(db: &dyn TypeKernelDb, id: TypeId) -> Option<String> {
+pub fn platform_type_key_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> Option<String> {
     match db.lookup_type(id) {
         TypeKind::Array(_) => Some("Array".to_string()),
         TypeKind::Structure(_) => Some("Structure".to_string()),

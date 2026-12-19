@@ -793,4 +793,35 @@ fn attested_ordinary_form_surfaces_judge_calls_and_reads_against_main_attribute_
         hir::ReplacementApplicability::Unavailable,
         "an owner-module export must make the bare global replacement unavailable"
     );
+
+    // 19. An ordinary form's owner module exporting `ТипЗнч` shadows the platform built-in in
+    //     narrowing guards as well.
+    let (db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        "Процедура Тест(Х)\n    Если ТипЗнч(Х) = Тип(\"Структура\") Тогда\n        Х.НесуществующийМетод();\n    КонецЕсли;\nКонецПроцедуры\n",
+        &[(
+            DATA_PROCESSOR_OBJECT_MODULE,
+            "Функция ТипЗнч(Знач П) Экспорт\n    Возврат Тип(\"Структура\");\nКонецФункции\n",
+        )],
+    );
+    assert!(
+        unresolved_method_calls(&db, file_id).is_empty(),
+        "an owner-module export named ТипЗнч must not be treated as the platform type check"
+    );
+
+    // 20. An ordinary form whose owner object module is unreadable cannot prove that `ТипЗнч`
+    //     is the platform built-in rather than an owner-module export.
+    let (mut db, file_id) = setup_at_with(
+        TYPED_READ_FORM_MODULE,
+        "Процедура Тест(Х)\n    Если ТипЗнч(Х) = Тип(\"Структура\") Тогда\n        Х.НесуществующийМетод();\n    КонецЕсли;\nКонецПроцедуры\n",
+        &[(
+            DATA_PROCESSOR_OBJECT_MODULE,
+            "Функция ТипЗнч(Знач П) Экспорт\n    Возврат Тип(\"Структура\");\nКонецФункции\n",
+        )],
+    );
+    db.set_file_unreadable(FileId::from_raw(200));
+    assert!(
+        unresolved_method_calls(&db, file_id).is_empty(),
+        "an unreadable owner object module must withhold platform guard proof"
+    );
 }

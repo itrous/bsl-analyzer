@@ -261,6 +261,14 @@ mod tests {
                 preproc_env: crate::execution_env::EnvFlags::ALL,
                 preproc_undecided: crate::execution_env::EnvFlags::EMPTY,
                 preproc_contradiction: false,
+                preproc_server_true: crate::execution_env::initial_server_mode_envs(
+                    crate::execution_env::EnvFlags::ALL,
+                )
+                .0,
+                preproc_server_false: crate::execution_env::initial_server_mode_envs(
+                    crate::execution_env::EnvFlags::ALL,
+                )
+                .1,
                 preproc_modes: crate::execution_env::ModeEnvs::ALL,
                 docs: None,
                 return_type_ref: None,

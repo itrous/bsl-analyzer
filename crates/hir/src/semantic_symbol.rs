@@ -9,7 +9,7 @@ use hir_def::{
     BindingId, DefDatabase, DefWithBodyId, ExprId, LowerResultAt, MethodId, MethodIdInput,
     MethodKey, MethodOffset, ModuleId, VariableId,
 };
-use hir_ty::narrow::{NarrowExprIndex, NarrowState};
+use hir_ty::narrow::{NarrowExprIndex, NarrowSolution};
 use hir_ty::{db::HirDatabase, ImplicitLocalInfo};
 use rustc_hash::FxHashMap;
 use stdx::case::{fold_lower_per_char, CaseExt};
@@ -155,7 +155,7 @@ pub struct FileSymbolCtx<'db, DB: HirDatabase + base_db::RootQueryDb> {
     narrow_cache: RefCell<FxHashMap<DefWithBodyId, NarrowEntry>>,
 }
 
-type NarrowEntry = Option<(Arc<dataflow::DataflowResult<NarrowState>>, Arc<NarrowExprIndex>)>;
+type NarrowEntry = Option<(Arc<NarrowSolution>, Arc<NarrowExprIndex>)>;
 
 /// The token that names the receiver, when the receiver is name-shaped.
 ///

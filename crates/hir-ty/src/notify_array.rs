@@ -19,7 +19,7 @@ use hir_def::Name;
 use intern::NormName;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
-use stdx::case::{eq_ignore_case, CaseExt};
+use stdx::case::eq_ignore_case;
 
 use crate::call_resolution::{
     CallParamMode, CallRejection, CallSelection, CandidateApplicability, CandidateDisposition,
@@ -498,7 +498,7 @@ fn add_folded_spelling(
     if !tracked.contains_key(&normalized) {
         return true;
     }
-    let key = SmolStr::new(name.as_str().fold_lower());
+    let key = SmolStr::new(normalized.as_str());
     let names = folded.entry(key).or_default();
     if !names.contains(&normalized) {
         names.push(normalized);

@@ -607,6 +607,17 @@ pub fn conditional_env_info(
     conditional_env_where(tree, |node| node.contains_range(range))
 }
 
+/// Like [`conditional_env_info`], also returning the environments compatible
+/// with `Сервер = true` and `Сервер = false` respectively.
+pub fn conditional_env_modes(
+    tree: &crate::conditional_tree::ConditionalTree,
+    range: text_size::TextRange,
+) -> (EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags) {
+    let (definite, undecided, contradiction, modes) = declaration_envs(tree, range);
+    let (all_st, all_sf) = initial_server_mode_envs(EnvFlags::ALL);
+    (definite, undecided, contradiction, modes.possible[1] & all_st, modes.possible[0] & all_sf)
+}
+
 /// [`conditional_env`] for a cursor point, with half-open containment: the
 /// position right after `#КонецЕсли` is already outside the chain.
 pub fn conditional_env_at(
@@ -614,6 +625,15 @@ pub fn conditional_env_at(
     offset: text_size::TextSize,
 ) -> EnvFlags {
     conditional_env_where(tree, |node| node.contains(offset)).0
+}
+
+/// Initial `(server_true, server_false)` masks for a given set of possible environments.
+pub fn initial_server_mode_envs(possible: EnvFlags) -> (EnvFlags, EnvFlags) {
+    const CAN_HAVE_SERVER_TRUE: EnvFlags = EnvFlags::SERVER
+        .union(EnvFlags::THICK_CLIENT_MANAGED)
+        .union(EnvFlags::THICK_CLIENT_ORDINARY)
+        .union(EnvFlags::EXTERNAL_CONNECTION);
+    (possible & CAN_HAVE_SERVER_TRUE, possible.without(EnvFlags::SERVER))
 }
 
 fn conditional_env_where(

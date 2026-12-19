@@ -19,7 +19,7 @@ use text_size::TextRange;
 
 use crate::conditional_tree::ConditionalTree;
 use crate::docs::{compute_variable_docs_with_node, MethodDocs, VariableDocs};
-use crate::execution_env::{declaration_envs, EnvFlags, ModeEnvs};
+use crate::execution_env::{declaration_envs, initial_server_mode_envs, EnvFlags, ModeEnvs};
 use crate::item_tree::{AnnotationKind, ItemTree, ModItem, Param};
 use crate::ty::doc_types::{parse_method_doc_types, MethodTypeHints};
 use crate::type_ref::TypeRef;
@@ -66,6 +66,10 @@ pub struct MethodDecl {
     /// Whether any enclosing module-level `#Если`/`#ИначеЕсли` condition is a
     /// boolean contradiction (false under every valuation of its symbols).
     pub preproc_contradiction: bool,
+    /// Environments admitted by enclosing module-level `#Если` regions when `Сервер = true`.
+    pub preproc_server_true: EnvFlags,
+    /// Environments admitted by enclosing module-level `#Если` regions when `Сервер = false`.
+    pub preproc_server_false: EnvFlags,
     /// Availability when `Сервер` must agree between declaration and use.
     pub preproc_modes: ModeEnvs,
     pub docs: Option<Arc<MethodDocs>>,
@@ -79,6 +83,7 @@ pub struct VariableDecl {
     pub name: Name,
     pub is_export: bool,
     pub directives: Box<[AnnotationKind]>,
+    pub preproc_contradiction: bool,
     pub docs: Option<Arc<VariableDocs>>,
 }
 
@@ -211,7 +216,7 @@ impl ModuleInterface {
                         method.is_export(),
                         method.params(),
                         method.annotations().iter().map(|a| a.kind).collect(),
-                        preproc_env(conditionals, method.source_range()),
+                        preproc_env_modes(conditionals, method.source_range()),
                         docs,
                     );
                     interface.push_method(decl);
@@ -231,11 +236,14 @@ impl ModuleInterface {
                             &comment_runs,
                         ),
                     };
+                    let (_, _, var_contradiction, _, _, _) =
+                        preproc_env_modes(conditionals, var.source_range);
                     let decl = VariableDecl {
                         id: variable_id,
                         name: var.name.clone(),
                         is_export: var.is_export,
                         directives: var.annotations.iter().map(|a| a.kind).collect(),
+                        preproc_contradiction: var_contradiction,
                         docs,
                     };
                     interface.push_variable(local_id, decl);
@@ -254,12 +262,14 @@ impl ModuleInterface {
         is_export: bool,
         params: &[Param],
         directives: Box<[AnnotationKind]>,
-        (preproc_env, preproc_undecided, preproc_contradiction, preproc_modes): (
-            EnvFlags,
-            EnvFlags,
-            bool,
-            ModeEnvs,
-        ),
+        (
+            preproc_env,
+            preproc_undecided,
+            preproc_contradiction,
+            preproc_server_true,
+            preproc_server_false,
+            preproc_modes,
+        ): (EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags, ModeEnvs),
         docs: Option<Arc<MethodDocs>>,
     ) -> MethodDecl {
         let hints = docs.as_deref().and_then(|d| parse_method_doc_types(&d.raw));
@@ -273,6 +283,8 @@ impl ModuleInterface {
             preproc_env,
             preproc_undecided,
             preproc_contradiction,
+            preproc_server_true,
+            preproc_server_false,
             preproc_modes,
             return_type_ref: hints.as_ref().map(|h| h.ret.clone()),
             docs,
@@ -382,6 +394,7 @@ impl ModuleInterface {
             match item {
                 ModItem::Procedure(_) | ModItem::Function(_) => {
                     let method = item_tree.method_item(item).expect("a method item");
+                    let (st, sf) = crate::execution_env::initial_server_mode_envs(EnvFlags::ALL);
                     let decl = Self::method_decl(
                         MethodId { module: module_id, local_id: method.key() },
                         method.name(),
@@ -389,7 +402,7 @@ impl ModuleInterface {
                         method.is_export(),
                         method.params(),
                         method.annotations().iter().map(|a| a.kind).collect(),
-                        (EnvFlags::ALL, EnvFlags::EMPTY, false, ModeEnvs::ALL),
+                        (EnvFlags::ALL, EnvFlags::EMPTY, false, st, sf, ModeEnvs::ALL),
                         None,
                     );
                     interface.push_method(decl);
@@ -401,6 +414,7 @@ impl ModuleInterface {
                         name: var.name.clone(),
                         is_export: var.is_export,
                         directives: var.annotations.iter().map(|a| a.kind).collect(),
+                        preproc_contradiction: false,
                         docs: None,
                     };
                     interface.push_variable(local_id, decl);
@@ -426,15 +440,27 @@ impl ModuleInterface {
     }
 }
 
-/// [`MethodDecl::preproc_env`], [`MethodDecl::preproc_undecided`], and
-/// [`MethodDecl::preproc_contradiction`].
-fn preproc_env(
+/// [`MethodDecl::preproc_env`], [`MethodDecl::preproc_undecided`],
+/// [`MethodDecl::preproc_contradiction`], [`MethodDecl::preproc_server_true`], and
+/// [`MethodDecl::preproc_server_false`].
+fn preproc_env_modes(
     conditionals: Option<&ConditionalTree>,
     range: TextRange,
-) -> (EnvFlags, EnvFlags, bool, ModeEnvs) {
+) -> (EnvFlags, EnvFlags, bool, EnvFlags, EnvFlags, ModeEnvs) {
+    let (all_st, all_sf) = initial_server_mode_envs(EnvFlags::ALL);
     match conditionals {
-        Some(tree) if !tree.is_empty() => declaration_envs(tree, range),
-        _ => (EnvFlags::ALL, EnvFlags::EMPTY, false, ModeEnvs::ALL),
+        Some(tree) if !tree.is_empty() => {
+            let (definite, undecided, contradiction, modes) = declaration_envs(tree, range);
+            (
+                definite,
+                undecided,
+                contradiction,
+                modes.possible[1] & all_st,
+                modes.possible[0] & all_sf,
+                modes,
+            )
+        }
+        _ => (EnvFlags::ALL, EnvFlags::EMPTY, false, all_st, all_sf, ModeEnvs::ALL),
     }
 }
 
@@ -611,7 +637,14 @@ pub fn module_variable_names_query<'db>(
     file_id_input: base_db::FileIdInput<'db>,
 ) -> Arc<FxHashSet<NormName>> {
     let module_id = ModuleId::new(file_id_input.file_id(db));
-    Arc::new(db.module_interface_ref(module_id).variables_by_name.keys().copied().collect())
+    let interface = db.module_interface_ref(module_id);
+    Arc::new(
+        interface
+            .variables()
+            .filter(|v| !v.preproc_contradiction)
+            .map(|v| NormName::intern(v.name.as_str()))
+            .collect(),
+    )
 }
 
 fn name_set_heap(v: &Arc<FxHashSet<NormName>>) -> usize {

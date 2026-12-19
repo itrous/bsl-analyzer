@@ -482,3 +482,27 @@ fn body_edit_stays_local_beyond_the_old_retention_cap() {
         assert!(validate >= expected, "{family}: expected {expected} validations, got {validate}");
     }
 }
+
+#[test]
+fn guard_call_in_another_method_keeps_arg_diagnostics_local() {
+    use hir::HirDatabase;
+
+    let mut stand = Stand::new();
+    let text = "Процедура А(Х)\n\
+        Т = ТипЗнч(Х);\n\
+        КонецПроцедуры\n\
+        Процедура Б(Х)\n\
+        Т = ТипЗнч(Х);\n\
+        Н = 1;\n\
+        КонецПроцедуры\n";
+    stand.db.set_file_text(stand.file_id, text);
+    let _ = stand.db.arg_diagnostics(stand.file_id);
+    stand.db.salsa_events_reset();
+    stand.db.set_file_text(stand.file_id, &text.replace("Н = 1", "Н = 2"));
+    let _ = stand.db.arg_diagnostics(stand.file_id);
+    let (execute, _) = stand.churn("method_arg_diagnostics_query");
+    assert_eq!(
+        execute, 1,
+        "editing method Б must re-execute method_arg_diagnostics_query only for Б, got {execute}"
+    );
+}
