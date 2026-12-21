@@ -587,7 +587,7 @@ fn worktree_graph_status_during_publication_is_structured_without_retrying() {
 
 #[test]
 fn worktree_read_syntax_and_opener_respect_source_pause() {
-    with_saved_module(None, |_, session, _pool, path| {
+    with_saved_module(None, |_, session, pool, path| {
         struct Unregister(PathBuf);
         impl Drop for Unregister {
             fn drop(&mut self) {
@@ -607,6 +607,9 @@ fn worktree_read_syntax_and_opener_respect_source_pause() {
             None,
             "worktree syntax read must defer while source_pause is active"
         );
+        // Hold the publication permits so the background worker does not drain pending
+        // before we assert that both paths were queued during the pause.
+        let busy = [pool.acquire(|| false).unwrap(), pool.acquire(|| false).unwrap()];
         let started = std::time::Instant::now();
         assert!(
             matches!(view.refresh(path), WorkspaceRead::Busy),
@@ -614,7 +617,6 @@ fn worktree_read_syntax_and_opener_respect_source_pause() {
         );
         assert!(started.elapsed() < Duration::from_secs(2), "refresh blocked during pause");
         let second = path.with_file_name("Second.bsl");
-        fs::write(&second, "Procedure Second()\nEndProcedure\n").unwrap();
         assert!(matches!(view.refresh(&second), WorkspaceRead::Busy));
         {
             let pending = lock_recover(&view.control.pending);
@@ -623,6 +625,7 @@ fn worktree_read_syntax_and_opener_respect_source_pause() {
                 "subsequent saves during pause must still queue for reconciliation"
             );
         }
+        drop(busy);
         let opener = view.control.opener().unwrap();
         assert!(
             opener.open_unless_paused(path).unwrap().is_none(),

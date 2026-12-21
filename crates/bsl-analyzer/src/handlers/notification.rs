@@ -1066,6 +1066,17 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
     let uri = params.text_document.uri;
 
     let Ok(_disk_read) = state.prepare_disk_read() else {
+        if let Some(owner) = state.analysis_host.owner() {
+            if owner.is_worktree() {
+                if let Ok(path) = uri.to_file_path() {
+                    if !project_model::is_bsl_source_path(&path)
+                        || owner.permits_worktree_document(&path).unwrap_or(false)
+                    {
+                        owner.notify_changed_path(&path);
+                    }
+                }
+            }
+        }
         state.metadata_rename.buffers_deferred = true;
         state.enqueue_pending_diagnostics(uri);
         state.request_scope_rebuild();

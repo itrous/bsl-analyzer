@@ -278,6 +278,8 @@ type ThreadCancelHook = std::rc::Rc<dyn Fn() -> bool>;
 thread_local! {
     static THREAD_CANCEL: std::cell::RefCell<Vec<(u64, ThreadCancelHook)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_CANCEL_IDS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static NEXT_THREAD_CANCEL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
@@ -316,12 +318,43 @@ pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuar
 }
 
 fn cancel_requested() -> bool {
-    let hooks: Vec<ThreadCancelHook> = THREAD_CANCEL.with(|slot| {
+    struct ActiveGuard(u64);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            let id = self.0;
+            ACTIVE_CANCEL_IDS.with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(index) = active.iter().rposition(|entry| *entry == id) {
+                    active.remove(index);
+                }
+            });
+        }
+    }
+
+    let hooks: Vec<(u64, ThreadCancelHook)> = THREAD_CANCEL.with(|slot| {
         // Snapshot handles under a short shared borrow so hooks can unwind or drop
         // guards reentrantly without losing outer registrations or reviving removed ones.
-        slot.borrow().iter().map(|(_, hook)| std::rc::Rc::clone(hook)).collect()
+        slot.borrow().iter().map(|(id, hook)| (*id, std::rc::Rc::clone(hook))).collect()
     });
-    hooks.iter().any(|hook| hook())
+    for (id, hook) in hooks {
+        let already_active = ACTIVE_CANCEL_IDS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&id) {
+                true
+            } else {
+                active.push(id);
+                false
+            }
+        });
+        if already_active {
+            continue;
+        }
+        let _active = ActiveGuard(id);
+        if hook() {
+            return true;
+        }
+    }
+    false
 }
 thread_local! {
     static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
@@ -3489,6 +3522,13 @@ mod tests {
         slot.set(Some(with_thread_cancel(|| true)));
         drop(slot);
         drop(outer);
+        assert!(!cancel_requested());
+
+        // A hook that re-enters read_gate on the same thread must not recurse into itself.
+        let _self_reentrant = with_thread_cancel(|| {
+            let _ = cancel_requested();
+            false
+        });
         assert!(!cancel_requested());
     }
 }

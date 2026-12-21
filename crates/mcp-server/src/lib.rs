@@ -2416,12 +2416,6 @@ impl McpServer {
                     |db: &ide::RootDatabaseImpl,
                      workspace: ide::ProviderState,
                      roots: Option<&bsl_search::WorkspaceRoots>| {
-                        let _cancel_gate = index.is_some().then(|| {
-                            let cancel = std::sync::Arc::clone(session.cancel());
-                            stdx::read_gate::with_thread_cancel(move || {
-                                cancel.is_cancelled() || cancel.disk_superseded()
-                            })
-                        });
                         tools::graph::resolve(db, workspace, &*source, roots, &query, limit)
                     };
 
@@ -3004,12 +2998,6 @@ impl McpServer {
                                 resident.warm_module_members(&warm_cancel)
                             });
                             let answer = session.read(|resident, analysis, _generation| {
-                                let _cancel_gate = index.is_some().then(|| {
-                                    let cancel = std::sync::Arc::clone(session.cancel());
-                                    stdx::read_gate::with_thread_cancel(move || {
-                                        cancel.is_cancelled() || cancel.disk_superseded()
-                                    })
-                                });
                                 let db = analysis.database();
                                 let query = ide::NameQuery::new(
                                     symbol,
@@ -3025,11 +3013,6 @@ impl McpServer {
                             match answer {
                                 ResidentOutcome::Ready(mut answer, _) => {
                                     if let Some(index) = &index {
-                                        let cancel = std::sync::Arc::clone(session.cancel());
-                                        let _cancel_gate =
-                                            stdx::read_gate::with_thread_cancel(move || {
-                                                cancel.is_cancelled() || cancel.disk_superseded()
-                                            });
                                         index.graph.project_candidates(
                                             &mut answer.candidates,
                                             &index.files,
@@ -3159,12 +3142,6 @@ impl McpServer {
                     // its chunks, and takes a request handle of its own for each phase.
                     let read = || {
                         session.read_fanout(|resident, _generation| {
-                            let _cancel_gate = index.is_some().then(|| {
-                                let cancel = std::sync::Arc::clone(&cancel);
-                                stdx::read_gate::with_thread_cancel(move || {
-                                    cancel.is_cancelled() || cancel.disk_superseded()
-                                })
-                            });
                             let params = tools::references::Params {
                                 symbol: p.symbol.as_deref(),
                                 anchor_root_id: p.anchor_root_id.as_deref(),
