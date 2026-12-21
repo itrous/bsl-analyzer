@@ -480,6 +480,7 @@ enum ModulePathType {
     ExchangePlan,
     ExternalDataSource,
     Constant,
+    Queue,
 }
 
 impl ModulePathType {
@@ -503,6 +504,7 @@ impl ModulePathType {
             ModulePathType::ExchangePlan => ManagerType::ExchangePlans,
             ModulePathType::ExternalDataSource => ManagerType::ExternalDataSources,
             ModulePathType::Constant => ManagerType::Constants,
+            ModulePathType::Queue => ManagerType::Queues,
         })
     }
 
@@ -526,6 +528,7 @@ impl ModulePathType {
             MdoType::ExchangePlan => ModulePathType::ExchangePlan,
             MdoType::ExternalDataSource => ModulePathType::ExternalDataSource,
             MdoType::Constant => ModulePathType::Constant,
+            MdoType::Queue => ModulePathType::Queue,
             _ => return None,
         })
     }
@@ -550,6 +553,7 @@ impl ModulePathType {
             ModulePathType::ExchangePlan => MdoType::ExchangePlan,
             ModulePathType::ExternalDataSource => MdoType::ExternalDataSource,
             ModulePathType::Constant => MdoType::Constant,
+            ModulePathType::Queue => MdoType::Queue,
         })
     }
 }

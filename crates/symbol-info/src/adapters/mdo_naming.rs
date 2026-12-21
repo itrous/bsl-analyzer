@@ -20,6 +20,8 @@ pub(super) fn russian_plural(mdo_type: MdoType) -> &'static str {
         ExchangePlan => "ПланыОбмена",
         ExternalDataSource => "ВнешниеИсточникиДанных",
         Constant => "Константы",
+        Queue => "Очереди",
+        PaletteColor => "ЦветаПалитры",
         ExternalDataProcessor
         | ExternalReport
         | CommonModule

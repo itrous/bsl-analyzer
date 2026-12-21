@@ -62,12 +62,57 @@ fn lookup_manager_field_inner(
     }
 }
 
+fn is_builtin_palette_color(name: &str) -> bool {
+    const BUILTINS: &[&str] = &[
+        "синий",
+        "blue",
+        "первыйбрендовый",
+        "firstbrand",
+        "серый",
+        "gray",
+        "зеленый",
+        "зелёный",
+        "green",
+        "голубой",
+        "lightblue",
+        "оранжевый",
+        "orange",
+        "розовый",
+        "pink",
+        "сиреневый",
+        "purple",
+        "красный",
+        "red",
+        "второйбрендовый",
+        "secondbrand",
+        "фиолетовый",
+        "violet",
+        "желтый",
+        "жёлтый",
+        "yellow",
+    ];
+    let lower = stdx::case::CaseExt::fold_lower(name);
+    BUILTINS.contains(&lower.as_str())
+        || bsl_platform::PlatformData::instance().get_type_properties("PaletteColors").iter().any(
+            |p| {
+                stdx::case::eq_ignore_case(&p.name, name)
+                    || stdx::case::eq_ignore_case(&p.english_name, name)
+            },
+        )
+}
+
 fn promote_collection_member(
     db: &dyn TypeKernelDb,
     resolver: &dyn ObjectResolver,
     kind: MdoType,
     mdo_name: &Name,
 ) -> Option<ManagerMemberInfo> {
+    if kind == MdoType::PaletteColor {
+        let exists = collection_member_exists(resolver, kind, mdo_name.as_str())
+            || is_builtin_palette_color(mdo_name.as_str());
+        return exists
+            .then(|| ManagerMemberInfo { ty: db.platform_object("Цвет".to_string()) });
+    }
     collection_member_exists(resolver, kind, mdo_name.as_str()).then(|| ManagerMemberInfo {
         ty: db.object_manager(kind, mdo_name.as_str().to_string(), &RootConfigCtx),
     })

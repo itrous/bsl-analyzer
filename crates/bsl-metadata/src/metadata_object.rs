@@ -27,6 +27,8 @@ pub enum MdoType {
     Constant,
     DataProcessor,
     Report,
+    Queue,
+    PaletteColor,
     /// An external data processor (`ВнешняяОбработка`): an EPF export analyzed as
     /// its own source root. Like the reference-less kinds below it never surfaces
     /// in [`MdoType::all`] or as a manager collection — `ВнешниеОбработки` is the
@@ -99,6 +101,8 @@ impl FromStr for MdoType {
                 Ok(Self::ExternalReport)
             }
             "отчет" | "отчёт" | "report" => Ok(Self::Report),
+            "очередь" | "queue" => Ok(Self::Queue),
+            "цветпалитры" | "palettecolor" => Ok(Self::PaletteColor),
             "общиймодуль" | "commonmodule" => Ok(Self::CommonModule),
             "подписканасобытие" | "eventsubscription" => {
                 Ok(Self::EventSubscription)
@@ -143,6 +147,8 @@ impl MdoType {
             Self::Constant => "Константа",
             Self::DataProcessor => "Обработка",
             Self::Report => "Отчет",
+            Self::Queue => "Очередь",
+            Self::PaletteColor => "ЦветПалитры",
             Self::ExternalDataProcessor => "ВнешняяОбработка",
             Self::ExternalReport => "ВнешнийОтчет",
             Self::CommonModule => "ОбщийМодуль",
@@ -171,6 +177,8 @@ impl MdoType {
             Self::Constant => "Constant",
             Self::DataProcessor => "DataProcessor",
             Self::Report => "Report",
+            Self::Queue => "Queue",
+            Self::PaletteColor => "PaletteColor",
             Self::ExternalDataProcessor => "ExternalDataProcessor",
             Self::ExternalReport => "ExternalReport",
             Self::CommonModule => "CommonModule",
@@ -206,7 +214,9 @@ impl MdoType {
             Self::Constant => "Константы",
             Self::DataProcessor => "Обработки",
             Self::Report => "Отчеты",
-            Self::ExternalDataProcessor
+            Self::Queue => "Очереди",
+            Self::PaletteColor
+            | Self::ExternalDataProcessor
             | Self::ExternalReport
             | Self::CommonModule
             | Self::EventSubscription
@@ -240,6 +250,8 @@ impl MdoType {
             Self::Constant,
             Self::DataProcessor,
             Self::Report,
+            Self::Queue,
+            Self::PaletteColor,
             Self::CommonModule,
         ]
     }
@@ -277,6 +289,8 @@ impl MdoType {
             "константы" | "constants" => Some(Self::Constant),
             "обработки" | "dataprocessors" => Some(Self::DataProcessor),
             "отчеты" | "reports" => Some(Self::Report),
+            "очереди" | "queues" => Some(Self::Queue),
+            "цветапалитры" | "palettecolors" => Some(Self::PaletteColor),
             "общиемодули" | "commonmodules" => Some(Self::CommonModule),
             _ => None,
         }
@@ -325,7 +339,9 @@ impl MdoType {
             Self::Constant => Some("ConstantManager"),
             Self::DataProcessor => Some("DataProcessorManager"),
             Self::Report => Some("ReportManager"),
-            Self::ExternalDataProcessor
+            Self::Queue => Some("QueueManager"),
+            Self::PaletteColor
+            | Self::ExternalDataProcessor
             | Self::ExternalReport
             | Self::CommonModule
             | Self::EventSubscription
@@ -353,7 +369,9 @@ impl MdoType {
             Self::Constant => Some("КонстантаМенеджер"),
             Self::DataProcessor => Some("ОбработкаМенеджер"),
             Self::Report => Some("ОтчетМенеджер"),
-            Self::ExternalDataProcessor
+            Self::Queue => Some("ОчередьМенеджер"),
+            Self::PaletteColor
+            | Self::ExternalDataProcessor
             | Self::ExternalReport
             | Self::CommonModule
             | Self::EventSubscription
@@ -385,6 +403,8 @@ impl MdoType {
             | Self::Enum
             | Self::ExternalDataSource
             | Self::Constant
+            | Self::Queue
+            | Self::PaletteColor
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
@@ -454,6 +474,10 @@ impl MdoType {
             set.insert("отчеты".to_string());
             set.insert("отчёты".to_string());
             set.insert("reports".to_string());
+            set.insert("очереди".to_string());
+            set.insert("queues".to_string());
+            set.insert("цветапалитры".to_string());
+            set.insert("palettecolors".to_string());
             set.insert("общиемодули".to_string());
             set.insert("commonmodules".to_string());
             set
@@ -1664,6 +1688,7 @@ mod tests {
             (MdoType::Constant, "Константы"),
             (MdoType::DataProcessor, "Обработки"),
             (MdoType::Report, "Отчеты"),
+            (MdoType::Queue, "Очереди"),
         ];
         for (mdo, plural) in expected {
             assert_eq!(mdo.russian_plural(), Some(plural), "{mdo:?}");

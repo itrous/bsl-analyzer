@@ -527,6 +527,8 @@ fn metadata_collection_directory(kind: bsl_metadata::MdoType) -> Option<&'static
         Kind::Constant => "Constants",
         Kind::DataProcessor => "DataProcessors",
         Kind::Report => "Reports",
+        Kind::Queue => "Queues",
+        Kind::PaletteColor => "PaletteColors",
         Kind::ExternalDataProcessor
         | Kind::ExternalReport
         | Kind::CommonModule

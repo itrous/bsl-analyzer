@@ -8363,7 +8363,9 @@ impl<'db> InferenceContext<'db> {
         // and the availability diagnostic stay in agreement.
         if !workspace_owns_common_module {
             if let Some(mdo_type) = bsl_metadata::MdoType::from_plural(name.as_str()) {
-                if mdo_type.manager_type_prefix().is_some() {
+                if mdo_type.manager_type_prefix().is_some()
+                    || mdo_type == bsl_metadata::MdoType::PaletteColor
+                {
                     trace!("resolved {} as manager collection {:?}", name, mdo_type);
                     self.check_manager_collection_env(expr_id, name, mdo_type);
                     let availability =
@@ -10797,6 +10799,7 @@ fn mdo_kind_to_receiver_label(kind: hir_def::ty::MetadataKind) -> Option<&'stati
         | MetadataKind::ExternalDataProcessorObject
         | MetadataKind::ExternalReportObject
         | MetadataKind::ConstantValueManager
+        | MetadataKind::QueueMessage
         | MetadataKind::ExchangePlanRef
         | MetadataKind::ExchangePlanObject
         | MetadataKind::ChartOfAccountsRef

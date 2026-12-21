@@ -86,7 +86,8 @@ pub(crate) fn object_kind_to_mdo(kind: hir_def::ty::MetadataKind) -> Option<bsl_
         | MetadataKind::InformationRegisterRef
         | MetadataKind::AccumulationRegisterRef
         | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef => return None,
+        | MetadataKind::CalculationRegisterRef
+        | MetadataKind::QueueMessage => return None,
         MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecord
@@ -139,7 +140,8 @@ fn record_set_kind_to_mdo(kind: hir_def::ty::MetadataKind) -> Option<bsl_metadat
         | MetadataKind::InformationRegisterRef
         | MetadataKind::AccumulationRegisterRef
         | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef => return None,
+        | MetadataKind::CalculationRegisterRef
+        | MetadataKind::QueueMessage => return None,
         MetadataKind::InformationRegisterRecord
         | MetadataKind::AccumulationRegisterRecord
         | MetadataKind::AccountingRegisterRecord

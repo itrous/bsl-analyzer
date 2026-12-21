@@ -60,6 +60,16 @@ pub fn parse_report_xml(xml: &str) -> Result<MetadataObject> {
     parse_metadata_object_xml_with_options(xml, MdoType::Report, true)
 }
 
+pub fn parse_queue_xml(xml: &str) -> Result<MetadataObject> {
+    let _span = tracing::debug_span!("parse_queue_xml").entered();
+    parse_metadata_object_xml_with_options(xml, MdoType::Queue, true)
+}
+
+pub fn parse_palette_color_xml(xml: &str) -> Result<MetadataObject> {
+    let _span = tracing::debug_span!("parse_palette_color_xml").entered();
+    parse_metadata_object_xml_with_options(xml, MdoType::PaletteColor, true)
+}
+
 pub fn parse_external_data_processor_xml(xml: &str) -> Result<MetadataObject> {
     let _span = tracing::debug_span!("parse_external_data_processor_xml").entered();
     parse_metadata_object_xml_with_options(xml, MdoType::ExternalDataProcessor, true)
@@ -127,6 +137,19 @@ pub(crate) fn parse_metadata_object_xml_with_options(
             name: "Забалансовый".to_string(),
             name_en: Some("OffBalance".to_string()),
             attr_type: AttributeType::Boolean,
+        });
+    }
+    if mdo_type == MdoType::Queue {
+        // Standard properties of `ОчередьСообщение.<Имя>` (`QueueMessage.<Name>`).
+        attributes.push(Attribute {
+            name: "Позиция".to_string(),
+            name_en: Some("Position".to_string()),
+            attr_type: AttributeType::Number { precision: 19, scale: 0 },
+        });
+        attributes.push(Attribute {
+            name: "КоличествоПопыток".to_string(),
+            name_en: Some("AttemptCount".to_string()),
+            attr_type: AttributeType::Number { precision: 10, scale: 0 },
         });
     }
 
