@@ -20,8 +20,9 @@ pub use disk_gate::{
     WorkspaceDiskWrite, WorkspaceDiskWriteError,
 };
 pub use load::{
-    apply_source_batch, build_source_root, register_files_disk_backed, set_file_text_source,
-    BatchTextSource, FileTextSource, SourceBatchChange, SourceBatchEffects,
+    apply_source_batch, build_source_root, register_files_disk_backed,
+    register_files_disk_backed_aliased, set_file_text_source, BatchTextSource, FileTextSource,
+    SourceBatchChange, SourceBatchEffects,
 };
 pub use metadata::{bootstrap_metadata_substrate, refresh_metadata_substrate, VfsWrite};
 pub use project_config::{

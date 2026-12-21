@@ -66,11 +66,12 @@ pub use integration_service::{
 };
 pub use loader::{
     discover_common_attribute_structure, discover_common_module_structure,
-    discover_defined_type_structure, discover_event_subscription_structure,
-    discover_http_service_structure, discover_integration_service_structure,
-    discover_metadata_structure, discover_register_structure, discover_role_structure,
-    discover_scheduled_job_structure, discover_subsystem_structure, discover_web_service_structure,
-    load_from_directory, load_from_directory_scoped, load_from_directory_scoped_with_origins,
+    discover_defined_type_structure, discover_document_journal_structure,
+    discover_event_subscription_structure, discover_http_service_structure,
+    discover_integration_service_structure, discover_metadata_structure,
+    discover_register_structure, discover_role_structure, discover_scheduled_job_structure,
+    discover_subsystem_structure, discover_web_service_structure, load_from_directory,
+    load_from_directory_scoped, load_from_directory_scoped_with_origins,
     load_from_directory_semantic, parse_common_attribute_from_text, parse_common_module_from_text,
     parse_defined_type_from_text, parse_event_subscription_from_text, parse_http_service_from_text,
     parse_integration_service_from_text, parse_metadata_object_from_texts,

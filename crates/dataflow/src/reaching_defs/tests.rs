@@ -609,6 +609,77 @@ fn dataflow_writes_i01_strong_write() {
 }
 
 #[test]
+fn proven_copies_never_enter_the_history_of_repeated_reads() {
+    let src = format!(
+        "Процедура Т()\nx = \"A\";\n{}{}КонецПроцедуры",
+        "W(x);\n".repeat(100),
+        "y = x;\n".repeat(100)
+    );
+    let f = fixture(&src);
+    let checked = std::cell::Cell::new(0);
+    let solution = solve_executable_with_choices(
+        f.cfg.clone(),
+        &f.body,
+        f.events.clone(),
+        true,
+        RecoveredBody::Refuse,
+        ExecutionChoices {
+            branches: Some(FxHashMap::default()),
+            argument_may_write: &|_| {
+                checked.set(checked.get() + 1);
+                false
+            },
+        },
+        &mut |_| true,
+    )
+    .unwrap();
+    let indexed = StatementReadIndex::new(solution);
+    let mut reads = 0;
+    for (id, stmt) in f.body.stmts_iter() {
+        if matches!(stmt, hir_def::hir::Stmt::Assign { value, .. } if matches!(f.body.expr_idx(*value), hir_def::hir::Expr::Path(_)))
+        {
+            assert_eq!(f.render(&indexed.before("x", id).unwrap()), vec!["A"]);
+            reads += 1;
+        }
+    }
+    assert_eq!((checked.get(), reads), (100, 100));
+}
+
+#[test]
+fn indexed_statement_reads_match_replay_across_kills_loops_and_handlers() {
+    let f = fixture(
+        r#"Процедура Т(П)
+    Перем А, Б;
+    А = П;
+    Пока П Цикл
+        Попытка
+            W(А, Б);
+            Б = W(Б);
+            W(А);
+            А = Б;
+            Выполнить П;
+            П = А;
+        Исключение
+            Б = А;
+        КонецПопытки;
+    КонецЦикла;
+    W(А, Б);
+КонецПроцедуры"#,
+    );
+    let solution = Arc::new(f.solve());
+    let indexed = StatementReadIndex::new(Arc::clone(&solution));
+    for (stmt, _) in f.body.stmts_iter() {
+        for name in ["П", "а", "Б", "нет"] {
+            assert_eq!(
+                indexed.before(name, stmt),
+                solution.defs_for_var_at_stmt(name, stmt),
+                "{stmt:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn dataflow_writes_i02_argument_before_read() {
     let f = fixture(
         "Процедура Т(П)\n    x = \"A\";\n    W(П, x);\n    Если x = \"м1\" Тогда КонецЕсли;\nКонецПроцедуры\n",
@@ -1018,7 +1089,7 @@ fn dataflow_writes_point_scan_answers_what_per_name_queries_ask() {
         asked.sort();
         assert_eq!(scanned, asked, "the point scan and the per-name queries agree");
         assert!(
-            scanned.iter().all(|var| var.as_str() == var.fold_lower()),
+            scanned.iter().all(|var| var.as_str() == fold_lower_per_char(var)),
             "the scan hands out folded keys"
         );
     }
@@ -1376,7 +1447,7 @@ fn hidden_write_scan_is_linear_and_budgeted() {
 
     let mut charges = 0usize;
     let mut spent = 0usize;
-    let hidden = writes_hidden_on_exception_with_work(&body, &mut |work| {
+    let hidden = writes_hidden_on_exception_with_work(&body, None, &mut |work| {
         charges += 1;
         spent += work;
         true
@@ -1393,7 +1464,7 @@ fn hidden_write_scan_is_linear_and_budgeted() {
     );
 
     let mut remaining = statements / 2;
-    let stopped = writes_hidden_on_exception_with_work(&body, &mut |_| {
+    let stopped = writes_hidden_on_exception_with_work(&body, None, &mut |_| {
         if remaining == 0 {
             return false;
         }
@@ -1645,6 +1716,51 @@ fn executable_solver_charges_repeated_transfers_and_merges() {
         },
     );
     assert!(stopped.is_none(), "a budget above the index but below the repeated solve must stop");
+}
+
+#[test]
+fn only_the_compiled_suffix_can_hide_a_completed_write() {
+    let f = fixture(
+        r#"Процедура Т()
+    Попытка
+        x = F(x);
+#Если Клиент Тогда
+        y = 1;
+#Иначе
+        G();
+#КонецЕсли
+    Исключение
+        Если x = "м1" Тогда КонецЕсли;
+    КонецПопытки;
+КонецПроцедуры"#,
+    );
+    let range = f
+        .body
+        .stmts_iter()
+        .find_map(|(_, stmt)| match stmt {
+            Stmt::PreprocIf(directive) => Some(directive.condition_range),
+            _ => None,
+        })
+        .unwrap();
+    let read = |taken| {
+        let result = solve_executable_with_choices(
+            f.cfg.clone(),
+            &f.body,
+            f.events.clone(),
+            true,
+            RecoveredBody::Refuse,
+            ExecutionChoices {
+                branches: Some([(range, taken)].into_iter().collect()),
+                argument_may_write: &|_| true,
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+        f.read(&result, "м1", "x")
+    };
+    assert_eq!(read(true), strings(&["Unknown", "W:F"]));
+    assert_eq!(read(false), strings(&["=F", "Unknown", "W:F"]));
+    assert_eq!(f.read(&f.solve(), "м1", "x"), read(false));
 }
 
 /// A write followed only by assignments that cannot raise is not on any path into the handler.

@@ -174,6 +174,7 @@ fn synthesized_docs_gap_method_needs_a_free_id() {
         name: "МенеджерОбработкиСтрокиXML".into(),
         english_name: "XMLStringProcessingManager".into(),
         min_version: None,
+        removed_in: None,
         context: None,
         iter_element_types: vec![],
         xdto_name: None,
@@ -186,6 +187,7 @@ fn synthesized_docs_gap_method_needs_a_free_id() {
         parameters: vec![],
         variants: vec![],
         min_version: None,
+        removed_in: None,
         context: None,
     };
     let top = PlatformMethod {
@@ -197,6 +199,7 @@ fn synthesized_docs_gap_method_needs_a_free_id() {
         parameters: vec![],
         variants: vec![],
         min_version: None,
+        removed_in: None,
         context: None,
     };
     let snapshot = PlatformSnapshot {

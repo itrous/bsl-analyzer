@@ -430,6 +430,8 @@ async fn connect_backend(
     replay: &[lsp_types::Url],
 ) -> Result<BackendPipe> {
     let root = target.root.canonicalize()?;
+    stdx::read_gate::register(&root);
+    stdx::read_gate::wait_until_open(&root, &|| false);
     let project = mcp_server::project::at(&root)?;
     let cache = mcp_server::WorkspaceCacheLayout::for_project_in_current_dir(&project, None, None)?;
     if target.worktree.bindings.is_empty() {
@@ -449,11 +451,63 @@ async fn connect_backend(
     }
     let bytes = shared::encode_context(&context)?;
     shared::prepare_platform_identity(&root)?;
-    let identity = shared::identity(&root, &cache)?;
-    let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
-    let mut stream =
-        mcp_server::broker::proxy::connect_or_launch_stream(key, backend_command(&root, &cache)?)
-            .await?;
+    let deadline = tokio::time::Instant::now()
+        + mcp_server::broker::proxy::LAUNCH_TIMEOUT
+        + std::time::Duration::from_secs(1);
+    let (identity, mut stream) = 'connected: loop {
+        let refresh = if context.initialize_params.is_some() {
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint().map(|_| ())
+        } else {
+            mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
+        };
+        if let Err(error) = refresh {
+            if tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            return Err(error.into());
+        }
+        let identities = shared::identity_variants(&root, &cache)?;
+        for identity in identities.iter() {
+            let key = mcp_server::broker::SharedBackendKey::new(identity.clone());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                remaining.min(std::time::Duration::from_secs(5)),
+                mcp_server::broker::proxy::connect_existing_stream(&key),
+            )
+            .await
+            {
+                break 'connected (identity.clone(), stream);
+            }
+        }
+        // No existing daemon: launch once and poll every candidate key within the shared budget.
+        let keys: Vec<_> = identities
+            .iter()
+            .map(|identity| mcp_server::broker::SharedBackendKey::new(identity.clone()))
+            .collect();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
+        }
+        match tokio::time::timeout(
+            remaining,
+            mcp_server::broker::proxy::connect_variants_stream(
+                &keys,
+                backend_command(&root, &cache)?,
+            ),
+        )
+        .await
+        {
+            Ok(Ok((index, stream))) => break 'connected (identities[index].clone(), stream),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(anyhow::anyhow!("broker backend did not become reachable within 30s"));
+            }
+        }
+    };
     shared::attach(&mut stream, identity, AdapterKind::Lsp, &bytes).await?;
     target.bound = context.worktree;
     let channel = LspChannel::new(stream, || {});
@@ -472,7 +526,8 @@ fn backend_command(
     root: &Path,
     cache: &mcp_server::WorkspaceCacheLayout,
 ) -> Result<mcp_server::broker::proxy::BrokerCommand> {
-    let mut command = mcp_server::broker::proxy::BrokerCommand::new(std::env::current_exe()?);
+    let mut command =
+        mcp_server::broker::proxy::BrokerCommand::new(mcp_server::broker::current_exe_path()?);
     command
         .args(["mcp", "serve", "--profile", "workspace", "--mode", "daemon", "--source-dir"])
         .arg(root)
@@ -544,17 +599,79 @@ async fn relay_lsp(
             {
                 RelayEvent::Control(control) => match control {
                     Some(LspControl::ScopeRetired { .. }) => {
+                        loop {
+                            let message = match backend.messages.try_recv() {
+                                Ok(message) => Some(message),
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                    if pending.is_empty()
+                                        && pending_server.is_empty()
+                                        && active_progress.is_empty()
+                                    {
+                                        break;
+                                    }
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_millis(50),
+                                        backend.messages.recv(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(message)) => Some(message),
+                                        _ => break,
+                                    }
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                            };
+                            let Some(message) = message else { break };
+                            match &message.route {
+                                Route::Response { id } => {
+                                    pending.remove(id);
+                                }
+                                Route::Request { id, method } => {
+                                    pending_server.insert(id.clone());
+                                    if awaiting_rebind_ready
+                                        && is_supported_rebind_refresh(
+                                            method,
+                                            rebind_refresh_capabilities,
+                                        )
+                                    {
+                                        pending_rebind_refresh.insert(id.clone());
+                                    }
+                                    if let Some(id) = serde_json::to_value(id)?.as_i64() {
+                                        next_server_request_id = next_server_request_id.max(
+                                            i32::try_from(id)?
+                                                .checked_add(1)
+                                                .context("server request id overflow")?,
+                                        );
+                                    }
+                                }
+                                Route::Notification { method } if method == "$/progress" => {
+                                    let Message::Notification(notification) = message.decode()?
+                                    else {
+                                        anyhow::bail!("backend progress is not a notification");
+                                    };
+                                    let token = notification.params["token"].clone();
+                                    let key = serde_json::to_string(&token)?;
+                                    match notification.params["value"]["kind"].as_str() {
+                                        Some("begin") => {
+                                            active_progress.insert(key, token);
+                                        }
+                                        Some("end") => {
+                                            active_progress.remove(&key);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                            client.forward(message.body)?;
+                        }
                         cancel_pending(&client, &mut pending);
                         if !initialized || shutdown_requested {
                             break Err(anyhow::anyhow!(
                                 "workspace retired during initialization or shutdown"
                             ));
                         }
-                        if awaiting_rebind_ready {
-                            break Err(anyhow::anyhow!(
-                                "workspace retired again before the rebound session became ready"
-                            ));
-                        }
+                        awaiting_rebind_ready = false;
                         pending_rebind_refresh.clear();
                         for id in pending_server.drain() {
                             client.send(Message::Notification(
@@ -628,8 +745,9 @@ async fn relay_lsp(
                     match message {
                         Some(message) => {
                             if awaiting_rebind_ready
-                                && matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
-                                && confirms_rebind_publication(&message.decode()?, &documents)
+                                && (matches!(&message.route, Route::Response { id } if pending.contains_key(id))
+                                    || matches!(&message.route, Route::Notification { method } if method == "textDocument/publishDiagnostics")
+                                        && confirms_rebind_publication(&message.decode()?, &documents))
                             {
                                 awaiting_rebind_ready = false;
                             }

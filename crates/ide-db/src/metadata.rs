@@ -128,6 +128,7 @@ pub(crate) mod heap_estimate {
                 .map(|(label, root)| label.as_ref().map_or(0, String::capacity) + root.capacity())
                 .sum::<usize>()
             + stdx::heap::vec_bytes::<std::path::PathBuf>(snapshot.canonical_paths.len())
+            + stdx::heap::vec_bytes::<std::path::PathBuf>(snapshot.walked_paths.len())
             + snapshot.canonical_paths.iter().map(|p| p.capacity()).sum::<usize>()
             + stdx::heap::vec_bytes::<super::RootKind>(snapshot.kinds.len())
             + stdx::heap::vec_bytes::<Option<bsl_metadata::ExtensionScope>>(
@@ -174,6 +175,8 @@ pub(crate) mod heap_estimate {
             Arc<Vec<super::IntegrationServiceEntry>>,
             Arc<Vec<super::SubsystemEntry>>,
             Arc<Vec<super::CommonAttributeEntry>>,
+            Arc<Vec<super::DocumentJournalEntry>>,
+            bool,
         ),
     ) -> usize {
         let (
@@ -188,6 +191,8 @@ pub(crate) mod heap_estimate {
             integration_services,
             subsystems,
             common_attributes,
+            document_journals,
+            _document_journals_incomplete,
         ) = fields;
 
         stdx::heap::vec_bytes::<super::MdoEntry>(entries.len())
@@ -212,6 +217,8 @@ pub(crate) mod heap_estimate {
             + subsystems.iter().map(|e| e.name.capacity()).sum::<usize>()
             + stdx::heap::vec_bytes::<super::CommonAttributeEntry>(common_attributes.len())
             + common_attributes.iter().map(|e| e.name.capacity()).sum::<usize>()
+            + stdx::heap::vec_bytes::<super::DocumentJournalEntry>(document_journals.len())
+            + document_journals.iter().map(|e| e.name.capacity()).sum::<usize>()
     }
 
     /// A `resolve_metadata_object` result is a clone of an `Arc` owned by
@@ -478,6 +485,10 @@ pub struct WorkspaceConfigsSnapshot {
     /// Canonicalized counterpart of `paths` (same order) — what per-file
     /// longest-prefix matching uses, so a symlinked workspace still matches.
     pub canonical_paths: Vec<PathBuf>,
+    /// Original configured root spelling when `paths` was canonicalized; disk loaders
+    /// use it so a pause covering the declared spelling still gates reads through a
+    /// symlinked root. Empty means `paths` itself is the walked spelling.
+    pub walked_paths: Vec<PathBuf>,
     /// Per entry: ordered transitive dependency chain (indices into `paths`,
     /// dependencies first, the entry itself excluded). Empty for the base and
     /// for independent extensions — which keeps the pre-dependency semantics:
@@ -504,6 +515,7 @@ impl WorkspaceConfigsSnapshot {
     /// Legacy shape: bare roots, no dependency edges. Every extension is
     /// independent, exactly the pre-`dependsOn` visibility.
     pub fn from_paths(paths: Vec<(Option<String>, PathBuf)>) -> Self {
+        let walked_paths = paths.iter().map(|(_, p)| p.clone()).collect();
         let canonical_paths = paths
             .iter()
             .map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
@@ -519,6 +531,7 @@ impl WorkspaceConfigsSnapshot {
             kinds,
             extension_scopes,
             canonical_paths,
+            walked_paths,
             closures,
             topological_order,
             fingerprint: None,
@@ -575,6 +588,7 @@ impl WorkspaceConfigsSnapshot {
             .into_iter()
             .chain(topology.topological_order().iter().map(|id| id.index() + offset))
             .collect();
+        let walked_paths = paths.iter().map(|(_, path)| path.clone()).collect();
         let snapshot = Self {
             paths,
             external_owners,
@@ -589,6 +603,7 @@ impl WorkspaceConfigsSnapshot {
             kinds,
             extension_scopes,
             canonical_paths,
+            walked_paths,
             closures,
             topological_order,
             fingerprint: Some(project.compilation_fingerprint()),
@@ -610,6 +625,9 @@ impl WorkspaceConfigsSnapshot {
     /// path, so the registered roots must be canonical too or the reverse
     /// lookup misses on a symlinked workspace.
     pub fn canonicalized(mut self) -> Self {
+        if self.walked_paths.is_empty() {
+            self.walked_paths = self.paths.iter().map(|(_, path)| path.clone()).collect();
+        }
         for (_, owner) in &mut self.external_owners {
             match owner {
                 project_model::ExternalConfigurationOwner::Selected(root)
@@ -809,6 +827,18 @@ pub fn load_configuration_for_inspection<'db>(
     load_configuration_from_disk(db, path_input, true)
 }
 
+pub(crate) fn with_db_cancel_hook<R>(db: &dyn salsa::Database, f: impl FnOnce() -> R) -> R {
+    let db_ptr: *const dyn salsa::Database = db;
+    let _cancel = stdx::read_gate::with_thread_cancel(move || {
+        // SAFETY: `db` outlives this guard, and the hook is consulted only on this
+        // thread while waiting inside this scope; it never escapes the call.
+        let db = unsafe { &*db_ptr };
+        db.unwind_if_revision_cancelled();
+        false
+    });
+    f()
+}
+
 fn load_configuration_from_disk<'db>(
     db: &'db dyn salsa::Database,
     path_input: ConfigurationPathInput<'db>,
@@ -818,7 +848,7 @@ fn load_configuration_from_disk<'db>(
 
     let path_str = path_input.path(db);
     let snapshot = WorkspaceConfigsInput::try_get(db).map(|input| input.snapshot(db));
-    let path = snapshot
+    let (path, walked_path) = snapshot
         .as_ref()
         .and_then(|snapshot| {
             snapshot.paths.iter().enumerate().find_map(|(index, (_, configured))| {
@@ -827,21 +857,121 @@ fn load_configuration_from_disk<'db>(
                     .any(|root| {
                         canonicalize_configuration_path(&root.to_string_lossy()) == *path_str
                     })
-                    .then(|| configured.clone())
+                    .then(|| {
+                        let canonical = snapshot
+                            .canonical_paths
+                            .get(index)
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| configured.clone());
+                        let walked = snapshot
+                            .walked_paths
+                            .get(index)
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| configured.clone());
+                        (canonical, walked)
+                    })
             })
         })
-        .unwrap_or_else(|| PathBuf::from(path_str));
+        .unwrap_or_else(|| (PathBuf::from(&path_str), PathBuf::from(&path_str)));
 
     tracing::warn!(?path, "METADATA LOAD: loading configuration from directory");
 
     let excluded = source_exclusions_for(db, path_input);
-    let result = if include_inspection {
-        bsl_metadata::load_from_directory_scoped_with_origins(&path, &excluded, &|main| {
-            inspection_origin_for_path(snapshot.as_deref(), main)
-        })
-    } else {
-        bsl_metadata::load_from_directory_semantic(&path, &excluded)
+    // A configuration load waits on the source pause gate. Run it on a dedicated
+    // thread with its own pool and thread-local cancellation hooks; this query polls
+    // its own Salsa cancellation (local token and shared revision flag) and unwinds
+    // while the loader and its workers stop at the next gate wait. The walked alias
+    // is installed only on those threads, so pauses covering the configured spelling
+    // still stop reads through the canonical root without changing what is loaded.
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loader_cancelled = std::sync::Arc::clone(&cancelled);
+    let loader_path = path.clone();
+    let loader_walked = (walked_path != path).then_some(walked_path);
+    let loader_snapshot = snapshot;
+    let excluded = excluded;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut handle = Some(
+        std::thread::Builder::new()
+            .name("metadata-load".into())
+            .spawn(move || {
+                stdx::read_gate::set_thread_path_alias(
+                    loader_path.clone(),
+                    loader_walked.clone().unwrap_or_else(|| loader_path.clone()),
+                );
+                let thread_flag = std::sync::Arc::clone(&loader_cancelled);
+                let _cancel = stdx::read_gate::with_thread_cancel(move || {
+                    thread_flag.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                let load = || {
+                    if include_inspection {
+                        bsl_metadata::load_from_directory_scoped_with_origins(
+                            &loader_path,
+                            &excluded,
+                            &|main| inspection_origin_for_path(loader_snapshot.as_deref(), main),
+                        )
+                    } else {
+                        bsl_metadata::load_from_directory_semantic(&loader_path, &excluded)
+                    }
+                };
+                let threads = rayon::current_num_threads().max(1);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .thread_name(|index| format!("metadata-worker-{index}"))
+                    .num_threads(threads)
+                    .start_handler({
+                        let flag = std::sync::Arc::clone(&loader_cancelled);
+                        let canonical = loader_path.clone();
+                        let walked = loader_walked.clone();
+                        move |_| {
+                            if let Some(walked) = &walked {
+                                stdx::read_gate::set_thread_path_alias(
+                                    canonical.clone(),
+                                    walked.clone(),
+                                );
+                            }
+                            let flag = std::sync::Arc::clone(&flag);
+                            let guard = stdx::read_gate::with_thread_cancel(move || {
+                                flag.load(std::sync::atomic::Ordering::SeqCst)
+                            });
+                            std::mem::forget(guard);
+                        }
+                    })
+                    .build();
+                let result = match pool {
+                    Ok(pool) => pool.install(load),
+                    Err(_) => load(),
+                };
+                let _ = sender.send(result);
+            })
+            .expect("spawn metadata loader"),
+    );
+    let result = loop {
+        match receiver.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    db.unwind_if_revision_cancelled();
+                }))
+                .err();
+                if let Some(payload) = payload {
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(handle) = handle.take() {
+                        let _ = handle.join();
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(bsl_metadata::MetadataError::InvalidFormat(
+                    "metadata loader thread ended without a result".to_owned(),
+                ));
+            }
+        }
     };
+    if let Some(handle) = handle.take() {
+        let _ = handle.join();
+    }
     let config = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, ?path, "failed to load configuration");
         Configuration::new("Configuration")
@@ -988,6 +1118,13 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         }
     }
     config.apply_common_attributes(&common_attribute_set(db, listing));
+    let document_journals: Vec<String> =
+        listing.document_journals(db).iter().map(|entry| entry.name.clone()).collect();
+    if *listing.document_journals_incomplete(db) {
+        config.set_document_journals_partial(document_journals);
+    } else {
+        config.set_document_journals(document_journals);
+    }
 
     tracing::debug!(%root, "built configuration from prepared metadata inputs");
     Arc::new(config)
@@ -1416,6 +1553,14 @@ pub struct CommonAttributeEntry {
     pub main: vfs::FileId,
 }
 
+/// One discovered document journal in a config root's *structure* listing: its name only.
+/// The analyzer has no model of a journal's columns, so no file is tracked; the entry exists
+/// to answer whether `ЖурналДокументов.<Имя>` names something.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DocumentJournalEntry {
+    pub name: String,
+}
+
 /// One config root's discovered metadata listing, grouped for the database setter
 /// while keeping each metadata family typed separately.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -1431,6 +1576,8 @@ pub struct MetadataListingData {
     pub integration_services: Vec<IntegrationServiceEntry>,
     pub subsystems: Vec<SubsystemEntry>,
     pub common_attributes: Vec<CommonAttributeEntry>,
+    pub document_journals: Vec<DocumentJournalEntry>,
+    pub document_journals_incomplete: bool,
 }
 
 /// Storage-neutral handles to a prepared metadata listing. The values contain
@@ -1449,6 +1596,8 @@ pub struct MetadataListingSnapshot {
     pub integration_services: Arc<Vec<IntegrationServiceEntry>>,
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
+    pub document_journals: Arc<Vec<DocumentJournalEntry>>,
+    pub document_journals_incomplete: bool,
 }
 
 impl From<MetadataListingData> for MetadataListingSnapshot {
@@ -1465,6 +1614,8 @@ impl From<MetadataListingData> for MetadataListingSnapshot {
             integration_services: Arc::new(data.integration_services),
             subsystems: Arc::new(data.subsystems),
             common_attributes: Arc::new(data.common_attributes),
+            document_journals: Arc::new(data.document_journals),
+            document_journals_incomplete: data.document_journals_incomplete,
         }
     }
 }
@@ -1490,6 +1641,8 @@ pub struct MetadataListingInput {
     pub integration_services: Arc<Vec<IntegrationServiceEntry>>,
     pub subsystems: Arc<Vec<SubsystemEntry>>,
     pub common_attributes: Arc<Vec<CommonAttributeEntry>>,
+    pub document_journals: Arc<Vec<DocumentJournalEntry>>,
+    pub document_journals_incomplete: bool,
 }
 
 /// The composing-file identities for one MDO, as held in a [`ConfigIndex`].
@@ -1554,6 +1707,28 @@ pub fn config_index(
         }
     }
     Arc::new(ConfigIndex { by_name, register_by_name })
+}
+
+/// Whether one config root lists the document journal `name`: `Some(false)` only when that
+/// root's list is complete; `None` when the list is incomplete and the name is absent. Reads
+/// only the journals family, so a query that names a journal does not depend on any other part
+/// of the listing.
+pub fn listing_document_journal_exists(
+    db: &dyn base_db::SourceDatabase,
+    listing: MetadataListingInput,
+    name: &str,
+) -> Option<bool> {
+    if listing
+        .document_journals(db)
+        .iter()
+        .any(|entry| stdx::case::eq_ignore_case(&entry.name, name))
+    {
+        Some(true)
+    } else if *listing.document_journals_incomplete(db) {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Every common attribute of one config root, read through the versioned VFS. Depends on the

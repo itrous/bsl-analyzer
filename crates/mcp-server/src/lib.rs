@@ -42,6 +42,43 @@ mod workspace_handle;
 mod workspace_lease;
 pub mod worktree;
 
+/// Test-only entry counters proving that a lite session never starts heavy subsystems.
+#[cfg(test)]
+pub(crate) mod lite_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) static GRAPH_WATCHER_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_BUILD_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static GRAPH_DB_OPENS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static WORKSPACE_SEARCH_INITS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static CODE_INDEX_OPENS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static SCOPE_GUARDS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static OVERLAY_RETRIES: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Counters {
+        pub(crate) graph_watcher_starts: usize,
+        pub(crate) graph_build_starts: usize,
+        pub(crate) graph_db_opens: usize,
+        pub(crate) workspace_search_inits: usize,
+        pub(crate) code_index_opens: usize,
+        pub(crate) scope_guards: usize,
+        pub(crate) overlay_retries: usize,
+    }
+
+    pub(crate) fn snapshot() -> Counters {
+        Counters {
+            graph_watcher_starts: GRAPH_WATCHER_STARTS.load(Ordering::SeqCst),
+            graph_build_starts: GRAPH_BUILD_STARTS.load(Ordering::SeqCst),
+            graph_db_opens: GRAPH_DB_OPENS.load(Ordering::SeqCst),
+            workspace_search_inits: WORKSPACE_SEARCH_INITS.load(Ordering::SeqCst),
+            code_index_opens: CODE_INDEX_OPENS.load(Ordering::SeqCst),
+            scope_guards: SCOPE_GUARDS.load(Ordering::SeqCst),
+            overlay_retries: OVERLAY_RETRIES.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// An allocator that counts what the thread it runs on allocates.
 ///
 /// Per-THREAD on purpose: the harness runs tests beside each other, and a global counter would
@@ -406,10 +443,14 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, S
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+/// MCP resource URI reporting the active platform help provenance in lite.
+pub(crate) const PLATFORM_HELP_URI: &str = "bsl-analyzer://platform-help";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProfile {
     Workspace,
     Reference,
+    Lite,
 }
 
 impl McpProfile {
@@ -419,6 +460,7 @@ impl McpProfile {
         match self {
             McpProfile::Workspace => "workspace",
             McpProfile::Reference => "reference",
+            McpProfile::Lite => "lite",
         }
     }
 }
@@ -1041,6 +1083,66 @@ struct DiagnosticsParams {
     max_output_tokens: Option<usize>,
 }
 
+fn lite_diagnostics_input_schema() -> std::sync::Arc<serde_json::Map<String, serde_json::Value>> {
+    let schema = rmcp::handler::server::common::schema_for_input::<DiagnosticsParams>()
+        .unwrap_or_else(|e| panic!("Invalid input schema for `DiagnosticsParams`: {e}"));
+    let mut object = schema.as_ref().clone();
+    if let Some(properties) =
+        object.get_mut("properties").and_then(serde_json::Value::as_object_mut)
+    {
+        properties.remove("max_files");
+        properties.insert(
+            "action".to_owned(),
+            serde_json::json!({
+                "description": "catalog | schema | status | file | snippet.",
+                "type": "string",
+                "enum": ["catalog", "schema", "status", "file", "snippet"]
+            }),
+        );
+        if let Some(root_id) = properties.get_mut("root_id") {
+            *root_id = serde_json::json!({
+                "description": "The source root `path` is spelled against. Omit for a path already spelled against the workspace; \"\" names the configuration.",
+                "type": ["string", "null"]
+            });
+        }
+        if let Some(budget) = properties.get_mut("max_output_tokens") {
+            if let Some(object) = budget.as_object_mut() {
+                object.insert(
+                    "description".to_owned(),
+                    serde_json::Value::String(
+                        "catalog/file/snippet: output budget in tokens (~4 chars each), minimum 256; a truncated response carries `budget_exhausted: true` and a `budget_hint` on how to narrow it (tighten `codes`/`min_severity`/range or raise the budget). When omitted, no token budget applies — only `max_findings`.".to_owned(),
+                    ),
+                );
+            }
+        }
+    }
+    object.insert("required".to_owned(), serde_json::json!(["action"]));
+    object.insert(
+        "allOf".to_owned(),
+        serde_json::json!([
+            {
+                "if": {"properties": {"action": {"const": "file"}}, "required": ["action"]},
+                "then": {"required": ["path"], "properties": {"path": {"type": "string"}}}
+            },
+            {
+                "if": {"properties": {"action": {"const": "snippet"}}, "required": ["action"]},
+                "then": {"required": ["code"], "properties": {"code": {"type": "string"}}}
+            }
+        ]),
+    );
+    std::sync::Arc::new(object)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SourcePauseParams {
+    /// status | pause | resume.
+    action: String,
+    /// `pause`: how long to stay away from the sources, in seconds (default 120, at most
+    /// 1800). Calling `pause` again renews the deadline.
+    seconds: Option<u64>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OutlineParams {
@@ -1390,8 +1492,26 @@ impl McpServer {
         let mut router = match profile {
             McpProfile::Workspace => Self::workspace_tool_router(),
             McpProfile::Reference => Self::reference_tool_router(),
+            McpProfile::Lite => Self::lite_tool_router(),
         };
         router.merge(Self::shared_tool_router());
+        if matches!(profile, McpProfile::Lite) {
+            if let Some(route) = router.map.get_mut("syntax_help") {
+                let mut schema = serde_json::Value::Object((*route.attr.input_schema).clone());
+                if let Some(definition) = schema
+                    .get_mut("$defs")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|defs| defs.get_mut("SyntaxHelpByNameParams"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    definition
+                        .insert("additionalProperties".to_owned(), serde_json::Value::Bool(false));
+                }
+                if let Some(object) = schema.as_object() {
+                    route.attr.input_schema = std::sync::Arc::new(object.clone());
+                }
+            }
+        }
         router
     }
 
@@ -1908,20 +2028,22 @@ impl McpServer {
             }
             command @ (SearchCommand::FindDocs { .. } | SearchCommand::SearchDocs { .. }) => {
                 self.state.ensure_reference_loading();
-                let semantic_failure = self
-                    .state
-                    .reference_semantic_runtime()
-                    .lock()
-                    .ok()
-                    .and_then(|state| state.embedding_failure());
+                let semantic_runtime = self.state.reference_semantic_runtime();
+                let semantic_failure =
+                    semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                 if let crate::state::ReferenceSearchLifecycle::Failed { message, reason_code } =
                     self.state.reference_lifecycle()
                 {
                     if let Some(failure) = semantic_failure {
                         return Err(tools::search::embedding_mcp_error(failure));
                     }
+                    let failure = if matches!(self.profile, McpProfile::Lite) {
+                        format!("lite platform help initialization failed: {message}")
+                    } else {
+                        format!("reference search initialization failed: {message}")
+                    };
                     return Err(McpError::internal_error(
-                        format!("reference search initialization failed: {message}"),
+                        failure,
                         Some(serde_json::json!({"reasonCode": reason_code})),
                     ));
                 }
@@ -1940,11 +2062,14 @@ impl McpServer {
                 let limit = limit.unwrap_or(10).min(50);
                 let max_output_tokens = usize::MAX;
                 let outcome = tools::search::search_call(ct, move |cancel| {
+                    let semantic_failure =
+                        semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                     if semantic {
-                        tools::search::search_docs(
+                        tools::search::search_docs_with_runtime(
                             &engine,
                             cancel,
                             semantic_failure,
+                            Some(&semantic_runtime),
                             configured.as_ref(),
                             external,
                             &query,
@@ -1952,10 +2077,11 @@ impl McpServer {
                             max_output_tokens,
                         )
                     } else {
-                        tools::search::find_docs(
+                        tools::search::find_docs_with_runtime(
                             &engine,
                             cancel,
                             semantic_failure,
+                            Some(&semantic_runtime),
                             configured.as_ref(),
                             external,
                             &query,
@@ -3105,7 +3231,16 @@ impl McpServer {
         ct: tokio_util::sync::CancellationToken,
         caller: tasks::TaskCapable,
     ) -> Result<CallToolResponse, McpError> {
-        let p = params.0;
+        self.dispatch_diagnostics(McpProfile::Workspace, params.0, ct, caller).await
+    }
+
+    async fn dispatch_diagnostics(
+        &self,
+        profile: McpProfile,
+        p: DiagnosticsParams,
+        ct: tokio_util::sync::CancellationToken,
+        caller: tasks::TaskCapable,
+    ) -> Result<CallToolResponse, McpError> {
         // Only the actions that honour a budget are held to its minimum: `schema` and
         // `status` ignore `max_output_tokens` entirely, and refusing them for a value
         // they never read would be a refusal about nothing.
@@ -3125,7 +3260,11 @@ impl McpServer {
         match p.action.as_str() {
             // `catalog` and `schema` are static (compile-time metadata), so they need
             // no resident analysis database and answer in either profile.
-            "schema" => Ok(tools::diagnostics::schema().into()),
+            "schema" => Ok(if matches!(profile, McpProfile::Lite) {
+                tools::diagnostics::lite_schema().into()
+            } else {
+                tools::diagnostics::schema().into()
+            }),
             "catalog" => {
                 let locale = match p.locale.as_deref() {
                     Some(s) => ide::Locale::from_config_str(s)
@@ -3139,17 +3278,33 @@ impl McpServer {
             "status" => {
                 let diag = self.state.diagnostics();
                 diag.ensure_loading();
+                let owns_caches = if matches!(profile, McpProfile::Workspace) {
+                    self.state.owns_caches_for_status()
+                } else {
+                    None
+                };
+                let standalone = if matches!(profile, McpProfile::Lite) {
+                    self.state
+                        .diagnostics()
+                        .validated_project()
+                        .as_deref()
+                        .and_then(crate::state::standalone_notice_of)
+                } else {
+                    self.state.standalone_notice()
+                };
                 Ok(tools::resident::status(
                     &diag.status_report(),
-                    self.state.owns_caches_for_status(),
-                    self.state.standalone_notice().as_deref(),
+                    owns_caches,
+                    standalone.as_deref(),
                 )
                 .into())
             }
-            "file" => self.diagnostics_file(p, ct, caller).await,
-            "snippet" => self.diagnostics_snippet(p, ct, caller).await,
-            "workspace" => self.diagnostics_workspace(p, ct, caller).await,
-            other => Err(contract::unknown_action(McpProfile::Workspace, "diagnostics", other)),
+            "file" => self.diagnostics_file(profile, p, ct, caller).await,
+            "snippet" => self.diagnostics_snippet(profile, p, ct, caller).await,
+            "workspace" if matches!(profile, McpProfile::Workspace) => {
+                self.diagnostics_workspace(p, ct, caller).await
+            }
+            other => Err(contract::unknown_action(profile, "diagnostics", other)),
         }
     }
 
@@ -3157,6 +3312,7 @@ impl McpServer {
     /// analysis database, behind the lazy-load lifecycle and freshness envelope.
     async fn diagnostics_file(
         &self,
+        profile: McpProfile,
         p: DiagnosticsParams,
         ct: tokio_util::sync::CancellationToken,
         caller: tasks::TaskCapable,
@@ -3197,6 +3353,7 @@ impl McpServer {
             max_findings: p.max_findings.unwrap_or(tools::diagnostics::DEFAULT_MAX_FINDINGS),
             max_output_tokens: p.max_output_tokens,
             detailed,
+            mention_search_hint: matches!(profile, McpProfile::Workspace),
         };
 
         let retry_diag = diag.clone();
@@ -3268,6 +3425,7 @@ impl McpServer {
     /// inside a host module overlaid in memory for the duration of the call.
     async fn diagnostics_snippet(
         &self,
+        profile: McpProfile,
         p: DiagnosticsParams,
         ct: tokio_util::sync::CancellationToken,
         caller: tasks::TaskCapable,
@@ -3285,7 +3443,8 @@ impl McpServer {
             p.path,
             p.root_id,
         )
-        .map_err(invalid)?;
+        .map_err(invalid)?
+        .with_search_hint(matches!(profile, McpProfile::Workspace));
         let filters = SnippetFilters {
             min_severity: parse_min_severity(p.min_severity.as_deref()).map_err(invalid)?,
             codes: p.codes,
@@ -3511,6 +3670,39 @@ impl McpServer {
         .await
         .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?
     }
+
+    /// Make this server stop reading the workspace sources while an external tool rewrites
+    /// them in bulk (a Designer configuration dump fails with a sharing violation on every file
+    /// the server holds open). Actions: `pause` — stay away for `seconds` (default 120, at
+    /// most 1800; a repeat call renews the deadline); `resume` — read again now, re-reading
+    /// what changed meanwhile; `status` — whether a pause is in force and until when. The same
+    /// switch is the file `<workspace>/.bsl-analyzer/watch-paused` (content: deadline in epoch
+    /// seconds; empty = two minutes from the file's mtime), for a build step that cannot reach
+    /// this tool. A pause ends by itself at its deadline. While paused, answers that need a
+    /// fresh read of the sources wait for the end of the pause.
+    #[tool(name = "source_pause")]
+    async fn source_pause(
+        &self,
+        params: Parameters<SourcePauseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let Some(workspace_root) = self.state.workspace_root().cloned() else {
+            return Err(McpError::invalid_params(
+                "`source_pause` is only available in the workspace profile",
+                None,
+            ));
+        };
+        let answered = tools::source_pause::answer(&workspace_root, &p.action, p.seconds);
+        if answered.is_ok() {
+            if let Some(wait) = tools::source_pause::settle_after(&p.action) {
+                tokio::time::sleep(wait).await;
+                // The answer reaches the client only now: report the pause state at this
+                // moment, not the state captured before the settle wait.
+                return tools::source_pause::answer(&workspace_root, "status", None);
+            }
+        }
+        answered
+    }
 }
 
 /// One rendering of a resident call's outcome, so no tool invents its own.
@@ -3543,6 +3735,75 @@ fn cancellable_answer(
     }
 }
 
+#[tool_router(router = lite_tool_router)]
+impl McpServer {
+    /// Lite diagnostics: the selected file or snippet only, with the lite action surface.
+    #[tool(
+        name = "diagnostics",
+        input_schema = lite_diagnostics_input_schema(),
+        output_schema = rmcp::handler::server::tool::schema_for_type::<
+            tools::diagnostics::DiagnosticsResponseSchema,
+        >(),
+        annotations(read_only_hint = true)
+    )]
+    async fn lite_diagnostics(
+        &self,
+        params: Parameters<serde_json::Value>,
+        ct: tokio_util::sync::CancellationToken,
+        caller: tasks::TaskCapable,
+    ) -> Result<CallToolResponse, McpError> {
+        let raw = params.0;
+        let object = raw.as_object().ok_or_else(|| {
+            McpError::invalid_params("diagnostics params must be an object", None)
+        })?;
+        if object.contains_key("max_files") {
+            return Err(McpError::invalid_params(
+                "`max_files` is not accepted by the lite profile",
+                None,
+            ));
+        }
+        let action = match object.get("action") {
+            Some(serde_json::Value::String(action)) => action.clone(),
+            Some(other) => {
+                let error = serde_json::from_value::<String>(other.clone())
+                    .expect_err("a non-string value cannot deserialize as String");
+                return Err(McpError::invalid_params(error.to_string(), None));
+            }
+            None => return Err(McpError::invalid_params("missing field `action`", None)),
+        };
+        if !contract::declares_action(McpProfile::Lite, "diagnostics", &action) {
+            return Err(contract::unknown_action(McpProfile::Lite, "diagnostics", &action));
+        }
+        let p: DiagnosticsParams = serde_json::from_value(raw).map_err(|e| {
+            let message = e
+                .to_string()
+                .replace("`max_files`, ", "")
+                .replace(", `max_files`", "")
+                .replace("`max_files`", "");
+            McpError::invalid_params(message, None)
+        })?;
+        self.dispatch_diagnostics(McpProfile::Lite, p, ct, caller).await
+    }
+
+    /// Lite search: platform documentation only, with the lite response projection.
+    #[tool(
+        name = "search",
+        input_schema = rmcp::handler::server::common::schema_for_input::<ReferenceSearchParams>()
+            .unwrap_or_else(|e| panic!("Invalid input schema for `ReferenceSearchParams`: {e}")),
+        output_schema = tools::search::lite_search_output_schema(),
+        annotations(read_only_hint = true)
+    )]
+    async fn lite_search(
+        &self,
+        params: Parameters<serde_json::Value>,
+        ct: tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let params: ReferenceSearchParams = serde_json::from_value(params.0)
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        self.reference_search_dispatch(params, ct).await
+    }
+}
+
 #[tool_router(router = reference_tool_router)]
 impl McpServer {
     /// Search the platform reference documentation index (not project code). Use to find
@@ -3567,8 +3828,16 @@ impl McpServer {
         params: Parameters<ReferenceSearchParams>,
         ct: tokio_util::sync::CancellationToken,
     ) -> Result<CallToolResult, McpError> {
+        self.reference_search_dispatch(params.0, ct).await
+    }
+
+    async fn reference_search_dispatch(
+        &self,
+        params: ReferenceSearchParams,
+        ct: tokio_util::sync::CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
         let started = std::time::Instant::now();
-        let command = SearchCommand::from(params.0);
+        let command = SearchCommand::from(params);
         let budget = indexed_search_budget(&command);
         if budget.is_some() && ct.is_cancelled() {
             return Err(McpError::internal_error("request cancelled", None));
@@ -3582,13 +3851,12 @@ impl McpServer {
                 // The reference/shared path runs no overlay warmup, so its state is always
                 // `Pending`; the Summary block words this profile as a reference docs index.
                 let overlay_warmup = crate::state::OverlayWarmupState::Pending;
-                // The reference profile runs its own lifecycle, not the workspace init flag: its
-                // own source is the only place a refusal exists before the load reaches a verdict.
-                let initialization =
-                    tools::search::index_initialization(&self.state, McpProfile::Reference);
+                // Reference and lite run their own lifecycle, not the workspace init flag.
+                let initialization = tools::search::index_initialization(&self.state, self.profile);
+                let profile = self.profile;
                 tokio::task::spawn_blocking(move || {
                     tools::search::search_status(
-                        McpProfile::Reference,
+                        profile,
                         &engine,
                         &progress,
                         &semantic_runtime,
@@ -3604,20 +3872,22 @@ impl McpServer {
                 .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?
             }
             command @ (SearchCommand::FindDocs { .. } | SearchCommand::SearchDocs { .. }) => {
-                let semantic_failure = self
-                    .state
-                    .reference_semantic_runtime()
-                    .lock()
-                    .ok()
-                    .and_then(|state| state.embedding_failure());
+                let semantic_runtime = self.state.reference_semantic_runtime();
+                let semantic_failure =
+                    semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                 if let crate::state::ReferenceSearchLifecycle::Failed { message, reason_code } =
                     self.state.reference_lifecycle()
                 {
                     if let Some(failure) = semantic_failure {
                         return Err(tools::search::embedding_mcp_error(failure));
                     }
+                    let failure = if matches!(self.profile, McpProfile::Lite) {
+                        format!("lite platform help initialization failed: {message}")
+                    } else {
+                        format!("reference search initialization failed: {message}")
+                    };
                     return Err(McpError::internal_error(
-                        format!("reference search initialization failed: {message}"),
+                        failure,
                         Some(serde_json::json!({"reasonCode": reason_code})),
                     ));
                 }
@@ -3636,11 +3906,14 @@ impl McpServer {
                 let configured_baseline = baseline.configured;
                 let external_baseline = baseline.external;
                 let outcome = tools::search::search_call(ct, move |cancel| {
+                    let semantic_failure =
+                        semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                     if semantic {
-                        tools::search::search_docs(
+                        tools::search::search_docs_with_runtime(
                             &engine,
                             cancel,
                             semantic_failure,
+                            Some(&semantic_runtime),
                             configured_baseline.as_ref(),
                             external_baseline,
                             &query,
@@ -3648,10 +3921,11 @@ impl McpServer {
                             max_output_tokens,
                         )
                     } else {
-                        tools::search::find_docs(
+                        tools::search::find_docs_with_runtime(
                             &engine,
                             cancel,
                             semantic_failure,
+                            Some(&semantic_runtime),
                             configured_baseline.as_ref(),
                             external_baseline,
                             &query,
@@ -3721,6 +3995,15 @@ impl McpServer {
         &self,
         params: Parameters<serde_json::Value>,
     ) -> Result<CallToolResult, McpError> {
+        if matches!(self.profile, McpProfile::Lite) {
+            if let Some(object) = params.0.as_object() {
+                const ALLOWED: [&str; 4] =
+                    ["name", "type_name", "reference_id", "max_output_tokens"];
+                if let Some(field) = object.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
+                    return Err(McpError::invalid_params(format!("unknown field `{field}`"), None));
+                }
+            }
+        }
         let params: SyntaxHelpParams = serde_json::from_value(params.0)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         match params {
@@ -3779,6 +4062,17 @@ fn profile_instructions(profile: McpProfile) -> &'static str {
              Tools: search, syntax_help, its_help. Every response is bounded by \
              `max_output_tokens`; a truncated one appends a continuation note."
         }
+        McpProfile::Lite => {
+            "BSL Analyzer lite MCP server: direct stdio, file-only diagnostics for a selected \
+             project path or snippet, and platform help for the configured project. \
+             Tools:\n\
+             - `diagnostics` — `catalog`, `schema`, `status`, `file` (path required), \
+               `snippet` (code required); one selected file or snippet per call;\n\
+             - `search` — `find_docs`, `search_docs` (query required), `status`, `list_platform`;\n\
+             - `syntax_help` — one platform member by name or reference_id.\n\
+             No project code index, graph or workspace sweep is built or served. \
+             `bsl-analyzer://platform-help` reports the loaded help provenance."
+        }
     }
 }
 
@@ -3810,13 +4104,25 @@ impl ServerHandler for McpServer {
         if tasks::enabled() {
             capabilities = capabilities.enable_tasks();
         }
-        info.capabilities = capabilities.build();
+        let mut built = capabilities.build();
+        built.logging = Some(rmcp::model::JsonObject::new());
+        info.capabilities = built;
         // NOT `Implementation::from_build_env()`: that macro expands inside rmcp, so it
         // reports rmcp's own name and version — a consumer reading `serverInfo` to learn
         // which analyzer build it is talking to gets the transport library instead.
         info.server_info =
             rmcp::model::Implementation::new("bsl-analyzer", env!("CARGO_PKG_VERSION"));
         info
+    }
+
+    // logging/setLevel deprecated in SEP-2577, but logging capability is declared for the quiet-exit notice.
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        _request: rmcp::model::SetLevelRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), rmcp::model::ErrorData> {
+        Ok(())
     }
 
     /// The contract declaration is served as a resource rather than a tool on purpose: it
@@ -3827,15 +4133,26 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let resource = Resource::new(contract::CONTRACT_URI, "contract")
+        let mut resources = vec![Resource::new(contract::CONTRACT_URI, "contract")
             .with_title("Tool and CLI contract")
             .with_description(
                 "Machine-readable declaration of this build's surfaces: MCP tools with their \
                  actions and parameters, the CLI commands and flags, and a contract version \
                  separate from the build version.",
             )
-            .with_mime_type("application/json");
-        Ok(ListResourcesResult::with_all_items(vec![resource]))
+            .with_mime_type("application/json")];
+        if matches!(self.profile, McpProfile::Lite) {
+            resources.push(
+                Resource::new(PLATFORM_HELP_URI, "platform-help")
+                    .with_title("Loaded platform help provenance")
+                    .with_description(
+                        "The active platform help source, version, location, digest and any \
+                         degradation reason for this process.",
+                    )
+                    .with_mime_type("application/json"),
+            );
+        }
+        Ok(ListResourcesResult::with_all_items(resources))
     }
 
     async fn read_resource(
@@ -3843,23 +4160,43 @@ impl ServerHandler for McpServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        if request.uri != contract::CONTRACT_URI {
-            return Err(McpError::resource_not_found(
-                format!("Unknown resource '{}'", request.uri),
-                None,
-            ));
+        if request.uri == contract::CONTRACT_URI {
+            let document = if self.state.diagnostics().worktree.is_some() {
+                contract::worktree_document()
+            } else {
+                contract::document()
+            };
+            let body = serde_json::to_string_pretty(&document).map_err(|e| {
+                McpError::internal_error(format!("contract serialization: {e}"), None)
+            })?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                body,
+                contract::CONTRACT_URI,
+            )
+            .with_mime_type("application/json")])
+            .into());
         }
-        let document = if self.state.diagnostics().worktree.is_some() {
-            contract::worktree_document()
-        } else {
-            contract::document()
-        };
-        let body = serde_json::to_string_pretty(&document)
-            .map_err(|e| McpError::internal_error(format!("contract serialization: {e}"), None))?;
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(body, contract::CONTRACT_URI).with_mime_type("application/json")
-        ])
-        .into())
+        if request.uri == PLATFORM_HELP_URI && matches!(self.profile, McpProfile::Lite) {
+            let platform = bsl_platform::PlatformDataInner::instance();
+            let origin = platform.help_origin();
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "source": origin.map(|origin| origin.source.as_str()),
+                "version": origin.and_then(|origin| origin.platform_version.as_deref()),
+                "path": origin.and_then(|origin| origin.location.as_deref()),
+                "digest": origin.and_then(|origin| origin.digest.as_deref()),
+                "reason": platform.help_missing_reason(),
+            }))
+            .map_err(|e| {
+                McpError::internal_error(format!("platform-help serialization: {e}"), None)
+            })?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                body,
+                PLATFORM_HELP_URI,
+            )
+            .with_mime_type("application/json")])
+            .into());
+        }
+        Err(McpError::resource_not_found(format!("Unknown resource '{}'", request.uri), None))
     }
 
     /// The three task methods are pass-throughs on purpose: the registry is the only owner
@@ -4276,7 +4613,7 @@ mod surface_guards {
 
     #[test]
     fn syntax_help_input_is_an_xor_with_a_closed_reference_branch() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let schema = tool_input_schema(profile, "syntax_help");
             assert_eq!(array_for_key(&schema, "oneOf").map(Vec::len), Some(2), "{schema}");
             assert!(schema.to_string().contains("reference_id"));
@@ -4284,7 +4621,11 @@ mod surface_guards {
             assert!(schema.to_string().contains("max_output_tokens"));
             let validator = jsonschema::validator_for(&schema).unwrap();
             assert!(validator.is_valid(&serde_json::json!({"name": "Массив"})));
-            assert!(validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})));
+            assert_eq!(
+                validator.is_valid(&serde_json::json!({"name": "Массив", "future": true})),
+                !matches!(profile, McpProfile::Lite),
+                "{profile:?}: {schema}"
+            );
             assert!(validator.is_valid(&serde_json::json!({"reference_id": "type::x~digest"})));
             assert!(!validator.is_valid(&serde_json::json!({
                 "name": "Массив", "reference_id": "type::x~digest"
@@ -4454,7 +4795,7 @@ mod surface_guards {
     /// literal `Tools: search, syntax_help, its_help`.
     #[test]
     fn instructions_do_not_advertise_opt_in_tools() {
-        for profile in [McpProfile::Workspace, McpProfile::Reference] {
+        for profile in [McpProfile::Workspace, McpProfile::Reference, McpProfile::Lite] {
             let prose = profile_instructions(profile);
             for name in contract::opt_in_tools(profile) {
                 assert!(
@@ -6387,6 +6728,20 @@ mod tool_descriptions {
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query for the selected search action.
+
+            ## source_pause
+            Make this server stop reading the workspace sources while an external tool rewrites
+            them in bulk (a Designer configuration dump fails with a sharing violation on every file
+            the server holds open). Actions: `pause` — stay away for `seconds` (default 120, at
+            most 1800; a repeat call renews the deadline); `resume` — read again now, re-reading
+            what changed meanwhile; `status` — whether a pause is in force and until when. The same
+            switch is the file `<workspace>/.bsl-analyzer/watch-paused` (content: deadline in epoch
+            seconds; empty = two minutes from the file's mtime), for a build step that cannot reach
+            this tool. A pause ends by itself at its deadline. While paused, answers that need a
+            fresh read of the sources wait for the end of the pause.
+              - action: status | pause | resume.
+              - seconds: `pause`: how long to stay away from the sources, in seconds (default 120, at most
+            1800). Calling `pause` again renews the deadline.
 
             ## symbol_info
             One symbol's consolidated card: kind, signature, type, doc, definition site, and a

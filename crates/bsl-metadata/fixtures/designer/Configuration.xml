@@ -37,6 +37,7 @@
 			<Catalog>СправочникСМенеджером</Catalog>
 			<Catalog>рдт_Рецептура</Catalog>
 			<Document>Документ1</Document>
+			<DocumentJournal>ЖурналДокументов1</DocumentJournal>
 			<ChartOfCharacteristicTypes>ПланВидовХарактеристик1</ChartOfCharacteristicTypes>
 			<ChartOfAccounts>ПланСчетов1</ChartOfAccounts>
 			<ChartOfCalculationTypes>ПланВидовРасчета1</ChartOfCalculationTypes>

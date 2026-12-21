@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use super::name::{SharedBackendIdentity, SharedBackendKey, SHARED_PROTOCOL_VERSION};
 
 pub const MAX_HANDSHAKE_BYTES: usize = 4 * 1024;
-pub const MAX_SESSION_CONTEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_SESSION_CONTEXT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DATA_CHUNK: usize = 16 * 1024;
 const MAX_CONTROL_BYTES: usize = 4 * 1024;
@@ -180,12 +180,12 @@ where
 }
 
 /// Write session-only context as checked chunks. The receiver allocates only after
-/// validating the advertised total against the 1 MiB cap.
+/// validating the advertised total against the 8 MiB cap.
 pub async fn write_session_context<S>(io: &mut S, context: &[u8]) -> anyhow::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    anyhow::ensure!(context.len() <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 1 MiB");
+    anyhow::ensure!(context.len() <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 8 MiB");
     io.write_u8(0x20).await?;
     io.write_u32(context.len() as u32).await?;
     for chunk in context.chunks(MAX_DATA_CHUNK) {
@@ -204,7 +204,7 @@ where
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         anyhow::ensure!(io.read_u8().await? == 0x20, "expected session context record");
         let total = io.read_u32().await? as usize;
-        anyhow::ensure!(total <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 1 MiB");
+        anyhow::ensure!(total <= MAX_SESSION_CONTEXT_BYTES, "session context exceeds 8 MiB");
         let mut context = Vec::with_capacity(total);
         loop {
             let len = io.read_u32().await? as usize;
@@ -238,10 +238,49 @@ pub struct LspChannel {
     pub io: DuplexStream,
     incoming_controls: mpsc::Receiver<LspControl>,
     outgoing_controls: mpsc::Sender<LspControl>,
+    tasks: Option<TaskGuard>,
+}
+
+struct TaskGuard {
+    outbound: Option<tokio::task::JoinHandle<()>>,
+    inbound: Option<tokio::task::JoinHandle<()>>,
+    session: Option<std::sync::Arc<super::traffic::SessionTraffic>>,
+}
+
+impl TaskGuard {
+    fn detach(mut self) {
+        self.outbound.take();
+        self.inbound.take();
+        self.session = None;
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if let Some(inbound) = self.inbound.take() {
+            inbound.abort();
+        }
+        if let Some(session) = &self.session {
+            session.clear_pending();
+        }
+    }
 }
 
 impl LspChannel {
     pub fn new<S>(stream: S, on_first_data: impl FnOnce() + Send + 'static) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::observed(stream, on_first_data, None)
+    }
+
+    /// [`Self::new`] that also reports the session's traffic: every LSP byte either way, and a
+    /// private control frame as activity.
+    pub(crate) fn observed<S>(
+        stream: S,
+        on_first_data: impl FnOnce() + Send + 'static,
+        traffic: Option<std::sync::Arc<super::traffic::SessionTraffic>>,
+    ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -251,7 +290,11 @@ impl LspChannel {
         let (control_tx, control_rx) = mpsc::channel(16);
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel(16);
 
-        tokio::spawn(async move {
+        let managed = traffic.is_some();
+        let guard_session = traffic.clone();
+        let outbound_traffic = traffic.clone();
+        let outbound_session = traffic.clone();
+        let outbound_task = tokio::spawn(async move {
             let mut app_read = app_read;
             let mut wire_write = wire_write;
             let mut buf = vec![0; MAX_DATA_CHUNK];
@@ -265,21 +308,46 @@ impl LspChannel {
                         None => controls_open = false,
                     },
                     read = app_read.read(&mut buf) => match read {
-                        Ok(0) => { let _ = write_frame(&mut wire_write, 6, &[]).await; break; },
-                        Ok(len) => if write_frame(&mut wire_write, 1, &buf[..len]).await.is_err() { break; },
+                        Ok(0) => {
+                            if let Some(session) = &outbound_session {
+                                session.clear_pending();
+                            }
+                            let _ = write_frame(&mut wire_write, 6, &[]).await;
+                            break;
+                        },
+                        Ok(len) => {
+                            if write_frame_unflushed(&mut wire_write, 1, &buf[..len]).await.is_err() { break; }
+                            if let Some(traffic) = &outbound_traffic {
+                                traffic.outbound(&buf[..len]);
+                            }
+                            if wire_write.flush().await.is_err() { break; }
+                        },
                         Err(_) => break,
                     },
                 }
             }
             let _ = wire_write.shutdown().await;
+            if let Some(session) = &outbound_session {
+                session.clear_pending();
+            }
         });
 
-        tokio::spawn(async move {
+        let inbound_task = tokio::spawn(async move {
             let mut wire_read = wire_read;
             let mut app_write = app_write;
             let mut first_data = Some(on_first_data);
             loop {
                 let Ok((kind, payload)) = read_frame(&mut wire_read).await else { break };
+                if let Some(traffic) = &traffic {
+                    match kind {
+                        1 => {
+                            if !traffic.inbound(&payload) {
+                                break;
+                            }
+                        }
+                        _ => traffic.touch(),
+                    }
+                }
                 match kind {
                     1 => {
                         if let Some(callback) = first_data.take() {
@@ -314,7 +382,16 @@ impl LspChannel {
             let _ = app_write.shutdown().await;
         });
 
-        Self { io, incoming_controls: control_rx, outgoing_controls: outgoing_tx }
+        Self {
+            io,
+            incoming_controls: control_rx,
+            outgoing_controls: outgoing_tx,
+            tasks: managed.then(|| TaskGuard {
+                outbound: Some(outbound_task),
+                inbound: Some(inbound_task),
+                session: guard_session,
+            }),
+        }
     }
 
     pub async fn recv_control(&mut self) -> Option<LspControl> {
@@ -329,8 +406,11 @@ impl LspChannel {
     }
 
     pub fn into_parts(
-        self,
+        mut self,
     ) -> (DuplexStream, mpsc::Receiver<LspControl>, mpsc::Sender<LspControl>) {
+        if let Some(tasks) = self.tasks.take() {
+            tasks.detach();
+        }
         (self.io, self.incoming_controls, self.outgoing_controls)
     }
 }
@@ -387,10 +467,19 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     kind: u8,
     payload: &[u8],
 ) -> anyhow::Result<()> {
+    write_frame_unflushed(wire, kind, payload).await?;
+    wire.flush().await?;
+    Ok(())
+}
+
+async fn write_frame_unflushed<W: AsyncWrite + Unpin>(
+    wire: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> anyhow::Result<()> {
     wire.write_u32((payload.len() + 1) as u32).await?;
     wire.write_u8(kind).await?;
     wire.write_all(payload).await?;
-    wire.flush().await?;
     Ok(())
 }
 
@@ -569,7 +658,7 @@ mod tests {
         let (mut proxy, mut daemon) = tokio::io::duplex(5);
         proxy.write_u8(0x20).await.unwrap();
         proxy.write_u32(MAX_SESSION_CONTEXT_BYTES as u32 + 1).await.unwrap();
-        assert!(read_session_context(&mut daemon).await.unwrap_err().to_string().contains("1 MiB"));
+        assert!(read_session_context(&mut daemon).await.unwrap_err().to_string().contains("8 MiB"));
     }
 
     #[tokio::test]

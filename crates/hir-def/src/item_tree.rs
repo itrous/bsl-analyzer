@@ -304,6 +304,9 @@ pub enum AnnotationKind {
     After,
     Instead,
     ChangeAndValidate,
+    OnMethodExtensionErrorProhibitModifyModule,
+    OnMethodExtensionErrorProhibitApplyExtension,
+    OnMethodExtensionErrorDontWarn,
 }
 
 impl AnnotationKind {
@@ -329,6 +332,13 @@ impl AnnotationKind {
             Self::After => "after",
             Self::Instead => "instead",
             Self::ChangeAndValidate => "change_and_validate",
+            Self::OnMethodExtensionErrorProhibitModifyModule => {
+                "on_method_extension_error_prohibit_modify_module"
+            }
+            Self::OnMethodExtensionErrorProhibitApplyExtension => {
+                "on_method_extension_error_prohibit_apply_extension"
+            }
+            Self::OnMethodExtensionErrorDontWarn => "on_method_extension_error_dont_warn",
         }
     }
 }

@@ -46,7 +46,9 @@ fn dom_surface_requires_the_attested_release_and_complete_value_set() {
 #[test]
 fn a_truncated_dom_surface_cannot_prove_a_missing_value() {
     let data = served(Some("8.3.27"), |corpus| {
-        corpus["properties"].as_array_mut().unwrap().retain(|property| property["id"] != 2474);
+        corpus["properties"].as_array_mut().unwrap().retain(|property| {
+            !(property["type_name"] == "DOMNodeType" && property["english_name"] == "Element")
+        });
     });
     assert_eq!(data.get_type_properties("DOMNodeType").len(), 12);
     assert!(!data.platform_type_member_surface_verified("DOMNodeType", MemberSurface::Fields));
@@ -60,7 +62,9 @@ fn replacing_a_dom_value_is_not_the_attested_surface_even_at_the_same_size() {
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|property| property["id"] == 2474)
+            .find(|property| {
+                property["type_name"] == "DOMNodeType" && property["english_name"] == "Element"
+            })
             .unwrap();
         value["name"] = Value::String("ДругойЭлемент".to_owned());
         value["english_name"] = Value::String("OtherElement".to_owned());

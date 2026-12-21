@@ -15,9 +15,9 @@ use std::time::Instant;
 use base_db::{SourceDatabase, SourceRoot, METADATA_SOURCE_ROOT};
 use bsl_conventions::DirTree;
 use ide_db::metadata::{
-    CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, EventSubscriptionEntry,
-    HTTPServiceEntry, IntegrationServiceEntry, MdoEntry, MetadataListingData, RoleEntry,
-    ScheduledJobEntry, SubsystemEntry, WebServiceEntry,
+    CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, DocumentJournalEntry,
+    EventSubscriptionEntry, HTTPServiceEntry, IntegrationServiceEntry, MdoEntry,
+    MetadataListingData, RoleEntry, ScheduledJobEntry, SubsystemEntry, WebServiceEntry,
 };
 use vfs::{file_set::FileSet, FileId, Vfs, VfsPath};
 
@@ -44,6 +44,51 @@ struct RootStructureListing {
     data: MetadataListingData,
 }
 
+/// Canonical-root → walked-root aliases from a workspace config snapshot, so
+/// gate checks on reads through canonical paths also see pauses covering the
+/// configured symlink spelling.
+fn root_walked_aliases(
+    snapshot: &ide_db::metadata::WorkspaceConfigsSnapshot,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut aliases = Vec::new();
+    for (index, (_, configured)) in snapshot.paths.iter().enumerate() {
+        let Some(canonical) = snapshot.canonical_paths.get(index) else { continue };
+        let walked = snapshot
+            .walked_paths
+            .get(index)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(configured);
+        for base in [canonical, configured] {
+            if base != walked && !aliases.iter().any(|(root, _)| root == base) {
+                aliases.push((base.clone(), walked.clone()));
+            }
+        }
+    }
+    for (_, owner) in &snapshot.external_owners {
+        if let Some(root) = owner.compilation_root() {
+            if root.path != root.canonical_path
+                && !aliases.iter().any(|(base, _)| base == &root.canonical_path)
+            {
+                aliases.push((root.canonical_path.clone(), root.path.clone()));
+            }
+        }
+    }
+    aliases
+}
+
+fn walked_path_for(aliases: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
+    for (canonical, walked) in aliases {
+        if let Ok(relative) = path.strip_prefix(canonical) {
+            return if relative.as_os_str().is_empty() {
+                walked.clone()
+            } else {
+                walked.join(relative)
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Build the metadata substrate for every config root the database knows about.
 /// `alloc_file_id` is idempotent, so it reuses the FileId already interned for a
 /// watched path. Runs after the source root is initialised and re-runs on reload.
@@ -54,6 +99,9 @@ struct RootStructureListing {
 pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWrite) {
     let start = Instant::now();
 
+    let alias_snapshot = db.workspace_configs_snapshot();
+    let aliases = root_walked_aliases(&alias_snapshot);
+    let _aliases = base_db::with_thread_path_aliases(aliases.clone());
     owner_sources::prepare(db, vfs, None);
     let snapshot = db.workspace_configs_snapshot();
     // Discovery reads through the user's exclusions, so nothing inside them is listed,
@@ -82,6 +130,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
         integration_services: Vec<bsl_metadata::DiscoveredIntegrationService>,
         subsystems: Vec<bsl_metadata::DiscoveredSubsystem>,
         common_attributes: Vec<bsl_metadata::DiscoveredCommonAttribute>,
+        document_journals: Vec<String>,
+        document_journals_incomplete: bool,
     }
 
     // Discover every root's structure WITHOUT the vfs lock — discovery walks
@@ -90,6 +140,14 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let discoveries: Vec<RootDiscovery> = prepared_roots
         .iter()
         .map(|(kind, root_path, _)| {
+            let header = bsl_conventions::find_stored_child_ci_in(
+                &tree,
+                root_path,
+                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+            )
+            .filter(|path| path.is_file());
+            let document_journals_incomplete =
+                !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
             let mut mdos = bsl_metadata::discover_metadata_structure(root_path, &tree);
             mdos.extend(bsl_metadata::discover_register_structure(root_path, &tree));
             // An export root lists nothing by collection: its one object is
@@ -101,11 +159,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
             }
             RootDiscovery {
                 root_string: root_path.to_string_lossy().to_string(),
-                header: bsl_conventions::find_stored_child_ci_in(
-                    &tree,
-                    root_path,
-                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-                ),
+                header,
                 read_metadata: bsl_metadata::loader::discover_read_metadata_files(root_path, &tree),
                 mdos,
                 defined_types: bsl_metadata::discover_defined_type_structure(root_path, &tree),
@@ -124,6 +178,10 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 common_attributes: bsl_metadata::discover_common_attribute_structure(
                     root_path, &tree,
                 ),
+                document_journals: bsl_metadata::discover_document_journal_structure(
+                    root_path, &tree,
+                ),
+                document_journals_incomplete,
             }
         })
         .collect();
@@ -171,10 +229,17 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let revisions_by_path: HashMap<PathBuf, u64> = {
         use rayon::prelude::*;
-        to_read
+        let reads: Vec<(PathBuf, PathBuf)> = to_read
+            .into_iter()
+            .map(|path| {
+                let walked = walked_path_for(&aliases, &path);
+                (path, walked)
+            })
+            .collect();
+        reads
             .into_par_iter()
-            .filter_map(|path| {
-                let (revision, bytes) = base_db::read_disk_revision(&path).ok()?;
+            .filter_map(|(path, walked)| {
+                let (revision, bytes) = base_db::read_disk_revision_aliased(&path, &walked).ok()?;
                 bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                 Some((path, revision))
             })
@@ -411,10 +476,14 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 };
                 common_attributes.push(CommonAttributeEntry { name: attribute.name, main });
             }
+            let document_journals =
+                d.document_journals.into_iter().map(|name| DocumentJournalEntry { name }).collect();
             listings.push(RootStructureListing {
                 root: d.root_string,
                 data: MetadataListingData {
                     common_attributes,
+                    document_journals,
+                    document_journals_incomplete: d.document_journals_incomplete,
                     entries,
                     defined_types,
                     common_modules,
@@ -485,6 +554,9 @@ pub fn refresh_metadata_substrate(
         return false;
     }
 
+    let alias_snapshot = db.workspace_configs_snapshot();
+    let aliases = root_walked_aliases(&alias_snapshot);
+    let _aliases = base_db::with_thread_path_aliases(aliases);
     let owner_sources_changed = owner_sources::prepare(db, vfs, Some(changed_paths));
     let snapshot = db.workspace_configs_snapshot();
     // Discovery reads through the user's exclusions, so nothing inside them is listed,
@@ -564,11 +636,15 @@ pub(crate) fn refresh_metadata_roots(
                     &mut revisions,
                 );
             }
-            if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+            let header = bsl_conventions::find_stored_child_ci_in(
                 tree,
                 root,
                 bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            ) {
+            )
+            .filter(|path| path.is_file());
+            let document_journals_incomplete =
+                !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
+            if let Some(header) = header {
                 if enroll_refresh(
                     prepared,
                     vfs,
@@ -829,10 +905,16 @@ pub(crate) fn refresh_metadata_roots(
                 };
                 common_attributes.push(CommonAttributeEntry { name: d.name, main });
             }
+            let document_journals = bsl_metadata::discover_document_journal_structure(root, tree)
+                .into_iter()
+                .map(|name| DocumentJournalEntry { name })
+                .collect();
             listings.push(RootStructureListing {
                 root: root.to_string_lossy().to_string(),
                 data: MetadataListingData {
                     common_attributes,
+                    document_journals,
+                    document_journals_incomplete,
                     entries,
                     defined_types,
                     common_modules,
@@ -882,6 +964,8 @@ pub(crate) fn refresh_metadata_roots(
                     || input.integration_services(db).as_ref() != &data.integration_services
                     || input.subsystems(db).as_ref() != &data.subsystems
                     || input.common_attributes(db).as_ref() != &data.common_attributes
+                    || input.document_journals(db).as_ref() != &data.document_journals
+                    || *input.document_journals_incomplete(db) != data.document_journals_incomplete
             }
             None => true,
         };
@@ -1146,6 +1230,25 @@ mod tests {
         let independent = view.database().configuration_for_root(&other);
         assert_eq!(independent.name(), "Other");
         assert_eq!(independent.compatibility_mode(), Some("Version8_3_27"));
+    }
+
+    #[test]
+    fn a_source_only_root_keeps_journals_unknown() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("sources");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        host.bootstrap_metadata_substrate(&vfs);
+
+        assert_eq!(
+            host.raw_database().document_journal_exists_across_designer_roots("Продажи"),
+            None
+        );
+        let config = host.raw_database().configuration_for_root(&root);
+        assert_eq!(config.has_document_journal("Продажи"), None);
     }
 
     #[test]

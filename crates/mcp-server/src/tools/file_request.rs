@@ -60,6 +60,33 @@ impl RootedPathError {
     }
 }
 
+impl RootedPathError {
+    /// Error prose for a profile whose tool surface may not offer a roots lookup.
+    pub(crate) fn detail_with_search_hint(&self, mention_search: bool) -> String {
+        if !mention_search {
+            match self {
+                Self::RootNotRegistered(root_id) => {
+                    return format!("no source root is registered under '{root_id}'");
+                }
+                Self::PathIsNotPlainRelative(root_id) => {
+                    return format!(
+                        "a path read against root '{root_id}' has to be plain relative names — \
+                         no `..`, no `.`, no leading separator and no drive"
+                    );
+                }
+                Self::RegistrationStale(root_id) => {
+                    return format!(
+                        "source root '{root_id}' can no longer be resolved to the directory it \
+                         was registered with; the resident's view may be stale"
+                    );
+                }
+                Self::AbsolutePathWithRootId(_) => {}
+            }
+        }
+        self.to_string()
+    }
+}
+
 impl std::fmt::Display for RootedPathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

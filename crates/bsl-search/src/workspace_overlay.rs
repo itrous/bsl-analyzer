@@ -1072,7 +1072,7 @@ impl WorkspaceOverlayCache {
                 continue;
             }
 
-            let content = match std::fs::read_to_string(&file.abs_path) {
+            let content = match stdx::read_gate::read_to_string(&file.abs_path) {
                 Ok(content) => content,
                 Err(_) => {
                     // Proven present, contents unknown: the key must stay dirty so a later
@@ -1608,7 +1608,7 @@ impl WorkspaceOverlayCache {
                 }
             }
 
-            let content = match std::fs::read_to_string(&file.abs_path) {
+            let content = match stdx::read_gate::read_to_string(&file.abs_path) {
                 Ok(content) => content,
                 Err(_) => {
                     // Proven present, contents unknown: the key must stay dirty so a later
@@ -1871,7 +1871,7 @@ impl WorkspaceOverlayCache {
                 }
             }
 
-            let content = match std::fs::read_to_string(&file.abs_path) {
+            let content = match stdx::read_gate::read_to_string(&file.abs_path) {
                 Ok(content) => content,
                 Err(_) => {
                     // A seen-but-unread file is proven present with unknown contents; the
@@ -2016,7 +2016,7 @@ impl WorkspaceOverlayCache {
 
         for file in &workspace_files {
             seen_keys.insert(file.key.clone());
-            let content = match std::fs::read_to_string(&file.abs_path) {
+            let content = match stdx::read_gate::read_to_string(&file.abs_path) {
                 Ok(content) => content,
                 Err(_) => {
                     read_failures.insert(file.key.clone());
@@ -2896,7 +2896,7 @@ pub(crate) fn classify_point(
     {
         return settled(PointAction::ProvenGone { has_baseline });
     }
-    let Ok(content) = std::fs::read_to_string(&abs_path) else {
+    let Ok(content) = stdx::read_gate::read_to_string(&abs_path) else {
         return settled(PointAction::FileFault { reason: "read failed" });
     };
     let bytes = content.len() as u64;

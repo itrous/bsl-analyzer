@@ -55,6 +55,8 @@ pub enum MetadataKind {
     /// returns. Its user methods are the exports of the constant's `ValueManagerModule`,
     /// which the module index files in the constant's object slot.
     ConstantValueManager,
+    /// `ОчередьСообщение.<Имя>` (`QueueMessage.<Name>`): message record of a 1C 8.5 Queue.
+    QueueMessage,
     ExchangePlanRef,
     ExchangePlanObject,
     ChartOfAccountsRef,
@@ -269,6 +271,7 @@ impl MetadataKind {
             Self::AccountingRegisterRecord => Some("AccountingRegisterRecord"),
             Self::CalculationRegisterRecord => Some("CalculationRegisterRecord"),
             Self::ConstantValueManager => Some("ConstantValueManager"),
+            Self::QueueMessage => Some("QueueMessage"),
             // The platform corpus keys an external object's members under the bare
             // type, not under a dotted `<Kind>.<Name>` prefix: see `bare_platform_type`.
             Self::ExternalDataProcessorObject
@@ -385,6 +388,8 @@ impl MetadataKind {
             (Self::CalculationRegisterRecordSet, true) => "CalculationRegisterRecordSet",
             (Self::CalculationRegisterRecord, false) => "РегистрРасчетаЗапись",
             (Self::CalculationRegisterRecord, true) => "CalculationRegisterRecord",
+            (Self::QueueMessage, false) => "ОчередьСообщение",
+            (Self::QueueMessage, true) => "QueueMessage",
             (Self::RegisterDimension { .. }, false) => "Измерение",
             (Self::RegisterDimension { .. }, true) => "Dimension",
             (Self::RegisterResource { .. }, false) => "Ресурс",

@@ -142,3 +142,40 @@ fn a_reaching_definitions_stop_withholds_the_projection_as_incomplete() {
         result.diagnostics
     );
 }
+
+#[test]
+fn a_reaching_definitions_stop_withholds_narrowing_past_execute() {
+    use hir::{DefWithBodyId, IdConversion, Name};
+
+    install_bundled_facts();
+    let (db, file_id) = database(
+        "Процедура Тест(Х)\n\
+         \tЕсли Х = Неопределено Тогда\n\
+         \t\tВыполнить \"Х = 1;\";\n\
+         \t\tА = Х;\n\
+         \tКонецЕсли;\n\
+         КонецПроцедуры\n",
+    );
+    let bodies = db.module_bodies(ModuleId::new(file_id));
+    let (key, body) = bodies.iter_bodies().next().expect("method body");
+    let (read_id, _) = body
+        .exprs_iter()
+        .rfind(|(_, expr)| matches!(expr, hir::Expr::Path(name) if name.as_str() == "Х"))
+        .expect("read of Х after Execute");
+    let solution = dataflow::reaching_defs::with_visit_budget(1, || {
+        hir::narrow_query(&db, file_id, DefWithBodyId::Method(key))
+    });
+    assert!(
+        solution
+            .as_ref()
+            .and_then(|res| hir::narrowed_type_at(
+                &db,
+                res,
+                body,
+                read_id.to_idx(),
+                &Name::new("Х")
+            ))
+            .is_none(),
+        "a stopped reaching-definitions solve must not publish narrowing past Выполнить"
+    );
+}

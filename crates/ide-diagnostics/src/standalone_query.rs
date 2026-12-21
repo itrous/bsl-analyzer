@@ -75,6 +75,7 @@ pub const METADATA_DEPENDENT_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::QueryToMissingMetadata,
     DiagnosticCode::RegisterRecorderFieldInQuery,
     DiagnosticCode::UnknownFieldInQuery,
+    DiagnosticCode::UnknownPredefinedValueInQuery,
 ];
 
 /// Every code decided by the query text alone, whatever the route. Rules that need the BSL

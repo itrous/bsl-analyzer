@@ -20,6 +20,10 @@ pub struct LoweringContext<'a> {
     /// structure (tables, columns, dereference chains, referenced objects)
     /// is kept for graph construction.
     pub(super) graph_only: bool,
+
+    /// The text parsed without errors. Rules that count the parts of a statement trust the
+    /// recovered tree only when there was nothing to recover from.
+    pub(super) syntax_clean: bool,
 }
 
 impl<'a> LoweringContext<'a> {
@@ -41,6 +45,7 @@ impl<'a> LoweringContext<'a> {
             diagnostics: Vec::new(),
             source_map: SdblSourceMap::new(),
             graph_only,
+            syntax_clean: false,
         }
     }
 

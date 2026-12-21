@@ -36,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 use crate::broker::name::{backend_name, shared_backend_name, BackendKey, SharedBackendKey};
 #[cfg(windows)]
 use crate::broker::security::pipe_security_descriptor_for_current_user;
+use crate::broker::supersede::SupersedePolicy;
+use crate::broker::traffic::{Framing, SessionTraffic, Traffic, TrafficProbe};
 use crate::broker::transport::{
     admit_context, connect_endpoint, read_session_context, server_handshake, AdapterKind,
     AdmissionFailure, Handshake, LspChannel, HANDSHAKE_TIMEOUT,
@@ -51,6 +53,11 @@ const MAX_SHARED_HANDSHAKES: usize = 128;
 /// How long a superseded backend lets its answers in flight reach their clients, once its
 /// graph reads are done, before it closes the sessions.
 const SUPERSEDED_DRAIN: Duration = Duration::from_secs(2);
+
+/// The last line an MCP session receives from a superseded backend that leaves for quiet: a
+/// logging notification, so the client's log says why the server went away. The next call
+/// starts a new server, which is the current build.
+const QUIET_EXIT_NOTICE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"warning\",\"logger\":\"bsl-analyzer\",\"data\":\"bsl-analyzer: this backend was replaced by a newer build and has had no traffic for the quiet period; it is closing. Reconnect the MCP server to continue on the current build.\"}}\n";
 
 /// Run the backend for `key`. `build` is invoked only after this process wins the
 /// bind, so the expensive state construction (which spawns background builds
@@ -124,9 +131,10 @@ where
 }
 
 /// A connection accepted by the mixed-protocol broker.
-pub trait BrokerIo: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> BrokerIo for T {}
+pub trait BrokerIo: AsyncRead + AsyncWrite + Unpin + Send {
+    /// Report socket activity for the session's quiet accounting.
+    fn touch(&self) {}
+}
 
 pub type BoxedBrokerStream = Box<dyn BrokerIo>;
 
@@ -137,6 +145,52 @@ pub enum SharedSession {
 
 /// Bind and serve adapter sessions as soon as the lightweight owner callback exists.
 /// `stop` ends serving the way idleness does, so the owner still shuts down.
+///
+/// With a [`SupersedePolicy`], a backend whose executable has been replaced by a newer build
+/// also leaves once its clients' traffic has been quiet for the policy's period.
+#[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
+pub async fn run_shared_with_supersede<T, A, F, Fut>(
+    key: SharedBackendKey,
+    admit: impl Fn(AdapterKind, Vec<u8>) -> A + Send + Sync + 'static,
+    on_session: F,
+    scope_retired: CancellationToken,
+    stop: CancellationToken,
+    orphan_grace: Duration,
+    idle_ttl: Duration,
+    lease_state: impl Fn() -> (bool, bool) + Send + 'static,
+    on_shutdown: impl FnOnce() + Send + 'static,
+    supersede: Option<SupersedePolicy>,
+) -> anyhow::Result<()>
+where
+    T: Send + 'static,
+    A: Future<Output = Result<T, AdmissionFailure>> + Send + 'static,
+    F: Fn(Handshake, T, SharedSession, CancellationToken, CancellationToken) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let Some(listener) = bind_shared(&key).await? else {
+        tracing::info!("shared backend already serving this workspace");
+        return Ok(());
+    };
+    serve_shared_policed(
+        key,
+        listener,
+        admit,
+        Arc::new(on_session),
+        scope_retired,
+        stop,
+        orphan_grace,
+        idle_ttl,
+        lease_state,
+        on_shutdown,
+        supersede,
+    )
+    .await
+}
+
+/// [`run_shared_with_supersede`] for a backend that never retires on being superseded.
 #[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
 pub async fn run_shared<T, A, F, Fut>(
     key: SharedBackendKey,
@@ -158,25 +212,22 @@ where
         + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
-    let Some(listener) = bind_shared(&key).await? else {
-        tracing::info!("shared backend already serving this workspace");
-        return Ok(());
-    };
-    serve_shared(
+    run_shared_with_supersede(
         key,
-        listener,
         admit,
-        Arc::new(on_session),
+        on_session,
         scope_retired,
         stop,
         orphan_grace,
         idle_ttl,
         lease_state,
         on_shutdown,
+        None,
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
 async fn serve_shared<L, T, A, F, Fut>(
     key: SharedBackendKey,
@@ -200,9 +251,53 @@ where
         + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
+    serve_shared_policed(
+        key,
+        listener,
+        admit,
+        on_session,
+        scope_retired,
+        stop,
+        orphan_grace,
+        idle_ttl,
+        lease_state,
+        on_shutdown,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // Each callback belongs to the upper adapter owner.
+async fn serve_shared_policed<L, T, A, F, Fut>(
+    key: SharedBackendKey,
+    listener: L,
+    admit: impl Fn(AdapterKind, Vec<u8>) -> A + Send + Sync + 'static,
+    on_session: Arc<F>,
+    scope_retired: CancellationToken,
+    stop: CancellationToken,
+    orphan_grace: Duration,
+    idle_ttl: Duration,
+    lease_state: impl Fn() -> (bool, bool) + Send + 'static,
+    on_shutdown: impl FnOnce() + Send + 'static,
+    supersede: Option<SupersedePolicy>,
+) -> anyhow::Result<()>
+where
+    L: BrokerListener,
+    T: Send + 'static,
+    A: Future<Output = Result<T, AdmissionFailure>> + Send + 'static,
+    F: Fn(Handshake, T, SharedSession, CancellationToken, CancellationToken) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     let admit = Arc::new(admit);
     let active = Arc::new(AtomicU64::new(0));
     let warmed = Arc::new(AtomicBool::new(false));
+    let traffic = Arc::new(Traffic::new());
+    // Cancelled when a superseded backend leaves for quiet: sessions say why before they close.
+    let quiet_exit = CancellationToken::new();
+    let mut quiet_left = false;
     let shutdown = CancellationToken::new();
     let _shutdown_guard = shutdown.clone().drop_guard();
     let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_SHARED_HANDSHAKES));
@@ -217,9 +312,141 @@ where
     let mut superseded = false;
     let mut reservation: Option<L::Reservation> = None;
     let session_retirement = CancellationToken::new();
+    let quiet_period = supersede.as_ref().map_or(Duration::ZERO, |policy| policy.quiet);
+    let mut quiet_candidate = false;
 
     tracing::info!(pid = std::process::id(), "shared broker listening");
     loop {
+        if quiet_candidate {
+            let accepted = tokio::select! {
+                biased;
+                accepted = listener.accept() => Some(accepted),
+                _ = std::future::ready(()) => None,
+            };
+            if let Some(accepted) = accepted {
+                let conn = match accepted {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        tracing::warn!(%error, "accepting a connection during quiet check failed");
+                        quiet_candidate = false;
+                        continue;
+                    }
+                };
+                if !listener.peer_authorized(&conn) {
+                    tracing::warn!("rejected shared broker connection from an unauthorized peer");
+                    quiet_candidate = false;
+                    continue;
+                }
+                let Ok(handshake_slot) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    tracing::warn!("shared broker handshake limit reached");
+                    quiet_candidate = false;
+                    continue;
+                };
+                let active_guard = ActiveGuard::new(Arc::clone(&active));
+                idle_since = None;
+                let session_traffic_root = Arc::clone(&traffic);
+                let quiet_exit_session = quiet_exit.clone();
+                let callback = Arc::clone(&on_session);
+                let admit = Arc::clone(&admit);
+                let key = key.clone();
+                let shutdown = shutdown.clone();
+                let scope_retired_session = session_retirement.clone();
+                let warmed = Arc::clone(&warmed);
+                sessions.spawn(async move {
+                    let _active_guard = active_guard;
+                    let mut conn = conn;
+                    let handshake = match server_handshake(&mut conn, &key).await {
+                        Ok(handshake) => handshake,
+                        Err(_) => return,
+                    };
+                    session_traffic_root.touch();
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    let context = match read_session_context(&mut conn).await {
+                        Ok(context) => context,
+                        Err(_) => return,
+                    };
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    let Ok(context) =
+                        admit_context(&mut conn, handshake_slot, admit(handshake.adapter, context))
+                            .await
+                    else {
+                        return;
+                    };
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    session_traffic_root.touch();
+                    let session = match handshake.adapter {
+                        AdapterKind::Mcp => {
+                            let warmed = Arc::clone(&warmed);
+                            SharedSession::Mcp(Box::new(TrafficProbe::new(
+                                conn,
+                                SessionTraffic::new(session_traffic_root, Framing::Lines),
+                                move || warmed.store(true, Ordering::SeqCst),
+                                quiet_exit_session,
+                                QUIET_EXIT_NOTICE.to_vec(),
+                            )))
+                        }
+                        AdapterKind::Lsp => {
+                            let warmed = Arc::clone(&warmed);
+                            SharedSession::Lsp(LspChannel::observed(
+                                conn,
+                                move || warmed.store(true, Ordering::SeqCst),
+                                Some(SessionTraffic::new(
+                                    session_traffic_root,
+                                    Framing::ContentLength,
+                                )),
+                            ))
+                        }
+                    };
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {},
+                        result = callback(handshake, context, session, shutdown.clone(), scope_retired_session) => {
+                            if result.is_err() {
+                                tracing::warn!("shared broker adapter session ended with error");
+                            }
+                        }
+                    }
+                });
+                quiet_candidate = false;
+                continue;
+            }
+            // Let reader tasks register bytes that arrived while the build was checked.
+            tokio::task::yield_now().await;
+            let Some(held) = reserve_for_idle_exit(&listener) else {
+                quiet_candidate = false;
+                continue;
+            };
+            let gate = traffic.gate();
+            if handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                && traffic.in_flight() == 0
+                && traffic.quiet_for() >= quiet_period
+            {
+                tracing::info!(
+                    quiet_secs = traffic.quiet_for().as_secs(),
+                    sessions = active.load(Ordering::SeqCst),
+                    "shared backend superseded by a newer build and quiet; leaving"
+                );
+                if handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                    && traffic.in_flight() == 0
+                    && traffic.quiet_for() >= quiet_period
+                {
+                    traffic.close_accepting();
+                    reservation = Some(held);
+                    drop(gate);
+                    quiet_left = true;
+                    break;
+                }
+            }
+            drop(gate);
+            drop(held);
+            quiet_candidate = false;
+            continue;
+        }
         tokio::select! {
             biased;
             _ = scope_retired.cancelled() => {
@@ -245,6 +472,8 @@ where
                 };
                 let active_guard = ActiveGuard::new(Arc::clone(&active));
                 idle_since = None;
+                let session_traffic_root = Arc::clone(&traffic);
+                let quiet_exit = quiet_exit.clone();
                 let callback = Arc::clone(&on_session);
                 let admit = Arc::clone(&admit);
                 let key = key.clone();
@@ -254,27 +483,72 @@ where
                 sessions.spawn(async move {
                     let _active_guard = active_guard;
                     let mut conn = conn;
-                    let handshake = match server_handshake(&mut conn, &key).await {
+                    let handshake = {
+                        let handshake = server_handshake(&mut conn, &key);
+                        tokio::pin!(handshake);
+                        let mut held =
+                            Some(Box::pin(tokio::time::sleep(Duration::from_millis(100))));
+                        loop {
+                            let result = match held.as_mut() {
+                                Some(timer) => tokio::select! {
+                                    result = &mut handshake => Some(result),
+                                    _ = timer.as_mut() => {
+                                        // A connection held open is activity; a probe that drops at once is not.
+                                        session_traffic_root.touch();
+                                        held = None;
+                                        None
+                                    }
+                                },
+                                None => Some(handshake.as_mut().await),
+                            };
+                            if let Some(result) = result {
+                                break result;
+                            }
+                        }
+                    };
+                    let handshake = match handshake {
                         Ok(handshake) => handshake,
                         Err(_) => return,
                     };
+                    session_traffic_root.touch();
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
                     let context = match read_session_context(&mut conn).await {
                         Ok(context) => context,
                         Err(_) => return,
                     };
-                    let Ok(context) = admit_context(&mut conn, handshake_slot, admit(handshake.adapter, context)).await else {
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    let Ok(context) =
+                        admit_context(&mut conn, handshake_slot, admit(handshake.adapter, context))
+                            .await
+                    else {
                         return;
                     };
+                    if !session_traffic_root.is_accepting() {
+                        return;
+                    }
+                    session_traffic_root.touch();
                     let session = match handshake.adapter {
                         AdapterKind::Mcp => {
                             let warmed = Arc::clone(&warmed);
-                            SharedSession::Mcp(Box::new(FirstByteProbe::new(conn, move || {
-                                warmed.store(true, Ordering::SeqCst)
-                            })))
+                            SharedSession::Mcp(Box::new(TrafficProbe::new(
+                                conn,
+                                SessionTraffic::new(session_traffic_root, Framing::Lines),
+                                move || warmed.store(true, Ordering::SeqCst),
+                                quiet_exit,
+                                QUIET_EXIT_NOTICE.to_vec(),
+                            )))
                         }
                         AdapterKind::Lsp => {
                             let warmed = Arc::clone(&warmed);
-                            SharedSession::Lsp(LspChannel::new(conn, move || warmed.store(true, Ordering::SeqCst)))
+                            SharedSession::Lsp(LspChannel::observed(
+                                conn,
+                                move || warmed.store(true, Ordering::SeqCst),
+                                Some(SessionTraffic::new(session_traffic_root, Framing::ContentLength)),
+                            ))
                         }
                     };
                     tokio::select! {
@@ -300,6 +574,21 @@ where
                 }
                 if active.load(Ordering::SeqCst) != 0 {
                     idle_since = None;
+                    // Only a superseded backend gains this exit: a current build keeps the
+                    // connection-less timers below, byte for byte. Cheap facts first; the
+                    // executable is read last.
+                    let superseded_build = match &supersede {
+                        Some(policy) => {
+                            handshakes.available_permits() == MAX_SHARED_HANDSHAKES
+                                && traffic.in_flight() == 0
+                                && traffic.quiet_for() >= policy.quiet
+                                && (policy.superseded)()
+                        }
+                        None => false,
+                    };
+                    if superseded_build {
+                        quiet_candidate = true;
+                    }
                 } else {
                     let since = *idle_since.get_or_insert_with(Instant::now);
                     let grace = if warmed.load(Ordering::SeqCst) { idle_ttl } else { orphan_grace };
@@ -314,9 +603,27 @@ where
         }
     }
 
-    let retired = scope_retired.is_cancelled();
+    let retired = scope_retired.is_cancelled() || quiet_left;
     drop(listener);
     drop(reservation);
+    if quiet_left {
+        // Requests accepted before the decision are answered before the sessions are told; the
+        // listener is already closed, so only the in-flight count extends this wait.
+        while traffic.in_flight() != 0
+            && !stop.is_cancelled()
+            && !scope_retired.is_cancelled()
+            && !lease_state().0
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if lease_state().0 {
+            superseded = true;
+        }
+        // LSP clients rebind to the current build and replay their documents; MCP sessions are
+        // told why they end.
+        quiet_exit.cancel();
+        session_retirement.cancel();
+    }
     // Sessions hear of a retirement only now: their client reconnects at once, and a connection
     // waiting in the backlog of a listener about to close would be reset instead of launching the
     // next backend.
@@ -1284,6 +1591,16 @@ mod idle_boundary_tests {
         idle_ttl: Duration,
         lease_state: impl Fn() -> (bool, bool) + Send + 'static,
     ) -> Shared {
+        spawn_serve_shared_policed(pipe, orphan_grace, idle_ttl, lease_state, None)
+    }
+
+    fn spawn_serve_shared_policed(
+        pipe: &FakePipe,
+        orphan_grace: Duration,
+        idle_ttl: Duration,
+        lease_state: impl Fn() -> (bool, bool) + Send + 'static,
+        supersede: Option<SupersedePolicy>,
+    ) -> Shared {
         let source = stdx::test_temp::tempdir().unwrap();
         let identity = SharedBackendIdentity::new(
             source.path(),
@@ -1297,7 +1614,7 @@ mod idle_boundary_tests {
         let stop = CancellationToken::new();
         let sessions = Arc::new(AtomicU64::new(0));
         let (adapter_pipe, adapter_sessions) = (pipe.clone(), Arc::clone(&sessions));
-        let daemon = tokio::spawn(serve_shared(
+        let daemon = tokio::spawn(serve_shared_policed(
             SharedBackendKey::new(identity.clone()),
             pipe.listener(),
             |_, context| std::future::ready(Ok(context)),
@@ -1323,6 +1640,7 @@ mod idle_boundary_tests {
             idle_ttl,
             lease_state,
             || {},
+            supersede,
         ));
         Shared { _source: source, identity, retired, stop, sessions, daemon }
     }
@@ -1353,7 +1671,7 @@ mod idle_boundary_tests {
     }
 
     async fn join(daemon: tokio::task::JoinHandle<anyhow::Result<()>>) {
-        tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(60)), daemon)
+        tokio::time::timeout(test_utils::wait::hang_guard(Duration::from_secs(1200)), daemon)
             .await
             .expect("the daemon leaves")
             .expect("the daemon task joins")
@@ -1915,6 +2233,327 @@ mod idle_boundary_tests {
             own_instance((), Err(io::Error::other("no server process"))),
             IdleReservation::Failed(_)
         ));
+    }
+
+    // ---- a superseded backend leaves once its clients' traffic is quiet ----
+
+    const QUIET: Duration = Duration::from_secs(600);
+    const RESPONSE: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+
+    fn superseding(running: u64, resolved: u64) -> Option<SupersedePolicy> {
+        use crate::broker::supersede::exe_supersedes;
+        use std::time::SystemTime;
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        Some(SupersedePolicy {
+            quiet: QUIET,
+            superseded: Box::new(move || exe_supersedes(at(running), at(resolved))),
+        })
+    }
+
+    /// INFO-and-above events of the thread, as `message field=value ...` lines.
+    fn capture_lifetime_log(
+    ) -> (Arc<std::sync::Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::prelude::*;
+
+        struct Lines(Arc<std::sync::Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Fields(String);
+                impl tracing::field::Visit for Fields {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.push_str(&format!("{}={value:?} ", field.name()));
+                    }
+                }
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Lines(lines.clone())),
+        );
+        (lines, guard)
+    }
+
+    fn left_for_quiet(lines: &Arc<std::sync::Mutex<Vec<String>>>) -> bool {
+        lines.lock().unwrap().iter().any(|line| {
+            line.contains("superseded by a newer build and quiet") && line.contains("leaving")
+        })
+    }
+
+    /// An MCP adapter that reads what the client sends and answers the request only when told:
+    /// a request the backend serves for as long as the test wants.
+    fn spawn_with_a_held_request(
+        pipe: &FakePipe,
+        supersede: Option<SupersedePolicy>,
+    ) -> (Shared, Arc<tokio::sync::Notify>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let source = stdx::test_temp::tempdir().unwrap();
+        let identity = SharedBackendIdentity::new(
+            source.path(),
+            source.path().join("cache"),
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            [4; 32],
+        );
+        let retired = CancellationToken::new();
+        let stop = CancellationToken::new();
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let held = Arc::clone(&answer);
+        let daemon = tokio::spawn(serve_shared_policed(
+            SharedBackendKey::new(identity.clone()),
+            pipe.listener(),
+            |_, context| std::future::ready(Ok(context)),
+            Arc::new(
+                move |_handshake, _context, session, shutdown: CancellationToken, _retired| {
+                    let answer = Arc::clone(&held);
+                    async move {
+                        let SharedSession::Mcp(mut stream) = session else {
+                            anyhow::bail!("MCP adapter expected")
+                        };
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            tokio::select! {
+                                read = stream.read(&mut buf) => match read {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                },
+                                _ = answer.notified() => {
+                                    stream.write_all(RESPONSE).await?;
+                                    stream.flush().await?;
+                                }
+                                _ = shutdown.cancelled() => break,
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+            ),
+            retired.clone(),
+            stop.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            || (false, false),
+            || {},
+            supersede,
+        ));
+        let shared = Shared {
+            _source: source,
+            identity,
+            retired,
+            stop,
+            sessions: Arc::new(AtomicU64::new(0)),
+            daemon,
+        };
+        (shared, answer)
+    }
+
+    async fn raw_session(pipe: &FakePipe, shared: &Shared) -> DuplexStream {
+        pipe.open_accept();
+        pipe.wait_for(&[Event::AcceptPending], 1).await;
+        let mut stream = pipe.connect().unwrap();
+        client_handshake(
+            &mut stream,
+            &Handshake { identity: shared.identity.clone(), adapter: AdapterKind::Mcp },
+        )
+        .await
+        .unwrap();
+        exchange_session_context(&mut stream, &[]).await.unwrap();
+        stream
+    }
+
+    async fn still_serving_after(shared: &Shared, wait: Duration) -> bool {
+        tokio::time::sleep(wait).await;
+        !shared.daemon.is_finished()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_backend_with_quiet_clients_leaves_and_says_why() {
+        let (lines, _log) = capture_lifetime_log();
+        let pipe = FakePipe::new();
+        let long = Duration::from_secs(60 * 60);
+        let shared =
+            spawn_serve_shared_policed(&pipe, long, long, || (false, false), superseding(100, 101));
+        let client = serve_shared_with_a_session(&pipe, &shared).await;
+        // One poll interval (15 s at most) past the period.
+        tokio::time::sleep(QUIET + Duration::from_secs(30)).await;
+        join(shared.daemon).await;
+        assert!(left_for_quiet(&lines), "the log names the reason: {:?}", lines.lock().unwrap());
+        assert_eq!(
+            pipe.count(&[Event::Reserved]),
+            1,
+            "a quiet exit reserves the instance before closing the listener"
+        );
+        assert_eq!(
+            pipe.count(&[Event::ReserveBusy, Event::ReserveFailed]),
+            0,
+            "the listener was free at the final decision"
+        );
+        assert_eq!(pipe.count(&[Event::ListenerDropped]), 1, "events: {:?}", pipe.events());
+        // The client was closed, not left hanging.
+        tokio::time::timeout(Duration::from_secs(30), client.waiting()).await.expect("closed").ok();
+    }
+
+    /// CONTROL: the same state with the build current, and with an equal modification time,
+    /// where neither of two builds supersedes the other.
+    #[tokio::test(start_paused = true)]
+    async fn a_current_build_and_a_build_of_equal_mtime_do_not_leave() {
+        for (running, resolved) in [(100, 100), (100, 99)] {
+            let (lines, _log) = capture_lifetime_log();
+            let pipe = FakePipe::new();
+            let long = Duration::from_secs(60 * 60);
+            let shared = spawn_serve_shared_policed(
+                &pipe,
+                long,
+                long,
+                || (false, false),
+                superseding(running, resolved),
+            );
+            let _client = serve_shared_with_a_session(&pipe, &shared).await;
+            assert!(still_serving_after(&shared, 5 * QUIET).await, "mtimes {running}/{resolved}");
+            assert!(!left_for_quiet(&lines));
+            assert_eq!(pipe.count(&[Event::ListenerDropped]), 0, "events: {:?}", pipe.events());
+            shared.stop.cancel();
+            join(shared.daemon).await;
+        }
+    }
+
+    /// CONTROL: no policy at all (a backend that could not read its own executable) behaves as
+    /// before.
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_without_a_policy_keeps_its_clients() {
+        let pipe = FakePipe::new();
+        let long = Duration::from_secs(60 * 60);
+        let shared = spawn_serve_shared_policed(&pipe, long, long, || (false, false), None);
+        let _client = serve_shared_with_a_session(&pipe, &shared).await;
+        assert!(still_serving_after(&shared, 5 * QUIET).await);
+        shared.stop.cancel();
+        join(shared.daemon).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_superseded_backend_does_not_leave_with_a_request_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (lines, _log) = capture_lifetime_log();
+        let pipe = FakePipe::new();
+        let (shared, answer) = spawn_with_a_held_request(&pipe, superseding(100, 101));
+        let mut client = raw_session(&pipe, &shared).await;
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n")
+            .await
+            .unwrap();
+        assert!(still_serving_after(&shared, 5 * QUIET).await, "left with a request in flight");
+        assert!(!left_for_quiet(&lines));
+        answer.notify_one();
+        let mut reply = vec![0u8; RESPONSE.len()];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, RESPONSE);
+        // The answer is traffic, and after it the quiet period runs out as usual.
+        assert!(still_serving_after(&shared, QUIET / 2).await, "the answer restarted the clock");
+        join(shared.daemon).await;
+        assert!(left_for_quiet(&lines));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn traffic_that_resumes_before_the_period_keeps_a_superseded_backend() {
+        use tokio::io::AsyncWriteExt;
+        let pipe = FakePipe::new();
+        let (shared, _answer) = spawn_with_a_held_request(&pipe, superseding(100, 101));
+        let mut client = raw_session(&pipe, &shared).await;
+        assert!(still_serving_after(&shared, QUIET * 6 / 10).await);
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/ping\"}\n")
+            .await
+            .unwrap();
+        // 1.2 periods since the session began, 0.6 since its last word.
+        assert!(still_serving_after(&shared, QUIET * 6 / 10).await, "left though traffic resumed");
+        join(shared.daemon).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_client_of_a_retiring_backend_is_sent_scope_retired() {
+        use crate::broker::transport::{LspChannel, LspControl};
+        let pipe = FakePipe::new();
+        let long = Duration::from_secs(60 * 60);
+        let source = stdx::test_temp::tempdir().unwrap();
+        let identity = SharedBackendIdentity::new(
+            source.path(),
+            source.path().join("cache"),
+            [1; 32],
+            [2; 32],
+            [3; 32],
+            [4; 32],
+        );
+        let daemon = tokio::spawn(serve_shared_policed(
+            SharedBackendKey::new(identity.clone()),
+            pipe.listener(),
+            |_, context| std::future::ready(Ok(context)),
+            // What the production LSP adapter does when its session hears of a retirement.
+            Arc::new(
+                move |_handshake, _context, session, _shutdown, retired: CancellationToken| async move {
+                    let SharedSession::Lsp(channel) = session else {
+                        anyhow::bail!("LSP expected")
+                    };
+                    let (_io, _controls, out) = channel.into_parts();
+                    retired.cancelled().await;
+                    let _ = out
+                        .send(LspControl::ScopeRetired { epoch: 1, reason: "superseded".into() })
+                        .await;
+                    Ok(())
+                },
+            ),
+            CancellationToken::new(),
+            CancellationToken::new(),
+            long,
+            long,
+            || (false, false),
+            || {},
+            superseding(100, 101),
+        ));
+        pipe.open_accept();
+        pipe.wait_for(&[Event::AcceptPending], 1).await;
+        let mut stream = pipe.connect().unwrap();
+        client_handshake(
+            &mut stream,
+            &Handshake { identity: identity.clone(), adapter: AdapterKind::Lsp },
+        )
+        .await
+        .unwrap();
+        exchange_session_context(&mut stream, &[]).await.unwrap();
+        let mut channel = LspChannel::new(stream, || {});
+        let control =
+            tokio::time::timeout(Duration::from_secs(3 * 60 * 60), channel.recv_control())
+                .await
+                .expect("a control arrives before the line closes");
+        assert!(matches!(control, Some(LspControl::ScopeRetired { .. })), "got a bare close");
+        join(daemon).await;
+    }
+
+    /// The timers of a backend with a policy still end one that has no connections.
+    #[tokio::test(start_paused = true)]
+    async fn the_connection_timers_still_end_a_backend_that_has_a_policy() {
+        let pipe = FakePipe::new();
+        let shared = spawn_serve_shared_policed(
+            &pipe,
+            GRACE,
+            NEVER,
+            || (false, false),
+            superseding(100, 101),
+        );
+        pipe.open_accept();
+        pipe.wait_for(&[Event::AcceptPending], 1).await;
+        join(shared.daemon).await;
+        assert_reserved_exit(&pipe);
     }
 }
 

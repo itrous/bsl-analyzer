@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use stdx::case::CaseExt;
+use stdx::case::fold_lower_per_char;
 
 use bsl_types::kind::Projection;
 use dataflow::reaching_defs::DefSite;
@@ -59,7 +59,7 @@ fn literal_text_defs(
     stmt: StmtId,
     receiver: &Name,
 ) -> Option<LiteralTextDefs> {
-    let receiver_lower = receiver.as_str().fold_lower();
+    let receiver_lower = fold_lower_per_char(receiver.as_str());
     let composite_ru = format!("{receiver_lower}.текст");
     let composite_en = format!("{receiver_lower}.text");
 
@@ -257,7 +257,7 @@ fn is_rebound_after_text(
     let Some(method_defs) = db.method_reaching_definitions(MethodIdInput::new(db, method)) else {
         return true;
     };
-    let query_lower = query.as_str().fold_lower();
+    let query_lower = fold_lower_per_char(query.as_str());
     let defs_at = |stmt| -> Option<FxHashSet<_>> {
         Some(method_defs.defs_for_var_at_stmt(&query_lower, stmt)?.into_iter().collect())
     };

@@ -1025,6 +1025,8 @@ def parser() -> argparse.ArgumentParser:
                       help="write resources.jsonl into every run dir: CPU, RSS, HWM and I/O of the run's "
                            "processes each second, the calls, readiness and the graph build marks; "
                            "decides nothing")
+    gate.add_argument("--cloud-extras", action="store_true",
+                      help="after the ERP gate also measure doc3 and crm on this VM (VK Cloud row, full runs only)")
     gate.add_argument("--baseline", help="the record file (default: baseline.json next to gate.py)")
     gate.set_defaults(func=cmd_gate)
 

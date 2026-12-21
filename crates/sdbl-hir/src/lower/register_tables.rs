@@ -67,6 +67,7 @@ impl Member {
             is_standard: false,
             provisional,
             source: Some(self.name.clone()),
+            declared_type: false,
         }
     }
 
@@ -78,6 +79,7 @@ impl Member {
             is_standard: false,
             provisional,
             source: None,
+            declared_type: false,
         }
     }
 

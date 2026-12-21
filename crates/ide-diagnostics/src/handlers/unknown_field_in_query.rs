@@ -59,13 +59,16 @@ mod tests {
     /// supplies a fully-modeled catalog (`Справочник1` with attributes and a
     /// tabular section) and an information register (`РегистрСведений1`).
     fn check_with_designer(query_body: &str, expected: Expect) {
-        let fixtures_dir =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer");
-
         let code = format!(
             "Процедура Тест()\n    Запрос = Новый Запрос;\n    Запрос.Текст = \"{}\";\nКонецПроцедуры",
             query_body
         );
+        check_module_with_designer(&code, expected);
+    }
+
+    fn check_module_with_designer(code: &str, expected: Expect) {
+        let fixtures_dir =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer");
 
         let mut db = RootDatabaseImpl::new();
         let workspace_root = PathBuf::from(fixtures_dir);
@@ -78,7 +81,7 @@ mod tests {
         let source_root_id = SourceRootId(0);
         db.set_source_root(source_root_id, SourceRoot::new_local(file_set));
         db.set_file_source_root(file_id, source_root_id);
-        db.set_file_text(file_id, &code);
+        db.set_file_text(file_id, code);
 
         let configuration_path_input = ide_db::metadata::ConfigurationPathInput::new(
             &db,
@@ -91,7 +94,7 @@ mod tests {
         let ctx = DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = check(&ctx);
-        expected.assert_eq(&format_diags(&code, &diagnostics));
+        expected.assert_eq(&format_diags(code, &diagnostics));
     }
 
     fn adopted_document_query(query_body: &str) -> Vec<crate::Diagnostic> {
@@ -136,6 +139,26 @@ mod tests {
             &[],
             check,
         )
+    }
+
+    #[test]
+    fn a_query_text_rewritten_from_itself_is_not_judged_by_its_placeholder() {
+        let module = |rewrite: &str| {
+            format!(
+                "Процедура Тест(Имя)\n    Запрос = Новый Запрос;\n    Запрос.Текст = \"ВЫБРАТЬ Т.ПолеОтбора ИЗ Справочник.Справочник1 КАК Т\";\n{rewrite}КонецПроцедуры"
+            )
+        };
+        check_module_with_designer(
+            &module("    Запрос.Текст = СтрЗаменить(Запрос.Текст, \"ПолеОтбора\", Имя);\n"),
+            expect![[r#""#]],
+        );
+        check_module_with_designer(
+            &module(""),
+            expect![[r#"
+                UnknownFieldInQuery @ 3:31..3:41
+                  message: Поле "ПолеОтбора" не найдено в таблице "Справочник.Справочник1" запроса
+                  severity: Blocker"#]],
+        );
     }
 
     #[test]

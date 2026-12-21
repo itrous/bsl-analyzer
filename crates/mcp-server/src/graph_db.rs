@@ -31,8 +31,10 @@ use vfs::FileId;
 #[cfg(test)]
 use crate::graph::input::build_source_root;
 #[cfg(test)]
+use crate::graph::input::db_for_files;
+#[cfg(test)]
 use crate::graph::input::enumerate_bsl_files;
-use crate::graph::input::{db_for_files, db_for_files_in_snapshot, GraphBatchSnapshot};
+use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 
 /// Bumped whenever the table layout OR the persisted edge/node content changes so a
 /// stale on-disk cache from an older binary is rejected (via the `meta` row) and
@@ -276,6 +278,8 @@ impl GraphDbWriter {
     /// Open `path` as a fresh database, discarding any prior file at that path so
     /// a stale schema can never leak into the new build. Sets bulk-load pragmas.
     pub(crate) fn create(path: &Path) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        crate::lite_probe::GRAPH_DB_OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         for suffix in ["", "-wal", "-shm"] {
             let sibling = path.with_file_name(format!(
                 "{}{suffix}",
@@ -1078,6 +1082,8 @@ fn spawn_build_watchdog(
         std::thread::Builder::new().name("bsl-graph-watchdog".to_owned()).spawn(move || {
             let (lock, signal) = &*stop_pair;
             let mut reported_episodes = 0;
+            let mut last_raw_ms = ticker.ms_since_progress();
+            let mut active_stalled_ms = 0u64;
             let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*stopped {
                 // Condvar wait instead of a plain sleep so dropping the watchdog
@@ -1090,7 +1096,17 @@ fn spawn_build_watchdog(
                 if *stopped {
                     break;
                 }
-                let stalled_ms = ticker.ms_since_progress();
+                let raw_ms = ticker.ms_since_progress();
+                if raw_ms < last_raw_ms {
+                    active_stalled_ms = raw_ms;
+                } else {
+                    let delta = raw_ms - last_raw_ms;
+                    if !stdx::read_gate::any_paused() {
+                        active_stalled_ms = active_stalled_ms.saturating_add(delta);
+                    }
+                }
+                last_raw_ms = raw_ms;
+                let stalled_ms = active_stalled_ms;
                 let episodes = stalled_ms / (threshold_secs * 1000);
                 if episodes == 0 {
                     reported_episodes = 0;
@@ -1134,6 +1150,7 @@ fn thread_state_summary() -> String {
     let mut entries: Vec<String> = Vec::new();
     for task in tasks.flatten() {
         let read = |name: &str| {
+            // gate-exempt: procfs thread state of this process, not a file on any source tree
             std::fs::read_to_string(task.path().join(name)).unwrap_or_default().trim().to_owned()
         };
         let comm = read("comm");
@@ -2705,10 +2722,26 @@ impl ModuleProfile {
 ///
 /// `files` is the operation's ALREADY-SCANNED enumeration: profiling must judge the
 /// same universe the eligibility diff saw, not a fresh walk that may already differ.
+#[cfg(test)]
 pub fn recompute_module_profiles(
     project: &crate::graph::ProjectSnapshot,
     files: &[(FileId, PathBuf)],
     changed_paths: &[PathBuf],
+) -> anyhow::Result<FxHashMap<String, ModuleProfile>> {
+    recompute_module_profiles_aliased(
+        project,
+        files,
+        changed_paths,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// [`recompute_module_profiles`] retaining the scanned walked spellings for gated reads.
+pub fn recompute_module_profiles_aliased(
+    project: &crate::graph::ProjectSnapshot,
+    files: &[(FileId, PathBuf)],
+    changed_paths: &[PathBuf],
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> anyhow::Result<FxHashMap<String, ModuleProfile>> {
     use ide::graph_index::GraphIndex;
 
@@ -2726,7 +2759,14 @@ pub fn recompute_module_profiles(
         changed.iter().map(|(m, p)| (m.file_id, p.clone())).collect();
     // Profiling only compares signature hashes; the unread report belongs to the
     // passes that publish rows, not here.
-    let db = db_for_files(&source_root, &batch_files, &project.configs, None).db;
+    let db = crate::graph::input::db_for_files_aliased(
+        &source_root,
+        &batch_files,
+        &project.configs,
+        None,
+        aliases,
+    )
+    .db;
     let modules: Vec<ModuleId> = changed.iter().map(|(m, _)| *m).collect();
     let index = GraphIndex::build(&db, &modules);
 

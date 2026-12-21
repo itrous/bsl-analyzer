@@ -30,7 +30,8 @@ pub use catalog::{
     parse_business_process_xml, parse_catalog_xml, parse_chart_of_accounts_xml,
     parse_chart_of_calculation_types_xml, parse_chart_of_characteristic_types_xml,
     parse_data_processor_xml, parse_document_xml, parse_exchange_plan_xml,
-    parse_external_data_processor_xml, parse_external_report_xml, parse_report_xml, parse_task_xml,
+    parse_external_data_processor_xml, parse_external_report_xml, parse_palette_color_xml,
+    parse_queue_xml, parse_report_xml, parse_task_xml,
 };
 pub use command::{parse_command_from_bsl_path, parse_command_xml};
 pub use common_attribute::parse_common_attribute_xml;

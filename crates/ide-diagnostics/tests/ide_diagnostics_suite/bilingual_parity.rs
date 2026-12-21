@@ -430,6 +430,14 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "SDBL field resolution diagnostic; requires configuration metadata fixture",
     ),
     (
+        DiagnosticCode::UnionFieldCountMismatch,
+        "SDBL union shape diagnostic; counts columns, no BSL identifier lookup",
+    ),
+    (
+        DiagnosticCode::UnknownPredefinedValueInQuery,
+        "SDBL value-name diagnostic; requires configuration metadata fixture",
+    ),
+    (
         DiagnosticCode::UnknownQueryFunction,
         "SDBL function vocabulary check; the message names the misspelled function by design",
     ),
@@ -723,11 +731,14 @@ EndProcedure"#,
     ),
     (
         DiagnosticCode::TypeNameComparedAsText,
-        r#"Процедура Тест(Значение)
+        // Both spellings need a known module and indexed application exports to rule out shadowing.
+        r#"//- /project/CommonModules/Caller/Ext/Module.bsl
+Процедура Тест(Значение)
     Если Строка(ТипЗнч(Значение)) = "Табличное поле" Тогда
     КонецЕсли;
 КонецПроцедуры"#,
-        r#"Procedure Test(Value)
+        r#"//- /project/CommonModules/Caller/Ext/Module.bsl
+Procedure Test(Value)
     If String(TypeOf(Value)) = "Table field" Then
     EndIf;
 EndProcedure"#,
@@ -853,7 +864,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 231, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 233, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]
@@ -937,6 +948,9 @@ fn run_diagnostics(source: &str) -> Vec<Diagnostic> {
         if source.contains("//- ") { source } else { format!("//- /test.bsl\n{source}") };
     let fixture = Fixture::parse(&fixture_text);
     let mut db = RootDatabaseImpl::new();
+    if fixture_text.starts_with("//- /project/") {
+        db.set_all_config_paths(vec![(None, "/project".into())], None);
+    }
     let mut file_set = vfs::FileSet::default();
 
     for (file_id, file) in &fixture.files {

@@ -255,7 +255,7 @@ pub use hir_ty::method_graph::{
 pub use hir_ty::method_resolution::{resolve_qualified_call, MethodResolution};
 pub use hir_ty::narrow::{
     narrow_or_base, narrow_or_base_indexed, narrow_query, narrowed_type_at, NarrowExprIndex,
-    NarrowState,
+    NarrowSolution, NarrowState,
 };
 pub use hir_ty::notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,
@@ -276,7 +276,9 @@ pub use hir_ty::query_in_loop::{
     QueryExecutionSite, QueryInLoopCandidate,
 };
 pub use hir_ty::query_text_dataflow::{executed_query_texts, ExecutedQueryText};
-pub use hir_ty::value_origin::{value_origin_of, Unproven, ValueOrigin};
+pub use hir_ty::value_origin::{
+    text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
+};
 pub use hir_ty::{
     form_control_platform_type_chain, form_control_platform_type_name, form_element_kind_label,
     form_element_kind_sort_band, ArgCountVersionLimit, BareNameGap, BareNameOrigin,

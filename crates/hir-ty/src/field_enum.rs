@@ -845,6 +845,7 @@ pub(crate) fn mdo_type_for_kind(kind: MetadataKind) -> Option<MdoType> {
         MetadataKind::ExternalDataProcessorObject => Some(MdoType::ExternalDataProcessor),
         MetadataKind::ExternalReportObject => Some(MdoType::ExternalReport),
         MetadataKind::ConstantValueManager => Some(MdoType::Constant),
+        MetadataKind::QueueMessage => Some(MdoType::Queue),
         MetadataKind::ExchangePlanRef | MetadataKind::ExchangePlanObject => {
             Some(MdoType::ExchangePlan)
         }

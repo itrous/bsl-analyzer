@@ -1,6 +1,7 @@
 use std::hash::BuildHasherDefault;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use dashmap::DashMap;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -20,11 +21,14 @@ pub use input::{
 };
 pub use locale::{Locale, UnknownLocale};
 pub use queries::{
-    decode_disk_bytes, file_text_query, file_text_unmemoized, method_regions_query, parse_query,
-    read_disk_revision, read_disk_revision_with, read_disk_text, resolve_vfs_path_ci_query,
-    resolve_vfs_path_query, set_parse_lru_sweep_mode,
+    decode_disk_bytes, defer_reads_on_pause, defer_reads_on_pause_for, file_text_query,
+    file_text_unmemoized, method_regions_query, parse_query, read_disk_revision,
+    read_disk_revision_aliased, read_disk_revision_with, read_disk_text, read_disk_text_aliased,
+    read_disk_text_cancellable, read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query,
+    resolve_vfs_path_query, set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
 };
 pub use scope::AnalysisScope;
+pub use stdx::read_gate::{with_thread_path_aliases, PathAliasGuard};
 
 /// A storage's immutable authority for opening a saved source or metadata file.
 pub trait DiskFileOpener: Send + Sync {
@@ -42,6 +46,7 @@ pub struct FrozenFileContentSnapshot {
     open_revisions: FxHashMap<FileId, u64>,
     open_texts: Arc<FxHashMap<FileId, Arc<str>>>,
     unreadable: Arc<FxHashSet<FileId>>,
+    disk_aliases: Arc<RwLock<FxHashMap<PathBuf, PathBuf>>>,
     drifted: Arc<AtomicBool>,
 }
 
@@ -58,8 +63,104 @@ impl FrozenFileContentSnapshot {
             open_revisions,
             open_texts,
             unreadable: Arc::default(),
+            disk_aliases: Arc::new(RwLock::new(FxHashMap::default())),
             drifted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Records the walked spelling of canonical disk paths covered by a paused root.
+    pub fn with_disk_aliases(
+        mut self,
+        aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+    ) -> Self {
+        self.disk_aliases = Arc::new(RwLock::new(
+            aliases.into_iter().filter(|(canonical, walked)| canonical != walked).collect(),
+        ));
+        self
+    }
+
+    /// Replaces the walked-spelling table; shared with snapshots cloned from this one.
+    pub fn replace_disk_aliases(&self, aliases: impl IntoIterator<Item = (PathBuf, PathBuf)>) {
+        let mut table = self.disk_aliases.write().unwrap_or_else(|e| e.into_inner());
+        table.clear();
+        table.extend(aliases.into_iter().filter(|(canonical, walked)| canonical != walked));
+    }
+
+    /// Adds one walked spelling, leaving the rest of the table intact.
+    pub fn record_disk_alias(&self, canonical: PathBuf, walked: PathBuf) {
+        if canonical != walked {
+            self.disk_aliases.write().unwrap_or_else(|e| e.into_inner()).insert(canonical, walked);
+        }
+    }
+
+    /// A copy of the walked-spelling table.
+    pub fn disk_aliases(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.disk_aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(canonical, walked)| (canonical.clone(), walked.clone()))
+            .collect()
+    }
+
+    /// The walked path a canonical disk path was reached through, when it is covered by a pause.
+    pub fn disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        self.disk_aliases.read().unwrap_or_else(|e| e.into_inner()).get(canonical).cloned()
+    }
+
+    /// Derive a walked spelling for a path not yet in the table by mapping the
+    /// canonical directory prefix of a known alias onto its walked prefix. The two
+    /// spellings of one directory may differ in component depth, so only the suffix
+    /// shared by the known pair is stripped, never a fixed component count.
+    pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
+        let table = self.disk_aliases.read().unwrap_or_else(|e| e.into_inner());
+        if table.is_empty() {
+            return None;
+        }
+        let canonical_components: Vec<_> = canonical.components().collect();
+        let mut best: Option<(usize, PathBuf)> = None;
+        for (known_canonical, known_walked) in table.iter() {
+            let known_canonical_components: Vec<_> = known_canonical.components().collect();
+            let known_walked_components: Vec<_> = known_walked.components().collect();
+            let shared_suffix = known_canonical_components
+                .iter()
+                .rev()
+                .zip(known_walked_components.iter().rev())
+                .take_while(|(left, right)| left == right)
+                .count();
+            if shared_suffix >= known_canonical_components.len()
+                || shared_suffix >= known_walked_components.len()
+            {
+                continue;
+            }
+            let canonical_dir =
+                &known_canonical_components[..known_canonical_components.len() - shared_suffix];
+            let walked_dir =
+                &known_walked_components[..known_walked_components.len() - shared_suffix];
+            if canonical_components.len() <= canonical_dir.len() {
+                continue;
+            }
+            if !canonical_components[..canonical_dir.len()]
+                .iter()
+                .zip(canonical_dir)
+                .all(|(left, right)| left == right)
+            {
+                continue;
+            }
+            let mut walked = PathBuf::new();
+            for component in walked_dir {
+                walked.push(component.as_os_str());
+            }
+            for component in &canonical_components[canonical_dir.len()..] {
+                walked.push(component.as_os_str());
+            }
+            if walked != canonical
+                && best.as_ref().is_none_or(|(best_len, _)| canonical_dir.len() > *best_len)
+            {
+                best = Some((canonical_dir.len(), walked));
+            }
+        }
+        best.map(|(_, walked)| walked)
     }
 
     /// Marks files whose captured bytes could not be decoded as source text.
@@ -1325,6 +1426,19 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn derived_disk_aliases_keep_the_walked_prefix_depth() {
+        let snapshot = FrozenFileContentSnapshot::new(Arc::default(), Arc::default())
+            .with_disk_aliases([(
+                PathBuf::from("/tmp/real/Old.bsl"),
+                PathBuf::from("/tmp/a/b/ws/link/Old.bsl"),
+            )]);
+        assert_eq!(
+            snapshot.derived_disk_alias(Path::new("/tmp/real/New.bsl")),
+            Some(PathBuf::from("/tmp/a/b/ws/link/New.bsl"))
+        );
     }
 
     #[test]

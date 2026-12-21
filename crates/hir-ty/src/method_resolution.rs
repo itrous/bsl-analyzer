@@ -86,7 +86,8 @@ pub(crate) fn object_kind_to_mdo(kind: hir_def::ty::MetadataKind) -> Option<bsl_
         | MetadataKind::InformationRegisterRef
         | MetadataKind::AccumulationRegisterRef
         | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef => return None,
+        | MetadataKind::CalculationRegisterRef
+        | MetadataKind::QueueMessage => return None,
         MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecord
@@ -139,7 +140,8 @@ fn record_set_kind_to_mdo(kind: hir_def::ty::MetadataKind) -> Option<bsl_metadat
         | MetadataKind::InformationRegisterRef
         | MetadataKind::AccumulationRegisterRef
         | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef => return None,
+        | MetadataKind::CalculationRegisterRef
+        | MetadataKind::QueueMessage => return None,
         MetadataKind::InformationRegisterRecord
         | MetadataKind::AccumulationRegisterRecord
         | MetadataKind::AccountingRegisterRecord
@@ -691,6 +693,15 @@ mod tests {
             preproc_env: hir_def::execution_env::EnvFlags::ALL,
             preproc_undecided: hir_def::execution_env::EnvFlags::EMPTY,
             preproc_contradiction: false,
+            preproc_server_true: hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            )
+            .0,
+            preproc_server_false: hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            )
+            .1,
+            preproc_modes: hir_def::execution_env::ModeEnvs::ALL,
             docs: Some(std::sync::Arc::new(docs)),
             return_type_ref: None,
         }

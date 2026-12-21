@@ -1080,29 +1080,7 @@ impl DebugSession {
         current_line: u32,
         context: u32,
     ) -> Result<Vec<SourceLine>, ClientError> {
-        let path = std::path::Path::new(file_path);
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| ClientError::Debug(crate::error::DebugError::Io(e)))?;
-
-        let start = current_line.saturating_sub(context).max(1);
-        let end = current_line + context;
-
-        Ok(content
-            .lines()
-            .enumerate()
-            .filter_map(|(i, text)| {
-                let line_num = (i + 1) as u32;
-                if line_num >= start && line_num <= end {
-                    Some(SourceLine {
-                        line: line_num,
-                        text: text.to_string(),
-                        is_current: line_num == current_line,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect())
+        read_source_context(file_path, current_line, context)
     }
 
     pub fn snapshot_from_stop(
@@ -1359,6 +1337,38 @@ fn reclaim_dead_session(
             in_debug_message()
         ))),
     }
+}
+
+/// The lines around `current_line` of the module file the debugger stopped in. A module file
+/// is a configuration source, so the read waits out a source pause (`stdx::read_gate`).
+fn read_source_context(
+    file_path: &str,
+    current_line: u32,
+    context: u32,
+) -> Result<Vec<SourceLine>, ClientError> {
+    let path = std::path::Path::new(file_path);
+    let content = stdx::read_gate::read_to_string(path)
+        .map_err(|e| ClientError::Debug(crate::error::DebugError::Io(e)))?;
+
+    let start = current_line.saturating_sub(context).max(1);
+    let end = current_line + context;
+
+    Ok(content
+        .lines()
+        .enumerate()
+        .filter_map(|(i, text)| {
+            let line_num = (i + 1) as u32;
+            if line_num >= start && line_num <= end {
+                Some(SourceLine {
+                    line: line_num,
+                    text: text.to_string(),
+                    is_current: line_num == current_line,
+                })
+            } else {
+                None
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -2109,5 +2119,30 @@ mod tests {
             if cfg!(timing_contract) { Duration::from_millis(200) } else { Duration::ZERO };
         let stop = session.wait_for_stop(window).unwrap();
         assert!(stop.is_none(), "a message-only stop is not a stop: {stop:?}");
+    }
+}
+
+#[cfg(test)]
+mod gated_source_tests {
+    //! The module text the debugger shows around a stop waits out a source pause.
+
+    use super::*;
+
+    #[test]
+    fn the_source_around_a_stop_waits_out_a_pause_and_is_read_without_one() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let module = dir.path().join("Module.bsl");
+        std::fs::write(&module, "a\nb\nc\nd\n").unwrap();
+        let name = module.to_string_lossy().into_owned();
+
+        let file = name.clone();
+        let plain = stdx::read_gate::assert_reads_unpaused(dir.path(), move || {
+            read_source_context(&file, 2, 1).unwrap().len()
+        });
+        assert_eq!(plain, 3);
+        let held = stdx::read_gate::assert_waits_for_pause(dir.path(), move || {
+            read_source_context(&name, 2, 1).unwrap().len()
+        });
+        assert_eq!(held, plain);
     }
 }

@@ -179,6 +179,70 @@ pub(crate) fn sdbl_query_pairs<'a>(
     })
 }
 
+/// Whether the finding is decided by names that the text spells, so it stops being a fact once
+/// the module rewrites the text: a field, a table, a value, a column count, a function.
+/// Style and formatting findings read the text as written and stay.
+pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool {
+    use sdbl_hir::SdblDiagnostic as D;
+    matches!(
+        diag,
+        D::QueryToMissingMetadata { .. }
+            | D::UnknownField { .. }
+            | D::UnknownPredefinedValue { .. }
+            | D::UnknownFunction { .. }
+            | D::UnionFieldCountMismatch { .. }
+            | D::AmbiguousColumnRef { .. }
+            | D::AmbiguousQualifiedHead { .. }
+            | D::DuplicateAlias { .. }
+            | D::UnavailableAlias { .. }
+            | D::UnlimitedStringUsage { .. }
+            | D::TypeMismatch { .. }
+            | D::InvalidArgumentCount { .. }
+            | D::InvalidVirtualTableParameters { .. }
+            | D::VirtualTableCallWithoutParameters { .. }
+            | D::CalculationRegisterVirtualTableWithoutRecorder { .. }
+            | D::QueryNestedFieldsByDot { .. }
+            | D::RegisterRecorderFieldInQuery { .. }
+            | D::QueryOrderByDocumentDate { .. }
+            | D::QueryConditionWithoutIndex { .. }
+    )
+}
+
+/// Whether the module rewrites the text of this query from itself before it runs, so that the
+/// literal is a template and not the final text.
+pub(crate) fn is_rewritten_text(
+    ctx: &DiagnosticsContext,
+    query_info: &syntax::SdblQueryInfo,
+) -> bool {
+    crate::handlers::query_to_missing_metadata::is_rewritten_from_itself(
+        &ctx.parse().syntax_node(),
+        query_info.bsl_literal_range,
+        &query_info.query_text,
+    )
+}
+
+/// Whether `diag` cannot be trusted because `query_info` is a dynamic concatenation fragment:
+/// - `UnionFieldCountMismatch` needs the complete select lists of every union part;
+/// - `QueryToMissingMetadata` and `UnknownPredefinedValue` whose span reaches the very end of the
+///   fragment may be a name cut mid-identifier by `+ Suffix`, whereas a complete name earlier in
+///   the fragment stays reported.
+pub(crate) fn suppressed_by_incomplete_fragment(
+    diag: &sdbl_hir::SdblDiagnostic,
+    query_info: &syntax::SdblQueryInfo,
+) -> bool {
+    if !query_info.incomplete {
+        return false;
+    }
+    match diag {
+        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. } => true,
+        sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
+        | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
+            usize::from(range.end()) >= query_info.query_text.len()
+        }
+        _ => false,
+    }
+}
+
 pub fn collect_sdbl_via_dispatch(
     ctx: &DiagnosticsContext,
     code: DiagnosticCode,
@@ -197,8 +261,17 @@ pub fn collect_sdbl_via_dispatch(
 
     for (sdbl_package, query_info) in sdbl_query_pairs(&sdbl_hirs, &sdbl_queries) {
         let mapper = SdblPositionMapper::from_query_info(query_info, &bsl_source, &line_starts);
+        let mut rewritten: Option<bool> = None;
 
         for hir_diag in sdbl_package.all_diagnostics() {
+            if suppressed_by_incomplete_fragment(hir_diag, query_info) {
+                continue;
+            }
+            if verdict_depends_on_names(hir_diag)
+                && *rewritten.get_or_insert_with(|| is_rewritten_text(ctx, query_info))
+            {
+                continue;
+            }
             dispatch_fn(ctx.config, hir_diag, &mapper, &query_info.query_text, &mut diagnostics);
         }
     }

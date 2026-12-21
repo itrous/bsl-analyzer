@@ -535,5 +535,7 @@ fn remap_listing(
         event_subscriptions: family!(event_subscriptions),
         subsystems: family!(subsystems),
         common_attributes: family!(common_attributes),
+        document_journals: Arc::clone(&listing.document_journals),
+        document_journals_incomplete: listing.document_journals_incomplete,
     })
 }

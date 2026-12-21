@@ -52,11 +52,7 @@ pub fn parse_form_xml(xml: &str) -> Result<Form> {
 
     let mut elements = Vec::new();
     collect_attached_items(form_node, &mut elements, None);
-    if let Some(child_items) =
-        form_node.children().find(|n| n.is_element() && n.tag_name().name() == "ChildItems")
-    {
-        collect_child_items(child_items, &mut elements, None);
-    }
+    collect_nested_containers(form_node, &mut elements, None);
 
     let event_handlers = collect_all_events(form_node);
 
@@ -217,6 +213,7 @@ fn tag_to_kind(tag: &str) -> FormElementKind {
         | "TextDocumentField"
         | "FormattedDocumentField"
         | "PDFDocumentField"
+        | "RepresentableDocumentField"
         | "ChartField"
         | "GanttChartField"
         | "DendrogramField"
@@ -239,7 +236,9 @@ fn tag_to_kind(tag: &str) -> FormElementKind {
         // ДополнениеЭлементаФормы.
         "ContextMenu" => FormElementKind::Group,
         "ExtendedTooltip" => FormElementKind::Decoration,
-        "AutoCommandBar" => FormElementKind::CommandBar,
+        "AutoCommandBar" | "RowActionsPanel" | "SelectedItemsActionsPanel" => {
+            FormElementKind::CommandBar
+        }
         "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" => {
             FormElementKind::Addition
         }
@@ -259,6 +258,8 @@ const ATTACHED_ITEM_TAGS: &[&str] = &[
     "SearchStringAddition",
     "ViewStatusAddition",
     "SearchControlAddition",
+    "RowActionsPanel",
+    "SelectedItemsActionsPanel",
 ];
 
 fn collect_attached_items(
@@ -314,10 +315,18 @@ fn push_item(
     elements.push(FormElement::with_kind(name, id, data_path, kind, parent_id));
 
     collect_attached_items(node, elements, Some(id));
-    if let Some(nested) =
-        node.children().find(|n| n.is_element() && n.tag_name().name() == "ChildItems")
-    {
-        collect_child_items(nested, elements, Some(id));
+    collect_nested_containers(node, elements, Some(id));
+}
+
+fn collect_nested_containers(
+    owner: roxmltree::Node<'_, '_>,
+    elements: &mut Vec<FormElement>,
+    parent_id: Option<u32>,
+) {
+    for container in owner.children().filter(|n| {
+        n.is_element() && matches!(n.tag_name().name(), "ChildItems" | "PredefinedChildItems")
+    }) {
+        collect_child_items(container, elements, parent_id);
     }
 }
 
@@ -380,13 +389,13 @@ pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
     )
     .unwrap_or_else(|| forms_dir.join(format!("{}.xml", form_name)));
 
-    let metadata_xml = std::fs::read_to_string(&metadata_xml_path);
+    let metadata_xml = stdx::read_gate::read_to_string(&metadata_xml_path);
     let descriptor_absent =
         matches!(&metadata_xml, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     let metadata = metadata_xml.ok().and_then(|xml| parse_form_metadata_xml(&xml).ok());
 
     let descriptor_ordinary = metadata.as_ref().is_some_and(|m| m.form_type == FormType::Ordinary);
-    let mut form = match std::fs::read_to_string(&ext_form_xml_path) {
+    let mut form = match stdx::read_gate::read_to_string(&ext_form_xml_path) {
         Ok(ext_form_xml) if !descriptor_ordinary => parse_form_xml(&ext_form_xml)?,
         // An ORDINARY descriptor wins over a leftover managed `Ext/Form.xml`:
         // the ordinary form keeps its dialog in the binary
@@ -1591,5 +1600,68 @@ mod tests {
         assert!(form.find_element("Другое").is_none(), "a negative id other than -1 is not an id");
         let kids: Vec<_> = form.children_of(1).map(|e| e.name.as_str()).collect();
         assert_eq!(kids, ["Кнопка"]);
+    }
+
+    #[test]
+    fn platform_8_5_field_and_action_panels_and_predefined_child_items_are_collected() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22">
+    <PredefinedChildItems>
+        <SelectedItemsActionsPanel name="ФормаПанельВыделенных" id="100">
+            <ChildItems>
+                <Button name="КнопкаВыделенных" id="101"/>
+            </ChildItems>
+        </SelectedItemsActionsPanel>
+    </PredefinedChildItems>
+    <ChildItems>
+        <RepresentableDocumentField name="ПолеДокумента" id="1">
+            <DataPath>ПредставляемыйДокумент</DataPath>
+        </RepresentableDocumentField>
+        <Table name="Список" id="2">
+            <RowActionsPanel name="СписокПанельСтроки" id="3">
+                <ChildItems>
+                    <Button name="КнопкаСтроки" id="4"/>
+                </ChildItems>
+            </RowActionsPanel>
+            <PredefinedChildItems>
+                <SelectedItemsActionsPanel name="СписокПанельВыделенных" id="5">
+                    <ChildItems>
+                        <Button name="КнопкаТаблицы" id="6"/>
+                    </ChildItems>
+                </SelectedItemsActionsPanel>
+            </PredefinedChildItems>
+        </Table>
+    </ChildItems>
+</Form>"#;
+        let form = parse_form_xml(xml).unwrap();
+
+        let doc_field = form.find_element("ПолеДокумента").expect("RepresentableDocumentField");
+        assert_eq!(doc_field.kind, FormElementKind::Field);
+        assert_eq!(doc_field.data_path.as_deref(), Some("ПредставляемыйДокумент"));
+        assert_eq!(doc_field.parent_id, None);
+
+        let form_panel =
+            form.find_element("ФормаПанельВыделенных").expect("form SelectedItemsActionsPanel");
+        assert_eq!(form_panel.kind, FormElementKind::CommandBar);
+        assert_eq!(form_panel.parent_id, None);
+        let form_panel_btn =
+            form.find_element("КнопкаВыделенных").expect("nested form panel button");
+        assert_eq!(form_panel_btn.kind, FormElementKind::Button);
+        assert_eq!(form_panel_btn.parent_id, Some(100));
+
+        let row_panel = form.find_element("СписокПанельСтроки").expect("Table RowActionsPanel");
+        assert_eq!(row_panel.kind, FormElementKind::CommandBar);
+        assert_eq!(row_panel.parent_id, Some(2));
+        let row_btn = form.find_element("КнопкаСтроки").expect("RowActionsPanel nested button");
+        assert_eq!(row_btn.kind, FormElementKind::Button);
+        assert_eq!(row_btn.parent_id, Some(3));
+
+        let table_sel_panel =
+            form.find_element("СписокПанельВыделенных").expect("Table PredefinedChildItems panel");
+        assert_eq!(table_sel_panel.kind, FormElementKind::CommandBar);
+        assert_eq!(table_sel_panel.parent_id, Some(2));
+        let table_sel_btn = form.find_element("КнопкаТаблицы").expect("Table panel nested button");
+        assert_eq!(table_sel_btn.kind, FormElementKind::Button);
+        assert_eq!(table_sel_btn.parent_id, Some(5));
     }
 }

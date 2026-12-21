@@ -327,7 +327,7 @@ impl WorkspaceRootsTransitionSeed {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let bytes = std::fs::read(&file.walked);
+            let bytes = stdx::read_gate::read(&file.walked);
             let read = match &bytes {
                 Ok(bytes) if std::str::from_utf8(bytes).is_ok() => {
                     WorkspaceTransitionReadState::Readable(blake3::hash(bytes).as_bytes().to_vec())
@@ -428,7 +428,7 @@ impl WorkspaceRootsTransitionPlan {
                 continue;
             };
             validation.entry(key).or_insert_with(|| {
-                let read = match std::fs::read(&file.walked) {
+                let read = match stdx::read_gate::read(&file.walked) {
                     Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => {
                         WorkspaceTransitionReadState::Readable(
                             blake3::hash(&bytes).as_bytes().to_vec(),
@@ -613,9 +613,15 @@ impl SearchEngine {
             return Err(error);
         }
 
+        // The label must describe the loaded index, not a publication racing with the
+        // load. Read it on both sides of the load and discard the pair if a peer moved it
+        // in between; a later replace then rebuilds the index instead of trusting it.
+        let label_before = store.reference_collection_fingerprint("platform")?;
         let (index, built_generation, identity_verified) =
             Self::load_or_build_index_unpublished(&store, dim, Some(&embedder))?;
-        let loaded_reference_fingerprint = store.reference_collection_fingerprint("platform")?;
+        let label_after = store.reference_collection_fingerprint("platform")?;
+        let loaded_reference_fingerprint =
+            if label_before == label_after { label_before } else { None };
         info!(vectors = index.len(), dim, "search index loaded");
 
         if let Some(generation) = built_generation {
@@ -1359,7 +1365,7 @@ impl SearchEngine {
         let mut total_chunks = 0usize;
 
         for (key, file_path) in &bsl_files {
-            let content = match std::fs::read_to_string(file_path) {
+            let content = match stdx::read_gate::read_to_string(file_path) {
                 Ok(c) => c,
                 Err(e) => {
                     lifecycle::decision(self.store.db_path(), key, Reason::ReadError, None, None);
@@ -2553,7 +2559,7 @@ impl SearchEngine {
         chunk_plainly: bool,
         stored: Option<&[u8]>,
     ) -> DraftedBootFile {
-        let content = match std::fs::read_to_string(file_path) {
+        let content = match stdx::read_gate::read_to_string(file_path) {
             Ok(content) => content,
             Err(error) => return DraftedBootFile::Unread(error),
         };
@@ -2994,7 +3000,7 @@ impl SearchEngine {
             let mut indexed = 0;
             let mut unread = 0;
             for (key, file_path) in bsl_files {
-                let content = match std::fs::read_to_string(file_path) {
+                let content = match stdx::read_gate::read_to_string(file_path) {
                     Ok(c) => c,
                     Err(e) => {
                         lifecycle::decision(
@@ -3123,7 +3129,7 @@ impl SearchEngine {
 
             info!(collection, documents = documents.len(), "indexing documents");
 
-            let embeddings = self.embed_documents(documents, progress)?;
+            let embeddings = self.embed_documents(documents, progress, None)?;
             lifecycle::with_reason(reason, || {
                 self.store.reindex_documents_with_identity(
                     collection,
@@ -3134,6 +3140,7 @@ impl SearchEngine {
                     self.embedder
                         .as_ref()
                         .map(|embedder| (embedder.model_id(), embedder.dimension())),
+                    self.embedder.as_ref().and_then(Embedder::token_layout_claim),
                 )
             })?;
             if embeddings.is_some() {
@@ -3204,17 +3211,37 @@ impl SearchEngine {
         documents: &[Document],
         progress: Option<&Arc<IndexProgress>>,
     ) -> Result<ReferenceCollectionReplaceOutcome, SearchError> {
+        self.replace_reference_collection_if_stale_cancellable(
+            collection,
+            virtual_path,
+            fingerprint,
+            documents,
+            progress,
+            None,
+        )
+    }
+
+    /// [`Self::replace_reference_collection_if_stale`] with prompt cancellation of embeddings.
+    pub fn replace_reference_collection_if_stale_cancellable(
+        &mut self,
+        collection: &str,
+        virtual_path: &str,
+        fingerprint: &str,
+        documents: &[Document],
+        progress: Option<&Arc<IndexProgress>>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<ReferenceCollectionReplaceOutcome, SearchError> {
         let mut pass = progress.map(IndexProgress::begin_pass);
         let token = pass.as_ref().map(ActivePass::token);
         let progress = token.as_ref();
         let result = (|| {
-            let stamp = Self::reference_stamp(
+            let semantic_stamp = Self::reference_stamp(
                 fingerprint,
                 self.embedding_storage_identity(),
                 self.embedding_dimension(),
             );
             let committed = self.store.reference_collection_fingerprint(collection)?;
-            if committed.as_deref() == Some(stamp.as_str()) {
+            if committed.as_deref() == Some(semantic_stamp.as_str()) {
                 if self.loaded_reference_fingerprint != committed && self.embedder.is_some() {
                     self.index = Self::build_persisted_index_with_progress(
                         &self.store,
@@ -3230,7 +3257,7 @@ impl SearchEngine {
                 }
                 self.loaded_reference_fingerprint = committed;
                 return Ok(ReferenceCollectionReplaceOutcome {
-                    committed_fingerprint: stamp,
+                    committed_fingerprint: semantic_stamp,
                     written: false,
                     embedding_failure: None,
                 });
@@ -3240,9 +3267,19 @@ impl SearchEngine {
             // the published corpus has no vectors — so a later boot with a reachable embedder sees
             // a stale stamp and embeds it then. Without that stamp this degradation would be
             // permanent, which is why it is safe only now.
-            let (embeddings, embedding_failure) = match self.embed_documents(documents, progress) {
+            let (embeddings, embedding_failure) = match self.embed_documents(
+                documents,
+                progress,
+                cancelled.clone(),
+            ) {
                 Ok(embeddings) => (embeddings, None),
                 Err(error) => {
+                    if cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Err(error);
+                    }
                     warn!(%error, collection, "reference corpus embedding failed, publishing lexical-only");
                     if let Some(token) = progress {
                         token.finish(IndexPassState::Failed);
@@ -3258,10 +3295,13 @@ impl SearchEngine {
                 }
             };
             let stamp = if embeddings.is_some() {
-                stamp
+                semantic_stamp.clone()
             } else {
                 Self::reference_stamp(fingerprint, None, None)
             };
+            let preserve_semantic = (embeddings.is_none()
+                && semantic_stamp != Self::reference_stamp(fingerprint, None, None))
+            .then_some(semantic_stamp.as_str());
             let outcome = self.store.replace_reference_collection_with_identity(
                 collection,
                 virtual_path,
@@ -3269,7 +3309,17 @@ impl SearchEngine {
                 documents,
                 embeddings.as_deref(),
                 self.embedder.as_ref().map(|embedder| (embedder.model_id(), embedder.dimension())),
+                self.embedder.as_ref().and_then(Embedder::token_layout_claim),
+                preserve_semantic,
             )?;
+            let embedding_failure = if embeddings.is_none()
+                && !outcome.written
+                && outcome.committed_fingerprint == semantic_stamp
+            {
+                None
+            } else {
+                embedding_failure
+            };
             if self.loaded_reference_fingerprint.as_deref()
                 != Some(outcome.committed_fingerprint.as_str())
                 && self.embedder.is_some()
@@ -3319,6 +3369,7 @@ impl SearchEngine {
         &self,
         documents: &[Document],
         progress: Option<&IndexPassToken>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<Vec<Vec<f32>>>, SearchError> {
         let Some(embedder) = &self.embedder else { return Ok(None) };
         let texts: Vec<String> = documents.iter().map(|d| d.body.clone()).collect();
@@ -3346,11 +3397,17 @@ impl SearchEngine {
                 let tx = result_tx.clone();
                 let emb = embedder.clone();
                 let prog = progress.cloned();
+                let cancelled = cancelled.clone();
 
                 std::thread::spawn(move || {
                     while let Ok((idx, batch)) = rx.recv() {
                         let refs: Vec<&str> = batch.iter().map(|s| s.as_str()).collect();
-                        let result = emb.embed_batch(&refs);
+                        let result = match &cancelled {
+                            Some(flag) => emb.embed_batch_cancellable(&refs, &|| {
+                                flag.load(std::sync::atomic::Ordering::Acquire)
+                            }),
+                            None => emb.embed_batch(&refs),
+                        };
                         if let Ok(vectors) = &result {
                             Self::observe_embedding_dimensions(vectors, dim, prog.as_ref());
                         }
@@ -4894,7 +4951,7 @@ impl SearchEngine {
                         retained_context = true;
                         continue;
                     };
-                    let content = match std::fs::read_to_string(&path) {
+                    let content = match stdx::read_gate::read_to_string(&path) {
                         Ok(content) => content,
                         Err(error) => {
                             tracing::warn!(root = %key.root_id, path = %key.path, "context refresh source read failed; keeping dirty mark: {error}");
@@ -4981,7 +5038,7 @@ impl SearchEngine {
                     .workspace_roots
                     .as_ref()
                     .and_then(|roots| roots.resolve(&key))
-                    .and_then(|path| std::fs::read_to_string(path).ok());
+                    .and_then(|path| stdx::read_gate::read_to_string(path).ok());
                 let mut render_failed = false;
                 let mut updates = Vec::new();
                 for (id, symbol_name, kind, stored) in rows {

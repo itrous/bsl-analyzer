@@ -54,6 +54,9 @@ pub struct WorkspaceSnapshot {
     pub catalog: Vec<CatalogFile>,
     pub metadata: Vec<(PathBuf, MetadataListingSnapshot)>,
     pub ordinary_form_fingerprints: Arc<Vec<ide_db::metadata::inspection::OrdinaryFormFingerprint>>,
+    /// Walked spellings of canonical disk paths, carried so an editor view gates reads
+    /// reached through a symlink under a paused root too.
+    pub disk_aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Storage-independent semantic settings from the same publication as the source roots.
@@ -586,6 +589,7 @@ impl WorkspaceSnapshot {
             catalog,
             metadata,
             ordinary_form_fingerprints: db.ordinary_form_fingerprints(),
+            disk_aliases: db.disk_aliases(),
         }
     }
 }
@@ -635,9 +639,14 @@ impl EditorView {
         storage_charge: Option<EditorStorageCharge>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<Self> {
+        let mut db = RootDatabaseImpl::new();
+        db.set_frozen_file_content(Arc::new(
+            base_db::FrozenFileContentSnapshot::new(Default::default(), Default::default())
+                .with_disk_aliases(snapshot.disk_aliases.iter().cloned()),
+        ));
         let mut view = Self {
             storage_charge,
-            db: RootDatabaseImpl::new(),
+            db,
             generation: 0,
             disk: snapshot.clone(),
             open: HashMap::new(),
@@ -759,6 +768,10 @@ impl EditorView {
         if !self.catch_up_deltas(snapshot.clone(), changes) {
             let open = self.open.clone();
             self.db = RootDatabaseImpl::new();
+            self.db.set_frozen_file_content(Arc::new(
+                base_db::FrozenFileContentSnapshot::new(Default::default(), Default::default())
+                    .with_disk_aliases(snapshot.disk_aliases.iter().cloned()),
+            ));
             self.seed(&snapshot);
             self.open.clear();
             for (file_id, (path, text)) in open {
@@ -902,6 +915,7 @@ impl EditorView {
         }
         self.generation = snapshot.generation;
         self.disk = snapshot;
+        self.db.replace_disk_aliases(self.disk.disk_aliases.iter().cloned());
         for file_id in changed {
             if self.open.contains_key(&file_id) {
                 if let Some((path, text)) = self.open.get(&file_id).cloned() {
@@ -998,6 +1012,7 @@ impl EditorView {
         self.db.use_prepared_metadata_inputs();
         self.generation = snapshot.generation;
         self.disk = snapshot.clone();
+        self.db.replace_disk_aliases(snapshot.disk_aliases.iter().cloned());
         true
     }
 }

@@ -31,6 +31,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -50,6 +51,7 @@ from common import (
 
 GATE_SCHEMA = 1
 CORPUS = "erp"
+EXTRA_CORPORA = ("doc3", "crm")
 SCENARIO = "mcp-graph"
 TEMP = "cold"
 # The calls and the pauses of the release protocol, one to one, so that its
@@ -99,6 +101,8 @@ REFS_METRICS = tuple(verdict.GATE_REFS_LIMITS_S)
 BASELINE_SCHEMA = 1
 BASELINE_PATH = os.path.join(HERE, "baseline.json")
 VKCLOUD_BASELINE_NAME = "baseline-vkcloud.json"
+EXTRA_KEYS = ("graph_ready_s", "graph_resolve_s", "diagnostics_workspace_s", "graph_ready_cpu_s", "hwm_kb")
+EXTRA_DECISIVE = ("graph_ready_s", "graph_resolve_s", "diagnostics_workspace_s", "hwm_kb")
 EVIDENCE_FIELDS = ("kind", "summary", "role", "series", "runs", "confirmation")
 MEMORY_A_KEY = "hwm_A_kb"
 HWM_METRIC = verdict.Metric("hwm_kb", "hwm_kb")
@@ -868,12 +872,12 @@ class Runner:
     starts."""
 
     def __init__(self, clock, machine, source: dict, print_: dict, budget_min: float, fits=None,
-                 trace: bool = False):
+                 trace: bool = False, budget_s: float | None = None):
         self.clock = clock
         self.machine = machine
         self.source = source
         self.print = print_
-        self.budget_s = budget_min * 60.0
+        self.budget_s = budget_min * 60.0 if budget_s is None else budget_s
         self.spent_s = 0.0
         self.launches: list[dict] = []
         self.fits = fits
@@ -897,6 +901,8 @@ class Runner:
         attempt = 0
         while True:
             self.wait_quiet(series)
+            if self.source.get("snapshot_meta") is not None:
+                corpus.verify_snapshot(self.source["root"], self.source["snapshot_meta"], "builtin")
             attempt += 1
             this_dir = run_dir if attempt == 1 else f"{run_dir}.{attempt}"
             shutil.rmtree(this_dir, ignore_errors=True)
@@ -910,7 +916,8 @@ class Runner:
                                 snap_meta={})
             identity = {"binary": {"label": binary["label"], "sha": binary["sha"], "sha256": binary["sha256"]},
                         "role": role, "k": k, "runs": RUNS, "attempt": attempt, "env_fingerprint": self.print,
-                        "corpus": {"id": CORPUS, "commit": self.source["commit"]}, "temp": TEMP}
+                        "corpus": {"id": self.source.get("id", CORPUS), "commit": self.source["commit"]},
+                        "temp": TEMP}
             record = run_pass(ctx, series, ready_only, record=identity, controls=controls, machine=self.machine,
                               trace=self.trace)
             self.launches.append({"run": os.path.basename(this_dir), "dir": this_dir, "role": role,
@@ -1191,26 +1198,74 @@ def measured_protocol() -> dict:
             "call_timeout_s": CALL_TIMEOUT_S, "temp": TEMP, "build": "release"}
 
 
-def _differing(expected: dict, measured: dict) -> list[str]:
-    return sorted(k for k in expected.keys() | measured.keys() if expected.get(k) != measured.get(k))
+def _same_json_value(left, right) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json_value(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _differing(expected: dict, measured: dict, strict: bool = False) -> list[str]:
+    if not strict:
+        return sorted(k for k in expected.keys() | measured.keys() if expected.get(k) != measured.get(k))
+    return sorted(k for k in expected.keys() | measured.keys()
+                  if k not in expected or k not in measured or not _same_json_value(expected[k], measured[k]))
 
 
 _RECORD_PROFILE_IGNORED = frozenset({"kernel", "rustc"})
 
 
-def _record_profile_differing(expected: dict, measured: dict) -> list[str]:
+def _record_profile_differing(expected: dict, measured: dict, strict: bool = False) -> list[str]:
     return _differing({k: v for k, v in expected.items() if k not in _RECORD_PROFILE_IGNORED},
-                      {k: v for k, v in measured.items() if k not in _RECORD_PROFILE_IGNORED})
+                      {k: v for k, v in measured.items() if k not in _RECORD_PROFILE_IGNORED}, strict)
 
 
 def _text(value) -> bool:
     return isinstance(value, str) and bool(value)
 
 
+def _finite_number(value) -> bool:
+    if not verdict._number(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
+def _read_baseline_file(path: str) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("the baseline is not a regular file")
+        chunks = []
+        size = 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > 64 << 20:
+                raise OSError("the baseline is too large")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        raise
+    finally:
+        os.close(fd)
+
+
 def noise_value(noise) -> float | None:
     """The tolerance of a `noise` object; anything but a finite number ≥ 0 is none."""
     value = noise.get("value") if isinstance(noise, dict) else None
-    return value if verdict._number(value) and math.isfinite(value) and value >= 0 else None
+    return value if _finite_number(value) and value >= 0 else None
 
 
 def noise_absent(noise) -> bool:
@@ -1228,21 +1283,25 @@ class Baseline:
         # The cloud row carries its mark in the basename, the same mark the
         # gate's own noise step reads: one file, one identification.
         self.cloud = os.path.basename(path) == VKCLOUD_BASELINE_NAME
+        self.absent = False
         self.sha256 = None
         self.profile: dict = {}
         self.protocol: dict = {}
         self.metrics: dict = {}
         self.reasons: list[str] = []
         try:
-            with open(path, "rb") as fh:
-                raw = fh.read()
+            raw = _read_baseline_file(path)
+        except FileNotFoundError:
+            self.absent = not os.path.lexists(path)
+            self.reasons.append("baseline_missing")
+            return
         except OSError:
             self.reasons.append("baseline_missing")
             return
         self.sha256 = sha256_bytes(raw)
         try:
             doc = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             self.reasons.append("baseline_invalid:not_json")
             return
         # `True` and `1.0` equal 1 in Python, and neither is a known schema.
@@ -1265,7 +1324,7 @@ class Baseline:
             return f"baseline_invalid:{key}"
         value = entry.get("value")
         evidence = entry.get("evidence")
-        if not verdict._number(value) or not math.isfinite(value) or value <= 0 \
+        if not _finite_number(value) or value <= 0 \
                 or entry.get("unit") != unit or entry.get("aggregate") != aggregate \
                 or not _text(entry.get("record_sha")) or not _text(entry.get("measured_at")) \
                 or not isinstance(evidence, dict) or any(field not in evidence for field in EVIDENCE_FIELDS):
@@ -1284,14 +1343,15 @@ class Baseline:
             return None
         return f"record_no_noise:{key}"
 
-    def incomparable(self, print_: dict | None) -> list[str]:
+    def incomparable(self, print_: dict | None, measured: dict | None = None,
+                     strict: bool = False) -> list[str]:
         """The reasons no number of this measurement compares with any record."""
         reasons = list(self.reasons)
         if self.profile and print_ is not None:
-            diff = _record_profile_differing(self.profile, print_)
+            diff = _record_profile_differing(self.profile, print_, strict)
             reasons += [f"record_profile_mismatch:{','.join(diff)}"] if diff else []
         if self.protocol:
-            diff = _differing(self.protocol, measured_protocol())
+            diff = _differing(self.protocol, measured if measured is not None else measured_protocol(), strict)
             reasons += [f"record_protocol_mismatch:{','.join(diff)}"] if diff else []
         return reasons
 
@@ -1643,6 +1703,8 @@ def _gate(args, clock, builder, machine, data: Data, out_dir: str, summary: dict
     summary.update(verdict=result["verdict"], reasons=result["reasons"], counts=result["counts"], rows=rows,
                    ceilings=ceilings, answers=answers, runs=runner.launches, busy_spent_s=runner.spent_s,
                    record=section, memory_base=memory, record_proposals=proposals, record_confirmation=confirmation)
+    if getattr(args, "cloud_extras", False) and baseline.cloud and not probe:
+        _gate_cloud_extras(args, clock, machine, data, out_dir, summary, cand)
 
 
 # -- the night against the record -------------------------------------------------------
@@ -1770,6 +1832,366 @@ def _record_night(args, clock, data: Data, date: str, cand: dict, window, machin
     write_report(out_dir, summary)
     write_json(os.path.join(out_dir, "summary.json"), summary)
     return _record_result(_public_summary(out_dir), summary, [])
+
+
+# -- cloud extras (doc3 and crm after the ERP gate) --------------------------------------
+
+def _extra_protocol(corpus_id: str) -> dict:
+    return dict(measured_protocol(), corpus=corpus_id, series="A", role="candidate", mode="full",
+                variant="builtin")
+
+
+def extra_baseline_path(corpus_id: str) -> str:
+    return os.path.join(HERE, f"baseline-vkcloud-{corpus_id}.json")
+
+
+def _finite(value) -> bool:
+    return _finite_number(value)
+
+
+def _safe_reason(value: str) -> str:
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _clean_reasons(reasons: list[str]) -> list[str]:
+    return _unique([_safe_reason(reason) for reason in reasons])
+
+
+def _reason_code(exc: Exception, phase: str) -> str:
+    if isinstance(exc, HarnessError):
+        return exc.reason
+    if isinstance(exc, MachineBusy):
+        return "machine_busy"
+    if isinstance(exc, WindowExhausted):
+        return "window_exhausted"
+    if isinstance(exc, OSError):
+        return {"warm": "warm_failed", "measure": "measure_failed"}.get(phase, "prepare_failed")
+    return {"warm": "warm_failed", "measure": "measure_failed"}.get(phase, "failed")
+
+
+def _warm_snapshot(snap: str, meta: dict, clock, times: list[float]) -> None:
+    """Read every tracked file of the ready snapshot twice; separately add the
+    untracked working config of a source without a committed one. Each pass
+    is recorded as soon as it finishes, so a failed second pass keeps the first."""
+    untracked = (meta.get("config_origin") or {}).get("untracked") is True
+    extra = os.fsencode(os.path.join(snap, corpus.CONFIG_NAME)) if untracked else None
+    for _ in range(2):
+        started = clock.now()
+        listing = subprocess.run(["git", "ls-files", "-z"], cwd=snap, capture_output=True)
+        if listing.returncode != 0:
+            raise HarnessError("warm_failed", "git ls-files failed")
+        paths = [os.path.join(os.fsencode(snap), name) for name in listing.stdout.split(b"\0") if name]
+        if extra is not None:
+            paths.append(extra)
+        for path in paths:
+            fd = None
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+                while True:
+                    chunk = os.read(fd, 1 << 20)
+                    if not chunk:
+                        break
+            except OSError:
+                raise HarnessError("warm_failed", "a snapshot file cannot be read") from None
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        times.append(round(clock.now() - started, 3))
+
+
+def _extra_baseline_reasons(baseline: Baseline, print_: dict, protocol: dict) -> list[str]:
+    reasons = list(baseline.reasons)
+    for reason in baseline.incomparable(print_, protocol, strict=True):
+        if reason not in reasons:
+            reasons.append(reason)
+    metrics = baseline.metrics if isinstance(baseline.metrics, dict) else {}
+    if metrics:
+        expected = set(EXTRA_KEYS)
+        for key in sorted(expected - set(metrics)):
+            reasons.append(f"baseline_invalid:{key}")
+        for key in sorted(set(metrics) - expected):
+            reasons.append(f"baseline_invalid:{key}")
+        for key in EXTRA_KEYS:
+            if key not in metrics:
+                continue
+            invalid = baseline.invalid(key)
+            if invalid:
+                reasons.append(invalid)
+            elif not noise_absent((metrics[key] or {}).get("noise")
+                                  if isinstance(metrics[key], dict) else None):
+                reasons.append(f"baseline_invalid:{key}")
+    return _clean_reasons(reasons)
+
+
+def _extra_metric_value(key: str, value):
+    if not _finite(value):
+        return None
+    if key == "hwm_kb" and value <= 0:
+        return None
+    return value
+
+
+def _extra_aggregate(records: list[dict], key: str):
+    if len(records) != RUNS or not all(record.get("held") for record in records):
+        return None, None, None
+    values = []
+    for record in records:
+        value = _extra_metric_value(key, (record.get("metrics") or {}).get(key))
+        if value is None:
+            return None, None, None
+        values.append(float(value))
+    round_ = new_round()
+    round_["candidate"] = records
+    state, value = _round_side(key, round_)
+    if state != "valid" or not _finite(value):
+        return None, None, None
+    return value, min(values), max(values)
+
+
+def _extra_metrics(record: dict) -> dict:
+    metrics = record.get("metrics") or {}
+    return {key: _extra_metric_value(key, metrics.get(key)) for key in EXTRA_KEYS}
+
+
+def _public_extra_runs(corpus_id: str, launches: list[dict]) -> list[dict]:
+    rows = []
+    for launch in launches:
+        item = {key: value for key, value in launch.items() if key != "dir"}
+        item["run"] = f"{corpus_id}/{launch['run']}"
+        rows.append(item)
+    return rows
+
+
+def _extra_run_values(corpus_id: str, returned: list[tuple[dict, str]]) -> list[dict]:
+    values = []
+    for record, name in returned:
+        values.append({
+            "run": f"{corpus_id}/{name}",
+            "k": record.get("k"),
+            "held": bool(record.get("held")),
+            "series": record.get("series"),
+            "candidate_sha": (record.get("binary") or {}).get("sha"),
+            "duration_s": record.get("duration_s"),
+            "metrics": _extra_metrics(record),
+        })
+    return values
+
+
+def _empty_extra(corpus_id: str) -> dict:
+    return {"verdict": "incomplete", "reasons": [], "profile": None,
+            "protocol": _extra_protocol(corpus_id), "config_origin": None, "baseline_sha256": None,
+            "warm_s": [], "duration_s": 0.0, "busy_spent_s": 0.0, "runs": [], "run_values": [], "rows": []}
+
+
+def _extra_comparison_issues(baseline: Baseline, aggregates: dict) -> list[str]:
+    issues = []
+    for key in EXTRA_KEYS:
+        c = aggregates.get(key, (None, None, None))[0]
+        if c is None:
+            continue
+        entry = baseline.metrics.get(key)
+        if not isinstance(entry, dict):
+            continue
+        r_value = entry.get("value")
+        if not _finite_number(r_value) or r_value <= 0:
+            continue
+        try:
+            delta = (c - r_value) / r_value
+            limit = verdict.record_limit(r_value, verdict.GATE_BAR) if key != "graph_ready_cpu_s" else None
+        except (OverflowError, ZeroDivisionError):
+            issues.append(f"baseline_invalid:{key}")
+            continue
+        if not _finite_number(delta) or (limit is not None and not _finite_number(limit)):
+            issues.append(f"baseline_invalid:{key}")
+    return _unique(issues)
+
+
+def _extra_rows(baseline: Baseline | None, mode: str, aggregates: dict) -> list[dict]:
+    rows = []
+    for key in EXTRA_KEYS:
+        c, smallest, largest = aggregates.get(key, (None, None, None))
+        row = {"metric": key, "unit": verdict.GATE_RECORD[key][0], "aggregate": verdict.GATE_RECORD[key][1],
+               "C": c, "min": smallest, "max": largest, "R": None, "delta": None, "limit": None,
+               "outcome": "observation" if key == "graph_ready_cpu_s" else "incomplete"}
+        if key != "graph_ready_cpu_s" and mode == "initial":
+            row["outcome"] = "initial"
+        if mode == "compare" and baseline is not None:
+            r_value = (baseline.metrics.get(key) or {}).get("value")
+            if _finite(r_value) and r_value > 0:
+                row["R"] = r_value
+                if c is not None:
+                    try:
+                        delta = (c - r_value) / r_value
+                        limit = verdict.record_limit(r_value, verdict.GATE_BAR) \
+                            if key != "graph_ready_cpu_s" else None
+                    except (OverflowError, ZeroDivisionError):
+                        delta, limit = None, None
+                    if _finite(delta) and (limit is None or _finite(limit)):
+                        row["delta"] = delta
+                        if limit is not None:
+                            row["limit"] = limit
+                            outcome = verdict.record_outcome(c, r_value, verdict.GATE_BAR)
+                            row["outcome"] = "warning" if outcome == "block" else "ok"
+        rows.append(row)
+    return rows
+
+
+def _extra_corpus(corpus_id: str, args, clock, machine, data: Data, cand: dict, manifest: dict,
+                  spent_before_s: float, out_dir: str) -> tuple[dict, float]:
+    extra = _empty_extra(corpus_id)
+    started = clock.now()
+    returned: list[tuple[dict, str]] = []
+    issues: list[str] = []
+    runner = None
+    profile = None
+    baseline = None
+    baseline_error = None
+    phase = "prepare"
+    try:
+        entry = manifest["corpora"].get(corpus_id)
+        if entry is None or entry.get("mode") != "full" or \
+                (corpus_id == "doc3" and not entry.get("config")) or \
+                (corpus_id == "crm" and bool(entry.get("config"))):
+            raise HarnessError("manifest_invalid", "cloud extras corpus entry")
+        try:
+            baseline = Baseline(extra_baseline_path(corpus_id))
+            extra["baseline_sha256"] = baseline.sha256
+        except Exception:
+            baseline = None
+            baseline_error = "baseline_invalid:metrics"
+        meta = corpus.make_snapshot(data, manifest, corpus_id)
+        snap = data.snapshot(corpus_id)
+        corpus.prepare_snapshot(snap, meta, "builtin")
+        source = {"id": corpus_id, "root": snap, "commit": meta["commit"],
+                  "config_sha256": meta["variants"]["builtin"]["config_sha256"],
+                  "snapshot_meta": meta}
+        profile = fingerprint(machine, source)
+        extra["profile"] = profile
+        origin = meta.get("config_origin") or {}
+        extra["config_origin"] = {key: origin[key] for key in ("override", "untracked", "sha256")
+                                  if key in origin}
+        phase = "warm"
+        _warm_snapshot(snap, meta, clock, extra["warm_s"])
+        phase = "measure"
+        budget_min = max(0.0, _budget(args) - spent_before_s / 60.0)
+        remaining_s = max(0.0, _budget(args) * 60.0 - spent_before_s)
+        runner = Runner(clock, machine, source, profile, budget_min, trace=args.trace_resources,
+                        budget_s=remaining_s)
+        for k in range(1, RUNS + 1):
+            record = runner.run(os.path.join(out_dir, "runs", corpus_id, f"A-c{k}"), cand, "candidate",
+                                "A", k, False, {})
+            returned.append((record, runner.launches[-1]["run"]))
+    except Exception as exc:  # one corpus is incomplete; its neighbour is measured independently
+        issues.append(_reason_code(exc, phase))
+    finally:
+        if runner is not None:
+            extra["runs"] = _public_extra_runs(corpus_id, runner.launches)
+            extra["busy_spent_s"] = runner.spent_s
+        extra["run_values"] = _extra_run_values(corpus_id, returned)
+    aggregates: dict = {}
+    try:
+        records = [record for record, _ in returned]
+        series_issues = list(issues)
+        if len(returned) != RUNS and not issues:
+            series_issues.append("runs_incomplete")
+        if len(returned) == RUNS and not all(record.get("held") for record in records):
+            failed = [record.get("reason") or "run_failed" for record in records if not record.get("held")]
+            series_issues.extend(failed)
+        aggregates = {key: _extra_aggregate(records, key) for key in EXTRA_KEYS}
+        if len(returned) == RUNS and all(record.get("held") for record in records):
+            for key in EXTRA_DECISIVE:
+                if aggregates[key][0] is None:
+                    series_issues.append(f"missing_decisive:{key}")
+        series_issues = _unique(series_issues)
+        baseline_absent = baseline is not None and baseline.absent
+        if baseline is None:
+            baseline_issues = [baseline_error] if baseline_error else ([] if series_issues else ["baseline_missing"])
+        elif baseline_absent:
+            baseline_issues = []
+        elif profile is None:
+            baseline_issues = list(baseline.reasons)
+        else:
+            try:
+                baseline_issues = _extra_baseline_reasons(baseline, profile, extra["protocol"])
+            except Exception:
+                baseline_issues = ["baseline_invalid:metrics"]
+        if baseline is not None and not baseline_absent and not baseline_issues and profile is not None:
+            baseline_issues = _extra_comparison_issues(baseline, aggregates)
+        issues_all = _unique(series_issues + baseline_issues)
+        if issues_all:
+            mode = "incomplete"
+        elif baseline_absent:
+            mode = "initial"
+        else:
+            mode = "compare"
+        extra["rows"] = _extra_rows(baseline, mode, aggregates)
+        if mode == "incomplete":
+            extra["verdict"] = "incomplete"
+            extra["reasons"] = _clean_reasons(issues_all)
+        elif mode == "initial":
+            extra["verdict"] = "initial"
+            extra["reasons"] = []
+        else:
+            warnings = [row["metric"] for row in extra["rows"]
+                        if row["metric"] != "graph_ready_cpu_s" and row["outcome"] == "warning"]
+            extra["verdict"] = "warning" if warnings else "ok"
+            extra["reasons"] = []
+    except Exception as exc:  # never let one corpus escape into the ERP result
+        code = _reason_code(exc, "aggregate")
+        extra["rows"] = _extra_rows(None, "incomplete", aggregates)
+        extra["verdict"] = "incomplete"
+        extra["reasons"] = _clean_reasons([code])
+    extra["duration_s"] = clock.now() - started
+    return extra, extra["busy_spent_s"]
+
+
+def _gate_cloud_extras(args, clock, machine, data: Data, out_dir: str, summary: dict, cand: dict) -> None:
+    erp_verdict = summary["verdict"]
+    summary["erp_verdict"] = erp_verdict
+    extras = {}
+    manifest = None
+    manifest_reason = None
+    try:
+        manifest = corpus.load_manifest(data.path("corpora.toml"))
+    except Exception as exc:
+        manifest_reason = exc.reason if isinstance(exc, HarnessError) else "manifest_invalid"
+    spent = float(summary.get("busy_spent_s") or 0.0)
+    for corpus_id in EXTRA_CORPORA:
+        if manifest is None:
+            extra = _empty_extra(corpus_id)
+            extra["verdict"] = "incomplete"
+            extra["reasons"] = [manifest_reason or "manifest_invalid"]
+            extra["rows"] = _extra_rows(None, "incomplete", {})
+        else:
+            try:
+                extra, spent_here = _extra_corpus(corpus_id, args, clock, machine, data, cand, manifest,
+                                                  spent, out_dir)
+            except Exception as exc:
+                extra = _empty_extra(corpus_id)
+                extra["reasons"] = [_reason_code(exc, "prepare")]
+                extra["rows"] = _extra_rows(None, "incomplete", {})
+                spent_here = 0.0
+            spent += spent_here
+        extras[corpus_id] = extra
+    summary["extra_corpora"] = extras
+    incomplete = [(corpus_id, extra) for corpus_id, extra in extras.items()
+                  if extra.get("verdict") == "incomplete"]
+    if erp_verdict == "block":
+        verdict_name = "block"
+    elif erp_verdict == "incomplete" or incomplete:
+        verdict_name = "incomplete"
+    else:
+        verdict_name = "pass"
+    summary["verdict"] = verdict_name
+    if incomplete:
+        reasons = summary.setdefault("reasons", [])
+        for corpus_id, extra in incomplete:
+            for reason in extra.get("reasons") or []:
+                item = f"{corpus_id}: {reason}"
+                if item not in reasons:
+                    reasons.append(item)
 
 
 # -- report ---------------------------------------------------------------------------
@@ -2002,8 +2424,68 @@ def write_report(out_dir: str, summary: dict) -> None:
                   "|---|---|---|---|---|---|---|"]
         lines += _window_rows(runs)
         lines.append("")
+    if "extra_corpora" in summary:
+        lines += _extra_report_lines(summary)
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
+
+def _extra_report_lines(summary: dict) -> list[str]:
+    lines = ["## Облачное дополнение: doc3 и crm", "",
+             f"- итог ЕРП: **{summary.get('erp_verdict', '-')}**",
+             f"- итог с дополнением: **{summary.get('verdict', '-')}**", ""]
+    for corpus_id in EXTRA_CORPORA:
+        extra = (summary.get("extra_corpora") or {}).get(corpus_id)
+        if extra is None:
+            continue
+        lines += [f"### {corpus_id}", "",
+                  f"- исход: **{extra.get('verdict')}**",
+                  f"- причины: {'; '.join(extra.get('reasons') or []) or '-'}",
+                  "- время прогрева: " + (", ".join(verdict.fmt(value) for value in extra.get("warm_s") or [])
+                                           or "-") + " с",
+                  f"- длительность: {verdict.fmt(extra.get('duration_s'))} с",
+                  f"- ожидание и повторы: {verdict.fmt(extra.get('busy_spent_s'))} с",
+                  f"- хеш ряда: {extra.get('baseline_sha256') or '-'}"]
+        origin = extra.get("config_origin")
+        if origin:
+            flags = ["override" if origin.get("override") else "tracked",
+                     "untracked" if origin.get("untracked") else "in-tree"]
+            lines.append(f"- происхождение конфига: {', '.join(flags)}; sha256 {origin.get('sha256') or '-'}")
+        lines.append("")
+        runs = extra.get("runs") or []
+        if runs:
+            lines += ["| прогон | k | роль | серия | засчитан | причина | foreign_cores | загрязнено |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for run in runs:
+                lines.append(f"| {run.get('run')} | {run.get('k')} | {run.get('role')} | {run.get('series')} | "
+                             f"{str(bool(run.get('held'))).lower()} | {run.get('reason') or '-'} | "
+                             f"{verdict.fmt(run.get('foreign_cores'))} | "
+                             f"{str(bool(run.get('load_contaminated'))).lower()} |")
+            lines.append("")
+        values = extra.get("run_values") or []
+        if values:
+            lines += ["| прогон | k | засчитан | серия | SHA кандидата | длительность, с | " +
+                      " | ".join(EXTRA_KEYS) + " |",
+                      "|" + "---|" * (6 + len(EXTRA_KEYS))]
+            for item in values:
+                metrics = item.get("metrics") or {}
+                cells = [verdict.fmt(metrics.get(key)) for key in EXTRA_KEYS]
+                lines.append(f"| {item.get('run')} | {item.get('k')} | {str(bool(item.get('held'))).lower()} | "
+                             f"{item.get('series')} | {item.get('candidate_sha') or '-'} | "
+                             f"{verdict.fmt(item.get('duration_s'))} | " + " | ".join(cells) + " |")
+            lines.append("")
+        rows = extra.get("rows") or []
+        if rows:
+            lines += ["| метрика | единица | агрегат | C | min | max | R | Δ | предел | исход |",
+                      "|---|---|---|---|---|---|---|---|---|---|"]
+            for row in rows:
+                lines.append(f"| {row.get('metric')} | {row.get('unit')} | {row.get('aggregate')} | "
+                             f"{verdict.fmt(row.get('C'))} | {verdict.fmt(row.get('min'))} | "
+                             f"{verdict.fmt(row.get('max'))} | {verdict.fmt(row.get('R'))} | "
+                             f"{_pct(row.get('delta'))} | {verdict.fmt(row.get('limit'))} | "
+                             f"{row.get('outcome')} |")
+            lines.append("")
+    return lines
 
 
 # -- calibration ------------------------------------------------------------------------

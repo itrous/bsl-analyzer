@@ -706,6 +706,7 @@ fn lower_if_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     }
 
     let condition = lower_expr_node(ctx, &condition_node);
+    ctx.record_header(node, condition);
 
     let mut condition_nodes: Vec<SyntaxNode> = Vec::new();
     condition_nodes.push(condition_node.clone());
@@ -733,6 +734,7 @@ fn lower_if_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
             condition_nodes.push(cond_node.clone());
 
             let cond = lower_expr_node(ctx, &cond_node);
+            ctx.record_header(&elsif, cond);
             let stmt_list_node = elsif_children.find(|n| n.kind() == SyntaxKind::STMT_LIST);
             let body = stmt_list_node.as_ref().map(|n| lower_stmt_list(ctx, n)).unwrap_or_default();
 
@@ -797,6 +799,7 @@ fn lower_while_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
 
     let condition_node = children.next()?;
     let condition = lower_expr_node(ctx, &condition_node);
+    ctx.record_header(node, condition);
 
     ctx.enter_loop();
 
@@ -847,6 +850,8 @@ fn lower_for_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
 
     let to =
         expr_iter.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr());
+    ctx.record_header(node, from);
+    ctx.record_header(node, to);
 
     ctx.enter_loop();
 
@@ -896,6 +901,7 @@ fn lower_for_each_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt>
         .as_ref()
         .map(|n| lower_expr_node(ctx, n))
         .unwrap_or_else(|| ctx.missing_expr());
+    ctx.record_header(node, collection);
 
     let collection_text = collection_node
         .as_ref()

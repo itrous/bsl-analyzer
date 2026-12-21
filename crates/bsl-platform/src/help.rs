@@ -132,7 +132,7 @@ pub fn is_url_like(value: &str) -> bool {
 const BUNDLED_FACTS: &[u8] = include_bytes!("../data/platform_facts.json");
 
 /// Platform release the built-in facts describe (`data/PROVENANCE.md`).
-pub const BUNDLED_PLATFORM_VERSION: &str = "8.3.27.2214";
+pub const BUNDLED_PLATFORM_VERSION: &str = "8.5.4.2072";
 
 /// A configured help source, as the application resolved it from the project
 /// configuration. Paths are already absolute where the configuration allows it.
@@ -392,7 +392,7 @@ pub(crate) fn status_for_target(
         return PlatformHelpStatus::Available;
     };
     match target.parse::<PlatformVersion>() {
-        Ok(target) if target.same_release(version) => PlatformHelpStatus::Available,
+        Ok(target) if !target.release_newer_than(version) => PlatformHelpStatus::Available,
         _ => PlatformHelpStatus::UnsupportedTarget,
     }
 }
@@ -458,6 +458,14 @@ mod tests {
         assert_eq!(status_for_target(Some(&known), Some("8.3.27")), PlatformHelpStatus::Available);
         assert_eq!(
             status_for_target(Some(&known), Some("8.3.28")),
+            PlatformHelpStatus::UnsupportedTarget
+        );
+        let newer = origin(Some("8.5.4.2072"));
+        assert_eq!(status_for_target(Some(&newer), Some("8.3.27")), PlatformHelpStatus::Available);
+        assert_eq!(status_for_target(Some(&newer), Some("8.5.1")), PlatformHelpStatus::Available);
+        assert_eq!(status_for_target(Some(&newer), Some("8.5.4")), PlatformHelpStatus::Available);
+        assert_eq!(
+            status_for_target(Some(&newer), Some("8.5.5")),
             PlatformHelpStatus::UnsupportedTarget
         );
         assert_eq!(

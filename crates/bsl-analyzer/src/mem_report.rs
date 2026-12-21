@@ -54,6 +54,7 @@ pub(crate) fn process_peak_rss_bytes() -> Option<u64> {
 /// Read one `/proc/self/status` field in kilobytes (e.g. `"VmRSS:"`).
 #[cfg(target_os = "linux")]
 fn proc_status_kb(key: &str) -> Option<u64> {
+    // gate-exempt: procfs of this process, not a file on a source tree
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status
         .lines()

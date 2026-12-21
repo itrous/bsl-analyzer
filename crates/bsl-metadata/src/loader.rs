@@ -4,10 +4,11 @@ use crate::metadata_object::{MdoType, MetadataObject};
 use crate::xml_parser;
 use bsl_conventions::DirTree;
 use rayon::prelude::*;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use stdx::case::CaseExt;
+use stdx::case::{eq_ignore_case, CaseExt};
 use stdx::path_exclusion::ExcludedPaths;
 
 use crate::scoped_fs::ScopedFs;
@@ -58,6 +59,11 @@ fn load_from_directory_impl(
     let scope = ScopedFs::new(excluded);
     let _span = tracing::info_span!("load_from_directory", ?path, include_inspection).entered();
 
+    // Held back, never refused: a caller above turns a failed load into an empty configuration
+    // and caches it, so an error here would outlive the pause it was caused by. The wait is
+    // bounded by the pause lease. A load already past this point is not interrupted.
+    stdx::read_gate::wait_until_open(path, &|| false);
+
     // Reaching this under an exclusive-pool job means a pre-pool warm-up missed
     // this config root: the load is about to park a build worker for a whole
     // configuration's XML parse. `off_exclusive_pool` keeps that from
@@ -70,23 +76,28 @@ fn load_from_directory_impl(
         );
     }
 
-    let loaded = off_exclusive_pool(|| {
-        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
-    });
-    let mut config = build_configuration(loaded);
-    if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+    let header_path = bsl_conventions::find_stored_child_ci_in(
         &scope,
         path,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
     )
-    .and_then(|file| fs::read_to_string(file).ok())
-    .and_then(|xml| Configuration::from_xml_str(&xml).ok())
+    .filter(|path| path.is_file());
+    let has_configuration_header = header_path.is_some();
+    let external = crate::external_object::load_external_object_in(path, &scope);
+    let journals_complete = has_configuration_header || external.is_some();
+    let loaded = off_exclusive_pool(|| {
+        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+    });
+    let mut config = build_configuration(loaded, journals_complete);
+    if let Some(header) = header_path
+        .and_then(|file| stdx::read_gate::read_to_string(file).ok())
+        .and_then(|xml| Configuration::from_xml_str(&xml).ok())
     {
         config.apply_source_header(&header);
     }
     if include_inspection {
         for object in discover_read_object_structure(path, &scope) {
-            if let Some(value) = fs::read_to_string(object.main)
+            if let Some(value) = stdx::read_gate::read_to_string(object.main)
                 .ok()
                 .and_then(|xml| crate::read_object::ReadObject::from_xml(&xml, object.kind).ok())
             {
@@ -96,7 +107,7 @@ fn load_from_directory_impl(
     }
     // An export root holds no collection at all; its one object is the whole
     // configuration this root contributes to a visibility chain.
-    if let Some(mut external) = crate::external_object::load_external_object_in(path, &scope) {
+    if let Some(mut external) = external {
         if include_inspection {
             if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
                 let origin = source_origin(&main);
@@ -201,8 +212,11 @@ struct LoadedMetadata {
     integration_services: Vec<crate::integration_service::IntegrationService>,
     data_processors: Vec<MetadataObject>,
     reports: Vec<MetadataObject>,
+    queues: Vec<MetadataObject>,
+    palette_colors: Vec<MetadataObject>,
     subsystems: Vec<crate::subsystem::Subsystem>,
     common_attributes: crate::common_attribute::CommonAttributeSet,
+    document_journals: Vec<String>,
 }
 
 fn load_all_metadata_parallel(
@@ -237,8 +251,11 @@ fn load_all_metadata_parallel(
     let integration_services = Mutex::new(Vec::new());
     let data_processors = Mutex::new(Vec::new());
     let reports = Mutex::new(Vec::new());
+    let queues = Mutex::new(Vec::new());
+    let palette_colors = Mutex::new(Vec::new());
     let subsystems = Mutex::new(Vec::new());
     let common_attributes = Mutex::new(crate::common_attribute::CommonAttributeSet::default());
+    let document_journals = Mutex::new(Vec::new());
 
     rayon::scope(|s| {
         s.spawn(|_| {
@@ -427,12 +444,33 @@ fn load_all_metadata_parallel(
             )
         });
         s.spawn(|_| {
+            *queues.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "Queues"),
+                MdoType::Queue,
+                source_origin,
+                include_inspection,
+            )
+        });
+        s.spawn(|_| {
+            *palette_colors.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "PaletteColors"),
+                MdoType::PaletteColor,
+                source_origin,
+                include_inspection,
+            )
+        });
+        s.spawn(|_| {
             *subsystems.lock().unwrap() =
                 load_subsystems(scope, &collection_dir(scope, path, "Subsystems"))
         });
         s.spawn(|_| {
             *common_attributes.lock().unwrap() =
                 load_common_attributes(scope, &collection_dir(scope, path, "CommonAttributes"))
+        });
+        s.spawn(|_| {
+            *document_journals.lock().unwrap() = discover_document_journal_structure(path, scope)
         });
     });
 
@@ -462,8 +500,11 @@ fn load_all_metadata_parallel(
         integration_services: integration_services.into_inner().unwrap(),
         data_processors: data_processors.into_inner().unwrap(),
         reports: reports.into_inner().unwrap(),
+        queues: queues.into_inner().unwrap(),
+        palette_colors: palette_colors.into_inner().unwrap(),
         subsystems: subsystems.into_inner().unwrap(),
         common_attributes: common_attributes.into_inner().unwrap(),
+        document_journals: document_journals.into_inner().unwrap(),
     };
 
     tracing::info!(
@@ -480,7 +521,7 @@ fn load_all_metadata_parallel(
     result
 }
 
-fn build_configuration(loaded: LoadedMetadata) -> Configuration {
+fn build_configuration(loaded: LoadedMetadata, journals_complete: bool) -> Configuration {
     let mut config = Configuration::new("Configuration");
     let objects = [
         loaded.catalogs.len(),
@@ -496,6 +537,8 @@ fn build_configuration(loaded: LoadedMetadata) -> Configuration {
         loaded.external_data_sources.len(),
         loaded.data_processors.len(),
         loaded.reports.len(),
+        loaded.queues.len(),
+        loaded.palette_colors.len(),
     ]
     .into_iter()
     .sum();
@@ -571,6 +614,12 @@ fn build_configuration(loaded: LoadedMetadata) -> Configuration {
     for obj in loaded.reports {
         config.add_metadata_object(obj);
     }
+    for obj in loaded.queues {
+        config.add_metadata_object(obj);
+    }
+    for obj in loaded.palette_colors {
+        config.add_metadata_object(obj);
+    }
     for svc in loaded.http_services {
         config.add_http_service(svc);
     }
@@ -584,6 +633,11 @@ fn build_configuration(loaded: LoadedMetadata) -> Configuration {
         config.add_subsystem(subsystem);
     }
     config.apply_common_attributes(&loaded.common_attributes);
+    if journals_complete {
+        config.set_document_journals(loaded.document_journals);
+    } else {
+        config.set_document_journals_partial(loaded.document_journals);
+    }
 
     config
 }
@@ -597,7 +651,7 @@ fn load_common_attributes(
 ) -> crate::common_attribute::CommonAttributeSet {
     let mut set = crate::common_attribute::CommonAttributeSet::default();
     for (_, path) in loose_xml_children(scope, dir) {
-        match fs::read_to_string(&path) {
+        match stdx::read_gate::read_to_string(&path) {
             Ok(xml) => set.push_parsed(parse_common_attribute_from_text(&xml)),
             Err(error) => {
                 tracing::warn!(?path, %error, "common attribute XML is unreadable");
@@ -634,7 +688,7 @@ fn collect_subsystems(
     for entry in entries {
         let path = entry.path();
         if path.is_file() && bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION) {
-            if let Ok(xml) = fs::read_to_string(&path) {
+            if let Ok(xml) = stdx::read_gate::read_to_string(&path) {
                 if let Ok(mut subsystem) = xml_parser::parse_subsystem_xml(&xml) {
                     subsystem.set_source_identity(root, &path);
                     out.push(subsystem);
@@ -672,7 +726,7 @@ fn load_common_modules_parallel(
             let module_bin_path =
                 probe_ext_child(scope, &module_dir, bsl_conventions::ConventionalName::ModuleBin);
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut module = xml_parser::parse_common_module_xml(&xml).ok()?;
 
             let is_protected = module_bin_path.is_some() && module_bsl_path.is_none();
@@ -755,13 +809,13 @@ where
             if path.is_dir() {
                 let name = path.file_name()?.to_str()?;
                 let xml_path = probe_sibling_xml(scope, dir, name)?;
-                let main_xml = fs::read_to_string(&xml_path).ok()?;
+                let main_xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
                 // A sidecar that exists but cannot be read as text goes on as empty text:
                 // it does not parse, so the items are recorded as unreadable, not absent.
                 let predefined_xml =
                     probe_ext_child(scope, &path, bsl_conventions::ConventionalName::PredefinedXml)
                         .map(|p| {
-                            fs::read_to_string(&p).unwrap_or_else(|error| {
+                            stdx::read_gate::read_to_string(&p).unwrap_or_else(|error| {
                         tracing::warn!(%error, path = %p.display(), "cannot read Predefined.xml");
                         String::new()
                     })
@@ -787,7 +841,7 @@ where
                                 bsl_conventions::ConventionalName::ContentXml.canonical(),
                             ],
                         )
-                        .and_then(|file| fs::read_to_string(file).ok())
+                        .and_then(|file| stdx::read_gate::read_to_string(file).ok())
                         .and_then(|xml| crate::source_content::parse_exchange_plan_content(&xml));
                         object.read_properties.exchange_plan_content_complete = content.is_some();
                         object.read_properties.exchange_plan_content = content;
@@ -801,7 +855,7 @@ where
                     return None;
                 }
 
-                let xml = fs::read_to_string(&path).ok()?;
+                let xml = stdx::read_gate::read_to_string(&path).ok()?;
                 let mut object = build_metadata_object(&xml, None, &parser, include_inspection)?;
                 if include_inspection {
                     let origin = source_origin(&path);
@@ -871,6 +925,8 @@ fn metadata_object_parser(mdo_type: MdoType) -> Option<fn(&str) -> Result<Metada
         MdoType::ChartOfAccounts => parse_chart_of_accounts_xml,
         MdoType::DataProcessor => parse_data_processor_xml,
         MdoType::Report => parse_report_xml,
+        MdoType::Queue => parse_queue_xml,
+        MdoType::PaletteColor => parse_palette_color_xml,
         MdoType::ExternalDataProcessor => parse_external_data_processor_xml,
         MdoType::ExternalReport => parse_external_report_xml,
         MdoType::Enum => parse_enum_xml,
@@ -913,6 +969,8 @@ pub fn parse_metadata_object_from_texts_semantic(
         | MdoType::ChartOfAccounts
         | MdoType::DataProcessor
         | MdoType::Report
+        | MdoType::Queue
+        | MdoType::PaletteColor
         | MdoType::ExternalDataProcessor
         | MdoType::ExternalReport => build_metadata_object(
             main_xml,
@@ -962,12 +1020,16 @@ const METADATA_OBJECT_DIRS: &[(&str, MdoType)] = &[
     ("ChartsOfAccounts", MdoType::ChartOfAccounts),
     ("DataProcessors", MdoType::DataProcessor),
     ("Reports", MdoType::Report),
+    ("Queues", MdoType::Queue),
 ];
 
 /// Designer folder names for the content-parsed kinds stored as a loose
 /// `<name>.xml` per object (no dir, no predefined sidecar).
-const SIMPLE_XML_DIRS: &[(&str, MdoType)] =
-    &[("Enums", MdoType::Enum), ("Constants", MdoType::Constant)];
+const SIMPLE_XML_DIRS: &[(&str, MdoType)] = &[
+    ("Enums", MdoType::Enum),
+    ("Constants", MdoType::Constant),
+    ("PaletteColors", MdoType::PaletteColor),
+];
 
 /// Walk one config root and list its content-parsed MetadataObject-family MDOs by
 /// structure only (kind + composing-file paths), reusing the same per-kind layout
@@ -1513,6 +1575,23 @@ pub fn discover_common_attribute_structure(
     out
 }
 
+/// Names of the document journals one config root declares, from the `DocumentJournals/`
+/// collection alone. Only the NAME of a journal is known to the analyzer: it decides whether a
+/// query source `ЖурналДокументов.<Имя>` exists, and nothing about the journal's columns.
+pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> Vec<String> {
+    let dir = collection_dir(tree, root, "DocumentJournals");
+    let mut names: Vec<String> =
+        loose_xml_children(tree, &dir).into_iter().map(|(name, _)| name).collect();
+    names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
+    let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !unique.iter().any(|known| eq_ignore_case(known, &name)) {
+            unique.push(name);
+        }
+    }
+    unique
+}
+
 pub fn parse_common_module_from_text(main_xml: &str) -> Option<crate::common_module::CommonModule> {
     xml_parser::parse_common_module_xml(main_xml).ok()
 }
@@ -1631,7 +1710,7 @@ fn load_enums_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut object =
                 xml_parser::parse_enum_xml_with_options(&xml, include_inspection).ok()?;
             if include_inspection {
@@ -1670,7 +1749,7 @@ fn load_constants_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut object =
                 xml_parser::parse_constant_xml_with_options(&xml, include_inspection).ok()?;
             if include_inspection {
@@ -1710,7 +1789,7 @@ fn load_registers_by_type_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut register =
                 xml_parser::parse_register_xml_with_options(&xml, mdo_type, include_inspection)
                     .ok()?;
@@ -1750,7 +1829,7 @@ fn load_event_subscriptions_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_event_subscription_xml(&xml).ok()
         })
         .collect()
@@ -1779,7 +1858,7 @@ fn load_scheduled_jobs_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_scheduled_job_xml(&xml).ok()
         })
         .collect()
@@ -1806,7 +1885,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
             }
 
             let name = path.file_stem()?.to_str()?;
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut role = xml_parser::parse_role_xml(&xml).ok()?;
 
             let rights_path = probe_ext_child(
@@ -1815,7 +1894,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
                 bsl_conventions::ConventionalName::RightsXml,
             );
             if let Some(rights_path) = rights_path {
-                if let Ok(rights_xml) = fs::read_to_string(&rights_path) {
+                if let Ok(rights_xml) = stdx::read_gate::read_to_string(&rights_path) {
                     if let Ok(rights_data) = xml_parser::parse_rights_xml(&rights_xml) {
                         role = crate::role::Role::with_data(
                             *role.uuid(),
@@ -1854,7 +1933,7 @@ fn load_defined_types_parallel(
                 return None;
             }
 
-            let xml = fs::read_to_string(&path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&path).ok()?;
             xml_parser::parse_defined_type_xml(&xml).ok()
         })
         .collect()
@@ -1884,7 +1963,7 @@ fn load_http_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut service = xml_parser::parse_http_service_xml(&xml, name).ok()?;
             if let Some(found) =
                 probe_ext_child(scope, &service_dir, bsl_conventions::ConventionalName::Module)
@@ -1926,7 +2005,7 @@ fn load_web_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut service = xml_parser::parse_web_service_xml(&xml, name).ok()?;
             if let Some(found) =
                 probe_ext_child(scope, &service_dir, bsl_conventions::ConventionalName::Module)
@@ -1968,7 +2047,7 @@ fn load_integration_services_parallel(
             let name = service_dir.file_name()?.to_str()?;
             let xml_path = probe_sibling_xml(scope, dir, name)?;
 
-            let xml = fs::read_to_string(&xml_path).ok()?;
+            let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             xml_parser::parse_integration_service_xml(&xml, name).ok()
         })
         .collect()
@@ -2459,6 +2538,79 @@ mod tests {
         assert!(
             discovered.contains(&(MdoType::Catalog, "Справочник1".to_string())),
             "fixture sanity: Справочник1 catalog is present"
+        );
+    }
+
+    #[test]
+    fn the_designer_fixture_lists_its_journal_and_the_loaded_configuration_agrees() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/designer"));
+
+        assert_eq!(
+            discover_document_journal_structure(path, &bsl_conventions::RealFs),
+            ["ЖурналДокументов1"]
+        );
+
+        let config = load_from_directory(path).unwrap();
+        assert_eq!(config.has_document_journal("ЖурналДокументов1"), Some(true));
+        assert_eq!(config.has_document_journal("НетТакогоЖурнала"), Some(false));
+    }
+
+    #[test]
+    fn journal_names_that_lookup_as_different_are_not_deduplicated() {
+        let dir = PathBuf::from("root").join("DocumentJournals");
+        let files = [dir.join("AΣ.xml"), dir.join("aς.xml")];
+        let scan = |paths: [PathBuf; 2]| {
+            discover_document_journal_structure(
+                Path::new("root"),
+                &bsl_conventions::PathSetTree::from_files(paths),
+            )
+        };
+
+        let names = scan(files.clone());
+        assert_eq!(names, ["AΣ", "aς"]);
+        assert_eq!(names, scan([files[1].clone(), files[0].clone()]));
+    }
+
+    #[test]
+    fn a_source_only_root_without_configuration_header_cannot_prove_journal_absence() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+
+        let config = load_from_directory(root.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let directory_header = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(directory_header.path().join("Configuration.xml")).unwrap();
+        let config = load_from_directory(directory_header.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let with_journal = stdx::test_temp::tempdir().unwrap();
+        let journals = with_journal.path().join("DocumentJournals");
+        std::fs::create_dir(&journals).unwrap();
+        std::fs::write(journals.join("Sales.xml"), "<x/>").unwrap();
+        let config = load_from_directory(with_journal.path()).unwrap();
+        assert_eq!(config.has_document_journal("Sales"), Some(true));
+        assert_eq!(config.has_document_journal("Other"), None);
+    }
+
+    #[test]
+    fn journal_discovery_reads_only_loose_xml_of_the_collection_directory() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        // The directory name is matched case-insensitively, like every other collection.
+        let dir = root.path().join("documentjournals");
+        std::fs::create_dir_all(dir.join("Бета").join("Forms")).unwrap();
+        std::fs::write(dir.join("Бета.xml"), "<x/>").unwrap();
+        std::fs::write(dir.join("Альфа.xml"), "<x/>").unwrap();
+        std::fs::write(dir.join("Заметка.txt"), "not a journal").unwrap();
+
+        assert_eq!(
+            discover_document_journal_structure(root.path(), &bsl_conventions::RealFs),
+            ["Альфа", "Бета"]
+        );
+
+        let empty = stdx::test_temp::tempdir().unwrap();
+        assert!(
+            discover_document_journal_structure(empty.path(), &bsl_conventions::RealFs).is_empty()
         );
     }
 
@@ -4468,6 +4620,70 @@ mod tree_source_tests {
             .read_properties
             .members
             .is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_platform_8_5_queues_and_palette_colors() {
+        let queue_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.22">
+  <Queue uuid="27600d4f-f9e3-4d4c-8658-3d594b7b2693">
+    <Properties>
+      <Name>ТестОчередь</Name>
+    </Properties>
+    <ChildObjects>
+      <Dimension uuid="b73fd54f-9557-42c4-9ca5-807e09d52799">
+        <Properties>
+          <Name>КлючРаздела</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Dimension>
+      <Attribute uuid="9cb88086-1528-4213-82eb-64dfb6d1fb26">
+        <Properties>
+          <Name>ДанныеСообщения</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Queue>
+</MetaDataObject>"#;
+        let palette_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+  <PaletteColor uuid="1695da20-3a84-41c3-b1c0-a4045d39fc6f">
+    <Properties>
+      <Name>ТестЦвет</Name>
+      <Color>#FF0000</Color>
+    </Properties>
+  </PaletteColor>
+</MetaDataObject>"#;
+
+        let root = temp_root("platform_8_5_queue_palette");
+        write(
+            &root.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><Properties><Name>Test85</Name></Properties></Configuration></MetaDataObject>",
+        );
+        write(&root.join("Queues/ТестОчередь.xml"), queue_xml);
+        write(
+            &root.join("Queues/ТестОчередь/Ext/ManagerModule.bsl"),
+            "Процедура МойМетод() Экспорт\nКонецПроцедуры\n",
+        );
+        write(&root.join("PaletteColors/ТестЦвет.xml"), palette_xml);
+
+        let cfg = load_from_directory(&root).unwrap();
+        let queue = cfg.find_metadata_object(MdoType::Queue, "ТестОчередь").expect("Queue loaded");
+        assert!(queue.find_attribute("КлючРаздела").is_some(), "Queue Dimension loaded");
+        assert!(queue.find_attribute("ДанныеСообщения").is_some(), "Queue Attribute loaded");
+        assert!(queue.find_attribute("Позиция").is_some(), "Queue standard Position loaded");
+        assert!(
+            queue.find_attribute("КоличествоПопыток").is_some(),
+            "Queue standard AttemptCount loaded"
+        );
+
+        let palette = cfg
+            .find_metadata_object(MdoType::PaletteColor, "ТестЦвет")
+            .expect("PaletteColor loaded");
+        assert_eq!(palette.mdo_type, MdoType::PaletteColor);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

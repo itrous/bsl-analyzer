@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 bsl-conventions.workspace = true
+stdx.workspace = true
 
 quick-xml = "0.39"
 reqwest = { version = "0.13", features = ["rustls", "blocking"], default-features = false }
@@ -23,7 +24,6 @@ thiserror.workspace = true
 dap = "0.4.1-alpha1"
 
 [dev-dependencies]
-stdx.workspace = true
 tempfile.workspace = true
 
 [lints]

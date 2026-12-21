@@ -975,6 +975,7 @@ fn references_follow_the_declared_dependency_matrix() {
     let canonical_paths =
         paths.iter().map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
     db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -1079,6 +1080,7 @@ fn manager_module_references_follow_the_declared_dependency_matrix() {
     let canonical_paths =
         paths.iter().map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
     db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -1174,6 +1176,7 @@ fn object_module_references_follow_the_declared_dependency_matrix() {
     let canonical_paths =
         paths.iter().map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
     db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -1283,6 +1286,7 @@ fn record_set_module_references_follow_the_declared_dependency_matrix() {
     let canonical_paths =
         paths.iter().map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
     db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -1377,6 +1381,7 @@ fn adopter_first_input() -> (RootDatabaseImpl, FileId, FileId, FileId) {
     let canonical_paths =
         paths.iter().map(|(_, p)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
     db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths

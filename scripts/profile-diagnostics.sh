@@ -162,6 +162,8 @@ DIAGNOSTICS=(
     Typo
     UnaryPlusInConcatenation
     UnionAll
+    UnionFieldCountMismatch
+    UnknownPredefinedValueInQuery
     UnknownPreprocessorSymbol
     UnreachableCode
     UnsafeFindByCode

@@ -32,7 +32,7 @@ impl ExternalSearchBaseline {
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
-        let content = std::fs::read_to_string(&path)
+        let content = stdx::read_gate::read_to_string(&path)
             .map_err(|error| ConfigLoadError { path: path.clone(), message: error.to_string() })?;
         let document: toml::Table = toml::from_str(&content).map_err(|error| ConfigLoadError {
             path: path.clone(),

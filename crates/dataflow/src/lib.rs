@@ -42,7 +42,7 @@ pub(crate) fn map_table_bytes<K, V>(len: usize) -> usize {
 /// property access or an index can raise, and so can arithmetic: `A + B` raises on a type
 /// mismatch and `A / B` on a zero divisor, so it is NOT safe. A minus on a name is not safe
 /// either - it raises when the name holds a string.
-pub(crate) fn is_non_raising_assignment(body: &Body, stmt: StmtIdx) -> bool {
+pub fn is_non_raising_assignment(body: &Body, stmt: StmtIdx) -> bool {
     let Stmt::Assign { target, value } = body.stmt_idx(stmt) else { return false };
     if !matches!(body.expr_idx(*target), Expr::Path(_)) {
         return false;
@@ -106,6 +106,11 @@ pub trait Transfer<L: Lattice> {
         state.clone()
     }
 
+    /// Refine an outgoing preprocessor edge when the analysis knows which
+    /// environments can compile it. By default both alternatives remain live.
+    fn transfer_preproc_edge(&self, _condition: hir_def::LocalRange, _taken: bool, _state: &mut L) {
+    }
+
     fn transfer_loop_var_bind(&self, _loop_var: hir_def::BindingId, _state: &mut L, _body: &Body) {}
 
     /// Whether states cross the `Exception` edges that only say a protected point
@@ -132,6 +137,15 @@ pub trait Transfer<L: Lattice> {
     /// protected point; this hook is for an analysis that does not, and still needs what the
     /// protected prefix has certainly done by the time the handler runs.
     fn transfer_exception_edge(&self, _try_stmt: hir_def::StmtId, _state: &mut L, _body: &Body) {}
+
+    /// Transfer through a `#Если` / `#ИначеЕсли` preprocessor condition vertex.
+    fn transfer_preproc_condition(
+        &self,
+        _cond: &cfg::PreprocConditionVertex,
+        _state: &mut L,
+        _body: &Body,
+    ) {
+    }
 }
 
 pub struct DataflowSolver<L: Lattice, T: Transfer<L>> {
@@ -600,6 +614,15 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             return None;
         }
         let mut edge_state = self.transfer.transfer_edge(edge_kind, state);
+        if matches!(edge_kind, CfgEdgeType::TrueBranch | CfgEdgeType::FalseBranch) {
+            if let Some(cfg::CfgVertex::PreprocCondition(condition)) = self.cfg.vertex(source) {
+                self.transfer.transfer_preproc_edge(
+                    condition.condition_range,
+                    edge_kind == CfgEdgeType::TrueBranch,
+                    &mut edge_state,
+                );
+            }
+        }
         if matches!(edge_kind, CfgEdgeType::Exception)
             && matches!(self.cfg.vertex(source), Some(cfg::CfgVertex::Try))
         {
@@ -714,6 +737,15 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 Some(state)
             }
 
+            CfgVertex::PreprocCondition(cond) => {
+                let mut state = in_state.clone();
+                if !spend_for_state(spend, &state) {
+                    return None;
+                }
+                self.transfer.transfer_preproc_condition(cond, &mut state, &self.body);
+                Some(state)
+            }
+
             _ => Some(in_state.clone()),
         }
     }
@@ -746,6 +778,24 @@ impl<L: Lattice> DataflowResult<L> {
     /// `false` when the iteration budget ran out and the states are a partial solution.
     pub fn converged(&self) -> bool {
         self.converged
+    }
+
+    /// Pointwise lattice join of two solutions computed over the same CFG (e.g. different
+    /// conditional-compilation environment classes).
+    pub fn join_with(&mut self, other: &Self) {
+        self.converged &= other.converged;
+        for (&node, state) in &other.block_in {
+            self.block_in
+                .entry(node)
+                .and_modify(|existing| existing.join_in_place(state))
+                .or_insert_with(|| state.clone());
+        }
+        for (&node, state) in &other.block_out {
+            self.block_out
+                .entry(node)
+                .and_modify(|existing| existing.join_in_place(state))
+                .or_insert_with(|| state.clone());
+        }
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = (NodeIndex, &L, &L)> {

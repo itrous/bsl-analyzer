@@ -116,6 +116,46 @@ enum SearchOutput<C, H = Value> {
     },
 }
 
+/// The lite profile's `search` answers: the same documentation shapes as reference,
+/// without either `search_code` branch and with status naming only `lite`.
+#[derive(JsonSchema, Serialize)]
+#[serde(untagged)]
+#[allow(dead_code, reason = "schema-only union published by tools/list")]
+enum LiteSearchOutput {
+    FindDocs(SearchHits<FindDocsAction, SearchSchemaVersion>),
+    SearchDocs(SearchHits<SearchDocsAction, SearchSchemaVersion>),
+    FindDocsNotReady(SearchNotReady<FindDocsAction, SearchSchemaVersion>),
+    SearchDocsNotReady(SearchNotReady<SearchDocsAction, SearchSchemaVersion>),
+    ListPlatform {
+        action: ListPlatformAction,
+        schema_version: ListPlatformSchemaVersion,
+        items: Vec<crate::tools::platform::PlatformReference>,
+        shown: usize,
+        total: usize,
+        budget_exhausted: bool,
+        budget_hint: Option<String>,
+    },
+    Status {
+        action: StatusAction,
+        schema_version: StatusSchemaVersion,
+        profile: LiteSearchProfile,
+        state: SearchState,
+        indexing: crate::indexing::Indexing,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        embedding_profile: Option<EmbeddingProfile>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[schemars(default, with = "SemanticFailureSchema")]
+        semantic_failure: Option<bsl_search::EmbeddingFailure>,
+    },
+}
+
+#[derive(JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code, reason = "schema-only enum")]
+enum LiteSearchProfile {
+    Lite,
+}
+
 #[derive(JsonSchema, Serialize)]
 struct SearchHits<A, V, H = Value> {
     action: A,
@@ -230,6 +270,11 @@ pub(crate) fn search_output_schema() -> Arc<serde_json::Map<String, Value>> {
 /// the one it published before `search_code` got a number of its own.
 pub(crate) fn reference_search_output_schema() -> Arc<serde_json::Map<String, Value>> {
     output_schema::<SearchOutput<SearchSchemaVersion>>()
+}
+
+/// The `lite` profile's `search` answers: documentation shapes only, status profile `lite`.
+pub(crate) fn lite_search_output_schema() -> Arc<serde_json::Map<String, Value>> {
+    output_schema::<LiteSearchOutput>()
 }
 
 fn output_schema<T: JsonSchema + std::any::Any>() -> Arc<serde_json::Map<String, Value>> {

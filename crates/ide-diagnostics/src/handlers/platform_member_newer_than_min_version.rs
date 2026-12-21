@@ -398,6 +398,104 @@ mod tests {
     }
 
     #[test]
+    fn dual_target_8_3_27_and_8_5_4_on_single_bundled_binary() {
+        const OWNER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.10">
+    <DataProcessor uuid="00000000-0000-0000-0000-000000000101">
+        <Properties><Name>Товары</Name></Properties>
+    </DataProcessor>
+</MetaDataObject>"#;
+        const FORM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <ChildItems>
+        <Button name="КнопкаПечать" id="2"/>
+    </ChildItems>
+</Form>"#;
+        let source = r#"
+&НаСервере
+Процедура Тест()
+    ТабДок = Новый ТабличныйДокумент;
+    Цвет = ТабДок.ЦветФонаГруппировки;
+    Сумма = ПолучитьКонтрольнуюСуммуКонфигурации();
+    Важность = Элементы.КнопкаПечать.Важность;
+КонецПроцедуры
+"#;
+        const BASE_CONFIG_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.10">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects>
+            <DataProcessor>Товары</DataProcessor>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        let run_for = |target: &str, min: &str| {
+            let target = Some(std::sync::Arc::<str>::from(target));
+            let min = Some(std::sync::Arc::<str>::from(min));
+            crate::test_utils::check_cfe_at_with_db_setup(
+                "DataProcessors/Товары/Forms/Форма/Ext/Form/Module.bsl",
+                source,
+                test_fixture::CfeFixtureBuilder::new(BASE_CONFIG_XML).build(),
+                &[],
+                DiagnosticsConfig::default(),
+                |fixture| {
+                    let root = fixture.root();
+                    std::fs::create_dir_all(root.join("DataProcessors/Товары/Forms/Форма/Ext"))
+                        .unwrap();
+                    std::fs::write(root.join("DataProcessors/Товары.xml"), OWNER_XML).unwrap();
+                    std::fs::write(
+                        root.join("DataProcessors/Товары/Forms/Форма/Ext/Form.xml"),
+                        FORM_XML,
+                    )
+                    .unwrap();
+                },
+                |db| {
+                    db.set_target_platform_version(target);
+                    db.set_min_platform_version(min);
+                },
+                |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+            )
+        };
+
+        let diags_83 = run_for("8.3.27", "8.3.27");
+        let newer_83: Vec<&str> = diags_83
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::PlatformMemberNewerThanMinVersion)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            newer_83.iter().any(|m| m.contains("ПолучитьКонтрольнуюСуммуКонфигурации")),
+            "8.5.4 global function must be flagged on min_platform 8.3.27: {newer_83:?}"
+        );
+        assert!(
+            newer_83.iter().any(|m| m.contains("Важность")),
+            "8.5.1 FormButton.Важность must be flagged on min_platform 8.3.27: {newer_83:?}"
+        );
+        assert!(
+            !diags_83.iter().any(|d| d.code == DiagnosticCode::UnresolvedField
+                && d.message.contains("ЦветФонаГруппировки")),
+            "ЦветФонаГруппировки exists on 8.3.27: {diags_83:?}"
+        );
+
+        let diags_85 = run_for("8.5.4", "8.5.4");
+        assert!(
+            !diags_85.iter().any(|d| d.code == DiagnosticCode::PlatformMemberNewerThanMinVersion),
+            "8.5.4 target must accept 8.5.1 and 8.5.4 APIs: {diags_85:?}"
+        );
+        assert!(
+            !diags_85.iter().any(
+                |d| d.code == DiagnosticCode::UnresolvedField && d.message.contains("Важность")
+            ),
+            "FormButton.Важность must resolve on 8.5.4: {diags_85:?}"
+        );
+        assert!(
+            diags_85.iter().any(|d| d.code == DiagnosticCode::UnresolvedField
+                && d.message.contains("ЦветФонаГруппировки")),
+            "SpreadsheetDocument.ЦветФонаГруппировки (removed in 8.5.4) must emit UnresolvedField on 8.5.4: {diags_85:?}"
+        );
+    }
+
+    #[test]
     fn metadata_is_an_active_major_error() {
         let metadata =
             crate::handlers::get_metadata(DiagnosticCode::PlatformMemberNewerThanMinVersion)

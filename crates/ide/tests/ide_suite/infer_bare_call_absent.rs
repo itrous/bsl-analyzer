@@ -1048,3 +1048,87 @@ fn a_bare_call_in_a_sidecar_only_form_stays_silent() {
         assert!(absent_bare_calls(&db, file_id).is_empty(), "{form}");
     }
 }
+
+#[test]
+fn a_module_method_shadowing_a_builtin_emits_no_unresolved_name() {
+    let (db, id) = setup_at(
+        COMMON_MODULE,
+        "Функция СтрДлина(Знач П)\n    Возврат 1;\nКонецФункции\nПроцедура Тест()\n    Р = СтрДлина(\"abc\");\nКонецПроцедуры\n",
+    );
+    assert_eq!(
+        absent_names(&db, id),
+        Vec::<String>::new(),
+        "a call to a same-module method shadowing a platform built-in must not emit UnresolvedName"
+    );
+}
+
+#[test]
+fn disjoint_preprocessor_compile_envs_do_not_cancel_checked_receiver() {
+    use hir::HirDatabase;
+
+    let (db, id) = setup_at(
+        CLIENT_COMMON_MODULE,
+        "Процедура Сменить(П)\n\
+         \tП = 1;\n\
+         КонецПроцедуры\n\
+         Процедура Тест(Х) Экспорт\n\
+         \tЕсли ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+         #Если ТонкийКлиент Тогда\n\
+         \t\tСменить(Х);\n\
+         #КонецЕсли\n\
+         #Если ВебКлиент Тогда\n\
+         \t\tХ.НесуществующийМетод();\n\
+         #КонецЕсли\n\
+         \tКонецЕсли;\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db.infer(id).diagnostics.iter().any(|(_, d)| matches!(
+            d,
+            hir::InferenceDiagnostic::UnresolvedMethodCall {
+                method_name,
+                receiver_name,
+                ..
+            } if method_name.as_str() == "НесуществующийМетод"
+                && receiver_name.as_str() == "Структура"
+        )),
+        "a write in #Если ТонкийКлиент must not cancel checked-receiver narrowing in #Если ВебКлиент"
+    );
+}
+
+#[test]
+fn disjoint_preprocessor_compile_envs_do_not_cancel_cfg_narrowing() {
+    use ide_db::base_db::RootQueryDb;
+
+    let text = "Процедура Сменить(П)\n\
+                \tП = 1;\n\
+                КонецПроцедуры\n\
+                Процедура Тест(Х) Экспорт\n\
+                \tЕсли ТипЗнч(Х) = Тип(\"Структура\") Тогда\n\
+                #Если ТонкийКлиент Тогда\n\
+                \t\tСменить(Х);\n\
+                #КонецЕсли\n\
+                #Если ВебКлиент Тогда\n\
+                \t\tА = Х;\n\
+                #КонецЕсли\n\
+                \tКонецЕсли;\n\
+                КонецПроцедуры\n";
+    let (db, id) = setup_at(CLIENT_COMMON_MODULE, text);
+    let marker = "А = Х;";
+    let start = text.find(marker).expect("marker") + "А = ".len();
+    let node = db
+        .parse(id)
+        .syntax_node()
+        .descendants()
+        .find(|n| {
+            n.kind() == syntax::SyntaxKind::EXPR
+                && n.text() == "Х"
+                && usize::from(n.text_range().start()) == start
+        })
+        .expect("Х expression");
+    let ty = hir::Semantics::new(&db).type_of_expr(id, &node);
+    assert!(
+        matches!(hir::Type::from_id(&db, id, ty).kind(), hir::TypeKind::Structure(_)),
+        "a write in #Если ТонкийКлиент must not cancel CFG narrowing in #Если ВебКлиент"
+    );
+}

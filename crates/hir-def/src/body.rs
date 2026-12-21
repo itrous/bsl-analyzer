@@ -28,6 +28,7 @@ pub struct Body {
 
     /// Lowering dropped or could not place some syntax of the body.
     pub(crate) lowering_incomplete: bool,
+    pub(crate) torn_exprs: Option<Box<[bool]>>,
 }
 
 impl Default for Body {
@@ -47,6 +48,7 @@ impl Body {
             sdbl_exprs: Vec::new(),
             recovered_exprs: FxHashSet::default(),
             lowering_incomplete: false,
+            torn_exprs: None,
         }
     }
 
@@ -165,6 +167,17 @@ impl Body {
     /// statements may be missing from the body.
     pub fn is_lowering_incomplete(&self) -> bool {
         self.lowering_incomplete
+    }
+
+    /// Some conditional branches split a construct. Only one syntactic
+    /// reading of such a group survives, not necessarily the one compiled.
+    pub fn has_torn_conditionals(&self) -> bool {
+        self.torn_exprs.is_some()
+    }
+
+    /// Whether the statement or header evaluating this expression is split.
+    pub fn is_torn_expression(&self, id: ExprId) -> bool {
+        self.torn_exprs.as_ref().is_some_and(|mask| mask[id.into_raw().into_u32() as usize])
     }
 
     pub fn params(&self) -> impl Iterator<Item = BindingId> + '_ {
@@ -506,6 +519,7 @@ pub(crate) fn body_heap(body: &Body) -> usize {
     bytes += vec_bytes::<StmtIdx>(body.body_stmts.len());
     bytes += vec_bytes::<(ExprIdx, LocalRange, syntax::SdblQuery)>(body.sdbl_exprs.len());
     bytes += map_table_bytes::<ExprIdx, ()>(body.recovered_exprs.len());
+    bytes += body.torn_exprs.as_ref().map_or(0, |mask| mask.len());
 
     for binding in body.bindings.values() {
         bytes += name_bytes(&binding.name);
@@ -1292,6 +1306,7 @@ pub enum ManagerType {
     ExchangePlans,
     ExternalDataSources,
     Constants,
+    Queues,
 }
 
 impl ManagerType {
@@ -1329,6 +1344,7 @@ impl ManagerType {
                 Some(Self::ExternalDataSources)
             }
             "константы" | "constants" => Some(Self::Constants),
+            "очереди" | "queues" => Some(Self::Queues),
             _ => None,
         }
     }
@@ -1367,9 +1383,11 @@ impl ManagerType {
             MdoType::ExchangePlan => Some(Self::ExchangePlans),
             MdoType::ExternalDataSource => Some(Self::ExternalDataSources),
             MdoType::Constant => Some(Self::Constants),
+            MdoType::Queue => Some(Self::Queues),
             // External objects have no collection: `ВнешниеОбработки` is the
             // platform's manager, not a directory of the dump.
-            MdoType::ExternalDataProcessor
+            MdoType::PaletteColor
+            | MdoType::ExternalDataProcessor
             | MdoType::ExternalReport
             | MdoType::CommonModule
             | MdoType::EventSubscription
@@ -1398,6 +1416,7 @@ impl ManagerType {
             Self::ExchangePlans => MdoType::ExchangePlan,
             Self::ExternalDataSources => MdoType::ExternalDataSource,
             Self::Constants => MdoType::Constant,
+            Self::Queues => MdoType::Queue,
         }
     }
 }

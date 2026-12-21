@@ -9,8 +9,8 @@ use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,
     parse_member_version_corrections, parse_method_return_type_corrections, parse_overrides,
     parse_parameter_passing_attestations, parse_property_additions, parse_property_corrections,
-    parse_type_version_corrections, validate_version_bounds, AttestedMemberSet,
-    MethodParameterOverride, TypeMemberSurfaceAttestation, TypePropertyAddition,
+    parse_removed_members, parse_type_version_corrections, validate_version_bounds,
+    AttestedMemberSet, MethodParameterOverride, TypeMemberSurfaceAttestation, TypePropertyAddition,
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -248,6 +248,202 @@ fn apply_parameter_overrides(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn apply_removed_members(
+    data: &mut Value,
+    overlay_source: &str,
+) -> Result<(), OverlayError> {
+    let removed = parse_removed_members(overlay_source)?;
+    if removed.is_empty() {
+        return Ok(());
+    }
+
+    let next_id = |data: &Value, section: &str| -> u64 {
+        data.get(section)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(0)
+            + 1
+    };
+
+    let mut next_method_id = next_id(data, "methods");
+    let mut next_gf_id = next_id(data, "global_functions");
+    let mut next_prop_id = next_id(data, "properties");
+
+    for entry in removed {
+        match entry.kind.as_str() {
+            "type" => {
+                let types =
+                    data.get_mut("types").and_then(Value::as_array_mut).ok_or_else(|| {
+                        OverlayError("base platform data has no types array".to_owned())
+                    })?;
+                if let Some(existing) = types.iter_mut().find(|item| {
+                    item.get("english_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|en| en.eq_ignore_ascii_case(&entry.english_name))
+                }) {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    }
+                } else {
+                    let mut map = Map::new();
+                    map.insert("name".to_owned(), Value::String(entry.russian_name));
+                    map.insert("english_name".to_owned(), Value::String(entry.english_name));
+                    if let Some(mv) = entry.min_version {
+                        map.insert("min_version".to_owned(), Value::String(mv));
+                    }
+                    map.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    if let Some(ctx) = entry.context {
+                        map.insert("context".to_owned(), ctx);
+                    }
+                    types.push(Value::Object(map));
+                }
+            }
+            "global_function" => {
+                let gfs = data
+                    .get_mut("global_functions")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| {
+                        OverlayError("base platform data has no global_functions array".to_owned())
+                    })?;
+                if let Some(existing) = gfs.iter_mut().find(|item| {
+                    item.get("english_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|en| en.eq_ignore_ascii_case(&entry.english_name))
+                }) {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    }
+                } else {
+                    let mut map = Map::new();
+                    map.insert("id".to_owned(), Value::Number(next_gf_id.into()));
+                    next_gf_id += 1;
+                    map.insert("name".to_owned(), Value::String(entry.russian_name));
+                    map.insert("english_name".to_owned(), Value::String(entry.english_name));
+                    if let Some(rt) = entry.return_type {
+                        map.insert("return_type".to_owned(), Value::String(rt));
+                    }
+                    map.insert("parameters".to_owned(), Value::Array(entry.parameters));
+                    if let Some(mv) = entry.min_version {
+                        map.insert("min_version".to_owned(), Value::String(mv));
+                    }
+                    map.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    if let Some(ctx) = entry.context {
+                        map.insert("context".to_owned(), ctx);
+                    }
+                    gfs.push(Value::Object(map));
+                }
+            }
+            "method" => {
+                let Some(owner) = entry.canonical_type else { continue };
+                let has_owner = data.get("types").and_then(Value::as_array).is_some_and(|types| {
+                    types.iter().any(|t| {
+                        t.get("english_name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|en| en.eq_ignore_ascii_case(&owner))
+                    })
+                });
+                if !has_owner {
+                    continue;
+                }
+                let methods =
+                    data.get_mut("methods").and_then(Value::as_array_mut).ok_or_else(|| {
+                        OverlayError("base platform data has no methods array".to_owned())
+                    })?;
+                if let Some(existing) = methods.iter_mut().find(|item| {
+                    item.get("type_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&owner))
+                        && item
+                            .get("english_name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|en| en.eq_ignore_ascii_case(&entry.english_name))
+                }) {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    }
+                } else {
+                    let mut map = Map::new();
+                    map.insert("id".to_owned(), Value::Number(next_method_id.into()));
+                    next_method_id += 1;
+                    map.insert("type_name".to_owned(), Value::String(owner));
+                    map.insert("name".to_owned(), Value::String(entry.russian_name));
+                    map.insert("english_name".to_owned(), Value::String(entry.english_name));
+                    if let Some(rt) = entry.return_type {
+                        map.insert("return_type".to_owned(), Value::String(rt));
+                    }
+                    map.insert("parameters".to_owned(), Value::Array(entry.parameters));
+                    if let Some(mv) = entry.min_version {
+                        map.insert("min_version".to_owned(), Value::String(mv));
+                    }
+                    map.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    if let Some(ctx) = entry.context {
+                        map.insert("context".to_owned(), ctx);
+                    }
+                    methods.push(Value::Object(map));
+                }
+            }
+            "property" => {
+                let Some(owner) = entry.canonical_type else { continue };
+                let has_owner = data.get("types").and_then(Value::as_array).is_some_and(|types| {
+                    types.iter().any(|t| {
+                        t.get("english_name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|en| en.eq_ignore_ascii_case(&owner))
+                    })
+                });
+                if !has_owner {
+                    continue;
+                }
+                let props =
+                    data.get_mut("properties").and_then(Value::as_array_mut).ok_or_else(|| {
+                        OverlayError("base platform data has no properties array".to_owned())
+                    })?;
+                if let Some(existing) = props.iter_mut().find(|item| {
+                    item.get("type_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&owner))
+                        && item
+                            .get("english_name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|en| en.eq_ignore_ascii_case(&entry.english_name))
+                }) {
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    }
+                } else {
+                    let mut map = Map::new();
+                    map.insert("id".to_owned(), Value::Number(next_prop_id.into()));
+                    next_prop_id += 1;
+                    map.insert("type_name".to_owned(), Value::String(owner));
+                    map.insert("name".to_owned(), Value::String(entry.russian_name));
+                    map.insert("english_name".to_owned(), Value::String(entry.english_name));
+                    map.insert(
+                        "property_types".to_owned(),
+                        Value::Array(entry.property_types.into_iter().map(Value::String).collect()),
+                    );
+                    map.insert("is_readonly".to_owned(), Value::Bool(entry.is_readonly));
+                    if let Some(mv) = entry.min_version {
+                        map.insert("min_version".to_owned(), Value::String(mv));
+                    }
+                    map.insert("removed_in".to_owned(), Value::String(entry.removed_in));
+                    if let Some(ctx) = entry.context {
+                        map.insert("context".to_owned(), ctx);
+                    }
+                    props.push(Value::Object(map));
+                }
+            }
+            other => {
+                return Err(OverlayError(format!("unknown removed_members kind: {other}")));
             }
         }
     }

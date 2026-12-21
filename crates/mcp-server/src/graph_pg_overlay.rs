@@ -1025,7 +1025,12 @@ pub(crate) fn build_pg_graph_overlay(
     let profiles = if profile_paths.is_empty() {
         rustc_hash::FxHashMap::default()
     } else {
-        crate::graph_db::recompute_module_profiles(project, &universe.files, &profile_paths)?
+        crate::graph_db::recompute_module_profiles_aliased(
+            project,
+            &universe.files,
+            &profile_paths,
+            &universe.walked_aliases(),
+        )?
     };
 
     let mut sig_changed_pairs: Vec<(String, String)> = Vec::new();

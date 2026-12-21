@@ -239,7 +239,7 @@ pub fn is_binary_fingerprint(path: &Path) -> bool {
 
 /// Capture content identity and legacy sidecar freshness once in the input owner.
 pub fn binary_fingerprint(path: &Path) -> std::io::Result<BinaryFingerprint> {
-    fingerprint(path, std::fs::File::open(path)?, &bsl_conventions::RealFs, |sidecar| {
+    fingerprint(path, stdx::read_gate::open(path)?, &bsl_conventions::RealFs, |sidecar| {
         std::fs::metadata(sidecar)?.modified()
     })
 }

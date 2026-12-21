@@ -6,19 +6,26 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{
+    bounded, select, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError,
+};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use paths::{AbsPath, AbsPathBuf, Utf8PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::read_gate::{self, Wait};
 use vfs::loader::{self, LoadingProgress};
 use walkdir::WalkDir;
 
 const LOADED_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 const WATCH_ONLY_CHUNK_PATHS: usize = 4096;
+
+/// How often a loader that holds deferred paths looks at the pause gate when nothing else
+/// wakes it. Only ever armed while something is deferred, so an idle loader still blocks.
+const RESUME_POLL: Duration = Duration::from_millis(250);
 
 /// Env override for the directory-scan reader pool size (see [`reader_count`]).
 const READERS_ENV: &str = "BSL_VFS_READERS";
@@ -102,7 +109,7 @@ impl loader::Handle for NotifyHandle {
     }
 
     fn load_sync(&mut self, path: &AbsPath) -> Option<Vec<u8>> {
-        read(path)
+        read_blocking(path, &|| self.shutdown.load(Ordering::Relaxed))
     }
 }
 
@@ -127,12 +134,31 @@ struct NotifyActor {
     /// registering as the scan reaches each path is the whole point: a path
     /// registered afterwards is blind to everything written in between.
     watcher: Option<(RefCell<WatchState>, Receiver<NotifyEvent>)>,
+    /// Paths from file-system events whose content the pause gate refused to read. Re-routed
+    /// through the same classification as a live event once their root is open again, so the
+    /// consumer converges without a restart. Behind `RefCell` for the same reason as `watcher`:
+    /// the directory scan that defers runs with the actor borrowed immutably.
+    deferred_events: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Subtree removals refused while paused. Kept apart from the deduplicated event set:
+    /// a later creation of the same path re-enters as an appeared directory, and both the
+    /// removal of the old subtree and the scan of the new one must still be delivered.
+    deferred_removed_subtrees: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Deferred event paths that named an appeared directory (`Create`/`Rename`), whose
+    /// moved-in contents must be scanned when the pause lifts.
+    deferred_appeared: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Paths of explicit `invalidate` requests refused the same way; read as asked, with no
+    /// classification, once open.
+    deferred_invalidations: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Source roots registered on this actor's behalf for the active config.
+    owned_roots: RefCell<FxHashSet<AbsPathBuf>>,
 }
 
 #[derive(Debug)]
 enum Event {
     Message(Message),
     NotifyEvent(NotifyEvent),
+    /// A poll of the pause gate while paths are deferred; carries no work of its own.
+    Idle,
 }
 
 /// What a single path from a filesystem event should produce, derived from the
@@ -166,24 +192,171 @@ impl NotifyActor {
             watched_file_entries: FxHashSet::default(),
             watched_only_file_entries: FxHashSet::default(),
             watcher: None,
+            deferred_events: RefCell::default(),
+            deferred_removed_subtrees: RefCell::default(),
+            deferred_appeared: RefCell::default(),
+            deferred_invalidations: RefCell::default(),
+            owned_roots: RefCell::default(),
         }
     }
 
+    fn deferred_pending(&self) -> bool {
+        !self.deferred_events.borrow().is_empty()
+            || !self.deferred_removed_subtrees.borrow().is_empty()
+            || !self.deferred_invalidations.borrow().is_empty()
+    }
+
+    /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path, or
+    /// (for a directory-appearance event that will walk its whole subtree) a descendant of
+    /// one. Ancestor checks walk the event's own path so a long stream of unrelated events
+    /// stays O(path depth); the descendant check only runs for appearance events.
+    fn deferred_affects(&self, paths: &[&Path], include_descendants: bool) -> bool {
+        fn set_contains(set: &RefCell<FxHashSet<AbsPathBuf>>, path: &Path) -> bool {
+            let Ok(utf8) = Utf8PathBuf::from_path_buf(path.to_path_buf()) else { return false };
+            let Ok(abs) = AbsPathBuf::try_from(utf8) else { return false };
+            set.borrow().contains(abs.as_path())
+        }
+        let sets = [
+            &self.deferred_events,
+            &self.deferred_removed_subtrees,
+            &self.deferred_appeared,
+            &self.deferred_invalidations,
+        ];
+        paths.iter().any(|path| {
+            if path.ancestors().any(|ancestor| sets.iter().any(|set| set_contains(set, ancestor))) {
+                return true;
+            }
+            include_descendants
+                && sets.iter().any(|set| {
+                    set.borrow().iter().any(|pending| {
+                        let pending_path: &Path = pending.as_ref();
+                        pending_path.starts_with(path)
+                    })
+                })
+        })
+    }
+
     fn next_event(&self, receiver: &Receiver<Message>) -> Option<Event> {
+        // A timeout exists only while something is deferred: nothing else tells the loader
+        // that a pause ended, and an idle loader must keep blocking rather than tick.
+        let poll = self.deferred_pending().then_some(RESUME_POLL);
         let Some((_, watcher_receiver)) = &self.watcher else {
-            return receiver.recv().ok().map(Event::Message);
+            return match poll {
+                None => receiver.recv().ok().map(Event::Message),
+                Some(timeout) => match receiver.recv_timeout(timeout) {
+                    Ok(message) => Some(Event::Message(message)),
+                    Err(RecvTimeoutError::Timeout) => Some(Event::Idle),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                },
+            };
         };
 
-        select! {
-            recv(receiver) -> it => it.ok().map(Event::Message),
-            recv(watcher_receiver) -> it => Some(Event::NotifyEvent(it.unwrap())),
+        match poll {
+            None => select! {
+                recv(receiver) -> it => it.ok().map(Event::Message),
+                recv(watcher_receiver) -> it => Some(Event::NotifyEvent(it.unwrap())),
+            },
+            Some(timeout) => select! {
+                recv(receiver) -> it => it.ok().map(Event::Message),
+                recv(watcher_receiver) -> it => Some(Event::NotifyEvent(it.unwrap())),
+                default(timeout) => Some(Event::Idle),
+            },
+        }
+    }
+
+    /// Whether the pause gate lets this config's roots be read; waits for it otherwise.
+    /// `false` when the loader was shut down while waiting.
+    fn wait_for_open_gate(&self, config: &loader::Config) -> bool {
+        let cancelled = || self.shutdown.load(Ordering::Relaxed);
+        for entry in &config.load {
+            let paths: Vec<&AbsPathBuf> = match entry {
+                loader::Entry::Files(files) | loader::Entry::WatchOnlyFiles(files) => {
+                    files.iter().collect()
+                }
+                loader::Entry::Directories(dirs) => dirs.include.iter().collect(),
+            };
+            for path in paths {
+                let path: &Path = path.as_ref();
+                if read_gate::wait_until_open(path, &cancelled) == Wait::Cancelled {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Re-read what the gate held back, for every root that is open again.
+    fn flush_deferred(&self) {
+        if !self.deferred_pending() {
+            return;
+        }
+        let events = take_open(&self.deferred_events);
+        let removed = take_open(&self.deferred_removed_subtrees);
+        let invalidations = take_open(&self.deferred_invalidations);
+        let (appeared, plain): (Vec<_>, Vec<_>) = {
+            let mut flags = self.deferred_appeared.borrow_mut();
+            events.into_iter().partition(|path| flags.remove(path))
+        };
+        if !removed.is_empty() {
+            let removed_set: FxHashSet<_> = removed.iter().cloned().collect();
+            for chunk in removed.chunks(WATCH_ONLY_CHUNK_PATHS) {
+                self.send(loader::Message::RemovedRecursive { paths: chunk.to_vec() });
+            }
+            let plain: Vec<_> =
+                plain.into_iter().filter(|path| !removed_set.contains(path)).collect();
+            if !appeared.is_empty() {
+                self.process_event_paths(
+                    appeared.into_iter().map(AbsPathBuf::into).collect(),
+                    true,
+                );
+            }
+            if !plain.is_empty() {
+                self.process_event_paths(plain.into_iter().map(AbsPathBuf::into).collect(), false);
+            }
+            for path in invalidations {
+                self.invalidate_path(path);
+            }
+            return;
+        }
+        if !appeared.is_empty() {
+            self.process_event_paths(appeared.into_iter().map(AbsPathBuf::into).collect(), true);
+        }
+        if !plain.is_empty() {
+            self.process_event_paths(plain.into_iter().map(AbsPathBuf::into).collect(), false);
+        }
+        for path in invalidations {
+            self.invalidate_path(path);
+        }
+    }
+
+    fn invalidate_path(&self, path: AbsPathBuf) {
+        match read_or_defer(path.as_path()) {
+            Gated::Done(contents) => {
+                self.send(loader::Message::Changed { files: vec![(path, contents)] });
+            }
+            Gated::Deferred => {
+                self.deferred_invalidations.borrow_mut().insert(path);
+            }
         }
     }
 
     fn run(mut self, inbox: Receiver<Message>) {
+        let mut last_deferred_check = Instant::now();
         while let Some(event) = self.next_event(&inbox) {
             tracing::debug!(?event, "vfs-notify event");
+            // Events keep the receiver busy, so an inactivity timeout would never fire under
+            // a continuous stream. Check on elapsed time as well as on Idle.
+            if self.deferred_pending()
+                && (matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
+            {
+                self.flush_deferred();
+                last_deferred_check = Instant::now();
+            }
             match event {
+                Event::Idle => {
+                    self.flush_deferred();
+                    last_deferred_check = Instant::now();
+                }
                 Event::Message(msg) => match msg {
                     Message::Config(config) => {
                         // The watcher SURVIVES a reconfiguration. One arrives here when
@@ -216,6 +389,42 @@ impl NotifyActor {
                         }
 
                         let config_version = config.version;
+
+                        let desired_roots: FxHashSet<AbsPathBuf> = config
+                            .load
+                            .iter()
+                            .filter_map(|entry| match entry {
+                                loader::Entry::Directories(dirs) => Some(dirs.include.iter()),
+                                _ => None,
+                            })
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        {
+                            let mut owned = self.owned_roots.borrow_mut();
+                            let stale: Vec<AbsPathBuf> =
+                                owned.difference(&desired_roots).cloned().collect();
+                            for root in stale {
+                                read_gate::release_owned("vfs-notify", abs_as_path(root.as_path()));
+                                owned.remove(&root);
+                            }
+                            let added: Vec<AbsPathBuf> =
+                                desired_roots.difference(&owned).cloned().collect();
+                            for root in added {
+                                read_gate::register_owned(
+                                    "vfs-notify",
+                                    abs_as_path(root.as_path()),
+                                );
+                                owned.insert(root);
+                            }
+                        }
+
+                        // A scan reads the whole tree, so it does not start under a pause:
+                        // the event it was configured for is not lost, it is held until the
+                        // roots are open. Events queue meanwhile, and read nothing either.
+                        if !self.wait_for_open_gate(&config) {
+                            continue;
+                        }
 
                         // Filled BEFORE the load pass instead of from its outcome:
                         // `watch_target` reads these sets to decide what to register for
@@ -364,9 +573,14 @@ impl NotifyActor {
                         });
                     }
                     Message::Invalidate(path) => {
-                        let contents = read(path.as_path());
-                        let files = vec![(path, contents)];
-                        self.send(loader::Message::Changed { files });
+                        let plain: &Path = abs_as_path(path.as_path());
+                        if self.deferred_pending()
+                            && !read_gate::is_paused(plain)
+                            && self.deferred_affects(&[plain], false)
+                        {
+                            self.flush_deferred();
+                        }
+                        self.invalidate_path(path);
                     }
                     Message::WatchOnlyFiles(files) => self.set_watch_only_files(files),
                 },
@@ -376,65 +590,132 @@ impl NotifyActor {
                             event.kind,
                             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                         ) {
-                            let mut changed_files: Vec<(AbsPathBuf, Option<Vec<u8>>)> = Vec::new();
-                            let mut watch_only_files: Vec<AbsPathBuf> = Vec::new();
-                            let mut removed_recursive: Vec<AbsPathBuf> = Vec::new();
                             let appeared = matches!(
                                 event.kind,
                                 EventKind::Create(_)
                                     | EventKind::Modify(notify::event::ModifyKind::Name(_))
                             );
-                            for path in event.paths {
-                                let Some(path) = Utf8PathBuf::from_path_buf(path)
-                                    .ok()
-                                    .and_then(|p| AbsPathBuf::try_from(p).ok())
-                                else {
-                                    continue;
-                                };
-                                self.release_watch_if_gone(&path);
-                                match self.classify_event_path(&path) {
-                                    EventPathAction::WatchDir => {
-                                        if self.takes_dir(&path) {
-                                            self.watch(path.as_ref());
-                                        } else {
-                                            for root in self.include_roots_below(&path) {
-                                                self.watch(root.as_ref());
-                                            }
-                                        }
-                                        // Only a directory that appeared holds files no
-                                        // event will name; a chmod or touch on one that
-                                        // stood there all along must not re-read it.
-                                        if appeared {
-                                            self.scan_appeared_dir(&path);
-                                        }
-                                    }
-                                    EventPathAction::LoadContent => {
-                                        let contents = read(&path);
-                                        changed_files.push((path, contents));
-                                    }
-                                    EventPathAction::WatchOnly => watch_only_files.push(path),
-                                    // Deliver the removal as a deletion (`None`
-                                    // contents) so the consumer can tombstone it.
-                                    EventPathAction::Delete => changed_files.push((path, None)),
-                                    EventPathAction::DeleteSubtree => removed_recursive.push(path),
-                                    EventPathAction::Ignore => {}
-                                }
-                            }
-                            if !changed_files.is_empty() {
-                                self.send(loader::Message::Changed { files: changed_files });
-                            }
-                            if !watch_only_files.is_empty() {
-                                self.send(loader::Message::WatchOnly { files: watch_only_files });
-                            }
-                            if !removed_recursive.is_empty() {
-                                self.send(loader::Message::RemovedRecursive {
-                                    paths: removed_recursive,
-                                });
-                            }
+                            self.process_event_paths(event.paths, appeared);
                         }
                     }
                 }
             }
+        }
+        for root in self.owned_roots.borrow().iter() {
+            read_gate::release_owned("vfs-notify", abs_as_path(root.as_path()));
+        }
+    }
+
+    /// Turn the paths of one file-system event into loader messages. The single place event
+    /// paths are read, so a deferred path re-enters here exactly as a live one does.
+    fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
+        if self.deferred_pending() {
+            let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            if refs.iter().any(|path| !read_gate::is_paused(path))
+                && self.deferred_affects(&refs, appeared)
+            {
+                // A removal held during a pause and a fresh creation under that same path
+                // must reach the consumer in the opposite order, or the stale removal would
+                // delete the directory that now exists.
+                self.flush_deferred();
+            }
+        }
+        let mut changed_files: Vec<(AbsPathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut changed_bytes = 0usize;
+        let mut watch_only_files: Vec<AbsPathBuf> = Vec::new();
+        let mut removed_recursive: Vec<AbsPathBuf> = Vec::new();
+        for path in paths {
+            let Some(path) =
+                Utf8PathBuf::from_path_buf(path).ok().and_then(|p| AbsPathBuf::try_from(p).ok())
+            else {
+                continue;
+            };
+            self.release_watch_if_gone(&path);
+            match self.classify_event_path(&path) {
+                EventPathAction::WatchDir => {
+                    let plain: &Path = path.as_ref();
+                    if appeared && read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path.clone());
+                        self.deferred_appeared.borrow_mut().insert(path);
+                        continue;
+                    }
+                    if self.takes_dir(&path) {
+                        self.watch(path.as_ref());
+                    } else {
+                        for root in self.include_roots_below(&path) {
+                            self.watch(root.as_ref());
+                        }
+                    }
+                    // Only a directory that appeared holds files no
+                    // event will name; a chmod or touch on one that
+                    // stood there all along must not re-read it.
+                    if appeared {
+                        self.scan_appeared_dir(&path);
+                    }
+                }
+                EventPathAction::LoadContent => match read_or_defer(&path) {
+                    Gated::Done(contents) => {
+                        changed_bytes += contents.as_ref().map_or(0, Vec::len);
+                        changed_files.push((path, contents));
+                    }
+                    Gated::Deferred => {
+                        self.deferred_events.borrow_mut().insert(path);
+                    }
+                },
+                EventPathAction::WatchOnly => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
+                    watch_only_files.push(path);
+                }
+                // Deliver the removal as a deletion (`None`
+                // contents) so the consumer can tombstone it. Under a source pause the
+                // consumer may rescan metadata synchronously; hold it until resume.
+                EventPathAction::Delete => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path);
+                        continue;
+                    }
+                    changed_files.push((path, None));
+                }
+                EventPathAction::DeleteSubtree => {
+                    let plain: &Path = path.as_ref();
+                    if read_gate::is_paused(plain) {
+                        self.deferred_events.borrow_mut().insert(path.clone());
+                        self.deferred_removed_subtrees.borrow_mut().insert(path);
+                        continue;
+                    }
+                    removed_recursive.push(path);
+                }
+                EventPathAction::Ignore => {}
+            }
+            if changed_bytes >= LOADED_CHUNK_BYTES || changed_files.len() >= WATCH_ONLY_CHUNK_PATHS
+            {
+                self.send(loader::Message::Changed { files: std::mem::take(&mut changed_files) });
+                changed_bytes = 0;
+            }
+            if watch_only_files.len() >= WATCH_ONLY_CHUNK_PATHS {
+                self.send(loader::Message::WatchOnly {
+                    files: std::mem::take(&mut watch_only_files),
+                });
+            }
+            if removed_recursive.len() >= WATCH_ONLY_CHUNK_PATHS {
+                self.send(loader::Message::RemovedRecursive {
+                    paths: std::mem::take(&mut removed_recursive),
+                });
+            }
+        }
+        if !changed_files.is_empty() {
+            self.send(loader::Message::Changed { files: changed_files });
+        }
+        if !watch_only_files.is_empty() {
+            self.send(loader::Message::WatchOnly { files: watch_only_files });
+        }
+        if !removed_recursive.is_empty() {
+            self.send(loader::Message::RemovedRecursive { paths: removed_recursive });
         }
     }
 
@@ -480,7 +761,7 @@ impl NotifyActor {
                     if do_watch {
                         watch(file.as_ref());
                     }
-                    let contents = read(file.as_path());
+                    let Some(contents) = read_scan(file.as_path(), shutdown) else { return };
                     on_file_loaded();
                     push_loaded(file, contents);
                 }
@@ -509,7 +790,7 @@ impl NotifyActor {
                 let readers = reader_count();
                 let (paths_tx, paths_rx) = bounded::<AbsPathBuf>(READER_PATHS_BOUND);
                 let (results_tx, results_rx) =
-                    bounded::<(AbsPathBuf, Option<Vec<u8>>)>(READER_RESULTS_BOUND);
+                    bounded::<(AbsPathBuf, Gated<Option<Vec<u8>>>)>(READER_RESULTS_BOUND);
                 let mut handles = Vec::with_capacity(readers);
                 for i in 0..readers {
                     let paths_rx = paths_rx.clone();
@@ -524,7 +805,10 @@ impl NotifyActor {
                         // side effects: the reader never touches the loader
                         // channel, only this private results channel.
                         while let Ok(path) = paths_rx.recv() {
-                            let contents = read(path.as_path());
+                            // Never waits: a reader parked on a pause could not be joined when
+                            // the loader shuts down. A refused file comes back as `Deferred`
+                            // and the loader, which does see shutdown, waits for it.
+                            let contents = read_or_defer(path.as_path());
                             if results_tx.send((path, contents)).is_err() {
                                 break;
                             }
@@ -542,6 +826,7 @@ impl NotifyActor {
 
                 let mut submitted: usize = 0;
                 let mut delivered: usize = 0;
+                let mut held_back: Vec<AbsPathBuf> = Vec::new();
 
                 'walk: for root in &dirs.include {
                     if shutdown.load(Ordering::Relaxed) {
@@ -636,9 +921,14 @@ impl NotifyActor {
                                         Err(TrySendError::Full(f)) => {
                                             match results_rx.recv() {
                                                 Ok((path, contents)) => {
-                                                    on_file_loaded();
-                                                    push_loaded(path, contents);
                                                     delivered += 1;
+                                                    match contents {
+                                                        Gated::Done(contents) => {
+                                                            on_file_loaded();
+                                                            push_loaded(path, contents);
+                                                        }
+                                                        Gated::Deferred => held_back.push(path),
+                                                    }
                                                 }
                                                 // Readers vanished — abandon the
                                                 // scan; the drain below joins them.
@@ -665,13 +955,25 @@ impl NotifyActor {
                 // queue, emit their last results, and exit.
                 drop(paths_tx);
                 while let Ok((path, contents)) = results_rx.recv() {
-                    on_file_loaded();
-                    push_loaded(path, contents);
                     delivered += 1;
+                    match contents {
+                        Gated::Done(contents) => {
+                            on_file_loaded();
+                            push_loaded(path, contents);
+                        }
+                        Gated::Deferred => held_back.push(path),
+                    }
                 }
                 debug_assert_eq!(submitted, delivered, "every queued read must be delivered once");
                 for handle in handles {
                     let () = handle.join();
+                }
+                // What a pause held back is read once its root opens, so the scan still
+                // delivers every file before it reports itself finished.
+                for path in held_back {
+                    let Some(contents) = read_scan(path.as_path(), shutdown) else { break };
+                    on_file_loaded();
+                    push_loaded(path, contents);
                 }
             }
         }
@@ -989,7 +1291,10 @@ impl NotifyActor {
                 };
                 match self.classify_watched_path(&path) {
                     Some(loader::LoadMode::LoadContent) => {
-                        let contents = read(&path);
+                        let Gated::Done(contents) = read_or_defer(&path) else {
+                            self.deferred_events.borrow_mut().insert(path);
+                            continue;
+                        };
                         changed_bytes += contents.as_ref().map_or(0, Vec::len);
                         changed.push((path, contents));
                         if changed_bytes >= LOADED_CHUNK_BYTES {
@@ -1000,6 +1305,11 @@ impl NotifyActor {
                         }
                     }
                     Some(loader::LoadMode::WatchOnly) => {
+                        let plain: &Path = path.as_ref();
+                        if read_gate::is_paused(plain) {
+                            self.deferred_events.borrow_mut().insert(path);
+                            continue;
+                        }
                         watch_only.push(path);
                         if watch_only.len() >= WATCH_ONLY_CHUNK_PATHS {
                             self.send(loader::Message::WatchOnly {
@@ -1213,8 +1523,104 @@ fn forget_registrations_beneath(registered: &mut FxHashMap<PathBuf, RecursiveMod
     registered.retain(|target, _| !target.starts_with(path));
 }
 
-fn read(path: &AbsPath) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+/// What the one content read found.
+enum Read {
+    /// The content, absent for a file that cannot be read.
+    Content(Option<Vec<u8>>),
+    /// A pause began after the gate's cached answer was taken, and the file was given back
+    /// before anything was read: the caller defers or waits, like for any paused path.
+    Paused,
+}
+
+/// The only place a file's CONTENT is read from disk. Nothing else in this crate may call it:
+/// go through [`read_or_defer`], [`read_blocking`] or [`read_scan`], so that every read honours
+/// the pause gate (`stdx::read_gate`). It re-checks the pause right after the open, so a read that
+/// starts after the signal never holds the file against the writer. A test keeps count of its
+/// callers.
+fn read_checked(path: &AbsPath) -> Read {
+    let plain: &Path = path.as_ref();
+    match read_gate::read_unless_paused(plain) {
+        Ok(Some(bytes)) => Read::Content(Some(bytes)),
+        Ok(None) => Read::Paused,
+        Err(_) => Read::Content(None),
+    }
+}
+
+/// The outcome of a read that the pause gate may refuse.
+#[derive(Debug)]
+enum Gated<T> {
+    Done(T),
+    /// The pause is in force for this path; nothing was read.
+    Deferred,
+}
+
+/// Run `read` unless the pause gate covers `path`. `read` is a parameter so a test can prove
+/// that a refused read never reaches the file system.
+fn read_through_gate<T>(path: &AbsPath, read: impl FnOnce(&AbsPath) -> T) -> Gated<T> {
+    let plain: &Path = path.as_ref();
+    if read_gate::is_paused(plain) {
+        Gated::Deferred
+    } else {
+        Gated::Done(read(path))
+    }
+}
+
+/// For a reader that can record the path and come back to it.
+fn read_or_defer(path: &AbsPath) -> Gated<Option<Vec<u8>>> {
+    match read_through_gate(path, read_checked) {
+        Gated::Done(Read::Content(content)) => Gated::Done(content),
+        Gated::Done(Read::Paused) | Gated::Deferred => Gated::Deferred,
+    }
+}
+
+/// For a reader that cannot defer: waits (bounded by the pause lease) until the path may be
+/// read. `None` when `cancelled` fired first, as for an unreadable file.
+fn read_blocking(path: &AbsPath, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    let plain: &Path = path.as_ref();
+    loop {
+        if read_gate::wait_until_open(plain, cancelled) == Wait::Cancelled {
+            return None;
+        }
+        if let Read::Content(content) = read_checked(path) {
+            return content;
+        }
+    }
+}
+
+/// [`read_blocking`] for a scan: `None` means the loader is shutting down, `Some` carries the
+/// content (itself absent for an unreadable file).
+fn read_scan(path: &AbsPath, shutdown: &AtomicBool) -> Option<Option<Vec<u8>>> {
+    let cancelled = || shutdown.load(Ordering::Relaxed);
+    let plain: &Path = path.as_ref();
+    loop {
+        if read_gate::wait_until_open(plain, &cancelled) == Wait::Cancelled {
+            return None;
+        }
+        if let Read::Content(content) = read_checked(path) {
+            return Some(content);
+        }
+    }
+}
+
+/// Remove and return the paths of `set` whose root is not paused any more.
+fn abs_as_path(path: &AbsPath) -> &Path {
+    <AbsPath as AsRef<Path>>::as_ref(path)
+}
+
+fn take_open(set: &RefCell<FxHashSet<AbsPathBuf>>) -> Vec<AbsPathBuf> {
+    let mut set = set.borrow_mut();
+    let open: Vec<AbsPathBuf> = set
+        .iter()
+        .filter(|path| {
+            let plain: &Path = path.as_ref();
+            !read_gate::is_paused(plain)
+        })
+        .cloned()
+        .collect();
+    for path in &open {
+        set.remove(path);
+    }
+    open
 }
 
 fn log_notify_error<T>(res: notify::Result<T>) -> Option<T> {
@@ -2804,5 +3210,292 @@ mod tests {
         assert!(!shutdown.load(Ordering::Relaxed), "flag is false before drop");
         drop(handle);
         assert!(shutdown.load(Ordering::Relaxed), "Drop must latch shutdown");
+    }
+
+    fn gated_dir() -> tempfile::TempDir {
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
+        read_gate::register_gate(read_gate::PauseGate::with_ttl(dir.path(), Duration::ZERO));
+        dir
+    }
+
+    fn abs(path: &Path) -> AbsPathBuf {
+        AbsPathBuf::assert_utf8(path.to_path_buf())
+    }
+
+    /// The cached answer of the gate can be `ttl` old. A pause that began inside it is caught by
+    /// the re-check after the open, and the read is deferred with nothing held.
+    #[test]
+    fn a_pause_inside_the_ttl_defers_the_read_after_its_open_and_a_blocking_read_waits() {
+        let dir = stdx::test_temp::tempdir().expect("tempdir");
+        read_gate::register_gate(read_gate::PauseGate::with_ttl(
+            dir.path(),
+            Duration::from_secs(3600),
+        ));
+        let file = dir.path().join("Form.xml");
+        std::fs::write(&file, "x").unwrap();
+        let path = abs(&file);
+        assert!(matches!(read_or_defer(&path), Gated::Done(Some(_))), "control: no pause");
+
+        // Written behind the gate's cache, the way a build step writes it.
+        let signal = read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(signal.parent().unwrap()).unwrap();
+        std::fs::write(&signal, "").unwrap();
+        assert!(matches!(read_or_defer(&path), Gated::Deferred), "caught after the open");
+
+        let reader = std::thread::spawn({
+            let path = path.clone();
+            move || read_blocking(&path, &|| false)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !reader.is_finished(),
+            "a reader that cannot defer waits instead of holding the file"
+        );
+        read_gate::resume(dir.path()).unwrap();
+        assert_eq!(reader.join().unwrap().as_deref(), Some(&b"x"[..]));
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_paused_read_never_reaches_the_file_system() {
+        let dir = gated_dir();
+        let file = abs(&dir.path().join("a.txt"));
+        std::fs::write(&file, b"x").unwrap();
+        let reached = std::cell::Cell::new(0);
+        let probe = |_: &AbsPath| reached.set(reached.get() + 1);
+
+        // Control: no signal file, the reader runs.
+        assert!(matches!(read_through_gate(&file, probe), Gated::Done(())));
+        assert_eq!(reached.get(), 1);
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        assert!(matches!(read_through_gate(&file, probe), Gated::Deferred));
+        assert_eq!(reached.get(), 1, "the reader was not called while paused");
+
+        read_gate::resume(dir.path()).unwrap();
+        assert!(matches!(read_through_gate(&file, probe), Gated::Done(())));
+        assert_eq!(reached.get(), 2);
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_pause_whose_deadline_passed_does_not_stop_a_read() {
+        let dir = gated_dir();
+        let file = abs(&dir.path().join("a.txt"));
+        let signal = read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(signal.parent().unwrap()).unwrap();
+        std::fs::write(&signal, "1").unwrap();
+        assert!(matches!(read_through_gate(&file, |_| ()), Gated::Done(())));
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn an_empty_signal_file_is_a_lease_that_runs_out() {
+        let dir = gated_dir();
+        let file = abs(&dir.path().join("a.txt"));
+        let signal = read_gate::signal_path(dir.path());
+        std::fs::create_dir_all(signal.parent().unwrap()).unwrap();
+        std::fs::write(&signal, "").unwrap();
+        assert!(matches!(read_through_gate(&file, |_| ()), Gated::Deferred), "fresh lease");
+        let old = std::time::SystemTime::now() - Duration::from_secs(300);
+        std::fs::File::options().write(true).open(&signal).unwrap().set_modified(old).unwrap();
+        assert!(matches!(read_through_gate(&file, |_| ()), Gated::Done(())), "lease run out");
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_deferred_subtree_removal_survives_replacement_by_a_new_directory() {
+        let dir = gated_dir();
+        let root = abs(dir.path());
+        let subtree = root.join("D");
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("Old.bsl"), b"old").unwrap();
+        let (sender, receiver) = unbounded();
+        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(loader::Directories {
+            extensions: vec!["bsl".to_string()],
+            include: vec![root.clone()],
+            exclude: vec![],
+            hard_exclude: Default::default(),
+            rules: Vec::new(),
+        });
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        std::fs::remove_dir_all(&subtree).unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], false);
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("New.bsl"), b"new").unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], true);
+        assert!(receiver.try_recv().is_err(), "both events are deferred");
+
+        read_gate::resume(dir.path()).unwrap();
+        actor.flush_deferred();
+        let mut removed = Vec::new();
+        let mut loaded = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            match message {
+                loader::Message::RemovedRecursive { paths } => removed.extend(paths),
+                loader::Message::Changed { files } => {
+                    loaded.extend(files);
+                }
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+        assert_eq!(removed, vec![subtree.clone()]);
+        assert!(
+            loaded.iter().any(|(path, bytes)| path == &subtree.join("New.bsl")
+                && bytes.as_deref() == Some(&b"new"[..])),
+            "{loaded:?}"
+        );
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn deferred_event_paths_are_read_once_the_pause_ends_and_not_before() {
+        let dir = gated_dir();
+        let root = abs(dir.path());
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        let (sender, receiver) = unbounded();
+        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(loader::Directories {
+            extensions: vec!["txt".to_string()],
+            include: vec![root.clone()],
+            exclude: vec![],
+            hard_exclude: Default::default(),
+            rules: Vec::new(),
+        });
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        actor.process_event_paths(vec![file.clone().into()], false);
+        assert!(receiver.try_recv().is_err(), "nothing is delivered, hence nothing was read");
+        assert!(actor.deferred_events.borrow().contains(&file), "the path is recorded");
+        actor.flush_deferred();
+        assert!(receiver.try_recv().is_err(), "still paused: still nothing");
+        assert!(actor.deferred_pending());
+
+        read_gate::resume(dir.path()).unwrap();
+        actor.flush_deferred();
+        match receiver.try_recv().expect("the deferred path is re-read") {
+            loader::Message::Changed { files } => {
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].0, file);
+                assert_eq!(files[0].1.as_deref(), Some(&b"payload"[..]));
+            }
+            other => panic!("unexpected message {other:?}"),
+        }
+        assert!(!actor.deferred_pending());
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_deferred_invalidation_is_read_after_the_pause() {
+        let dir = gated_dir();
+        let file = abs(&dir.path().join("b.bsl"));
+        std::fs::write(&file, b"v1").unwrap();
+        let (sender, receiver) = unbounded();
+        let actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        actor.invalidate_path(file.clone());
+        assert!(receiver.try_recv().is_err());
+        read_gate::resume(dir.path()).unwrap();
+        actor.flush_deferred();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            loader::Message::Changed { files } if files[0].1.as_deref() == Some(&b"v1"[..])
+        ));
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn a_directory_scan_holds_its_files_back_during_a_pause_and_delivers_all_after() {
+        let (dir, dirs) = fixture(5, 64);
+        read_gate::register_gate(read_gate::PauseGate::with_ttl(dir.path(), Duration::ZERO));
+        read_gate::pause(dir.path(), Duration::from_secs(120)).unwrap();
+        let scan = std::thread::spawn(move || run(dirs, 1024 * 1024));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!scan.is_finished(), "a paused scan cannot have delivered its files");
+        read_gate::resume(dir.path()).unwrap();
+        let chunks = scan.join().unwrap();
+        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 5, "{chunks:?}");
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn control_a_scan_without_a_pause_does_not_wait() {
+        let (dir, dirs) = fixture(5, 64);
+        read_gate::register_gate(read_gate::PauseGate::with_ttl(dir.path(), Duration::ZERO));
+        let chunks = run(dirs, 1024 * 1024);
+        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 5);
+        read_gate::unregister(dir.path());
+    }
+
+    /// The rule that says which reads the gate covers, shared with every other crate that
+    /// reads configuration sources: a raw content read in production code is either gated or
+    /// carries a `gate-exempt:` reason, and every exemption holds up.
+    #[test]
+    fn every_content_read_goes_through_the_gate() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = stdx::read_gate::unmarked_raw_reads(&src, &[]);
+        assert!(
+            found.is_empty(),
+            "raw content reads that neither use stdx::read_gate nor say `gate-exempt: <why>`:\n{}",
+            found.join("\n")
+        );
+        let defects = stdx::read_gate::exemption_defects(&src, &[]);
+        assert!(defects.is_empty(), "exemptions that do not hold up:\n{}", defects.join("\n"));
+    }
+
+    #[test]
+    fn a_deferred_removal_precedes_the_reappearance_of_its_parent() {
+        let dir = gated_dir();
+        let root = abs(dir.path());
+        let parent = root.join("P");
+        let subtree = parent.join("D");
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("Old.bsl"), b"old").unwrap();
+        let (sender, receiver) = unbounded();
+        let mut actor = NotifyActor::new(sender, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(loader::Directories {
+            extensions: vec!["bsl".to_string()],
+            include: vec![root.clone()],
+            exclude: vec![],
+            hard_exclude: Default::default(),
+            rules: Vec::new(),
+        });
+
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        std::fs::remove_dir_all(&subtree).unwrap();
+        actor.process_event_paths(vec![subtree.as_path().into()], false);
+        std::fs::create_dir_all(&subtree).unwrap();
+        std::fs::write(subtree.join("New.bsl"), b"new").unwrap();
+        read_gate::resume(dir.path()).unwrap();
+        actor.process_event_paths(vec![parent.as_path().into()], true);
+        actor.flush_deferred();
+        let mut messages = Vec::new();
+        while let Ok(message) = receiver.try_recv() {
+            messages.push(match message {
+                loader::Message::RemovedRecursive { paths } => {
+                    format!("removed:{paths:?}")
+                }
+                loader::Message::Changed { files } => {
+                    format!(
+                        "changed:{:?}",
+                        files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+                    )
+                }
+                other => panic!("unexpected message {other:?}"),
+            });
+        }
+        let removed_at = messages.iter().position(|m| m.starts_with("removed:"));
+        let changed_at = messages.iter().position(|m| m.starts_with("changed:"));
+        assert!(removed_at.is_some(), "the deferred removal must be delivered: {messages:?}");
+        assert!(changed_at.is_some(), "the new file must be delivered: {messages:?}");
+        assert!(removed_at < changed_at, "{messages:?}");
+        assert!(
+            messages.iter().any(|m| m.contains("New.bsl")),
+            "the new file is delivered after the removal: {messages:?}"
+        );
+        read_gate::unregister(dir.path());
     }
 }

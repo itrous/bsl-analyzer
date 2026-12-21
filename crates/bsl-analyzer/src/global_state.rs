@@ -407,6 +407,12 @@ impl Drop for AnalysisGuard {
     }
 }
 
+/// One loader event held while a source pause or a deferred load finish is in force.
+pub(crate) enum PendingVfsEvent {
+    Removed(Vec<paths::AbsPathBuf>),
+    Loader { changed: bool, files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)> },
+}
+
 pub struct GlobalState {
     pub(crate) metadata_rename: crate::metadata_rename::runtime::State,
     pub sender: Sender<Message>,
@@ -505,6 +511,9 @@ pub struct GlobalState {
     /// A scope rebuild was requested (save / external change / config reload)
     /// and waits for a free worker; coalesces bursts into one build.
     pub(crate) scope_build_queued: bool,
+    /// The queued scope build was held back by a source pause and must run as soon
+    /// as the pause lifts, even though the pause itself no longer shows as active.
+    pub(crate) scope_build_paused: bool,
     /// Open documents edited since their last save: their buffer differs from
     /// the disk state the scope was diffed against, so they conservatively
     /// count as whole-file in scope until saved or closed.
@@ -642,6 +651,34 @@ pub struct GlobalState {
     /// Exact shared document URI to its FileId. This binding outlives disk deletion
     /// while the document remains in MemDocs; snapshots expose it only while admitted.
     pub(crate) open_file_uri_ids: HashMap<Url, vfs::FileId>,
+    /// Closed editor documents whose disk re-key was deferred by a source pause; flushed once
+    /// the pause covering their path ends, even when the reloaded bytes match the VFS copy.
+    pub(crate) pending_closed_rekeys: Vec<(vfs::FileId, PathBuf, bool)>,
+    /// Open documents whose path already had VFS content when they were opened. A
+    /// document not in this set is an unsaved overlay whose fallback must survive a
+    /// missing/deleted disk file after close.
+    pub(crate) open_disk_existing: std::collections::HashSet<vfs::FileId>,
+    /// WatchOnly events deferred because a source pause covered one of their paths.
+    pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
+    /// A project-config reload (didSave, config-file change) deferred by a source pause.
+    pub(crate) pending_paused_config_reload: bool,
+    /// A shared-view config application skipped by a source pause.
+    pub(crate) pending_paused_view_config: bool,
+
+    /// VFS loading finished while a source pause covered the workspace; the boolean is
+    /// whether this finish also completes a metadata-rename rescan.
+    pub(crate) pending_paused_load_finish: Option<bool>,
+    /// A metadata-rename rescan deferred because a source pause covers the workspace.
+    pub(crate) pending_paused_metadata_rename_rescan: bool,
+    /// A completed metadata-rename transaction waiting for the source pause to lift
+    /// before it publishes receipts and terminal state.
+    pub(crate) pending_paused_metadata_rename_completion:
+        Option<crate::metadata_rename::runtime::Completion>,
+    /// Loader Loaded/Changed/RemovedRecursive events held in arrival order while a source
+    /// pause or a deferred load finish is in force.
+    pub(crate) pending_vfs_events: Vec<PendingVfsEvent>,
+    /// Metadata substrate paths collected while a source pause covered the workspace.
+    pub(crate) pending_paused_metadata_substrate: Vec<PathBuf>,
 
     /// High-water mark of process RSS observed while streaming the initial VFS
     /// load (before `vfs_done`). Sampled per loaded batch, just before that
@@ -800,6 +837,7 @@ impl GlobalState {
             analysis_scope: crate::analysis_scope::ScopeState::default(),
             scope_generation: 0,
             scope_build_queued: false,
+            scope_build_paused: false,
             scope_dirty_docs: std::collections::HashSet::new(),
             scope_ref_identity: None,
             scope_warning_shown: None,
@@ -839,6 +877,16 @@ impl GlobalState {
             degraded_files_count: 0,
             open_files: FxHashSet::default(),
             open_file_uri_ids: HashMap::new(),
+            pending_closed_rekeys: Vec::new(),
+            open_disk_existing: std::collections::HashSet::new(),
+            pending_paused_watch_only: Vec::new(),
+            pending_paused_config_reload: false,
+            pending_paused_view_config: false,
+            pending_paused_load_finish: None,
+            pending_paused_metadata_rename_rescan: false,
+            pending_paused_metadata_rename_completion: None,
+            pending_vfs_events: Vec::new(),
+            pending_paused_metadata_substrate: Vec::new(),
             boot_peak_rss_bytes: 0,
             boot_peak_text_bytes: 0,
             analysis_in_flight: 0,
@@ -1286,8 +1334,7 @@ impl GlobalState {
         self.shared_view_epoch = self.shared_view_epoch.wrapping_add(1);
         self.shared_view_seeded = false;
         self.shared_seed_queued = true;
-        self.update_diagnostics_config();
-        self.update_features_config();
+        self.apply_view_configs_or_defer();
     }
 
     /// Load every configuration root into a newly seeded editor storage, off the event

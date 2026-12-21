@@ -34,9 +34,11 @@ each record it keeps the structured interface facts only:
 Removed entirely: `description`, `param_descriptions` (with the default
 values recorded there), `examples`, `notes`, `see_also` and the `keywords`
 section — everything that is 1C's descriptive expression. The file describes
-platform 8.3.27.2214 (the release the pinned corpus was extracted from) and is
-11.5 MB; it holds 2 350 types, 6 666 methods, 500 global functions,
-444 constructors and 13 410 properties — the same records as the full corpus.
+platform 8.5.4.2072 and is 11.5 MB; it holds 2 471 types, 6 825 methods,
+511 global functions, 458 constructors and 14 322 properties. The 17 API
+entries present in 8.3.27.2214 and removed in 8.5.1/8.5.4 are preserved with
+explicit `removed_in` metadata in `platform_overlays.json` so one binary serves
+both 8.3.27 and 8.5.x targets (`served >= target`).
 
 The analyzer serves it when nothing richer is available: for
 `source = "bundled"`, for library use that selected no source, and as the last
@@ -101,17 +103,22 @@ the package's `NOTICE.md` states it.
 
 ## Machine-readable global catalog
 
-`global_catalog.json` schema version 1 was structurally extracted from the
-platform-versioned resources bundled with 1C:EDT 2026.1.2.2:
+`global_catalog.json` schema version 2 carries per-release attested global
+catalogs structurally extracted from 1C:EDT platform resources:
 
-- `resources/v8.3.27/GlobalContext.type`, SHA-256
-  `1e1aeb9c893ade97c45a77aa74ad8b3c82847f9477a3639e51f2ad704e416349`;
-- `resources/v8.3.27/SystemEnums.type`, SHA-256
-  `6291d183e5ba4bf2cc8fa1525627d8fa1f3bcbf658ee197fc6cc9b3884baa036`.
+1. **8.3.27** (from 1C:EDT 2026.1.2.2 — 507 functions, 100 properties, 628 system enumerations):
+   - `resources/v8.3.27/GlobalContext.type`, SHA-256
+     `1e1aeb9c893ade97c45a77aa74ad8b3c82847f9477a3639e51f2ad704e416349`;
+   - `resources/v8.3.27/SystemEnums.type`, SHA-256
+     `6291d183e5ba4bf2cc8fa1525627d8fa1f3bcbf658ee197fc6cc9b3884baa036`.
+2. **8.5.1** (from 1C:EDT 2026.2.2 — 513 functions, 100 properties, 668 system enumerations):
+   - `resources/v8.5.1/GlobalContext.type`, SHA-256
+     `9e04ea7535a2d8383504eecb79c22ec5d15a017ff1597b8183ca2f6ff6d19f66`;
+   - `resources/v8.5.1/SystemEnums.type`, SHA-256
+     `f8bcd5b03bb7db8d1d23c5bc2002740079ec00507084fedd467ec9a1069f1562`.
 
-The manifest attests complete **name/kind/availability** coverage of the global
-context and system-enumeration surface for the 8.3.27 release line. It contains
-507 function entries, 100 properties and 628 system-enumeration entries. A few
+Each release entry attests complete **name/kind/availability** coverage of the
+global context and system-enumeration surface for its release line. A few
 compatibility aliases intentionally collide; deterministic platform precedence
 is retained and a collision can never turn a known spelling into an absence.
 
@@ -120,11 +127,12 @@ Capabilities are derived from the model plus the EDT compile probe documented in
 values, global properties and system enumerations are readable values, and only
 EDT properties marked writable are assignable.
 
-`PlatformGlobalCatalog::status_for_target()` reports `Complete` only for 8.3.27
-(including an optional fourth build component). A different or malformed target
-reports `UnsupportedTarget`; absence-based diagnostics remain suppressed. When
-the manifest is unavailable the build emits an empty catalog with status
-`Missing`.
+`PlatformGlobalCatalog::status_for_target()` reports `Complete` for each
+attested release in `releases` (8.3.27 and 8.5.1, including an optional fourth
+build component). A different or malformed target (including 8.5.4 until EDT
+ships `v8.5.4` resources) reports `UnsupportedTarget`; absence-based diagnostics
+remain suppressed. When the manifest is unavailable the build emits an empty
+catalog with status `Missing`.
 
 ## How to regenerate
 

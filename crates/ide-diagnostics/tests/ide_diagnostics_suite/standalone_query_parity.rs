@@ -27,6 +27,24 @@ const CORPUS: &[(&str, &str)] = &[
          ВНУТРЕННЕЕ СОЕДИНЕНИЕ (ВЫБРАТЬ 1 КАК Ч) КАК В ПО ИСТИНА",
     ),
     ("parse-error", "ВЫБРАТЬ Т.Период, Т. ИЗ РегистрСведений.РегистрСведений1 КАК Т"),
+    (
+        "union-field-count",
+        "ВЫБРАТЬ Т.Период КАК А, Т.Период КАК Б ИЗ РегистрСведений.РегистрСведений1 КАК Т \
+         ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Т.Период КАК А ИЗ РегистрСведений.РегистрСведений1 КАК Т",
+    ),
+    (
+        "missing-tabular-section",
+        "ВЫБРАТЬ Т.Реквизит1 КАК Р ИЗ Справочник.Справочник1.НетТакойТабличнойЧасти КАК Т",
+    ),
+    (
+        "temporary-table-reference-field",
+        "ВЫБРАТЬ Т.Справочник1 КАК С ПОМЕСТИТЬ ВТ ИЗ РегистрСведений.РегистрСведений1 КАК Т; \
+         ВЫБРАТЬ Б.С.НетТакогоПоля КАК П ИЗ ВТ КАК Б",
+    ),
+    (
+        "missing-document-journal",
+        "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументов.НетТакогоЖурнала КАК Ж",
+    ),
 ];
 
 fn embedded(query_body: &str) -> Vec<Diagnostic> {
@@ -113,6 +131,10 @@ fn the_corpus_covers_every_category() {
         ("missing-table", CORPUS[1].1, "QueryToMissingMetadata"),
         ("structural", CORPUS[2].1, "JoinWithSubQuery"),
         ("parse-error", CORPUS[3].1, "QueryParseError"),
+        ("union-field-count", CORPUS[4].1, "UnionFieldCountMismatch"),
+        ("missing-tabular-section", CORPUS[5].1, "QueryToMissingMetadata"),
+        ("temporary-table-reference-field", CORPUS[6].1, "UnknownFieldInQuery"),
+        ("missing-document-journal", CORPUS[7].1, "QueryToMissingMetadata"),
     ] {
         let codes = codes_for(query);
         assert!(
@@ -197,5 +219,141 @@ fn bare_query_text_never_reports_execution_rules() {
             !sdbl_codes().contains(&rule),
             "{rule:?} needs the executing context and must stay out of the parity set",
         );
+    }
+}
+
+/// The control for the journal rule: a journal that exists is silent on both routes, whatever
+/// is asked of it. Reporting only the missing one would pass a rule that flags every journal.
+#[test]
+fn an_existing_document_journal_is_silent_on_both_routes() {
+    for query in [
+        "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументов.ЖурналДокументов1 КАК Ж",
+        "ВЫБРАТЬ Ж.Колонка1 КАК К ИЗ DocumentJournal.ЖурналДокументов1 КАК Ж",
+        "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ Справочник.Справочник1 КАК С \
+         ВНУТРЕННЕЕ СОЕДИНЕНИЕ ЖурналДокументов.ЖурналДокументов1 КАК Ж ПО ИСТИНА",
+    ] {
+        assert_eq!(claims(&embedded(query)), [], "module route: {query}");
+        assert_eq!(claims(&standalone(query)), [], "bare route: {query}");
+    }
+}
+
+/// A journal in a JOIN and in a nested query is judged exactly as in `ИЗ`, on both routes.
+#[test]
+fn a_missing_document_journal_is_reported_in_join_and_nested_query_on_both_routes() {
+    for query in [
+        "ВЫБРАТЬ С.Ссылка КАК Ссылка ИЗ Справочник.Справочник1 КАК С \
+         ЛЕВОЕ СОЕДИНЕНИЕ ЖурналДокументов.НетТакогоЖурнала КАК Ж ПО ИСТИНА",
+        "ВЫБРАТЬ В.Ссылка КАК Ссылка ИЗ (ВЫБРАТЬ Ж.Ссылка КАК Ссылка \
+         ИЗ ЖурналДокументов.НетТакогоЖурнала КАК Ж) КАК В",
+    ] {
+        let from_module = claims(&embedded(query));
+        assert_eq!(from_module, claims(&standalone(query)), "{query}");
+        assert_eq!(
+            from_module
+                .iter()
+                .filter(|(code, message)| code == "QueryToMissingMetadata"
+                    && message.contains("ЖурналДокументов.НетТакогоЖурнала"))
+                .count(),
+            1,
+            "{query}: {from_module:?}",
+        );
+    }
+}
+
+/// The routes above resolve journals through the whole-configuration fallback, because those
+/// databases carry no per-root listing. A running host carries one, and answers from it: the
+/// same question through the listing, per file and for bare text.
+mod through_the_structure_listing {
+    use super::*;
+    use ide_db::metadata::{DocumentJournalEntry, MetadataListingData};
+    use ide_db::query_resolver::AcrossRootsQueryResolver;
+
+    fn database(journals: &[&str]) -> (RootDatabaseImpl, FileId) {
+        let mut db = RootDatabaseImpl::new();
+        let workspace_root = PathBuf::from(DESIGNER_FIXTURE);
+
+        let mut file_set = FileSet::default();
+        let file_id = FileId(0);
+        file_set.insert(file_id, VfsPath::new(format!("{DESIGNER_FIXTURE}/Ext/SessionModule.bsl")));
+        let source_root_id = SourceRootId(0);
+        db.set_source_root(source_root_id, SourceRoot::new_local(file_set));
+        db.set_file_source_root(file_id, source_root_id);
+
+        db.set_all_config_paths(vec![(None, workspace_root.clone())], None);
+        db.set_metadata_listing(
+            &workspace_root.to_string_lossy(),
+            MetadataListingData {
+                document_journals: journals
+                    .iter()
+                    .map(|name| DocumentJournalEntry { name: (*name).to_string() })
+                    .collect(),
+                document_journals_incomplete: false,
+                ..MetadataListingData::default()
+            },
+        );
+        (db, file_id)
+    }
+
+    fn journal_findings_in_module(journals: &[&str], query: &str) -> Vec<String> {
+        let (mut db, file_id) = database(journals);
+        db.set_file_text(
+            file_id,
+            &format!(
+                "Процедура Тест()\n    Запрос = Новый Запрос;\n    Запрос.Текст = \"{query}\";\nКонецПроцедуры"
+            ),
+        );
+        let configuration_path_input =
+            ide_db::metadata::ConfigurationPathInput::new(&db, DESIGNER_FIXTURE.to_string(), 0);
+        let provider = ide_db::SalsaProvider::new(&db, Some(configuration_path_input));
+        let config = DiagnosticsConfig::all_enabled();
+        let ctx = DiagnosticsContext::new(&config, file_id, &provider);
+
+        ide_diagnostics::diagnostics(&ctx)
+            .into_iter()
+            .filter(|d| d.code == ide_diagnostics::DiagnosticCode::QueryToMissingMetadata)
+            .map(|d| d.message)
+            .collect()
+    }
+
+    fn journal_findings_in_bare_text(journals: &[&str], query: &str) -> Vec<String> {
+        let (db, _) = database(journals);
+        let resolver = AcrossRootsQueryResolver::new(&db);
+
+        ide_diagnostics::validate_query_text(
+            &DiagnosticsConfig::all_enabled(),
+            Some(&resolver),
+            query,
+        )
+        .into_iter()
+        .filter(|d| d.code == ide_diagnostics::DiagnosticCode::QueryToMissingMetadata)
+        .map(|d| d.message)
+        .collect()
+    }
+
+    const MISSING: &str = "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументов.НетТакогоЖурнала КАК Ж";
+    const EXISTING: &str = "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументов.ЖурналПродаж КАК Ж";
+
+    #[test]
+    fn a_missing_journal_is_reported_per_file_and_in_bare_text() {
+        let in_module = journal_findings_in_module(&["ЖурналПродаж"], MISSING);
+        let in_text = journal_findings_in_bare_text(&["ЖурналПродаж"], MISSING);
+
+        assert_eq!(in_module.len(), 1, "per file: {in_module:?}");
+        assert_eq!(in_module, in_text, "the two routes must say the same thing");
+    }
+
+    #[test]
+    fn an_existing_journal_stays_silent_per_file_and_in_bare_text() {
+        assert_eq!(journal_findings_in_module(&["ЖурналПродаж"], EXISTING), Vec::<String>::new());
+        assert_eq!(
+            journal_findings_in_bare_text(&["ЖурналПродаж"], EXISTING),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_root_listing_no_journals_reports_every_journal_it_is_asked_for() {
+        assert_eq!(journal_findings_in_module(&[], EXISTING).len(), 1);
+        assert_eq!(journal_findings_in_bare_text(&[], EXISTING).len(), 1);
     }
 }

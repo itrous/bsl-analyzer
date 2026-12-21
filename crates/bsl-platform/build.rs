@@ -27,18 +27,66 @@ fn append_global_catalog(code: &mut String, manifest_path: &Path) {
             "pub const PLATFORM_GLOBAL_CATALOG_METADATA: Option<RawPlatformGlobalCatalogMetadata> = None;\n",
         );
         code.push_str("pub const PLATFORM_GLOBAL_CATALOG: &[RawPlatformGlobalSymbol] = &[];\n");
+        code.push_str(
+            "pub const PLATFORM_GLOBAL_CATALOG_RELEASES: &[RawPlatformGlobalCatalogRelease] = &[];\n",
+        );
         return;
     }
 
     let source = fs::read_to_string(manifest_path).expect("Failed to read global catalog manifest");
     let manifest: serde_json::Value =
         serde_json::from_str(&source).expect("Failed to parse global catalog manifest");
-    assert_eq!(
-        manifest.get("schema_version").and_then(|value| value.as_u64()),
-        Some(1),
-        "Unsupported global catalog schema"
+    let schema_version = manifest
+        .get("schema_version")
+        .and_then(|value| value.as_u64())
+        .expect("Global catalog schema_version is missing");
+    let releases: Vec<&serde_json::Value> = match schema_version {
+        1 => vec![&manifest],
+        2 => manifest
+            .get("releases")
+            .and_then(|value| value.as_array())
+            .expect("Global catalog v2 releases array is missing")
+            .iter()
+            .collect(),
+        other => panic!("Unsupported global catalog schema: {other}"),
+    };
+    assert!(!releases.is_empty(), "Global catalog releases must not be empty");
+
+    let mut release_entries = Vec::new();
+    for (idx, release) in releases.iter().enumerate() {
+        let meta_const = format!("PLATFORM_GLOBAL_CATALOG_RELEASE_{idx}_METADATA");
+        let syms_const = format!("PLATFORM_GLOBAL_CATALOG_RELEASE_{idx}_SYMBOLS");
+        emit_release(code, schema_version as u32, release, &meta_const, &syms_const);
+        release_entries.push((meta_const, syms_const));
+    }
+
+    code.push_str(&format!(
+        "pub const PLATFORM_GLOBAL_CATALOG_METADATA: Option<RawPlatformGlobalCatalogMetadata> = Some({});\n",
+        release_entries[0].0
+    ));
+    code.push_str(&format!(
+        "pub const PLATFORM_GLOBAL_CATALOG: &[RawPlatformGlobalSymbol] = {};\n",
+        release_entries[0].1
+    ));
+    code.push_str(
+        "pub const PLATFORM_GLOBAL_CATALOG_RELEASES: &[RawPlatformGlobalCatalogRelease] = &[\n",
     );
-    let source = manifest
+    for (meta_const, syms_const) in &release_entries {
+        code.push_str(&format!(
+            "    RawPlatformGlobalCatalogRelease {{ metadata: {meta_const}, symbols: {syms_const} }},\n"
+        ));
+    }
+    code.push_str("];\n");
+}
+
+fn emit_release(
+    code: &mut String,
+    schema_version: u32,
+    release: &serde_json::Value,
+    meta_const: &str,
+    syms_const: &str,
+) {
+    let source = release
         .get("source")
         .and_then(|value| value.as_object())
         .expect("Global catalog source metadata is missing");
@@ -93,7 +141,7 @@ fn append_global_catalog(code: &mut String, manifest_path: &Path) {
     };
     let global_context_sha256 = resource_hash("global_context");
     let system_enums_sha256 = resource_hash("system_enums");
-    let completeness = manifest
+    let completeness = release
         .get("completeness")
         .and_then(|value| value.as_object())
         .expect("Global catalog completeness metadata is missing");
@@ -102,23 +150,25 @@ fn append_global_catalog(code: &mut String, manifest_path: &Path) {
     let complete_system_enums =
         completeness.get("system_enums").and_then(|value| value.as_bool()).unwrap_or(false);
 
-    code.push_str("\npub const PLATFORM_GLOBAL_CATALOG_METADATA: Option<RawPlatformGlobalCatalogMetadata> = Some(RawPlatformGlobalCatalogMetadata {\n");
-    code.push_str("    schema_version: 1,\n");
+    code.push_str(&format!(
+        "\nconst {meta_const}: RawPlatformGlobalCatalogMetadata = RawPlatformGlobalCatalogMetadata {{\n"
+    ));
+    code.push_str(&format!("    schema_version: {schema_version},\n"));
     code.push_str(&format!("    platform_version: {:?},\n", platform_version));
     code.push_str(&format!("    edt_version: {:?},\n", edt_version));
     code.push_str(&format!("    global_context_sha256: {:?},\n", global_context_sha256));
     code.push_str(&format!("    system_enums_sha256: {:?},\n", system_enums_sha256));
     code.push_str(&format!("    complete_global_context: {},\n", complete_global_context));
     code.push_str(&format!("    complete_system_enums: {},\n", complete_system_enums));
-    code.push_str("});\n\n");
+    code.push_str("};\n\n");
 
-    let symbols = manifest
+    let symbols = release
         .get("symbols")
         .and_then(|value| value.as_array())
         .expect("Global catalog symbols are missing");
     assert!(!symbols.is_empty(), "Attested global catalog must not be empty");
     if complete_global_context || complete_system_enums {
-        let expected = manifest
+        let expected = release
             .get("attestation")
             .and_then(|value| value.get("expected_symbol_counts"))
             .and_then(|value| value.as_object())
@@ -135,16 +185,11 @@ fn append_global_catalog(code: &mut String, manifest_path: &Path) {
                 .count() as u64;
             assert_eq!(
                 actual_count, expected_count,
-                "Global catalog {kind} count does not match its attestation"
+                "Global catalog {kind} count ({platform_version}) does not match its attestation"
             );
         }
     }
 
-    // `lookup()` has one deterministic winner per folded alias. Collisions are
-    // safe only when every claimant has the same use capabilities: the current
-    // property↔system-enum compatibility aliases are all readable/non-callable.
-    // A future function↔value collision would otherwise make one valid use look
-    // absent depending on manifest sort order, so reject it during the build.
     let mut alias_capabilities = std::collections::HashMap::<String, (bool, bool)>::new();
     for symbol in symbols {
         let kind = symbol.get("kind").and_then(|value| value.as_str());
@@ -162,13 +207,13 @@ fn append_global_catalog(code: &mut String, manifest_path: &Path) {
             if let Some(previous) = alias_capabilities.insert(folded.clone(), capabilities) {
                 assert_eq!(
                     previous, capabilities,
-                    "Global catalog alias {alias:?} has incompatible call/read claimants"
+                    "Global catalog alias {alias:?} ({platform_version}) has incompatible call/read claimants"
                 );
             }
         }
     }
 
-    code.push_str("pub const PLATFORM_GLOBAL_CATALOG: &[RawPlatformGlobalSymbol] = &[\n");
+    code.push_str(&format!("const {syms_const}: &[RawPlatformGlobalSymbol] = &[\n"));
     for symbol in symbols {
         let kind = match symbol.get("kind").and_then(|value| value.as_str()) {
             Some("function") => "RawPlatformGlobalKind::Function",

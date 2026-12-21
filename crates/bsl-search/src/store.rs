@@ -439,19 +439,33 @@ fn source_span_from_row(
 }
 
 fn validate_complete_source_provenance(conn: &Connection) -> Result<(), SearchError> {
-    for (chunks, spans) in
-        [("chunks", "chunk_source_spans"), ("overlay_chunks", "overlay_chunk_source_spans")]
-    {
-        let count_sql =
-            format!("SELECT (SELECT COUNT(*) FROM {chunks}), (SELECT COUNT(*) FROM {spans})");
+    // Reference documentation is stored as flat chunks without source spans; the
+    // token-layout claim governs the tokenized `code` chunks (and code overlays).
+    for (code_only, chunks, spans) in [
+        (true, "chunks", "chunk_source_spans"),
+        (false, "overlay_chunks", "overlay_chunk_source_spans"),
+    ] {
+        let count_sql = if code_only {
+            format!(
+                "SELECT (SELECT COUNT(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.collection = 'code'), (SELECT COUNT(*) FROM {spans} s JOIN {chunks} c ON c.id = s.chunk_id JOIN files f ON f.id = c.file_id WHERE f.collection = 'code')"
+            )
+        } else {
+            format!("SELECT (SELECT COUNT(*) FROM {chunks}), (SELECT COUNT(*) FROM {spans})")
+        };
         let (chunk_count, span_count): (i64, i64) =
             conn.query_row(&count_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
         if chunk_count != span_count {
             return Err(token_layout_error());
         }
-        let sql = format!(
-            "SELECT s.byte_start, s.byte_end, s.parent_byte_start, s.parent_byte_end, s.part_index, s.part_count, s.parent_symbol, c.file_id, c.kind FROM {spans} s JOIN {chunks} c ON c.id = s.chunk_id ORDER BY c.file_id, s.parent_symbol, s.parent_byte_start, s.parent_byte_end, s.part_index"
-        );
+        let sql = if code_only {
+            format!(
+                "SELECT s.byte_start, s.byte_end, s.parent_byte_start, s.parent_byte_end, s.part_index, s.part_count, s.parent_symbol, c.file_id, c.kind FROM {spans} s JOIN {chunks} c ON c.id = s.chunk_id JOIN files f ON f.id = c.file_id WHERE f.collection = 'code' ORDER BY c.file_id, s.parent_symbol, s.parent_byte_start, s.parent_byte_end, s.part_index"
+            )
+        } else {
+            format!(
+                "SELECT s.byte_start, s.byte_end, s.parent_byte_start, s.parent_byte_end, s.part_index, s.part_count, s.parent_symbol, c.file_id, c.kind FROM {spans} s JOIN {chunks} c ON c.id = s.chunk_id ORDER BY c.file_id, s.parent_symbol, s.parent_byte_start, s.parent_byte_end, s.part_index"
+            )
+        };
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         type ParentKey = (i64, String, u32, u32);
@@ -2877,9 +2891,14 @@ impl Store {
             documents,
             embeddings,
             None,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "legacy document write carries content, embeddings, identity and token layout"
+    )]
     pub(crate) fn reindex_documents_with_identity(
         &mut self,
         collection: &str,
@@ -2888,6 +2907,7 @@ impl Store {
         documents: &[Document],
         embeddings: Option<&[Vec<f32>]>,
         embedding_identity: Option<(&str, usize)>,
+        token_layout_claim: Option<&str>,
     ) -> Result<i64, SearchError> {
         let mut observation = Mutation::new(&self.path, Reason::HashChanged);
         observation.record.files = 1;
@@ -2902,7 +2922,10 @@ impl Store {
         if embeddings.is_some() {
             Self::guard_embedding_write(&tx, embedding_identity)?;
         }
-        Self::check_token_layout_claim(&tx, None, &[])?;
+        if collection == "code" && token_layout_claim.is_some() {
+            return Err(token_layout_error());
+        }
+        Self::check_token_layout_claim(&tx, token_layout_claim, &[])?;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2977,9 +3000,15 @@ impl Store {
             documents,
             embeddings,
             None,
+            None,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reference write carries content, embeddings, identity and token layout"
+    )]
     pub(crate) fn replace_reference_collection_with_identity(
         &mut self,
         collection: &str,
@@ -2988,6 +3017,8 @@ impl Store {
         documents: &[Document],
         embeddings: Option<&[Vec<f32>]>,
         embedding_identity: Option<(&str, usize)>,
+        token_layout_claim: Option<&str>,
+        preserve_semantic_stamp: Option<&str>,
     ) -> Result<CollectionReplaceOutcome, SearchError> {
         let key = format!("reference_collection_fingerprint:{collection}");
         let mut observation = Mutation::new(&self.path, Reason::HashChanged);
@@ -3003,12 +3034,29 @@ impl Store {
         if embeddings.is_some() {
             Self::guard_embedding_write(&tx, embedding_identity)?;
         }
-        Self::check_token_layout_claim(&tx, None, &[])?;
+        if collection == "code" && token_layout_claim.is_some() {
+            return Err(token_layout_error());
+        }
+        Self::check_token_layout_claim(&tx, token_layout_claim, &[])?;
         let committed = tx
             .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |row| {
                 row.get::<_, String>(0)
             })
             .optional()?;
+        if embeddings.is_none() {
+            if let (Some(expected), Some(existing)) =
+                (preserve_semantic_stamp, committed.as_deref())
+            {
+                if existing == expected && existing != fingerprint {
+                    tx.commit()?;
+                    observation.finish(Outcome::NoOp, counts);
+                    return Ok(CollectionReplaceOutcome {
+                        committed_fingerprint: existing.to_owned(),
+                        written: false,
+                    });
+                }
+            }
+        }
         if committed.as_deref() == Some(fingerprint) {
             tx.commit()?;
             observation.finish(Outcome::NoOp, counts);

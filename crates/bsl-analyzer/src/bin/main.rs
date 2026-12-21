@@ -696,7 +696,7 @@ mod contract_surface {
                   onec-url
                   onec-user
                   port !config
-                  profile = workspace | reference
+                  profile = workspace | reference | lite
                   source-dir (-s)
                   worktree-extension
                   worktree-vector-budget

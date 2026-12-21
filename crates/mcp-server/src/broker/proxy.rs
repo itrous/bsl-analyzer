@@ -27,6 +27,27 @@ use tokio::time::Instant;
 use crate::broker::name::{backend_name, shared_backend_name, BackendKey, SharedBackendKey};
 use crate::broker::transport::{connect_endpoint, HANDSHAKE_TIMEOUT};
 
+struct Children {
+    list: Vec<BrokerChild>,
+}
+
+impl std::ops::Deref for Children {
+    type Target = Vec<BrokerChild>;
+    fn deref(&self) -> &Vec<BrokerChild> {
+        &self.list
+    }
+}
+impl std::ops::DerefMut for Children {
+    fn deref_mut(&mut self) -> &mut Vec<BrokerChild> {
+        &mut self.list
+    }
+}
+impl Drop for Children {
+    fn drop(&mut self) {
+        detach_reaper(&mut self.list);
+    }
+}
+
 #[cfg(windows)]
 #[path = "proxy/windows_spawn.rs"]
 mod windows_spawn;
@@ -34,7 +55,7 @@ mod windows_spawn;
 /// Upper bound on waiting for a backend to become reachable. The backend binds
 /// before its heavy build, so this only needs to cover process startup — but we
 /// keep it generous to ride out a slow cold start.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to wait for a launched backend before assuming it died (crashed during
 /// startup) and launching another. Re-launches are safe: a redundant backend loses
@@ -89,6 +110,20 @@ pub async fn connect_required(key: BackendKey, expected_pid: u32) -> anyhow::Res
     relay_stdio(stream).await
 }
 
+/// Connect to an already running shared backend without launching one.
+pub async fn connect_existing_stream(key: &SharedBackendKey) -> anyhow::Result<TokioStream> {
+    let stream = connect_endpoint(shared_backend_name(key)?, HANDSHAKE_TIMEOUT).await?;
+    #[cfg(windows)]
+    {
+        verify_or_drop_peer(stream)
+            .ok_or_else(|| anyhow::anyhow!("untrusted shared backend endpoint"))
+    }
+    #[cfg(unix)]
+    {
+        Ok(stream)
+    }
+}
+
 /// Connect to the shared LSP/MCP backend, launching it if absent, after the existing
 /// platform peer-trust checks. The caller performs the private protocol handshake next.
 pub async fn connect_or_launch_stream(
@@ -96,6 +131,80 @@ pub async fn connect_or_launch_stream(
     daemon_cmd: BrokerCommand,
 ) -> anyhow::Result<TokioStream> {
     connect_with_launch(&key, daemon_cmd).await
+}
+
+/// Connect to any of the candidate shared backend keys, launching the backend once if none
+/// are listening. Returns the index of the key that answered.
+pub async fn connect_variants_stream(
+    keys: &[SharedBackendKey],
+    mut daemon_cmd: BrokerCommand,
+) -> anyhow::Result<(usize, TokioStream)> {
+    let initial = HANDSHAKE_TIMEOUT.min(Duration::from_secs(1));
+    for (index, key) in keys.iter().enumerate() {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(initial, connect_endpoint(shared_backend_name(key)?, initial))
+                .await
+        {
+            #[cfg(windows)]
+            {
+                if let Some(trusted) = verify_or_drop_peer(stream) {
+                    return Ok((index, trusted));
+                }
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                return Ok((index, stream));
+            }
+        }
+    }
+    let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    let mut children = Children {
+        list: vec![spawn_detached(
+            keys.first().ok_or_else(|| anyhow::anyhow!("no backend keys"))?,
+            &mut daemon_cmd,
+        )?],
+    };
+    let mut next_respawn = Instant::now() + RESPAWN_INTERVAL;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::anyhow!(
+                "broker backend did not become reachable within {}s: connect budget expired",
+                LAUNCH_TIMEOUT.as_secs()
+            ));
+        }
+        for (index, key) in keys.iter().enumerate() {
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                remaining.min(HANDSHAKE_TIMEOUT),
+                connect_endpoint(shared_backend_name(key)?, remaining.min(HANDSHAKE_TIMEOUT)),
+            )
+            .await
+            {
+                #[cfg(windows)]
+                {
+                    if let Some(trusted) = verify_or_drop_peer(stream) {
+                        return Ok((index, trusted));
+                    }
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    return Ok((index, stream));
+                }
+            }
+        }
+        if Instant::now() >= next_respawn {
+            children.list.push(spawn_detached(
+                keys.first().ok_or_else(|| anyhow::anyhow!("no backend keys"))?,
+                &mut daemon_cmd,
+            )?);
+            next_respawn = Instant::now() + RESPAWN_INTERVAL;
+        }
+        tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))).await;
+        delay = (delay * 2).min(Duration::from_millis(500));
+    }
 }
 
 /// Connect to the exact supervised shared backend process without launching a fallback.
@@ -231,15 +340,15 @@ async fn connect_with_launch<K: EndpointKey>(
     // No backend yet: launch one detached, then poll-connect. If the backend never
     // becomes reachable (e.g. it crashed during startup), relaunch periodically —
     // bind-wins makes a redundant launch self-correcting.
-    let mut children: Vec<BrokerChild> = Vec::new();
-    children.push(spawn_detached(key, &mut daemon_cmd)?);
+    let mut children = Children { list: Vec::new() };
+    children.list.push(spawn_detached(key, &mut daemon_cmd)?);
 
     let mut next_respawn = Instant::now() + RESPAWN_INTERVAL;
     let mut delay = Duration::from_millis(25);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            reap(&mut children);
+            detach_reaper(&mut children.list);
             return Err(anyhow::anyhow!(
                 "broker backend did not become reachable within {}s: connect budget expired",
                 LAUNCH_TIMEOUT.as_secs()
@@ -249,7 +358,7 @@ async fn connect_with_launch<K: EndpointKey>(
             match connect_endpoint(key.endpoint_name()?, remaining.min(HANDSHAKE_TIMEOUT)).await {
                 Ok(stream) => {
                     if let Some(trusted) = verify_or_drop_peer(stream) {
-                        reap(&mut children);
+                        detach_reaper(&mut children.list);
                         return Ok(trusted);
                     }
                     // Windows: the pre-existing pipe did not pass the trust gate.
@@ -260,7 +369,7 @@ async fn connect_with_launch<K: EndpointKey>(
                 Err(e) => Some(e),
             };
         if Instant::now() >= deadline {
-            reap(&mut children);
+            detach_reaper(&mut children.list);
             let detail = last_err
                 .map(|e| format!("{e}"))
                 .unwrap_or_else(|| "all successful connects were from unverified pipes".to_owned());
@@ -270,8 +379,8 @@ async fn connect_with_launch<K: EndpointKey>(
             ));
         }
         if Instant::now() >= next_respawn {
-            reap(&mut children);
-            children.push(spawn_detached(key, &mut daemon_cmd)?);
+            reap(&mut children.list);
+            children.list.push(spawn_detached(key, &mut daemon_cmd)?);
             next_respawn = Instant::now() + RESPAWN_INTERVAL;
         }
         tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))).await;
@@ -307,6 +416,15 @@ fn verify_or_drop_peer(stream: TokioStream) -> Option<TokioStream> {
 /// without killing the process, which reparents to init when this proxy exits.
 fn reap(children: &mut Vec<BrokerChild>) {
     children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+fn detach_reaper(children: &mut Vec<BrokerChild>) {
+    reap(children);
+    for mut child in children.drain(..) {
+        let _ = std::thread::Builder::new().name("broker-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Relay the client's stdio to the backend: the production entry point, a thin wrapper

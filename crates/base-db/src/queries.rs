@@ -10,17 +10,117 @@ use vfs::{FileId, VfsPath};
 use crate::input::{content_revision, FileIdInput, SourceRootInput};
 use crate::{FrozenFileContentSnapshot, ParseOutcome, ParseSnapshot, SourceDatabase};
 
+// Nesting count of thread-local deferred reads (test/tooling hook).
+thread_local! {
+    static DEFER_ON_PAUSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Active deferred reads keyed by Salsa storage identity, so a resident read defers
+/// only its own database (including Rayon workers running queries on that database),
+/// not unrelated Salsa databases in the same process.
+static DEFER_BY_DATABASE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn database_identity(db: &dyn salsa::Database) -> usize {
+    db.zalsa() as *const salsa::plumbing::Zalsa as usize
+}
+
+/// Suppresses blocking disk waits for lazy file reads while alive; see [`DEFER_ON_PAUSE`].
+pub struct DeferReadsOnPauseGuard {
+    database: Option<usize>,
+}
+
+pub fn defer_reads_on_pause() -> DeferReadsOnPauseGuard {
+    DEFER_ON_PAUSE.with(|count| count.set(count.get() + 1));
+    DeferReadsOnPauseGuard { database: None }
+}
+
+/// Defers lazy disk waits only for queries of `db`'s Salsa storage (all threads).
+pub fn defer_reads_on_pause_for(db: &dyn salsa::Database) -> DeferReadsOnPauseGuard {
+    let id = database_identity(db);
+    *DEFER_BY_DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(id)
+        .or_insert(0) += 1;
+    DeferReadsOnPauseGuard { database: Some(id) }
+}
+
+impl Drop for DeferReadsOnPauseGuard {
+    fn drop(&mut self) {
+        match self.database {
+            Some(id) => {
+                let mut map =
+                    DEFER_BY_DATABASE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(count) = map.get_mut(&id) {
+                    if *count <= 1 {
+                        map.remove(&id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            None => DEFER_ON_PAUSE.with(|count| count.set(count.get().saturating_sub(1))),
+        }
+    }
+}
+
+fn defer_on_pause_active(db: &dyn salsa::Database) -> bool {
+    if DEFER_ON_PAUSE.with(std::cell::Cell::get) > 0 {
+        return true;
+    }
+    DEFER_BY_DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&database_identity(db))
+}
+
 /// Read a file's text from disk verbatim — no BOM stripping, no normalization.
 ///
 /// Metadata bootstrap uses [`read_disk_revision`] with the same UTF-8 contract.
 pub fn read_disk_text(path: &Path) -> std::io::Result<String> {
-    std::fs::read_to_string(path)
+    stdx::read_gate::read_to_string(path)
+}
+
+/// [`read_disk_text`] that stops waiting for a source pause when `cancelled` fires.
+pub fn read_disk_text_cancellable(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<String> {
+    match stdx::read_gate::read_to_string_aliased_until(path, path, cancelled) {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => {
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "disk read cancelled"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Non-blocking variant of [`read_disk_text_aliased`]: `Ok(None)` means a pause
+/// covers the canonical or walked spelling and the caller should refuse or defer.
+pub fn read_disk_text_unless_paused_aliased(
+    canonical: &Path,
+    walked: &Path,
+) -> std::io::Result<Option<String>> {
+    stdx::read_gate::read_to_string_unless_paused_aliased(canonical, walked)
+}
+
+/// [`read_disk_text`] against `canonical` while honouring a pause covering `walked` too.
+pub fn read_disk_text_aliased(canonical: &Path, walked: &Path) -> std::io::Result<String> {
+    let bytes = stdx::read_gate::read_aliased(canonical, walked)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Read and validate a UTF-8 input without retaining its text. Chunk boundaries in
 /// the hash are identical to the ones used when Salsa later verifies the full text.
 pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
-    read_disk_revision_with(|| std::fs::File::open(path))
+    read_disk_revision_aliased(path, path)
+}
+
+/// [`read_disk_revision`] with a separate walked spelling for the pause gate.
+pub fn read_disk_revision_aliased(path: &Path, walked: &Path) -> std::io::Result<(u64, usize)> {
+    read_disk_revision_with(|| stdx::read_gate::open_aliased_settled(path, walked))
 }
 
 /// Hash and validate the same UTF-8 bytes as [`read_disk_revision`], opening each
@@ -309,13 +409,43 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
-    let read = match db.disk_file_opener() {
-        Some(opener) => opener.open(&path).and_then(std::io::read_to_string),
-        None => read_disk_text(&path),
+    enum DiskRead {
+        Text(String),
+        Paused,
+        Cancelled,
+        Failed(std::io::Error),
+    }
+    let outcome = if let Some(opener) = db.disk_file_opener() {
+        match opener.open(&path).and_then(std::io::read_to_string) {
+            Ok(text) => DiskRead::Text(text),
+            Err(err) => DiskRead::Failed(err),
+        }
+    } else {
+        let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
+        let walked = alias.as_deref().unwrap_or(&path);
+        if defer_on_pause_active(db) {
+            match stdx::read_gate::read_to_string_unless_paused_aliased(&path, walked) {
+                Ok(Some(text)) => DiskRead::Text(text),
+                Ok(None) => DiskRead::Paused,
+                Err(err) => DiskRead::Failed(err),
+            }
+        } else {
+            let cancelled = || {
+                db.unwind_if_revision_cancelled();
+                false
+            };
+            match stdx::read_gate::read_to_string_aliased_until(&path, walked, &cancelled) {
+                Ok(Some(text)) => DiskRead::Text(text),
+                Ok(None) => DiskRead::Cancelled,
+                Err(err) => DiskRead::Failed(err),
+            }
+        }
     };
-    let text = match read {
-        Ok(text) => text,
-        Err(err) => {
+    let text = match outcome {
+        DiskRead::Text(text) => text,
+        DiskRead::Paused => std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite)),
+        DiskRead::Cancelled => std::panic::resume_unwind(Box::new(salsa::Cancelled::Local)),
+        DiskRead::Failed(err) => {
             tracing::error!(?file_id, ?path, %err, "file_text: disk read failed");
             let frozen_input = frozen.filter(|snapshot| snapshot.revision(file_id).is_some());
             if let Some(snapshot) = frozen_input {

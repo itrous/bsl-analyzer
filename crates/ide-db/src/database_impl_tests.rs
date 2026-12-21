@@ -150,6 +150,8 @@ fn parse_mdo_query_parses_catalog_from_overlay() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     let files = MdoFiles::new(&db, MdoType::Catalog, file_id, None, listing);
     let mdo = parse_mdo_query(&db, files).expect("catalog parsed via per-MDO query");
@@ -216,6 +218,8 @@ fn resolve_metadata_object_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(config_index(&db, listing).len(), 1);
 
@@ -314,6 +318,8 @@ fn resolve_register_by_name_resolves_via_listing_substrate() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
 
     let reg = resolve_register_by_name(&db, listing, "РегистрСведений1".to_string())
@@ -379,6 +385,8 @@ fn resolve_defined_type_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(defined_type_index(&db, listing).lookup("денежнаясумма"), Some(f1));
 
@@ -455,6 +463,8 @@ fn resolve_common_module_by_name_and_by_body_file() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
 
     // The by-name lookup, the body-file-by-name lookup, and the by-body reverse
@@ -564,6 +574,8 @@ fn resolve_event_subscription_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(event_subscription_index(&db, listing).lookup("передзаписью"), Some(before_file));
 
@@ -666,6 +678,8 @@ fn resolve_event_subscription_for_file_uses_bootstrapped_listing() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -752,6 +766,8 @@ fn main_event_subscription_names_fall_back_to_the_chain_for_an_extension_only_pr
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -910,6 +926,8 @@ fn resolve_scheduled_job_isolates_content_and_structure() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     assert_eq!(scheduled_job_index(&db, listing).lookup("регламентноезадание1"), Some(before_file));
 
@@ -1014,6 +1032,8 @@ fn resolve_scheduled_job_for_file_uses_bootstrapped_listing() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1140,6 +1160,8 @@ fn resolve_role_isolates_main_and_rights_content() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
 
     let files = role_index(&db, listing)
@@ -1259,6 +1281,8 @@ fn resolve_role_for_file_uses_bootstrapped_listing() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1343,6 +1367,7 @@ fn a_chain_resolves_the_owning_extension_first_and_lists_each_name_once() {
     // Slot 0 is the dependency, slot 1 the borrower whose closure names it. No base
     // slot: this is the extension-only shape, where the chain is all there is.
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -1365,6 +1390,8 @@ fn a_chain_resolves_the_owning_extension_first_and_lists_each_name_once() {
             &root.to_string_lossy(),
             MetadataListingData {
                 common_attributes: Vec::new(),
+                document_journals: Vec::new(),
+                document_journals_incomplete: false,
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
@@ -1448,6 +1475,8 @@ fn per_file_lookups_serve_an_extension_only_project_from_its_chain() {
             &root.to_string_lossy(),
             MetadataListingData {
                 common_attributes: Vec::new(),
+                document_journals: Vec::new(),
+                document_journals_incomplete: false,
                 entries: Vec::new(),
                 defined_types: Vec::new(),
                 common_modules: Vec::new(),
@@ -1568,6 +1597,8 @@ fn role_links_to_object_rights_and_rls_condition_object_from_listed_substrate() 
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -1671,6 +1702,8 @@ fn role_names_for_file_uses_bootstrapped_listing() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6316,6 +6349,8 @@ fn service_indexes_are_case_insensitive_and_track_module_file() {
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
         Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        false,
     );
     listing.set_http_services(&mut db).to(Arc::new(vec![HTTPServiceEntry {
         name: "Сервис1".to_string(),
@@ -6387,6 +6422,8 @@ fn module_metadata_http_service_late_module_file_registration_falls_back_to_whol
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6454,6 +6491,8 @@ fn module_metadata_web_service_late_module_file_registration_falls_back_to_whole
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6526,6 +6565,8 @@ fn subsystem_index_is_case_insensitive() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6671,6 +6712,8 @@ fn subsystem_membership_from_listed_substrate() {
         &main_root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6690,6 +6733,8 @@ fn subsystem_membership_from_listed_substrate() {
         &ext_root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6797,6 +6842,8 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
         &root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6816,6 +6863,8 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
         &ext_root.to_string_lossy(),
         MetadataListingData {
             common_attributes: Vec::new(),
+            document_journals: Vec::new(),
+            document_journals_incomplete: false,
             entries: Vec::new(),
             defined_types: Vec::new(),
             common_modules: Vec::new(),
@@ -6860,6 +6909,8 @@ fn subsystem_reference_resolver_uses_listed_substrate() {
 fn empty_listing_data() -> MetadataListingData {
     MetadataListingData {
         common_attributes: Vec::new(),
+        document_journals: Vec::new(),
+        document_journals_incomplete: false,
         entries: Vec::new(),
         defined_types: Vec::new(),
         common_modules: Vec::new(),
@@ -7044,6 +7095,7 @@ fn effective_metadata_members_keep_topological_winner_and_source() {
         (Some("Нечитаемое".to_string()), roots[4].into()),
     ];
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7204,6 +7256,7 @@ fn effective_module_exports_cover_composition_matrix_for_all_module_roles() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7345,6 +7398,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -7469,6 +7523,7 @@ fn ba021_module_exports_follow_the_callers_extension_visibility_chain() {
     ];
     let mut db = RootDatabaseImpl::new();
     db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: paths
@@ -8175,6 +8230,7 @@ fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
     db.set_file_source_root(FileId(1), base_db::METADATA_SOURCE_ROOT);
     db.set_file_text(FileId(1), xml);
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         paths: vec![(Some("АРМ".into()), root.clone())],
         canonical_paths: vec![root.clone()],
         kinds: vec![RootKind::External(ExternalObjectKind::DataProcessor)],
@@ -8629,6 +8685,7 @@ fn extension_metadata_dependency_chain_composes_only_visible_overlays() {
         (Some("Зависимое".to_string()), dependent.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -8718,6 +8775,7 @@ fn extension_metadata_dependency_chain_composes_in_substrate() {
         (Some("Зависимое".to_string()), dependent.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![
@@ -9333,6 +9391,7 @@ fn an_external_root_binds_its_files_through_the_snapshot_not_the_disk() {
         (Some("EPF".to_owned()), epf.clone()),
     ];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None, Some(bsl_metadata::ExtensionScope::InfoBase), None],
@@ -9398,6 +9457,7 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
     let mut db = RootDatabaseImpl::new();
     let paths = vec![(Some("EPF".to_owned()), epf_link.clone())];
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
@@ -9423,6 +9483,7 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
     std::fs::create_dir_all(cf_real.join("CommonModules/Foo/Ext")).unwrap();
     std::os::unix::fs::symlink(&cf_real, &cf_link).unwrap();
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
@@ -9520,6 +9581,7 @@ fn borrowed_form_db_with_registered_modules(
         .map(|(label, path, _)| (label.map(str::to_string), path.to_path_buf()))
         .collect();
     db.set_workspace_configs_snapshot(crate::metadata::WorkspaceConfigsSnapshot {
+        walked_paths: Vec::new(),
         external_owners: Vec::new(),
         compilation_overrides: Default::default(),
         extension_scopes: roots
@@ -10597,4 +10659,107 @@ fn effective_and_weaving_notify_projections_resolve_base_siblings_for_receivers(
         !weaving_candidate.registration.as_ref().expect("registration").range.is_empty(),
         "the weaving projection keeps the constructor's source range"
     );
+}
+
+#[test]
+fn document_journal_existence_follows_the_listing_visible_to_the_file() {
+    use crate::metadata::DocumentJournalEntry;
+    use crate::query_resolver::AcrossRootsQueryResolver;
+    use bsl_metadata::QueryMetadataResolver;
+
+    let base_dir = stdx::test_temp::unique_dir("bsl_document_journals");
+    let base_root = base_dir.join("Base");
+    let ext_root = base_dir.join("Ext");
+    std::fs::create_dir_all(&base_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+    std::fs::write(base_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    std::fs::write(ext_root.join("Configuration.xml"), "<Configuration/>").unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    let base_consumer = FileId(0);
+    let ext_consumer = FileId(1);
+    let mut file_set = FileSet::new();
+    file_set.insert(
+        base_consumer,
+        VfsPath::new(base_root.join("Consumer.bsl").to_string_lossy().as_ref()),
+    );
+    file_set.insert(
+        ext_consumer,
+        VfsPath::new(ext_root.join("Consumer.bsl").to_string_lossy().as_ref()),
+    );
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    for file in [base_consumer, ext_consumer] {
+        db.set_file_source_root(file, SourceRootId(1));
+        db.set_file_text(file, "Процедура Т() КонецПроцедуры");
+    }
+    db.set_all_config_paths(
+        vec![(None, base_root.clone()), (Some("Ext".to_owned()), ext_root.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+
+    let listing_with = |name: &str| MetadataListingData {
+        document_journals: vec![DocumentJournalEntry { name: name.to_string() }],
+        ..MetadataListingData::default()
+    };
+    db.set_metadata_listing(&base_root.to_string_lossy(), listing_with("ЖурналБазы"));
+    db.set_metadata_listing(&ext_root.to_string_lossy(), listing_with("ЖурналРасширения"));
+
+    // The base file sees the base alone; the extension's own file sees the base and itself.
+    assert_eq!(db.document_journal_exists_for_file(base_consumer, "ЖурналБазы"), Some(true));
+    assert_eq!(db.document_journal_exists_for_file(base_consumer, "журналбазы"), Some(true));
+    assert_eq!(db.document_journal_exists_for_file(base_consumer, "ЖурналРасширения"), Some(false));
+    assert_eq!(db.document_journal_exists_for_file(ext_consumer, "ЖурналБазы"), Some(true));
+    assert_eq!(db.document_journal_exists_for_file(ext_consumer, "ЖурналРасширения"), Some(true));
+    assert_eq!(db.document_journal_exists_for_file(ext_consumer, "НетТакого"), Some(false));
+
+    // A file with no query context of its own sees every designer root.
+    let across = AcrossRootsQueryResolver::new(&db);
+    assert_eq!(across.document_journal_exists("ЖурналБазы"), Some(true));
+    assert_eq!(across.document_journal_exists("ЖурналРасширения"), Some(true));
+    assert_eq!(across.document_journal_exists("НетТакого"), Some(false));
+
+    // A root without a listing cannot prove a journal missing, only another root can prove it present.
+    let unlisted = stdx::test_temp::unique_dir("bsl_document_journals_unlisted");
+    std::fs::create_dir_all(&unlisted).unwrap();
+    std::fs::write(unlisted.join("Configuration.xml"), "<Configuration/>").unwrap();
+    let mut partial = RootDatabaseImpl::new();
+    partial.set_all_config_paths(vec![(None, unlisted.clone())], None);
+    let partial_across = AcrossRootsQueryResolver::new(&partial);
+    assert_eq!(partial_across.document_journal_exists("ЖурналБазы"), None);
+
+    // The prepared-input configuration keeps the journals of its listing too.
+    db.use_prepared_metadata_inputs();
+    let prepared = db.configuration_for_root(&base_root);
+    assert_eq!(prepared.has_document_journal("ЖурналБазы"), Some(true));
+    assert_eq!(prepared.has_document_journal("НетТакого"), Some(false));
+
+    std::fs::remove_dir_all(&base_dir).ok();
+    std::fs::remove_dir_all(&unlisted).ok();
+}
+
+#[test]
+fn an_anonymous_source_root_does_not_prove_journal_absence_from_an_empty_listing() {
+    use crate::query_resolver::AcrossRootsQueryResolver;
+    use bsl_metadata::QueryMetadataResolver;
+
+    let root = stdx::test_temp::unique_dir("bsl_document_journals_source_only");
+    let mut db = RootDatabaseImpl::new();
+    let consumer = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(consumer, VfsPath::new(root.join("Consumer.bsl").to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(1), SourceRoot::new_local(file_set));
+    db.set_file_source_root(consumer, SourceRootId(1));
+    db.set_file_text(consumer, "Процедура Т() КонецПроцедуры");
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    db.set_metadata_listing(
+        &root.to_string_lossy(),
+        MetadataListingData {
+            document_journals_incomplete: true,
+            ..MetadataListingData::default()
+        },
+    );
+
+    assert_eq!(db.document_journal_exists_for_file(consumer, "Продажи"), None);
+    assert_eq!(AcrossRootsQueryResolver::new(&db).document_journal_exists("Продажи"), None);
+    std::fs::remove_dir_all(&root).ok();
 }

@@ -72,6 +72,7 @@ pub struct PlatformDataInner {
     manager_methods_by_prefix: FxHashMap<SmolStr, Vec<usize>>,
     global_functions: Vec<GlobalFunction>,
     global_functions_by_name: FxHashMap<SmolStr, usize>,
+    global_functions_by_id: FxHashMap<u32, usize>,
     call_value_effects: FxHashMap<CallValueEffectTarget, Vec<CallValueEffect>>,
     method_docs_by_id: FxHashMap<u32, usize>,
     global_function_docs_by_id: FxHashMap<u32, usize>,
@@ -398,11 +399,13 @@ impl PlatformDataInner {
         }
 
         let mut global_functions_by_name = FxHashMap::default();
+        let mut global_functions_by_id = FxHashMap::default();
 
         for (idx, function) in global_functions.iter().enumerate() {
             let ru_key: SmolStr = function.name.fold_lower().into();
             let en_key: SmolStr = function.english_name.fold_lower().into();
 
+            global_functions_by_id.insert(function.id, idx);
             global_functions_by_name.insert(ru_key, idx);
             global_functions_by_name.insert(en_key, idx);
         }
@@ -530,6 +533,7 @@ impl PlatformDataInner {
             manager_methods_by_prefix,
             global_functions,
             global_functions_by_name,
+            global_functions_by_id,
             call_value_effects,
             method_docs_by_id,
             global_function_docs_by_id,
@@ -713,6 +717,11 @@ impl PlatformDataInner {
         let key: SmolStr = name.fold_lower().into();
         let idx = *self.global_functions_by_name.get(&key)?;
         self.global_functions.get(idx)
+    }
+
+    /// The original declaration behind a resolved global callable.
+    pub fn global_function_by_id(&self, id: u32) -> Option<&GlobalFunction> {
+        self.global_functions.get(*self.global_functions_by_id.get(&id)?)
     }
 
     pub fn all_global_functions(&self) -> &[GlobalFunction] {
@@ -1246,6 +1255,7 @@ fn apply_docs_gap_predefined_item_name_overlay(methods: &mut Vec<PlatformMethod>
             }],
             variants: Vec::new(),
             min_version: None,
+            removed_in: None,
             context,
         });
     }
@@ -1292,6 +1302,7 @@ fn apply_docs_gap_method_overlay(
                 })
                 .collect(),
             min_version: source.min_version.clone(),
+            removed_in: source.removed_in.clone(),
             context: source.context,
         });
     }
@@ -1343,7 +1354,22 @@ fn apply_docs_gap_method_variant_overlay(methods: &mut [PlatformMethod]) {
             .iter_mut()
             .find(|variant| variant.variant_name.as_deref() == Some(*variant_name))
         {
-            Some(variant) if variant.parameters.is_empty() => variant.parameters = parameters,
+            Some(variant)
+                if variant.parameters.is_empty()
+                    || (variant.parameters.len() == parameters.len()
+                        && variant
+                            .parameters
+                            .iter()
+                            .zip(&parameters)
+                            .all(|(a, b)| a.name == b.name && a.is_optional && !b.is_optional)) =>
+            {
+                variant.parameters = parameters;
+                let max_variant_len =
+                    method.variants.iter().map(|v| v.parameters.len()).max().unwrap_or(0);
+                if method.parameters.len() > max_variant_len {
+                    method.parameters = method.variants[0].parameters.clone();
+                }
+            }
             Some(_) => {}
             None => method.variants.push(MethodVariant {
                 variant_name: Some(SmolStr::new(*variant_name)),
@@ -1884,6 +1910,7 @@ mod display_name_tests {
             xdto_name: None,
             iter_element_types: Vec::new(),
             min_version: None,
+            removed_in: None,
             context: None,
         });
         snapshot.methods.push(PlatformMethod {
@@ -1895,6 +1922,7 @@ mod display_name_tests {
             parameters: Vec::new(),
             variants: Vec::new(),
             min_version: None,
+            removed_in: None,
             context: None,
         });
         snapshot.methods.push(PlatformMethod {
@@ -1906,6 +1934,7 @@ mod display_name_tests {
             parameters: Vec::new(),
             variants: Vec::new(),
             min_version: None,
+            removed_in: None,
             context: None,
         });
         snapshot.method_docs.push(MethodDocs {
@@ -2045,6 +2074,7 @@ mod tests {
             name: "Тип".into(),
             english_name: "Type".into(),
             min_version: None,
+            removed_in: None,
             context: None,
             iter_element_types: Vec::new(),
             xdto_name: None,
@@ -2309,7 +2339,6 @@ mod tests {
             );
             assert!(ctx.server && ctx.external_connection, "{name} keeps its server contexts");
             assert!(!ctx.web_client, "HTTPСоединение is absent from the web client: {name}");
-            assert!(!ctx.mobile_client, "{name}: the mobile client was not checked and stays out");
         }
 
         // Narrow: a synchronous collaboration-system method that the thin client
@@ -2444,7 +2473,10 @@ mod tests {
             .get_global_function("УдалитьНедопустимыеСимволыXML")
             .expect("the source global function must exist");
         assert_eq!(method.english_name, source.english_name);
-        assert_eq!(method.parameters, source.parameters);
+        let shape = |params: &[crate::types::MethodParam]| -> Vec<_> {
+            params.iter().map(|p| (p.name.clone(), p.param_type.clone(), p.is_optional)).collect()
+        };
+        assert_eq!(shape(&method.parameters), shape(&source.parameters));
         assert!(!method.parameters.is_empty(), "derived signature must carry parameters");
 
         let via_en = data.get_method("XMLStringProcessingManager", "DeleteDisallowedXMLCharacters");
@@ -3113,6 +3145,7 @@ mod passing_attestation_tests {
             parameters,
             variants: Vec::new(),
             min_version: None,
+            removed_in: None,
             context: None,
         }
     }

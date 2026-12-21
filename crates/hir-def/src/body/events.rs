@@ -10,7 +10,7 @@
 
 use cfg_types::{BindingId, ExprId, IdConversion, StmtId};
 use rustc_hash::{FxHashMap, FxHashSet};
-use stdx::case::CaseExt;
+use stdx::case::fold_lower_per_char;
 
 use crate::body::Body;
 use crate::hir::{Expr, ExprIdx, Stmt, StmtIdx};
@@ -127,10 +127,12 @@ impl BodyEvents {
         let mut names: Vec<String> = body
             .exprs_iter()
             .filter_map(|(_, expr)| match expr {
-                Expr::Path(name) => Some(name.as_str().fold_lower()),
+                Expr::Path(name) => Some(fold_lower_per_char(name.as_str())),
                 _ => None,
             })
-            .chain(body.bindings_iter().map(|(_, binding)| binding.name.as_str().fold_lower()))
+            .chain(
+                body.bindings_iter().map(|(_, binding)| fold_lower_per_char(binding.name.as_str())),
+            )
             .collect();
         names.sort_unstable();
         names.dedup();
@@ -181,11 +183,16 @@ impl BodyEvents {
 
 /// The body may be missing statements or edges, so no path through it is proven.
 pub fn hir_suppressed(body: &Body) -> bool {
+    statements_incomplete(body) || has_unresolved_jump(body)
+}
+
+/// Lowering may have lost a statement. Readers with a compilation-specific
+/// label set check jump targets separately in that set.
+pub fn statements_incomplete(body: &Body) -> bool {
     body.is_lowering_incomplete()
         || body.stmts_iter().any(|(_, stmt)| {
             matches!(stmt, Stmt::Expr(expr) if body.is_recovered(ExprId::from_idx(*expr)))
         })
-        || has_unresolved_jump(body)
 }
 
 /// A `Перейти` names a label the body does not have: the graph cannot place the jump, so the

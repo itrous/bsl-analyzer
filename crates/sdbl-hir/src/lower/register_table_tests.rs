@@ -1069,8 +1069,18 @@ mod nested_field_existence {
     }
 
     #[test]
-    fn an_inferred_column_of_a_temporary_table_is_not_walked_from() {
+    fn a_plainly_copied_column_of_a_temporary_table_is_walked_from() {
+        // `О.Заказ КАК Заказ` keeps the declared type of the dimension, so the walk looks for
+        // `Нету` on the document the dimension points at, exactly as it does over the register.
         let query = "ВЫБРАТЬ О.Заказ КАК Заказ ПОМЕСТИТЬ ВТ ИЗ РегистрСведений.Очередь КАК О; \
+                     ВЫБРАТЬ Вр.Заказ.Нету КАК Н ИЗ ВТ КАК Вр";
+        assert_eq!(reports_query(query), vec![("Документ.Заказ".to_string(), "Нету".to_string())]);
+    }
+
+    #[test]
+    fn a_column_typed_by_an_expression_is_not_walked_from_even_when_it_is_a_reference() {
+        let query = "ВЫБРАТЬ ВЫРАЗИТЬ(О.Заказ КАК Документ.Заказ) КАК Заказ \
+                     ПОМЕСТИТЬ ВТ ИЗ РегистрСведений.Очередь КАК О; \
                      ВЫБРАТЬ Вр.Заказ.Нету КАК Н ИЗ ВТ КАК Вр";
         assert_eq!(reports_query(query), Vec::<(String, String)>::new());
     }

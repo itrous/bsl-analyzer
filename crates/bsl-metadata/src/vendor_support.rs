@@ -101,7 +101,7 @@ impl VendorSupport {
         .unwrap_or_else(|| config_root.join(bsl_conventions::ConventionalName::Ext.canonical()));
         let path = bsl_conventions::find_child_ci(&ext, PARENT_CONFIGURATIONS_BIN)
             .unwrap_or_else(|| ext.join(PARENT_CONFIGURATIONS_BIN));
-        let mut support = match std::fs::read(&path) {
+        let mut support = match stdx::read_gate::read(&path) {
             Ok(bytes) => Self::parse(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -186,7 +186,7 @@ fn configuration_root_uuid(config_root: &Path) -> Option<Uuid> {
         config_root,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
     )?;
-    let xml = std::fs::read_to_string(path).ok()?;
+    let xml = stdx::read_gate::read_to_string(path).ok()?;
     let doc = parse_xml(&xml).ok()?;
     let element = find_mdo_element(&doc).filter(|node| node.has_tag_name("Configuration"))?;
     Uuid::parse_str(element.attribute("uuid")?).ok()

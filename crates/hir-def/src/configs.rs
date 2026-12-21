@@ -315,6 +315,12 @@ pub trait ConfigsDatabase: DefDatabase {
         name: &str,
     ) -> Option<Arc<bsl_metadata::CommonModule>>;
 
+    /// Whether the document journal `name` exists for `file_id`; `None` when the database
+    /// cannot tell (journals are not listed for the file's roots), `Some(false)` is a proof.
+    fn document_journal_exists(&self, _file_id: FileId, _name: &str) -> Option<bool> {
+        None
+    }
+
     /// Body file candidates of the common module `name` visible to `file_id`:
     /// the base-configuration body first, then the body adopted by the file's
     /// own extension. A base file and its extension sibling share one module

@@ -38,7 +38,7 @@ pub struct ManagedEntryReading {
 impl ManagedBaselineDirectory {
     pub fn open_project_root(project_root: &Path) -> io::Result<Self> {
         let canonical_root = std::fs::canonicalize(project_root)?;
-        let dir = Dir::open_ambient_dir(canonical_root, ambient_authority())?;
+        let dir = Dir::open_ambient_dir(&canonical_root, ambient_authority())?;
         Ok(Self { dir, project_path: PathBuf::new() })
     }
 
@@ -95,6 +95,8 @@ impl ManagedBaselineDirectory {
     }
 
     pub fn open_file(&self, path: &str) -> io::Result<std::fs::File> {
+        // The baseline store is our own input, not a configuration source a dump rewrites:
+        // it is exempt from the source pause gate like the other derived stores.
         let (dir, name) = self.open_parent(path, false)?;
         open_regular_file(&dir, &name, read_options(), Path::new(path)).map(File::into_std)
     }

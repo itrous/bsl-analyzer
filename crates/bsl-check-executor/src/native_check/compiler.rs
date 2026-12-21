@@ -1270,9 +1270,14 @@ mod tests {
         path
     }
 
+    /// The fake Xvfb binds `<root>/.X11-unix/X<display>`, so the socket root has to fit in
+    /// `sockaddr_un::sun_path`; executable scripts and the job live under a separate per-run
+    /// scratch so a fallback socket root on a `noexec` mount cannot block their launch.
     #[cfg(target_os = "linux")]
-    fn short_test_root() -> tempfile::TempDir {
-        tempfile::Builder::new().prefix("x").tempdir().unwrap()
+    fn short_test_roots() -> (tempfile::TempDir, tempfile::TempDir) {
+        let sockets = stdx::test_temp::short_socket_tempdir().unwrap();
+        let jobs = stdx::test_temp::tempdir().unwrap();
+        (sockets, jobs)
     }
 
     /// Deadline for a run that tests something other than its deadline. The run's own durable
@@ -1384,9 +1389,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn xvfb_fake_uses_private_roots_and_cleans_its_owned_listener_and_lock() {
-        let temp = short_test_root();
+        let (temp, job) = short_test_roots();
         let root = temp.path().join("x11");
-        let cwd = temp.path().join("job");
+        let cwd = job.path().join("job");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join(".X11-unix")).unwrap();
         std::fs::create_dir(&cwd).unwrap();
@@ -1403,7 +1408,7 @@ mod tests {
             python_path: "/usr/bin/python3".into(),
             xvfb_run_path: Some(wrapper.clone()),
             expected_build: "test-build".into(),
-            work_root: temp.path().to_owned(),
+            work_root: job.path().to_owned(),
             source_kind: super::super::profile::SourceKind::File,
             source_connection_env: "BSL_SOURCE".into(),
             runtime_url_env: None,
@@ -1447,9 +1452,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn xvfb_retries_a_display_taken_by_another_server_after_the_error_file_is_rewritten() {
-        let temp = short_test_root();
+        let (temp, job) = short_test_roots();
         let root = temp.path().join("x11");
-        let cwd = temp.path().join("job");
+        let cwd = job.path().join("job");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join(".X11-unix")).unwrap();
         std::fs::create_dir(&cwd).unwrap();
@@ -1470,7 +1475,7 @@ mod tests {
             python_path: "/usr/bin/python3".into(),
             xvfb_run_path: Some(wrapper.clone()),
             expected_build: "test-build".into(),
-            work_root: temp.path().to_owned(),
+            work_root: job.path().to_owned(),
             source_kind: super::super::profile::SourceKind::File,
             source_connection_env: "BSL_SOURCE".into(),
             runtime_url_env: None,
@@ -1505,9 +1510,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn xvfb_retries_only_the_documented_startup_conflict() {
-        let temp = short_test_root();
+        let (temp, job) = short_test_roots();
         let root = temp.path().join("x11");
-        let cwd = temp.path().join("job");
+        let cwd = job.path().join("job");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join(".X11-unix")).unwrap();
         std::fs::create_dir(&cwd).unwrap();
@@ -1526,7 +1531,7 @@ mod tests {
             python_path: "/usr/bin/python3".into(),
             xvfb_run_path: Some(wrapper.clone()),
             expected_build: "test-build".into(),
-            work_root: temp.path().to_owned(),
+            work_root: job.path().to_owned(),
             source_kind: super::super::profile::SourceKind::File,
             source_connection_env: "BSL_SOURCE".into(),
             runtime_url_env: None,
@@ -1562,9 +1567,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn xvfb_cancel_kills_ignored_term_group_then_recovers_only_its_x11_paths() {
-        let temp = short_test_root();
+        let (temp, job) = short_test_roots();
         let root = temp.path().join("x11");
-        let cwd = temp.path().join("job");
+        let cwd = job.path().join("job");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join(".X11-unix")).unwrap();
         std::fs::create_dir(&cwd).unwrap();
@@ -1579,7 +1584,7 @@ mod tests {
             python_path: "/usr/bin/python3".into(),
             xvfb_run_path: Some(wrapper.clone()),
             expected_build: "test-build".into(),
-            work_root: temp.path().to_owned(),
+            work_root: job.path().to_owned(),
             source_kind: super::super::profile::SourceKind::File,
             source_connection_env: "BSL_SOURCE".into(),
             runtime_url_env: None,

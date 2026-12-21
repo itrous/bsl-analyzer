@@ -11,7 +11,7 @@ mod utils;
 #[cfg(test)]
 mod tests;
 
-use cfg_types::LocalRange;
+use cfg_types::{IdConversion, LocalRange};
 use intern::NormName;
 use line_index::LineIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -26,6 +26,8 @@ use crate::Name;
 
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
+    has_torn_conditionals: bool,
+    header_ranges: FxHashMap<ExprIdx, TextRange>,
     pub(crate) source_map: BodySourceMap,
     pub(crate) diagnostics: Vec<BodyDiagnostic<LocalRange>>,
     pub(crate) is_function: bool,
@@ -73,6 +75,8 @@ impl LoweringCtx {
     pub(crate) fn new(is_function: bool) -> Self {
         Self {
             body: Body::new(),
+            has_torn_conditionals: false,
+            header_ranges: FxHashMap::default(),
             source_map: BodySourceMap::new(),
             diagnostics: Vec::new(),
             is_function,
@@ -157,6 +161,18 @@ impl LoweringCtx {
         let id = self.body.exprs.alloc(expr);
         self.source_map.record_expr(id, LocalRange::of_detached_node(range));
         id
+    }
+
+    // The HIR root loses directives before the first operand or after the
+    // last. Use the actual clause delimiters, not those inside opaque arms.
+    fn record_header(&mut self, node: &SyntaxNode, expr: ExprIdx) {
+        if self.has_torn_conditionals {
+            let end = node
+                .children_with_tokens()
+                .find(|e| matches!(e.kind(), SyntaxKind::KW_THEN | SyntaxKind::KW_DO))
+                .map_or(node.text_range().end(), |e| e.text_range().end());
+            self.header_ranges.insert(expr, TextRange::new(node.text_range().start(), end));
+        }
     }
 
     pub(crate) fn alloc_stmt(&mut self, stmt: Stmt, range: TextRange) -> StmtIdx {
@@ -409,9 +425,7 @@ pub fn lower_method_with_externals(
         ctx.set_line_index(li);
     }
 
-    if has_error_node(method_node) {
-        ctx.body.lowering_incomplete = true;
-    }
+    record_omissions(&mut ctx, method_node);
 
     ctx.is_client_only = is_client_only_method(method_node);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
@@ -520,6 +534,7 @@ pub fn lower_method_with_externals(
 
     let referenced_externals = collect_referenced_externals(&ctx.body);
 
+    mark_torn_expressions(&mut ctx, method_node);
     let size_lines = compute_method_size_lines(method_node, ctx.line_index.as_deref());
 
     LowerResult {
@@ -544,25 +559,49 @@ fn compute_method_size_lines(method_node: &SyntaxNode, line_index: Option<&LineI
     end_line.saturating_sub(start_line) as u32
 }
 
-/// The parser recovered somewhere inside `node` (itself included), so some of its
-/// statements may not be lowered.
-fn has_error_node(node: &SyntaxNode) -> bool {
-    node.descendants().any(|n| n.kind() == SyntaxKind::ERROR)
-}
-
-// A module directive can wrap entire methods. Their errors belong to separate bodies,
-// just as their statements are excluded from the module's preprocessor branches.
-fn module_directive_has_error(node: &SyntaxNode) -> bool {
+// A module directive can wrap entire methods. Their omissions belong to
+// separate bodies, just like their statements. A torn group is valid syntax,
+// so keep it distinct from parser recovery.
+fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
     let mut walk = node.preorder();
     while let Some(event) = walk.next() {
         let syntax::WalkEvent::Enter(child) = event else { continue };
         match child.kind() {
-            SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => walk.skip_subtree(),
-            SyntaxKind::ERROR => return true,
+            SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF
+                if node.kind() == SyntaxKind::PRE_IF_DIR =>
+            {
+                walk.skip_subtree()
+            }
+            SyntaxKind::ERROR => ctx.body.lowering_incomplete = true,
+            SyntaxKind::PRE_TORN_IF_PART => ctx.has_torn_conditionals = true,
             _ => {}
         }
     }
-    false
+}
+
+// A header is evaluated separately from the statements in its branches.
+// A split anywhere in its condition affects the whole expression tree.
+fn mark_torn_expressions(ctx: &mut LoweringCtx, root: &SyntaxNode) {
+    use crate::body::events::{BodyEvents, EvalPoint};
+    if !ctx.has_torn_conditionals {
+        return;
+    }
+    let groups = crate::conditional_tree::TornGroups::new(root);
+    let mut torn = vec![false; ctx.body.expr_count()];
+    for stmt in BodyEvents::collect(&ctx.body).stmts() {
+        for tree in &stmt.roots {
+            let range = match tree.point {
+                EvalPoint::Stmt(id) => ctx.source_map.stmt_range(id).map(LocalRange::in_root),
+                EvalPoint::Header(id) => ctx.header_ranges.get(&id.to_idx()).copied(),
+            };
+            if range.is_none_or(|r| groups.overlaps(r)) {
+                for id in &tree.nodes {
+                    torn[id.into_raw().into_u32() as usize] = true;
+                }
+            }
+        }
+    }
+    ctx.body.torn_exprs = Some(torn.into_boxed_slice());
 }
 
 fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
@@ -586,13 +625,11 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     let mut stmts = Vec::new();
 
     for node in root.children() {
-        if node.kind() == SyntaxKind::ERROR {
-            ctx.body.lowering_incomplete = true;
+        if matches!(node.kind(), SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART) {
+            record_omissions(&mut ctx, &node);
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
-            if module_directive_has_error(&node) {
-                ctx.body.lowering_incomplete = true;
-            }
+            record_omissions(&mut ctx, &node);
             if let Some(stmt) = preproc::lower_preproc_if(&mut ctx, &node) {
                 let stmt_id = ctx.alloc_stmt(stmt, node.text_range());
                 stmts.push(stmt_id);
@@ -611,9 +648,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             continue;
         }
 
-        if has_error_node(&node) {
-            ctx.body.lowering_incomplete = true;
-        }
+        record_omissions(&mut ctx, &node);
         if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
             stmts.push(stmt_id);
 
@@ -632,6 +667,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     }
 
     ctx.body.body_stmts = stmts.into_boxed_slice();
+    mark_torn_expressions(&mut ctx, root);
 
     ctx.emit_one_statement_per_line_diagnostics();
 

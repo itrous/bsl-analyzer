@@ -101,6 +101,9 @@ impl DefaultState {
 /// and the pair the answer carries.
 struct RequestedFile {
     abs: PathBuf,
+    /// The walked spelling before canonicalization; a pause covering the root the request
+    /// named must still hold when reading the canonical target.
+    walked: PathBuf,
     /// The path as the shared resolution returned it — before this tool joined it to the
     /// workspace root to open it. What an in-band refusal echoes, so that `outline` and
     /// `diagnostics file` name one file the same way; see [`resolve`].
@@ -202,8 +205,8 @@ fn resolve(
             "no regular file lies at that path: nothing is there, or it is a directory",
         ));
     }
-    let abs = if view.is_some() { walked } else { canonical };
-    Ok(RequestedFile { abs, spelling, location })
+    let abs = if view.is_some() { walked.clone() } else { canonical };
+    Ok(RequestedFile { abs, walked, spelling, location })
 }
 
 /// Name the requested file against the session's most specific registered directory,
@@ -495,11 +498,19 @@ pub(crate) fn answer(
         Err(refusal) => return Ok(refusal.into_result(mode)),
     };
     let read = match view {
-        Some(view) => view.read_syntax(&file.abs),
-        None => base_db::read_disk_text(&file.abs),
+        Some(view) => view.read_syntax(&file.abs).map(Some),
+        None => base_db::read_disk_text_unless_paused_aliased(&file.abs, &file.walked),
     };
     let text = match read {
-        Ok(text) => text,
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return Ok(Refusal {
+                error: FileError::Unreadable,
+                detail: "source files are paused; retry after the pause".to_owned(),
+                path: file.spelling,
+            }
+            .into_result(mode))
+        }
         // Gone between the check above and the read: the file the caller named is not there,
         // which is the same fact `not_in_workspace` reports, not a reading failure.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1217,6 +1228,7 @@ mod tests {
             max_findings: 200,
             max_output_tokens: None,
             detailed: false,
+            mention_search_hint: true,
         };
         let from_diagnostics = match state.read(|resident, generation| {
             crate::tools::diagnostics::file_findings(
