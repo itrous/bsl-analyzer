@@ -416,7 +416,7 @@ mod tests {
 Процедура Тест()
     ТабДок = Новый ТабличныйДокумент;
     Цвет = ТабДок.ЦветФонаГруппировки;
-    Сумма = ПолучитьКонтрольнуюСуммуКонфигурации();
+    Палитра = ПолучитьОбщуюПалитруЦветовЗначковТаблицы();
     Важность = Элементы.КнопкаПечать.Важность;
 КонецПроцедуры
 "#;
@@ -464,8 +464,8 @@ mod tests {
             .map(|d| d.message.as_str())
             .collect();
         assert!(
-            newer_83.iter().any(|m| m.contains("ПолучитьКонтрольнуюСуммуКонфигурации")),
-            "8.5.4 global function must be flagged on min_platform 8.3.27: {newer_83:?}"
+            newer_83.iter().any(|m| m.contains("ПолучитьОбщуюПалитруЦветовЗначковТаблицы")),
+            "8.5.1 global function must be flagged on min_platform 8.3.27: {newer_83:?}"
         );
         assert!(
             newer_83.iter().any(|m| m.contains("Важность")),

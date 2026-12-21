@@ -320,6 +320,7 @@ const TYPE_FIELDS: &[(&str, Kind, bool)] = &[
     ("name", Kind::Str, true),
     ("english_name", Kind::Str, true),
     ("min_version", Kind::Str, false),
+    ("removed_in", Kind::Str, false),
     ("context", Kind::Context, false),
     ("iter_element_types", Kind::Strings, false),
     ("xdto_name", Kind::Str, false),
@@ -332,6 +333,7 @@ const METHOD_FIELDS: &[(&str, Kind, bool)] = &[
     ("parameters", Kind::Params, false),
     ("variants", Kind::Variants, false),
     ("min_version", Kind::Str, false),
+    ("removed_in", Kind::Str, false),
     ("context", Kind::Context, false),
     ("documentation", Kind::Docs, false),
 ];
@@ -342,6 +344,7 @@ const FUNCTION_FIELDS: &[(&str, Kind, bool)] = &[
     ("parameters", Kind::Params, false),
     ("variants", Kind::Variants, false),
     ("min_version", Kind::Str, false),
+    ("removed_in", Kind::Str, false),
     ("context", Kind::Context, false),
     ("documentation", Kind::Docs, false),
 ];
@@ -360,6 +363,7 @@ const PROPERTY_FIELDS: &[(&str, Kind, bool)] = &[
     ("property_types", Kind::Strings, false),
     ("is_readonly", Kind::Bool, false),
     ("min_version", Kind::Str, false),
+    ("removed_in", Kind::Str, false),
     ("context", Kind::Context, false),
     ("documentation", Kind::Docs, false),
 ];
