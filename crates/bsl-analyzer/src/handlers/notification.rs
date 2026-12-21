@@ -1072,7 +1072,7 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
                     if !project_model::is_bsl_source_path(&path)
                         || owner.permits_worktree_document(&path).unwrap_or(false)
                     {
-                        owner.notify_worktree_replacement_path(&path);
+                        owner.notify_changed_path(&path);
                     }
                 }
             }

@@ -624,9 +624,21 @@ pub(crate) type ScopeBuild =
     (Option<std::sync::Arc<base_db::AnalysisScope>>, Option<(String, String)>);
 
 pub(crate) fn build_scope(root: &Path, base: &str) -> ScopeBuild {
-    stdx::read_gate::wait_until_open(root, &|| false);
+    try_build_scope(root, base).unwrap_or((None, None))
+}
+
+pub(super) fn try_build_scope(root: &Path, base: &str) -> Option<ScopeBuild> {
+    if stdx::read_gate::is_paused(root)
+        && stdx::read_gate::wait_until_open(root, &|| false) == stdx::read_gate::Wait::Cancelled
+    {
+        return None;
+    }
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    stdx::read_gate::wait_until_open(&root, &|| false);
+    if stdx::read_gate::is_paused(&root)
+        && stdx::read_gate::wait_until_open(&root, &|| false) == stdx::read_gate::Wait::Cancelled
+    {
+        return None;
+    }
     let identity = vcs::scope_ref_identity(&root, base).ok();
     match vcs::generate_workdir_diff_report(&root, base, true) {
         Ok(diff) => {
@@ -640,11 +652,18 @@ pub(crate) fn build_scope(root: &Path, base: &str) -> ScopeBuild {
                 files_in_scope = scope.in_scope_file_count(),
                 "vendor-diff analysis scope active"
             );
-            (Some(scope), identity)
+            Some((Some(scope), identity))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted) =>
+        {
+            None
         }
         Err(error) => {
             tracing::warn!(base, %error, "vendor-diff scope unavailable; analyzing everything");
-            (None, identity)
+            Some((None, identity))
         }
     }
 }

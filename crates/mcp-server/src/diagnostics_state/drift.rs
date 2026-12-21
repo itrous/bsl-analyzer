@@ -114,6 +114,25 @@ impl DiagnosticsState {
         })
     }
 
+    /// Deliver a path hint to this shared owner without ever blocking on `self.inner`.
+    pub(crate) fn notify_changed_path_nonblocking(&self, requested: &Path) -> bool {
+        let Some(root) = self.workspace_root.as_deref() else { return false };
+        let path =
+            if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
+        if let Some(hub) = self.change_hub.as_ref() {
+            if hub.notify_path_changed(&path) {
+                self.force_rescan_after_drift();
+                return true;
+            }
+            return false;
+        }
+        if self.inner.try_lock().is_none() {
+            self.force_rescan_after_drift();
+            return true;
+        }
+        self.notify_changed_path(&path)
+    }
+
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
         if let Some(view) = &self.worktree {
             return view.notify(requested);
@@ -1560,10 +1579,9 @@ impl DiagnosticsState {
             return;
         }
         self.mark_pending_rescope(root, base, expected_generation);
-        let (scope, identity) = super::resident::build_scope(root, base);
-        if scope.is_none() && stdx::read_gate::is_paused_tree(root) {
+        let Some((scope, identity)) = super::resident::try_build_scope(root, base) else {
             return;
-        }
+        };
         let mut inner = lock_inner(&self.inner);
         if inner.reload == ReloadState::Running || inner.invalid_configuration.is_some() {
             return;
