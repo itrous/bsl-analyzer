@@ -53,7 +53,7 @@ def parse_context(raw: str | None) -> dict[str, bool]:
         "thin_client": "THIN_CLIENT" in values,
         "web_client": "WEB_CLIENT" in values,
         "server": bool(values & {"SERVER", "MOBILE_SERVER", "MOBILE_AUTONOMOUS_SERVER"}),
-        "mobile_client": bool(values & {"MOBILE_CLIENT", "MOBILE_THIN_CLIENT"}),
+        "mobile_client": "MOBILE_CLIENT" in values,
         "external_connection": "EXTERNAL_CONN" in values,
     }
 
