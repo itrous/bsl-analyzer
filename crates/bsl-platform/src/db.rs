@@ -245,11 +245,20 @@ impl PlatformDataInner {
                 }
             }
             // The XDTO name is an additional, non-overriding alias: index it only
-            // when unambiguous, and never let it shadow a type's own key.
+            // when unambiguous, and mark collisions with another type's key
+            // ambiguous regardless of record order.
             if let Some(xdto) = &ty.xdto_name {
                 let key: SmolStr = xdto.fold_lower().into();
                 if xdto_counts.get(&key) == Some(&1) {
-                    types_by_name.entry(key).or_insert(idx);
+                    match types_by_name.get(&key).copied() {
+                        None => {
+                            types_by_name.insert(key, idx);
+                        }
+                        Some(prev) if prev != idx => {
+                            ambiguous_type_names.insert(key);
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -920,6 +929,7 @@ fn apply_docs_gap_iter_types_overlay(types: &mut [PlatformType]) {
         "ИнструкцияОбработкиDOM",
         "СсылкаНаСущностьDOM",
         "ПространствоИменXPath",
+        "ЭлементHTML",
     ];
 
     let Some(ty) = types.iter_mut().find(|t| t.english_name == "DOMElementList") else {
@@ -2300,12 +2310,12 @@ mod tests {
                 "overlay must add the web client to {ty}.{method}"
             );
         }
-        let http = data
-            .get_method("HTTPСоединение", "ПолучитьАсинх")
-            .expect("HTTP async method must exist");
+        let non_web = data
+            .get_method("ТокенДоступа", "ПодписатьАсинх")
+            .expect("AccessToken async method must exist");
         assert!(
-            !http.context.as_ref().unwrap().web_client,
-            "HTTPСоединение is not web-capable — its async methods must not become so"
+            !non_web.context.as_ref().unwrap().web_client,
+            "ТокенДоступа is not web-capable — its async methods must not become so"
         );
 
         let method = data

@@ -1,0 +1,2763 @@
+{
+  "AccountCalendarData": {
+    "xdto_name": "AccountCalendarData"
+  },
+  "AccountCalendarEventData": {
+    "xdto_name": "AccountCalendarEventData"
+  },
+  "AccountContactData": {
+    "xdto_name": "AccountContactData"
+  },
+  "AccountType": {
+    "xdto_name": "AccountType"
+  },
+  "AccountingRegisterExtDimensionsAccoutingRegisterName": {
+    "english_name": "AccountingRegisterExtDimensions.&lt;Accouting register name&gt;",
+    "name": "РегистрБухгалтерииСубконто.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccountingRegisterListAccountingRegisterName": {
+    "english_name": "AccountingRegisterList.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииСписок.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccountingRegisterManagerAccountingRegisterName": {
+    "english_name": "AccountingRegisterManager.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииМенеджер.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccountingRegisterRecordAccountingRegisterName": {
+    "english_name": "AccountingRegisterRecord.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииЗапись.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccountingRegisterRecordKeyAccountingRegisterName": {
+    "english_name": "AccountingRegisterRecordKey.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииКлючЗаписи.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccountingRegisterRecordListFormExtension": {
+    "english_name": "Accounting register record list form extension",
+    "name": "Расширение формы списка записей регистра бухгалтерии"
+  },
+  "AccountingRegisterRecordListTableBoxColumnExtension": {
+    "english_name": "Accounting register record list table box column extension",
+    "name": "Расширение колонки табличного поля списка записей регистра бухгалтерии"
+  },
+  "AccountingRegisterRecordListTableBoxExtension": {
+    "english_name": "Accounting register record list table box extension",
+    "name": "Расширение табличного поля списка записей регистра бухгалтерии"
+  },
+  "AccountingRegisterRecordSetAccountingRegisterName": {
+    "english_name": "AccountingRegisterRecordSet.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииНаборЗаписей.&lt;Имя регистра бухгалтерии&gt;",
+    "xdto_name": "AccountingRegisterRecordSet"
+  },
+  "AccountingRegisterRecordSetFormExtension": {
+    "english_name": "Accounting register record set form extension",
+    "name": "Расширение формы набора записей регистра бухгалтерии"
+  },
+  "AccountingRegisterRecordsetTableBoxExtension": {
+    "english_name": "Accounting register recordset table box extension",
+    "name": "Расширение табличного поля набора записей регистра бухгалтерии"
+  },
+  "AccountingRegisterSelectionAccountingRegisterName": {
+    "english_name": "AccountingRegisterSelection.&lt;Accounting register name&gt;",
+    "name": "РегистрБухгалтерииВыборка.&lt;Имя регистра бухгалтерии&gt;"
+  },
+  "AccumulationRegisterListAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterList.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияСписок.&lt;Имя регистра накопления&gt;"
+  },
+  "AccumulationRegisterManagerAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterManager.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияМенеджер.&lt;Имя регистра накопления&gt;"
+  },
+  "AccumulationRegisterRecordAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterRecord.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияЗапись.&lt;Имя регистра накопления&gt;"
+  },
+  "AccumulationRegisterRecordKeyAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterRecordKey.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияКлючЗаписи.&lt;Имя регистра накопления&gt;",
+    "xdto_name": "AccumulationRegisterRecordKey"
+  },
+  "AccumulationRegisterRecordListFormExtension": {
+    "english_name": "Accumulation register record list form extension",
+    "name": "Расширение формы списка записей регистра накопления"
+  },
+  "AccumulationRegisterRecordListTableBoxColumnExtension": {
+    "english_name": "Accumulation register record list table box column extension",
+    "name": "Расширение колонки табличного поля списка записей регистра накопления"
+  },
+  "AccumulationRegisterRecordListTableBoxExtension": {
+    "english_name": "Accumulation register record list table box extension",
+    "name": "Расширение табличного поля списка записей регистра накопления"
+  },
+  "AccumulationRegisterRecordSetAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterRecordSet.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;",
+    "xdto_name": "AccumulationRegisterRecordSet"
+  },
+  "AccumulationRegisterRecordSetFormExtension": {
+    "english_name": "Accumulation register record set form extension",
+    "name": "Расширение формы набора записей регистра накопления"
+  },
+  "AccumulationRegisterRecordsetTableBoxExtension": {
+    "english_name": "Accumulation register recordset table box extension",
+    "name": "Расширение табличного поля набора записей регистра накопления"
+  },
+  "AccumulationRegisterSelectionAccumulationRegisterName": {
+    "english_name": "AccumulationRegisterSelection.&lt;Accumulation register name&gt;",
+    "name": "РегистрНакопленияВыборка.&lt;Имя регистра накопления&gt;"
+  },
+  "AddInAttachmentType": {
+    "english_name": "AddInConnectionType"
+  },
+  "AddInObject": {
+    "english_name": "Add-in object",
+    "name": "Объект внешней компоненты"
+  },
+  "AdditionalShowMode": {
+    "xdto_name": "AdditionalShowMode"
+  },
+  "AddressData": {
+    "xdto_name": "AddressData"
+  },
+  "AggregateInformation": {
+    "xdto_name": "AggregateInformation"
+  },
+  "AggregatesInformation": {
+    "xdto_name": "AggregatesInformation"
+  },
+  "AllowedLength": {
+    "xdto_name": "AllowedLength"
+  },
+  "AllowedSign": {
+    "xdto_name": "AllowedSign"
+  },
+  "AnalysisDataType": {
+    "xdto_name": "AnalysisDataType"
+  },
+  "AppearanceAreaTableBoxExtension": {
+    "english_name": "Appearance area table box extension",
+    "name": "Расширение табличного поля области оформления"
+  },
+  "AppearanceSettingTableFiledExtension": {
+    "english_name": "Appearance setting table filed extension",
+    "name": "Расширение табличного поля настроек оформления"
+  },
+  "Array": {
+    "xdto_name": "Array"
+  },
+  "AssociationRulesDataSourceType": {
+    "xdto_name": "AssociationRulesDataSourceType"
+  },
+  "AssociationRulesPruneType": {
+    "xdto_name": "AssociationRulesPruneType"
+  },
+  "AutoSeriesSeparation": {
+    "xdto_name": "AutoSeriesSeparation"
+  },
+  "AutoShowStateMode": {
+    "xdto_name": "AutoShowStateMode"
+  },
+  "AutomationServer": {
+    "english_name": "Automation server",
+    "name": "Automation сервер"
+  },
+  "BarChartPointsOrder": {
+    "xdto_name": "HorizontalChartPointsOrder"
+  },
+  "BarcodeType": {
+    "name": "ТипШтрихкода"
+  },
+  "BaseCalculationTypesChartOfCalculationTypesName": {
+    "english_name": "BaseCalculationTypes.&lt;Chart of calculation types name&gt;",
+    "name": "БазовыеВидыРасчета.&lt;Имя плана видов расчета&gt;"
+  },
+  "BaseCalculationTypesRowChartOfCalculationTypesName": {
+    "english_name": "BaseCalculationTypesRow.&lt;Chart of calculation types name&gt;",
+    "name": "БазовыеВидыРасчетаСтрока.&lt;Имя плана видов расчета&gt;"
+  },
+  "BinaryDataQualifiers": {
+    "xdto_name": "BinaryDataQualifiers"
+  },
+  "Border": {
+    "xdto_name": "Border"
+  },
+  "BotModule": {
+    "english_name": "Bot module",
+    "name": "Модуль бота"
+  },
+  "BubbleChartNegativeValuesShowMode": {
+    "xdto_name": "BubbleChartNegativeValuesShowMode"
+  },
+  "BusinessProcessListBusinessProcessName": {
+    "english_name": "BusinessProcessList.&lt;Business process name&gt;",
+    "name": "БизнесПроцессСписок.&lt;Имя бизнес-процесса&gt;"
+  },
+  "BusinessProcessListFormExtension": {
+    "english_name": "Business process list form extension",
+    "name": "Расширение формы списка бизнес-процессов"
+  },
+  "BusinessProcessListTableBoxExtension": {
+    "english_name": "Business process list table box extension",
+    "name": "Расширение табличного поля списка бизнес-процессов"
+  },
+  "BusinessProcessManagerBusinessProcessName": {
+    "english_name": "BusinessProcessManager.&lt;Business process name&gt;",
+    "name": "БизнесПроцессМенеджер.&lt;Имя бизнес-процесса&gt;"
+  },
+  "BusinessProcessObjectFormExtension": {
+    "english_name": "Business process object form extension",
+    "name": "Расширение формы объекта бизнес-процесс"
+  },
+  "BusinessProcessObjectNameOfBusinessProcess": {
+    "english_name": "BusinessProcessObject.&lt;Business process name&gt;",
+    "name": "БизнесПроцессОбъект.&lt;Имя бизнес-процесса&gt;",
+    "xdto_name": "BusinessProcessObject"
+  },
+  "BusinessProcessRefNameOfBusinessProcess": {
+    "english_name": "BusinessProcessRef.&lt;Business process name&gt;",
+    "name": "БизнесПроцессСсылка.&lt;Имя бизнес-процесса&gt;",
+    "xdto_name": "BusinessProcessRef"
+  },
+  "BusinessProcessRoutePointRefBusinessProcessName": {
+    "english_name": "BusinessProcessRoutePointRef.&lt;Business process name&gt;",
+    "name": "ТочкаМаршрутаБизнесПроцессаСсылка.&lt;Имя бизнес-процесса&gt;",
+    "xdto_name": "BusinessProcessRoutePointRef"
+  },
+  "BusinessProcessRoutePoints": {
+    "name": "ТочкиМаршрута"
+  },
+  "BusinessProcessSelectionBusinessProcessName": {
+    "english_name": "BusinessProcessSelection.&lt;Business process name&gt;",
+    "name": "БизнесПроцессВыборка.&lt;Имя бизнес-процесса&gt;"
+  },
+  "COMConnector": {
+    "english_name": "COM connector",
+    "name": "Менеджер COM-соединений"
+  },
+  "CalculationRegisterListCalculationRegisterName": {
+    "english_name": "CalculationRegisterList.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаСписок.&lt;Имя регистра расчета&gt;"
+  },
+  "CalculationRegisterManagerCalculationRegisterName": {
+    "english_name": "CalculationRegisterManager.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаМенеджер.&lt;Имя регистра расчета&gt;"
+  },
+  "CalculationRegisterRecordCalculationRegisterName": {
+    "english_name": "CalculationRegisterRecord.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаЗапись.&lt;Имя регистра расчета&gt;"
+  },
+  "CalculationRegisterRecordKeyCalculationRegisterName": {
+    "english_name": "CalculationRegisterRecordKey.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаКлючЗаписи.&lt;Имя регистра расчета&gt;",
+    "xdto_name": "CalculationRegisterRecordKey"
+  },
+  "CalculationRegisterRecordListFormExtension": {
+    "english_name": "Calculation register record list form extension",
+    "name": "Расширение формы списка записей регистра расчета"
+  },
+  "CalculationRegisterRecordListTableBoxColumnExtension": {
+    "english_name": "Calculation register record list table box column extension",
+    "name": "Расширение колонки табличного поля списка записей регистра расчета"
+  },
+  "CalculationRegisterRecordListTableBoxExtension": {
+    "english_name": "Calculation register record list table box extension",
+    "name": "Расширение табличного поля списка записей регистра расчета"
+  },
+  "CalculationRegisterRecordSetCalculationRegisterName": {
+    "english_name": "CalculationRegisterRecordSet.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаНаборЗаписей.&lt;Имя регистра расчета&gt;",
+    "xdto_name": "CalculationRegisterRecordSet"
+  },
+  "CalculationRegisterRecordSetFormExtension": {
+    "english_name": "Calculation register record set form extension",
+    "name": "Расширение формы набора записей регистра расчета"
+  },
+  "CalculationRegisterRecordsetTableBoxExtension": {
+    "english_name": "Calculation register recordset table box extension",
+    "name": "Расширение табличного поля набора записей регистра расчета"
+  },
+  "CalculationRegisterSelectionCalculationRegisterName": {
+    "english_name": "CalculationRegisterSelection.&lt;Calculation register name&gt;",
+    "name": "РегистрРасчетаВыборка.&lt;Имя регистра расчета&gt;"
+  },
+  "CalculationTypeFormExtension": {
+    "english_name": "Calculation type form extension",
+    "name": "Расширение формы вида расчета"
+  },
+  "CalculationTypeListFormExtension": {
+    "english_name": "Calculation type list form extension",
+    "name": "Расширение формы списка видов расчета"
+  },
+  "CalculationTypeListTableBoxColumnExtension": {
+    "english_name": "Calculation type list table box column extension",
+    "name": "Расширение колонки табличного поля списка видов расчета"
+  },
+  "CalculationTypeTextBoxExtension": {
+    "english_name": "Calculation type text box extension",
+    "name": "Расширение поля ввода вида расчета"
+  },
+  "CalculationTypesListTableBoxExtension": {
+    "english_name": "Calculation types list table box extension",
+    "name": "Расширение табличного поля списка видов расчета"
+  },
+  "CalendarAccount": {
+    "xdto_name": "CalendarAccount"
+  },
+  "CalendarData": {
+    "xdto_name": "CalendarData"
+  },
+  "CalendarEventData": {
+    "xdto_name": "CalendarEventData"
+  },
+  "CallLogCallType": {
+    "xdto_name": "CallLogCallType"
+  },
+  "CallLogRecord": {
+    "xdto_name": "CallLogRecord"
+  },
+  "CatalogItemFormExtension": {
+    "english_name": "Catalog item form extension",
+    "name": "Расширение формы элемента справочника"
+  },
+  "CatalogListCatalogName": {
+    "english_name": "CatalogList.&lt;Catalog name&gt;",
+    "name": "СправочникСписок.&lt;Имя справочника&gt;"
+  },
+  "CatalogListFormExtension": {
+    "english_name": "Catalog list form extension",
+    "name": "Расширение формы списка справочника"
+  },
+  "CatalogListTableBoxColumnExtension": {
+    "english_name": "Catalog list table box column extension",
+    "name": "Расширение колонки табличного поля списка справочника"
+  },
+  "CatalogManagerCatalogName": {
+    "english_name": "CatalogManager.&lt;Catalog name&gt;",
+    "name": "СправочникМенеджер.&lt;Имя справочника&gt;"
+  },
+  "CatalogObjectCatalogName": {
+    "english_name": "CatalogObject.&lt;Catalog name&gt;",
+    "name": "СправочникОбъект.&lt;Имя справочника&gt;",
+    "xdto_name": "CatalogObject"
+  },
+  "CatalogRefCatalogName": {
+    "english_name": "CatalogRef.&lt;Catalog name&gt;",
+    "name": "СправочникСсылка.&lt;Имя справочника&gt;"
+  },
+  "CatalogSelectionCatalogName": {
+    "english_name": "CatalogSelection.&lt;Catalog name&gt;",
+    "name": "СправочникВыборка.&lt;Имя справочника&gt;"
+  },
+  "CatalogTextBoxExtension": {
+    "english_name": "Catalog text box extension",
+    "name": "Расширение поля ввода справочника"
+  },
+  "CellActionsButtonViewMode": {
+    "xdto_name": "CellActionsButtonShowMode"
+  },
+  "CellHyperlinkDisplayVariant": {
+    "xdto_name": "CellHyperlinkDisplayVariant"
+  },
+  "CellHyperlinkRepresentation": {
+    "xdto_name": "CellHyperlinkRepresentation"
+  },
+  "CharacteristicTypeItemFormExtension": {
+    "english_name": "Characteristic type item form extension",
+    "name": "Расширение формы элемента вида характеристик"
+  },
+  "CharacteristicTypeListFormExtension": {
+    "english_name": "Characteristic type list form extension",
+    "name": "Расширение формы списка видов характеристик"
+  },
+  "CharacteristicTypeListTableBoxColumnExtension": {
+    "english_name": "Characteristic type list table box column extension",
+    "name": "Расширение колонки табличного поля списка видов характеристик"
+  },
+  "CharacteristicTypeTextBoxExtension": {
+    "english_name": "Characteristic type text box extension",
+    "name": "Расширение поля ввода вида характеристик"
+  },
+  "Chart": {
+    "xdto_name": "Chart"
+  },
+  "ChartAnimation": {
+    "xdto_name": "ChartAnimation"
+  },
+  "ChartAxis": {
+    "xdto_name": "ChartAxis"
+  },
+  "ChartBoundaryDetectionMethod": {
+    "xdto_name": "ChartPointsAxisValuesSource"
+  },
+  "ChartBubbleSizeValueSource": {
+    "xdto_name": "ChartBubbleSizeValueSource"
+  },
+  "ChartBubbleSizing": {
+    "xdto_name": "ChartBubbleSizing"
+  },
+  "ChartColorPalette": {
+    "xdto_name": "ChartColorPalette"
+  },
+  "ChartColorPaletteDescription": {
+    "xdto_name": "ChartColorPaletteDescription"
+  },
+  "ChartGridLinesShowMode": {
+    "xdto_name": "ShowChartGridLines"
+  },
+  "ChartLabelArea": {
+    "xdto_name": "ChartLabelArea"
+  },
+  "ChartLabelLocation": {
+    "xdto_name": "ChartLabelLocation"
+  },
+  "ChartLabelsOrientation": {
+    "xdto_name": "ChartLabelsOrientation"
+  },
+  "ChartLegendPlacement": {
+    "xdto_name": "ChartLegendPlacement"
+  },
+  "ChartLineType": {
+    "xdto_name": "ChartLineType"
+  },
+  "ChartMarkerType": {
+    "xdto_name": "ChartMarkerType"
+  },
+  "ChartOfAccountsExtDimensionTypesChartOfAccountsName": {
+    "english_name": "ChartOfAccountsExtDimensionTypes.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовВидыСубконто.&lt;Имя плана счетов&gt;"
+  },
+  "ChartOfAccountsExtDimensionTypesRowChartOfAccountsName": {
+    "english_name": "ChartOfAccountsExtDimensionTypesRow.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовВидыСубконтоСтрока.&lt;Имя плана счетов&gt;"
+  },
+  "ChartOfAccountsItemFormExtension": {
+    "english_name": "Chart of accounts item form extension",
+    "name": "Расширение формы элемента плана счетов"
+  },
+  "ChartOfAccountsListChartOfAccountsName": {
+    "english_name": "ChartOfAccountsList.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовСписок.&lt;Имя плана счетов&gt;"
+  },
+  "ChartOfAccountsListFormExtension": {
+    "english_name": "Chart of accounts list form extension",
+    "name": "Расширение формы списка плана счетов"
+  },
+  "ChartOfAccountsListTableBoxColumnExtension": {
+    "english_name": "Chart of accounts list table box column extension",
+    "name": "Расширение колонки табличного поля списка плана счетов"
+  },
+  "ChartOfAccountsManagerChartOfAccountsName": {
+    "english_name": "ChartOfAccountsManager.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовМенеджер.&lt;Имя плана счетов&gt;"
+  },
+  "ChartOfAccountsObjectChartOfAccountsName": {
+    "english_name": "ChartOfAccountsObject.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовОбъект.&lt;Имя плана счетов&gt;",
+    "xdto_name": "ChartOfAccountsObject"
+  },
+  "ChartOfAccountsRefChartOfAccountsName": {
+    "english_name": "ChartOfAccountsRef.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовСсылка.&lt;Имя плана счетов&gt;",
+    "xdto_name": "ChartOfAccountsRef"
+  },
+  "ChartOfAccountsSelectionChartOfAccountsName": {
+    "english_name": "ChartOfAccountsSelection.&lt;Chart of accounts name&gt;",
+    "name": "ПланСчетовВыборка.&lt;Имя плана счетов&gt;"
+  },
+  "ChartOfAccountsTextBoxExtension": {
+    "english_name": "Chart of accounts text box extension",
+    "name": "Расширение поля ввода плана счетов"
+  },
+  "ChartOfCalculationTypesListChartOfCalculationTypesName": {
+    "english_name": "ChartOfCalculationTypesList.&lt;Chart of calculation types name&gt;",
+    "name": "ПланВидовРасчетаСписок.&lt;Имя плана видов расчета&gt;"
+  },
+  "ChartOfCalculationTypesManagerChartOfCalculationTypesName": {
+    "english_name": "ChartOfCalculationTypesManager.&lt;Chart of calculation types name&gt;",
+    "name": "ПланВидовРасчетаМенеджер.&lt;Имя плана видов расчета&gt;"
+  },
+  "ChartOfCalculationTypesObjectChartOfCalculationTypesName": {
+    "english_name": "ChartOfCalculationTypesObject.&lt;Chart of calculation types name&gt;",
+    "name": "ПланВидовРасчетаОбъект.&lt;Имя плана видов расчета&gt;",
+    "xdto_name": "ChartOfCalculationTypesObject"
+  },
+  "ChartOfCalculationTypesRefChartOfCalculationTypesName": {
+    "english_name": "ChartOfCalculationTypesRef.&lt;Chart of calculation types name&gt;",
+    "name": "ПланВидовРасчетаСсылка.&lt;Имя плана видов расчета&gt;",
+    "xdto_name": "ChartOfCalculationTypesRef"
+  },
+  "ChartOfCalculationTypesSelectionChartOfCalculationTypesName": {
+    "english_name": "ChartOfCalculationTypesSelection.&lt;Chart of calculation types name&gt;",
+    "name": "ПланВидовРасчетаВыборка.&lt;Имя плана видов расчета&gt;"
+  },
+  "ChartOfCharacteristicTypesListChartOfCharacteristicTypesName": {
+    "english_name": "ChartOfCharacteristicTypesList.&lt;Chart of characteristic types name&gt;",
+    "name": "ПланВидовХарактеристикСписок.&lt;Имя плана видов характеристик&gt;"
+  },
+  "ChartOfCharacteristicTypesManagerChartOfCharacteristicTypesName": {
+    "english_name": "ChartOfCharacteristicTypesManager.&lt;Chart of characteristic types name&gt;",
+    "name": "ПланВидовХарактеристикМенеджер.&lt;Имя плана видов характеристик&gt;"
+  },
+  "ChartOfCharacteristicTypesObjectChartOfCharacteristicTypesName": {
+    "english_name": "ChartOfCharacteristicTypesObject.&lt;Chart of characteristic types name&gt;",
+    "name": "ПланВидовХарактеристикОбъект.&lt;Имя плана видов характеристик&gt;",
+    "xdto_name": "ChartOfCharacteristicTypesObject"
+  },
+  "ChartOfCharacteristicTypesRefChartOfCharacteristicTypesName": {
+    "english_name": "ChartOfCharacteristicTypesRef.&lt;Chart of characteristic types name&gt;",
+    "name": "ПланВидовХарактеристикСсылка.&lt;Имя плана видов характеристик&gt;",
+    "xdto_name": "ChartOfCharacteristicTypesRef"
+  },
+  "ChartOfCharacteristicTypesSelectionChartOfCharacteristicTypesName": {
+    "english_name": "ChartOfCharacteristicTypesSelection.&lt;Chart of characteristic types name&gt;",
+    "name": "ПланВидовХарактеристикВыборка.&lt;Имя плана видов характеристик&gt;"
+  },
+  "ChartOrientation": {
+    "xdto_name": "ChartOrientation"
+  },
+  "ChartPlotAreaPlacement": {
+    "xdto_name": "ChartPlotAreaPlacement"
+  },
+  "ChartPointsAxisValuesSource": {
+    "xdto_name": "ChartPointsAxisValuesSource"
+  },
+  "ChartPointsConnectionType": {
+    "xdto_name": "ChartPointsConnectionType"
+  },
+  "ChartReferenceBand": {
+    "xdto_name": "ChartReferenceBand"
+  },
+  "ChartReferenceBandBorderPosition": {
+    "xdto_name": "ChartReferenceBandBorderPosition"
+  },
+  "ChartReferenceBands": {
+    "xdto_name": "ChartReferenceBands"
+  },
+  "ChartReferenceLine": {
+    "xdto_name": "ChartReferenceLine"
+  },
+  "ChartReferenceLinePosition": {
+    "xdto_name": "ChartReferenceLinePosition"
+  },
+  "ChartReferenceLines": {
+    "xdto_name": "ChartReferenceLines"
+  },
+  "ChartScale": {
+    "xdto_name": "ChartScale"
+  },
+  "ChartScaleLabelLocation": {
+    "xdto_name": "ChartScaleLabelPosition"
+  },
+  "ChartScaleLocation": {
+    "xdto_name": "ChartScalePosition"
+  },
+  "ChartScaleMarkLocation": {
+    "xdto_name": "ChartScaleMarkPosition"
+  },
+  "ChartScaleTitlePlacement": {
+    "xdto_name": "ChartScaleTitlePlacement"
+  },
+  "ChartScaleTitleTextSource": {
+    "xdto_name": "ChartScaleTitleTextMode"
+  },
+  "ChartSelectionMode": {
+    "xdto_name": "ChartSelectionMode"
+  },
+  "ChartSemitransparencyMode": {
+    "xdto_name": "ChartSemitransparencyMode"
+  },
+  "ChartSeriesGraphicalRepresentationType": {
+    "xdto_name": "ChartSeriesVisualType"
+  },
+  "ChartSeriesOrderInLegend": {
+    "xdto_name": "ChartSeriesOrderInLegend"
+  },
+  "ChartSeriesStackType": {
+    "xdto_name": "ChartSeriesAddType"
+  },
+  "ChartSpaceMode": {
+    "xdto_name": "ChartSpaceMode"
+  },
+  "ChartSplineMode": {
+    "xdto_name": "ChartSplineMode"
+  },
+  "ChartTitleAreaPlacement": {
+    "xdto_name": "ChartTitleAreaPlacement"
+  },
+  "ChartTrendLineApproximationType": {
+    "english_name": "ChartTrendlineApproximationType",
+    "xdto_name": "ChartTrendlineApproximationType"
+  },
+  "ChartTrendline": {
+    "xdto_name": "ChartTrendline"
+  },
+  "ChartTrendlineFactor": {
+    "xdto_name": "ChartTrendlineFactor"
+  },
+  "ChartTrendlines": {
+    "xdto_name": "ChartTrendlines"
+  },
+  "ChartType": {
+    "xdto_name": "ChartType"
+  },
+  "ChartValueEditState": {
+    "xdto_name": "ChartValueEditState"
+  },
+  "ChartValuesBySeriesConnectionType": {
+    "xdto_name": "ChartValuesBySeriesConnectionType"
+  },
+  "ChartValuesEditMode": {
+    "xdto_name": "ChartValuesEditMode"
+  },
+  "ChartValuesToolTipFillType": {
+    "xdto_name": "ChartValuesToolTipFillType"
+  },
+  "ChartsViewSettings": {
+    "xdto_name": "ChartsViewSettings"
+  },
+  "ChoiceDataGetModeOnInputByString": {
+    "xdto_name": "ChoiceDataGettingModeOnInputByString"
+  },
+  "ClientApplicationFormExtensionForBusinessProcesses": {
+    "english_name": "Client application form extension for business processes",
+    "name": "Расширение формы клиентского приложения для бизнес-процесса"
+  },
+  "ClientApplicationFormExtensionForCatalogs": {
+    "english_name": "Client application form extension for catalogs",
+    "name": "Расширение формы клиентского приложения для справочника"
+  },
+  "ClientApplicationFormExtensionForChartOfCharacteristicsTypes": {
+    "english_name": "Client application form extension for chart of characteristics types",
+    "name": "Расширение формы клиентского приложения для плана видов характеристик"
+  },
+  "ClientApplicationFormExtensionForConstants": {
+    "english_name": "Client application form extension for constants",
+    "name": "Расширение формы клиентского приложения для констант"
+  },
+  "ClientApplicationFormExtensionForDocuments": {
+    "english_name": "Client application form extension for documents",
+    "name": "Расширение формы клиентского приложения для документа"
+  },
+  "ClientApplicationFormExtensionForDynamicLists": {
+    "english_name": "Client application form extension for dynamic lists",
+    "name": "Расширение формы клиентского приложения для динамического списка"
+  },
+  "ClientApplicationFormExtensionForInformationRegisterRecords": {
+    "english_name": "Client application form extension for information register records",
+    "name": "Расширение формы клиентского приложения для записи регистра сведений"
+  },
+  "ClientApplicationFormExtensionForObjects": {
+    "english_name": "Client application form extension for objects",
+    "name": "Расширение формы клиентского приложения для объектов"
+  },
+  "ClientApplicationFormExtensionForProcessings": {
+    "english_name": "Client application form extension for processings",
+    "name": "Расширение формы клиентского приложения для обработки"
+  },
+  "ClientApplicationFormExtensionForRecordSet": {
+    "english_name": "Managed form extension for record set",
+    "name": "Расширение формы клиентского приложения для набора записей"
+  },
+  "ClientApplicationFormExtensionForReports": {
+    "english_name": "Client application form extension for reports",
+    "name": "Расширение формы клиентского приложения для отчета"
+  },
+  "ClientApplicationFormExtensionForSettingsComposer": {
+    "english_name": "Client application form extension for settings composer",
+    "name": "Расширение формы клиентского приложения для компоновщика настроек"
+  },
+  "ClientApplicationFormExtensionForTasks": {
+    "english_name": "Managed form extension for tasks",
+    "name": "Расширение формы клиентского приложения для задачи"
+  },
+  "ClusterizationMethod": {
+    "xdto_name": "ClusterizationMethod"
+  },
+  "CommandModule": {
+    "english_name": "Command module",
+    "name": "Модуль команды"
+  },
+  "ComparisonType": {
+    "xdto_name": "ComparisonType"
+  },
+  "ComputerAssociationParameters": {
+    "english_name": "LicenseAcquisitionComputerFingerprintParameters"
+  },
+  "ConditionalAppearanceTableBoxExtension": {
+    "english_name": "Conditional appearance table box extension",
+    "name": "Расширение табличного поля условного оформления"
+  },
+  "ConstantFormExtension": {
+    "english_name": "Constant form extension",
+    "name": "Расширение формы констант"
+  },
+  "ConstantManagerConstantName": {
+    "english_name": "ConstantManager.&lt;Constant Name&gt;",
+    "name": "КонстантаМенеджер.&lt;Имя константы&gt;"
+  },
+  "ConstantValueKeyConstantName": {
+    "english_name": "ConstantValueKey.&lt;Constant name&gt;",
+    "name": "КонстантаКлючЗначения.&lt;Имя константы&gt;"
+  },
+  "ConstantValueManagerConstantName": {
+    "english_name": "ConstantValueManager.&lt;Constant name&gt;",
+    "name": "КонстантаМенеджерЗначения.&lt;Имя константы&gt;",
+    "xdto_name": "ConstantValueManager"
+  },
+  "ContactAccount": {
+    "xdto_name": "ContactAccount"
+  },
+  "ContactData": {
+    "xdto_name": "ContactData"
+  },
+  "ContactDataItem": {
+    "xdto_name": "ContactDataElement"
+  },
+  "ContactDataItemInstantMessaging": {
+    "xdto_name": "ContactDataElementInstantMessaging"
+  },
+  "ControlBorderType": {
+    "xdto_name": "ControlBorderType"
+  },
+  "CopyDatabaseUseVariant": {
+    "name": "ВариантИспользованииБазыДанныхКопии"
+  },
+  "DataAnalysisAssociationRulesOrderType": {
+    "xdto_name": "DataAnalysisAssociationRulesOrderType"
+  },
+  "DataAnalysisColumnListTableBoxExtension": {
+    "english_name": "Data analysis column list table box extension",
+    "name": "Расширение табличного поля списка колонок анализа данных"
+  },
+  "DataAnalysisColumnTypeAssociationRules": {
+    "xdto_name": "DataAnalysisColumnTypeAssociationRules"
+  },
+  "DataAnalysisColumnTypeClusterization": {
+    "xdto_name": "DataAnalysisColumnTypeClusterization"
+  },
+  "DataAnalysisColumnTypeDecisionTree": {
+    "xdto_name": "DataAnalysisColumnTypeDecisionTree"
+  },
+  "DataAnalysisColumnTypeSequentialPatterns": {
+    "xdto_name": "DataAnalysisColumnTypeSequentialPatterns"
+  },
+  "DataAnalysisColumnTypeSummaryStatistics": {
+    "xdto_name": "DataAnalysisColumnTypeSummaryStatistics"
+  },
+  "DataAnalysisDistanceMetricType": {
+    "xdto_name": "DataAnalysisDistanceMetricType"
+  },
+  "DataAnalysisNumericValueUseType": {
+    "xdto_name": "DataAnalysisNumericValueUseType"
+  },
+  "DataAnalysisParameterListTableBoxExtension": {
+    "english_name": "Data analysis parameter list table box extension",
+    "name": "Расширение табличного поля списка параметров анализа данных"
+  },
+  "DataAnalysisResultTableFillType": {
+    "xdto_name": "DataAnalysisResultTableFillType"
+  },
+  "DataAnalysisSequentialPatternsOrderType": {
+    "xdto_name": "DataAnalysisSequentialPatternsOrderType"
+  },
+  "DataAnalysisStandardizationType": {
+    "xdto_name": "DataAnalysisStandardizationType"
+  },
+  "DataAnalysisTimeIntervalUnitType": {
+    "xdto_name": "DataAnalysisTimeIntervalUnitType"
+  },
+  "DataChangeType": {
+    "xdto_name": "DataChangeType"
+  },
+  "DataCompositionAccountingBalanceType": {
+    "xdto_name": "DataCompositionAccountingBalanceType"
+  },
+  "DataCompositionAppearance": {
+    "xdto_name": "Appearance"
+  },
+  "DataCompositionAppearanceField": {
+    "xdto_name": "AppearanceField"
+  },
+  "DataCompositionAppearanceFields": {
+    "xdto_name": "AppearanceFields"
+  },
+  "DataCompositionAppearanceTemplate": {
+    "xdto_name": "AppearanceTemplate"
+  },
+  "DataCompositionAppearanceTemplateArea": {
+    "xdto_name": "AppearanceTemplateArea"
+  },
+  "DataCompositionAppearanceTemplateAreaItem": {
+    "xdto_name": "AppearanceTemplateAreaItem"
+  },
+  "DataCompositionAreaTemplate": {
+    "xdto_name": "AreaTemplate"
+  },
+  "DataCompositionAreaTemplateChartAppearance": {
+    "xdto_name": "ChartAppearance"
+  },
+  "DataCompositionAreaTemplateChartGroupAppearance": {
+    "xdto_name": "ChartGroupAppearance"
+  },
+  "DataCompositionAreaTemplateChartGroupTemplate": {
+    "xdto_name": "ChartGroupTemplate"
+  },
+  "DataCompositionAreaTemplateChartResourceAppearance": {
+    "xdto_name": "ChartResourceAppearance"
+  },
+  "DataCompositionAreaTemplateChartResourceTemplate": {
+    "xdto_name": "ChartResourceTemplate"
+  },
+  "DataCompositionAreaTemplateChartTemplate": {
+    "xdto_name": "ChartTemplate"
+  },
+  "DataCompositionAreaTemplateField": {
+    "xdto_name": "Field"
+  },
+  "DataCompositionAreaTemplateFieldAppearance": {
+    "xdto_name": "FieldAppearance"
+  },
+  "DataCompositionAreaTemplateTableCell": {
+    "xdto_name": "TableCell"
+  },
+  "DataCompositionAreaTemplateTableCellAppearance": {
+    "xdto_name": "TableCellAppearance"
+  },
+  "DataCompositionAreaTemplateTableRow": {
+    "xdto_name": "TableRow"
+  },
+  "DataCompositionAreaTemplateType": {
+    "xdto_name": "DataCompositionAreaTemplateType"
+  },
+  "DataCompositionAttributesPlacement": {
+    "xdto_name": "DataCompositionAttributesPlacement"
+  },
+  "DataCompositionAutoGroupField": {
+    "xdto_name": "GroupItemAuto"
+  },
+  "DataCompositionAutoOrderItem": {
+    "xdto_name": "OrderItemAuto"
+  },
+  "DataCompositionAutoSelectedField": {
+    "xdto_name": "SelectedItemAuto"
+  },
+  "DataCompositionAvailableFieldsTableBoxExtension": {
+    "english_name": "Data composition available fields table box extension",
+    "name": "Расширение табличного поля значений параметров компоновки данных"
+  },
+  "DataCompositionBalanceType": {
+    "xdto_name": "DataCompositionBalanceType"
+  },
+  "DataCompositionChart": {
+    "xdto_name": "StructureItemChart"
+  },
+  "DataCompositionChartGroup": {
+    "xdto_name": "ChartGroup"
+  },
+  "DataCompositionChartGroupOutputParameterValues": {
+    "xdto_name": "ChartGroupOutputParameterValues"
+  },
+  "DataCompositionChartLegendPlacement": {
+    "xdto_name": "DataCompositionChartLegendPlacement"
+  },
+  "DataCompositionChartOutputParameterValues": {
+    "xdto_name": "ChartOutputParameterValues"
+  },
+  "DataCompositionChoiceParameter": {
+    "xdto_name": "ChoiceParameter"
+  },
+  "DataCompositionChoiceParameterLinks": {
+    "xdto_name": "AppearanceTemplateArea"
+  },
+  "DataCompositionChoiceParameters": {
+    "xdto_name": "ChoiceParameters"
+  },
+  "DataCompositionConditionalAppearance": {
+    "xdto_name": "ConditionalAppearance"
+  },
+  "DataCompositionConditionalAppearanceItem": {
+    "xdto_name": "ConditionalAppearanceItem"
+  },
+  "DataCompositionConditionalAppearanceUse": {
+    "xdto_name": "DataCompositionConditionalAppearanceUse"
+  },
+  "DataCompositionDataParameterValues": {
+    "xdto_name": "DataParameterValues"
+  },
+  "DataCompositionDataSetFieldRole": {
+    "xdto_name": "DataSetFieldRole"
+  },
+  "DataCompositionDataSetsLinkType": {
+    "xdto_name": "DataCompositionDataSetsLinkType"
+  },
+  "DataCompositionDetailsAreaParameter": {
+    "xdto_name": "DetailsAreaTemplateParameter"
+  },
+  "DataCompositionDetailsAreaParameterFieldExpression": {
+    "xdto_name": "DetailsAreaTemplateParameterFieldExpression"
+  },
+  "DataCompositionDetailsData": {
+    "xdto_name": "DetailsInformation"
+  },
+  "DataCompositionDetailsFieldValue": {
+    "xdto_name": "FieldValue"
+  },
+  "DataCompositionDetailsProcessDescription": {
+    "xdto_name": "DetailsProcessDescription"
+  },
+  "DataCompositionEditParameters": {
+    "xdto_name": "Appearance"
+  },
+  "DataCompositionExpressionAreaParameter": {
+    "xdto_name": "ExpressionAreaTemplateParameter"
+  },
+  "DataCompositionField": {
+    "xdto_name": "Field"
+  },
+  "DataCompositionFieldDetailsItem": {
+    "xdto_name": "DetailsItemFields"
+  },
+  "DataCompositionFieldPlacement": {
+    "xdto_name": "DataCompositionFieldPlacement"
+  },
+  "DataCompositionFieldsTitleType": {
+    "xdto_name": "DataCompositionFieldsTitleType"
+  },
+  "DataCompositionFilter": {
+    "xdto_name": "Filter"
+  },
+  "DataCompositionFilterItem": {
+    "xdto_name": "FilterItemComparison"
+  },
+  "DataCompositionFilterItemGroup": {
+    "xdto_name": "FilterItemGroup"
+  },
+  "DataCompositionFilterItemsGroupType": {
+    "xdto_name": "DataCompositionFilterItemsGroupType"
+  },
+  "DataCompositionFixation": {
+    "xdto_name": "DataCompositionFixation"
+  },
+  "DataCompositionGroup": {
+    "xdto_name": "StructureItemGroup"
+  },
+  "DataCompositionGroupDetailsItem": {
+    "xdto_name": "DetailsItemGroup"
+  },
+  "DataCompositionGroupField": {
+    "xdto_name": "GroupItemField"
+  },
+  "DataCompositionGroupFields": {
+    "xdto_name": "GroupItems"
+  },
+  "DataCompositionGroupFieldsPlacement": {
+    "xdto_name": "DataCompositionGroupFieldsPlacement"
+  },
+  "DataCompositionGroupOutputParameterValues": {
+    "xdto_name": "GroupOutputParameterValues"
+  },
+  "DataCompositionGroupPlacement": {
+    "xdto_name": "DataCompositionGroupPlacement"
+  },
+  "DataCompositionGroupTemplateType": {
+    "xdto_name": "DataCompositionGroupTemplateType"
+  },
+  "DataCompositionGroupType": {
+    "xdto_name": "DataCompositionGroupType"
+  },
+  "DataCompositionNestedObjectSettings": {
+    "xdto_name": "StructureItemNestedObject"
+  },
+  "DataCompositionOrderExpression": {
+    "xdto_name": "OrderExpression"
+  },
+  "DataCompositionOrderItem": {
+    "xdto_name": "Order"
+  },
+  "DataCompositionOutputParameterValues": {
+    "xdto_name": "CompositionOutputParameterValues"
+  },
+  "DataCompositionParameter": {
+    "xdto_name": "Parameter"
+  },
+  "DataCompositionParameterUse": {
+    "xdto_name": "DataCompositionParameterUse"
+  },
+  "DataCompositionParameterValue": {
+    "xdto_name": "ParameterValue"
+  },
+  "DataCompositionPeriodAdditionType": {
+    "xdto_name": "DataCompositionPeriodAdditionType"
+  },
+  "DataCompositionPeriodType": {
+    "xdto_name": "DataCompositionPeriodType"
+  },
+  "DataCompositionPictureOutputType": {
+    "xdto_name": "DataCompositionPictureOutput"
+  },
+  "DataCompositionResourcesPlacement": {
+    "xdto_name": "DataCompositionResourcesPlacement"
+  },
+  "DataCompositionResourcesPlacementInChart": {
+    "xdto_name": "DataCompositionResourcesPlacementInChart"
+  },
+  "DataCompositionResultItem": {
+    "xdto_name": "DataCompositionResultItem"
+  },
+  "DataCompositionResultItemType": {
+    "xdto_name": "DataCompositionResultItemType"
+  },
+  "DataCompositionResultNestedItemsLayout": {
+    "xdto_name": "DataCompositionResultNestedItemsLayout"
+  },
+  "DataCompositionSchemaCalculatedField": {
+    "xdto_name": "CalculatedField"
+  },
+  "DataCompositionSchemaDataSetField": {
+    "xdto_name": "DataSetFieldField"
+  },
+  "DataCompositionSchemaDataSetFieldFolder": {
+    "xdto_name": "DataSetFieldFolder"
+  },
+  "DataCompositionSchemaDataSetLink": {
+    "xdto_name": "DataSetLink"
+  },
+  "DataCompositionSchemaDataSetObject": {
+    "xdto_name": "DataSetObject"
+  },
+  "DataCompositionSchemaDataSetQuery": {
+    "xdto_name": "DataSetQuery"
+  },
+  "DataCompositionSchemaDataSetUnion": {
+    "xdto_name": "DataSetUnion"
+  },
+  "DataCompositionSchemaFieldTemplate": {
+    "xdto_name": "FieldTemplate"
+  },
+  "DataCompositionSchemaFieldUseRestriction": {
+    "xdto_name": "FieldUseRestriction"
+  },
+  "DataCompositionSchemaGroupTemplate": {
+    "xdto_name": "GroupTemplate"
+  },
+  "DataCompositionSchemaParameter": {
+    "xdto_name": "Parameter"
+  },
+  "DataCompositionSchemaTemplateDescription": {
+    "xdto_name": "TemplateDefinition"
+  },
+  "DataCompositionSchemaTotalField": {
+    "xdto_name": "TotalField"
+  },
+  "DataCompositionSchemaTotalFieldsTemplate": {
+    "xdto_name": "GroupTemplate"
+  },
+  "DataCompositionSelectedField": {
+    "xdto_name": "SelectedItemField"
+  },
+  "DataCompositionSelectedFieldGroup": {
+    "xdto_name": "SelectedItemFolder"
+  },
+  "DataCompositionSelectedFields": {
+    "xdto_name": "Selection"
+  },
+  "DataCompositionSettingsComposer": {
+    "xdto_name": "SettingsComposer"
+  },
+  "DataCompositionSettingsParameterValue": {
+    "xdto_name": "ParameterValue"
+  },
+  "DataCompositionSortDirection": {
+    "xdto_name": "DataCompositionSortDirection"
+  },
+  "DataCompositionSortOutputType": {
+    "xdto_name": "DataCompositionSortOutputType"
+  },
+  "DataCompositionTable": {
+    "xdto_name": "StructureItemTable"
+  },
+  "DataCompositionTableGroup": {
+    "xdto_name": "TableGroup"
+  },
+  "DataCompositionTableGroupOutputParameterValues": {
+    "xdto_name": "TableGroupOutputParameterValues"
+  },
+  "DataCompositionTableOutputParameterValues": {
+    "xdto_name": "TableOutputParameterValues"
+  },
+  "DataCompositionTemplateAreaTemplate": {
+    "xdto_name": "DataCompositionPartTemplate"
+  },
+  "DataCompositionTemplateAreaTemplateDefinition": {
+    "xdto_name": "TemplateDefinition"
+  },
+  "DataCompositionTemplateChart": {
+    "xdto_name": "DataCompositionPartChart"
+  },
+  "DataCompositionTemplateChartBodyTemplate": {
+    "xdto_name": "ChartBodyTemplate"
+  },
+  "DataCompositionTemplateChartGroup": {
+    "xdto_name": "ChartGroup"
+  },
+  "DataCompositionTemplateChartGroupTemplate": {
+    "xdto_name": "ChartGroupTemplate"
+  },
+  "DataCompositionTemplateDataSetField": {
+    "xdto_name": "DataSetField"
+  },
+  "DataCompositionTemplateDataSetLink": {
+    "xdto_name": "DataSetLink"
+  },
+  "DataCompositionTemplateDataSetObject": {
+    "xdto_name": "DataSetObject"
+  },
+  "DataCompositionTemplateDataSetQuery": {
+    "xdto_name": "DataSetQuery"
+  },
+  "DataCompositionTemplateDataSetUnion": {
+    "xdto_name": "DataSetUnion"
+  },
+  "DataCompositionTemplateGroup": {
+    "xdto_name": "DataCompositionPartGroup"
+  },
+  "DataCompositionTemplateGroupingItem": {
+    "xdto_name": "Group"
+  },
+  "DataCompositionTemplateNestedDataSet": {
+    "xdto_name": "DataSetUnion"
+  },
+  "DataCompositionTemplateNestedObject": {
+    "xdto_name": "DataCompositionPartNestedObject"
+  },
+  "DataCompositionTemplateParameterValue": {
+    "xdto_name": "ParameterValue"
+  },
+  "DataCompositionTemplatePeriodAddition": {
+    "xdto_name": "PeriodAddition"
+  },
+  "DataCompositionTemplateRecords": {
+    "xdto_name": "DataCompositionPartRecords"
+  },
+  "DataCompositionTemplateTable": {
+    "xdto_name": "DataCompositionPartTable"
+  },
+  "DataCompositionTemplateTableBodyTemplate": {
+    "xdto_name": "TableBodyTemplate"
+  },
+  "DataCompositionTemplateTableGroup": {
+    "xdto_name": "TableGroup"
+  },
+  "DataCompositionTemplateTableGroupTemplate": {
+    "xdto_name": "TableGroupTemplate"
+  },
+  "DataCompositionTemplateTableRecords": {
+    "xdto_name": "TableRecords"
+  },
+  "DataCompositionTextOutputType": {
+    "xdto_name": "DataCompositionTextOutputType"
+  },
+  "DataCompositionTextPlacementType": {
+    "xdto_name": "DataCompositionTextPlacementType"
+  },
+  "DataCompositionTotalPlacement": {
+    "xdto_name": "DataCompositionTotalPlacement"
+  },
+  "DataCompositionTypeLink": {
+    "xdto_name": "TypeLink"
+  },
+  "DataCompositionUserFieldCase": {
+    "xdto_name": "UserFieldCase"
+  },
+  "DataCompositionUserFieldExpression": {
+    "xdto_name": "UserFieldExpression"
+  },
+  "DataCompositionUserFields": {
+    "xdto_name": "UserFields"
+  },
+  "DataCompositionUserFieldsCaseVariants": {
+    "xdto_name": "Case"
+  },
+  "DataCompositionUserFieldsVariant": {
+    "xdto_name": "CaseItem"
+  },
+  "DataLineChangeType": {
+    "xdto_name": "DataLineChangeType"
+  },
+  "DataProcessorFormExtension": {
+    "english_name": "Data processor form extension",
+    "name": "Расширение формы обработки"
+  },
+  "DataProcessorManagerDataProcessorName": {
+    "english_name": "DataProcessorManager.&lt;Data processor name&gt;",
+    "name": "ОбработкаМенеджер.&lt;Имя обработки&gt;"
+  },
+  "DataProcessorObjectDataProcessorName": {
+    "english_name": "DataProcessorObject.&lt;Data processor name&gt;",
+    "name": "ОбработкаОбъект.&lt;Имя обработки&gt;"
+  },
+  "DateFractions": {
+    "xdto_name": "DateFractions"
+  },
+  "DateQualifiers": {
+    "xdto_name": "DateQualifiers"
+  },
+  "DecisionTreeSimplificationType": {
+    "xdto_name": "DecisionTreeSimplificationType"
+  },
+  "DelayedSpeechToTextID": {
+    "english_name": "SpeechToTextDelayedID",
+    "xdto_name": "SpeechToTextDelayedID"
+  },
+  "DeliverableNotificationSubscriberID": {
+    "xdto_name": "DeliverableNotificationSubscriberID"
+  },
+  "Dendrogram": {
+    "xdto_name": "Dendrogram"
+  },
+  "DendrogramOrientation": {
+    "xdto_name": "DendrogramOrientation"
+  },
+  "DendrogramScaleKeeping": {
+    "xdto_name": "DendrogramScaleKeeping"
+  },
+  "DisplacingCalculationTypesNameOfChartOfCalculationTypes": {
+    "english_name": "DisplacingCalculationTypes.&lt;Chart of calculation types name&gt;",
+    "name": "ВытесняющиеВидыРасчета.&lt;Имя плана видов расчета&gt;"
+  },
+  "DisplacingCalculationTypesRowNameOfChartOfCalculationTypes": {
+    "english_name": "DisplacingCalculationTypesRow.&lt;Chart of calculation types name&gt;",
+    "name": "ВытесняющиеВидыРасчетаСтрока.&lt;Имя плана видов расчета&gt;"
+  },
+  "DocumentFormExtension": {
+    "english_name": "Document form extension",
+    "name": "Расширение формы документа"
+  },
+  "DocumentJournalFormExtension": {
+    "english_name": "Document journal form extension",
+    "name": "Расширение формы журнала документов"
+  },
+  "DocumentJournalListDocumentJournalName": {
+    "english_name": "DocumentJournalList.&lt;Document journal name&gt;",
+    "name": "ЖурналДокументовСписок.&lt;Имя журнала документов&gt;"
+  },
+  "DocumentJournalManagerDocumentJournalName": {
+    "english_name": "DocumentJournalManager.&lt;Document journal name&gt;",
+    "name": "ЖурналДокументовМенеджер.&lt;Имя журнала документов&gt;"
+  },
+  "DocumentJournalSelectionDocumentJournalName": {
+    "english_name": "DocumentJournalSelection.&lt;Document journal name&gt;",
+    "name": "ЖурналДокументовВыборка.&lt;Имя журнала&gt;"
+  },
+  "DocumentJournalTableBoxColumnExtension": {
+    "english_name": "Document journal table box column extension",
+    "name": "Расширение колонки табличного поля журнала документов"
+  },
+  "DocumentJournalTableBoxExtension": {
+    "english_name": "Document journal table box extension",
+    "name": "Расширение табличного поля журнала документов"
+  },
+  "DocumentListDocumentName": {
+    "english_name": "DocumentList.&lt;Document name&gt;",
+    "name": "ДокументСписок.&lt;Имя документа&gt;"
+  },
+  "DocumentListFormExtension": {
+    "english_name": "Document list form extension",
+    "name": "Расширение формы списка документов"
+  },
+  "DocumentListTableBoxColumnExtension": {
+    "english_name": "Document list table box column extension",
+    "name": "Расширение колонки табличного поля списка документов"
+  },
+  "DocumentListTableBoxExtension": {
+    "english_name": "Document list table box extension",
+    "name": "Расширение табличного поля списка документов"
+  },
+  "DocumentManagerDocumentName": {
+    "english_name": "DocumentManager.&lt;Document name&gt;",
+    "name": "ДокументМенеджер.&lt;Имя документа&gt;"
+  },
+  "DocumentObjectDocumentName": {
+    "english_name": "DocumentObject.&lt;Document name&gt;",
+    "name": "ДокументОбъект.&lt;Имя документа&gt;",
+    "xdto_name": "DocumentObject"
+  },
+  "DocumentRefDocumentName": {
+    "english_name": "DocumentRef.&lt;Document name&gt;",
+    "name": "ДокументСсылка.&lt;Имя документа&gt;",
+    "xdto_name": "DocumentRef"
+  },
+  "DocumentScanningPage": {
+    "xdto_name": "DocumentScanningPage"
+  },
+  "DocumentScanningParameters": {
+    "xdto_name": "DocumentScanningParameters"
+  },
+  "DocumentScanningQualityCheck": {
+    "english_name": "DocumentScanningCheckingQuality"
+  },
+  "DocumentScanningQualityParameters": {
+    "xdto_name": "DocumentScanningQualityParameters"
+  },
+  "DocumentSelectionDocumentName": {
+    "english_name": "DocumentSelection.&lt;Document name&gt;",
+    "name": "ДокументВыборка.&lt;Имя документа&gt;"
+  },
+  "DrawingSelectionShowMode": {
+    "xdto_name": "DrawingSelectionShowMode"
+  },
+  "EnumListEnumName": {
+    "english_name": "EnumList.&lt;Enum name&gt;",
+    "name": "ПеречислениеСписок.&lt;ИмяПеречисления&gt;"
+  },
+  "EnumListTableBoxExtension": {
+    "english_name": "Enum list table box extension",
+    "name": "Расширение табличного поля списка перечисления"
+  },
+  "EnumManagerEnumerationName": {
+    "english_name": "EnumManager.&lt;Enumeration name&gt;",
+    "name": "ПеречислениеМенеджер.&lt;Имя перечисления&gt;"
+  },
+  "EnumRefEnumerationName": {
+    "english_name": "EnumRef.&lt;Enumeration name&gt;",
+    "name": "ПеречислениеСсылка.&lt;Имя перечисления&gt;"
+  },
+  "EnumTextBoxExtension": {
+    "english_name": "Enum text box extension",
+    "name": "Расширение поля ввода перечисления"
+  },
+  "EnumerationListFormExtension": {
+    "english_name": "Enumeration list form extension",
+    "name": "Расширение формы списка перечисления"
+  },
+  "ErrorCategory": {
+    "xdto_name": "ErrorCategory"
+  },
+  "ErrorMessageDisplayVariant": {
+    "xdto_name": "ErrorMessageDisplayVariant"
+  },
+  "ErrorReportingMode": {
+    "xdto_name": "ErrorInfoReportingMode"
+  },
+  "ExchangePlanListExchangePlanName": {
+    "english_name": "ExchangePlanList.&lt;Exchange plan name&gt;",
+    "name": "ПланОбменаСписок.&lt;Имя плана обмена&gt;"
+  },
+  "ExchangePlanManagerExchangePlanName": {
+    "english_name": "ExchangePlanManager.&lt;Exchange plan name&gt;",
+    "name": "ПланОбменаМенеджер.&lt;Имя плана обмена&gt;"
+  },
+  "ExchangePlanObjectExchangePlanName": {
+    "english_name": "ExchangePlanObject.&lt;Exchange plan name&gt;",
+    "name": "ПланОбменаОбъект.&lt;Имя плана обмена&gt;",
+    "xdto_name": "ExchangePlanObject"
+  },
+  "ExchangePlanRefExchangePlanName": {
+    "english_name": "ExchangePlanRef.&lt;Exchange plan name&gt;",
+    "name": "ПланОбменаСсылка.&lt;Имя плана обмена&gt;",
+    "xdto_name": "ExchangePlanRef"
+  },
+  "ExchangePlanSelectionNameOfTheExchangePlan": {
+    "english_name": "ExchangePlanSelection.&lt;Exchange plan name&gt;",
+    "name": "ПланОбменаВыборка.&lt;Имя плана обмена&gt;"
+  },
+  "ExtensionForControlsLocatedInAForm": {
+    "english_name": "Extension for controls located in a form",
+    "name": "Расширение элементов управления, расположенных в форме"
+  },
+  "ExtensionForControlsLocatedInASpreadsheetDocumentField": {
+    "english_name": "Extension for controls located in a spreadsheet document field",
+    "name": "Расширение элементов управления, расположенных в поле табличного документа"
+  },
+  "ExtensionForControlsLocatedInATableBox": {
+    "english_name": "Extension for controls located in a table box",
+    "name": "Расширение элементов управления, расположенных в табличном поле"
+  },
+  "ExtensionOfTheAccountingRegisterRecordsetTableBoxColumn": {
+    "english_name": "Extension of the accounting register recordset table box column",
+    "name": "Расширение колонки набора записей регистра бухгалтерии"
+  },
+  "ExtensionOfTheAccumulationRegisterRecordsetTableBoxColumn": {
+    "english_name": "Extension of the accumulation register recordset table box column",
+    "name": "Расширение колонки набора записей регистра накопления"
+  },
+  "ExtensionOfTheCalculationRegisterRecordsetTableBoxColumn": {
+    "english_name": "Extension of the calculation register recordset table box column",
+    "name": "Расширение колонки набора записей регистра расчета"
+  },
+  "ExtensionOfTheInformationRegisterRecordsetTableBoxColumn": {
+    "english_name": "Extension of the information register recordset table box column",
+    "name": "Расширение колонки набора записей регистра сведений"
+  },
+  "ExternalConnection": {
+    "english_name": "External connection",
+    "name": "Внешнее соединение"
+  },
+  "ExternalDataSourceCubeDimensionTableManagerExternalSourceNameCubeNameDimensionTableName": {
+    "english_name": "ExternalDataSourceCubeDimensionTableManager.&lt;External source name&gt;.&lt;Cube name&gt;.&lt;Dimension table name&gt;",
+    "name": "ВнешнийИсточникДанныхКубТаблицаИзмеренияМенеджер.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;.&lt;Имя таблицы измерения&gt;"
+  },
+  "ExternalDataSourceCubeDimensionTableObjectExternalSourceNameCubeNameDimensionTableName": {
+    "english_name": "ExternalDataSourceCubeDimensionTableObject.&lt;External source name&gt;.&lt;Cube name&gt;.&lt;Dimension table name&gt;",
+    "name": "ВнешнийИсточникДанныхКубТаблицаИзмеренияОбъект.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;.&lt;Имя таблицы измерения&gt;"
+  },
+  "ExternalDataSourceCubeDimensionTableRefExternalSourceNameCubeNameDimensionTableName": {
+    "english_name": "ExternalDataSourceCubeDimensionTableRef.&lt;External source name&gt;.&lt;Cube name&gt;.&lt;Dimension table name&gt;",
+    "name": "ВнешнийИсточникДанныхКубТаблицаИзмеренияСсылка.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;.&lt;Имя таблицы измерения&gt;",
+    "xdto_name": "ExternalDataSourceCubeDimensionTableRef"
+  },
+  "ExternalDataSourceCubeDimensionsTablesManagerExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeDimensionsTablesManager.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубТаблицыИзмеренийМенеджер.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;"
+  },
+  "ExternalDataSourceCubeManagerExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeManager.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубМенеджер.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;"
+  },
+  "ExternalDataSourceCubeRecordExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeRecord.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубЗапись.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;"
+  },
+  "ExternalDataSourceCubeRecordKeyExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeRecordKey.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубКлючЗаписи.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;"
+  },
+  "ExternalDataSourceCubeRecordManagerExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeRecordManager.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубМенеджерЗаписи.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;"
+  },
+  "ExternalDataSourceCubeRecordSetExternalSourceNameCubeName": {
+    "english_name": "ExternalDataSourceCubeRecordSet.&lt;External source name&gt;.&lt;Cube name&gt;",
+    "name": "ВнешнийИсточникДанныхКубНаборЗаписей.&lt;Имя внешнего источника&gt;.&lt;Имя куба&gt;",
+    "xdto_name": "ExternalDataSourceCubeRecordSet"
+  },
+  "ExternalDataSourceCubesManagerExternalSourceName": {
+    "english_name": "ExternalDataSourceCubesManager.&lt;External source name&gt;",
+    "name": "ВнешнийИсточникДанныхКубыМенеджер.&lt;Имя внешнего источника&gt;"
+  },
+  "ExternalDataSourceManagerNameOfExternalSource": {
+    "english_name": "ExternalDataSourceManager.&lt;External source name&gt;",
+    "name": "ВнешнийИсточникДанныхМенеджер.&lt;Имя внешнего источника&gt;"
+  },
+  "ExternalDataSourceTableManagerExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableManager.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаМенеджер.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;"
+  },
+  "ExternalDataSourceTableObjectExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableObject.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаОбъект.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;",
+    "xdto_name": "ExternalDataSourceTableObject"
+  },
+  "ExternalDataSourceTableRecordKeyExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableRecordKey.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаКлючЗаписи.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;"
+  },
+  "ExternalDataSourceTableRecordManagerExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableRecordManager.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаМенеджерЗаписи.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;"
+  },
+  "ExternalDataSourceTableRecordNameOfExternalSourceNameOfTableOfExternalDataSource": {
+    "english_name": "ExternalDataSourceTableRecord.&lt;External source name&gt;.&lt;Table of external data source name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаЗапись.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;"
+  },
+  "ExternalDataSourceTableRecordSetExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableRecordSet.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаНаборЗаписей.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;",
+    "xdto_name": "ExternalDataSourceRecordSet"
+  },
+  "ExternalDataSourceTableRefExternalSourceNameExternalDataSourceTableName": {
+    "english_name": "ExternalDataSourceTableRef.&lt;External source name&gt;.&lt;External data source table name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицаСсылка.&lt;Имя внешнего источника&gt;.&lt;Имя таблицы внешнего источника данных&gt;",
+    "xdto_name": "ExternalDataSourceTableRef"
+  },
+  "ExternalDataSourceTablesManagerExternalSourceName": {
+    "english_name": "ExternalDataSourceTablesManager.&lt;External source name&gt;",
+    "name": "ВнешнийИсточникДанныхТаблицыМенеджер.&lt;Имя внешнего источника&gt;"
+  },
+  "FilterCriterionFormExtension": {
+    "english_name": "Filter criterion form extension",
+    "name": "Расширение формы критерия отбора"
+  },
+  "FilterCriterionListCriterionName": {
+    "english_name": "FilterCriterionList.&lt;Criterion name&gt;",
+    "name": "КритерийОтбораСписок.&lt;Имя критерия&gt;"
+  },
+  "FilterCriterionManagerCriterionName": {
+    "english_name": "FilterCriterionManager.&lt;Criterion name&gt;",
+    "name": "КритерийОтбораМенеджер.&lt;Имя критерия&gt;"
+  },
+  "FilterTableBoxExtension": {
+    "english_name": "Filter table box extension",
+    "name": "Расширение табличного поля отбора"
+  },
+  "FixedArray": {
+    "xdto_name": "FixedArray"
+  },
+  "FixedMap": {
+    "xdto_name": "FixedMap"
+  },
+  "FixedStructure": {
+    "xdto_name": "FixedStructure"
+  },
+  "FixingInTable": {
+    "xdto_name": "FixedInTable"
+  },
+  "Font": {
+    "xdto_name": "Font"
+  },
+  "FormDecorationExtensionForALabel": {
+    "english_name": "Form decoration extension for a label",
+    "name": "Расширение декорации формы для надписи"
+  },
+  "FormDecorationExtensionForAPicture": {
+    "english_name": "Form decoration extension for a picture",
+    "name": "Расширение декорации формы для картинки"
+  },
+  "FormExtensionForAHTMLDocumentField": {
+    "english_name": "Form extension for a HTML document field",
+    "name": "Расширение поля формы для поля HTML-документа"
+  },
+  "FormExtensionForAPDFDocumentField": {
+    "english_name": "Form extension for a PDF document field",
+    "name": "Расширение поля формы для поля PDF-документа"
+  },
+  "FormFieldExtensionForACalendarField": {
+    "english_name": "Form field extension for a calendar field",
+    "name": "Расширение поля формы для поля календаря"
+  },
+  "FormFieldExtensionForAChartField": {
+    "english_name": "Form field extension for a chart field",
+    "name": "Расширение поля формы для поля диаграммы"
+  },
+  "FormFieldExtensionForACheckBoxField": {
+    "english_name": "Form field extension for a check box field",
+    "name": "Расширение поля формы для поля флажка"
+  },
+  "FormFieldExtensionForADendrogramField": {
+    "english_name": "Form field extension for a dendrogram field",
+    "name": "Расширение поля формы для поля дендрограммы"
+  },
+  "FormFieldExtensionForAFormattedDocument": {
+    "english_name": "Form field extension for a formatted document",
+    "name": "Расширение поля формы для поля форматированного документа"
+  },
+  "FormFieldExtensionForAGanttChartField": {
+    "english_name": "Form field extension for a Gantt chart field",
+    "name": "Расширение поля формы для поля диаграммы Ганта"
+  },
+  "FormFieldExtensionForAGeographicalSchemaField": {
+    "english_name": "Form field extension for a geographical schema field",
+    "name": "Расширение поля формы для поля географической схемы"
+  },
+  "FormFieldExtensionForAGraphicalSchemaField": {
+    "english_name": "Form field extension for a graphical schema field",
+    "name": "Расширение поля формы для поля графической схемы"
+  },
+  "FormFieldExtensionForALabelField": {
+    "english_name": "Form field extension for a label field",
+    "name": "Расширение поля формы для поля надписи"
+  },
+  "FormFieldExtensionForAPeriodField": {
+    "english_name": "Form field extension for a period field",
+    "name": "Расширение поля формы для поля периода"
+  },
+  "FormFieldExtensionForAPictureField": {
+    "english_name": "Form field extension for a picture field",
+    "name": "Расширение поля формы для поля картинки"
+  },
+  "FormFieldExtensionForAPlanner": {
+    "english_name": "Form field extension for a planner",
+    "name": "Расширение поля формы для поля планировщика"
+  },
+  "FormFieldExtensionForAProgressBarField": {
+    "english_name": "Form field extension for a progress bar field",
+    "name": "Расширение поля формы для поля индикатора"
+  },
+  "FormFieldExtensionForARadioButtonField": {
+    "english_name": "Form field extension for a radio button field",
+    "name": "Расширение поля формы для поля переключателя"
+  },
+  "FormFieldExtensionForASpreadsheetDocumentField": {
+    "english_name": "Form field extension for a spreadsheet document field",
+    "name": "Расширение поля формы для поля табличного документа"
+  },
+  "FormFieldExtensionForATextBox": {
+    "english_name": "Form field extension for a text box",
+    "name": "Расширение поля формы для поля ввода"
+  },
+  "FormFieldExtensionForATextDocument": {
+    "english_name": "Form field extension for a text document",
+    "name": "Расширение поля формы для поля текстового документа"
+  },
+  "FormFieldExtensionForATrackBarField": {
+    "english_name": "Form field extension for a track bar field",
+    "name": "Расширение поля формы для поля полосы регулирования"
+  },
+  "FormGroupExtensionForAButtonGroup": {
+    "english_name": "Form group extension for a button group",
+    "name": "Расширение группы формы для группы кнопок"
+  },
+  "FormGroupExtensionForACommandBar": {
+    "english_name": "Form group extension for a command bar",
+    "name": "Расширение группы формы для командной панели"
+  },
+  "FormGroupExtensionForAGroupOfColumns": {
+    "english_name": "Form group extension for a group of columns",
+    "name": "Расширение группы формы для группы колонок"
+  },
+  "FormGroupExtensionForAPage": {
+    "english_name": "Form group extension for a page",
+    "name": "Расширение группы формы для страницы"
+  },
+  "FormGroupExtensionForAPopup": {
+    "english_name": "Form group extension for a popup",
+    "name": "Расширение группы формы для подменю"
+  },
+  "FormGroupExtensionForAUsualGroup": {
+    "english_name": "Form group extension for a usual group",
+    "name": "Расширение группы формы для обычной группы"
+  },
+  "FormGroupExtensionForPages": {
+    "english_name": "Form group extension for pages",
+    "name": "Расширение группы формы для страниц"
+  },
+  "FormItemAdditionExtensionForSearchControl": {
+    "english_name": "Form item addition extension for search control",
+    "name": "Расширение дополнения элемента формы для отображения управления поиском"
+  },
+  "FormItemAdditionExtensionForSearchString": {
+    "english_name": "Form item addition extension for search string",
+    "name": "Расширение дополнения элемента формы для отображения строки поиска"
+  },
+  "FormItemAdditionExtensionForViewStatus": {
+    "english_name": "Form item addition extension for view status",
+    "name": "Расширение дополнения элемента формы для отображения состояния просмотра"
+  },
+  "FormTableExtensionForDataCompositionAvailableFields": {
+    "english_name": "Form table extension for data composition available fields",
+    "name": "Расширение таблицы формы для доступных полей компоновки данных"
+  },
+  "FormTableExtensionForDataCompositionConditionalAppearance": {
+    "english_name": "Form table extension for data composition conditional appearance",
+    "name": "Расширение таблицы формы для условного оформления компоновки данных"
+  },
+  "FormTableExtensionForDataCompositionFilter": {
+    "english_name": "Form table extension for data composition filter",
+    "name": "Расширение таблицы формы для отбора компоновки данных"
+  },
+  "FormTableExtensionForDataCompositionParameterValues": {
+    "english_name": "Form table extension for data composition parameter values",
+    "name": "Расширение таблицы формы для значений параметров компоновки данных"
+  },
+  "FormTableExtensionForDataCompositionUserSettings": {
+    "english_name": "Form table extension for data composition user settings",
+    "name": "Расширение таблицы формы для пользовательских настроек компоновки данных"
+  },
+  "FormTableExtensionForDynamicList": {
+    "english_name": "Form table extension for dynamic list",
+    "name": "Расширение таблицы формы для динамического списка"
+  },
+  "FormTableExtensionForTabularSections": {
+    "english_name": "Form table extension for tabular sections",
+    "name": "Расширение таблицы формы для табличных частей"
+  },
+  "FormTableExtensionForValueTable": {
+    "english_name": "Form table extension for value table",
+    "name": "Расширение таблицы формы для таблицы значений"
+  },
+  "FormattedDocument": {
+    "xdto_name": "FormattedDocument"
+  },
+  "FormattedDocumentFileType": {
+    "xdto_name": "FormattedDocumentFileType"
+  },
+  "FormattedDocumentRange": {
+    "xdto_name": "FormattedDocumentRange"
+  },
+  "FormattedString": {
+    "xdto_name": "FormattedString"
+  },
+  "FullTextMode": {
+    "english_name": "FullTextSearchMode"
+  },
+  "FullTextSearchOnInputByString": {
+    "xdto_name": "FullTextSearchOnInputByString"
+  },
+  "GanttChart": {
+    "xdto_name": "GanttChart"
+  },
+  "GanttChartIntervalRepresentation": {
+    "xdto_name": "GanttChartIntervalRepresentation"
+  },
+  "GanttChartIntervalTextRepresentation": {
+    "xdto_name": "GanttChartIntervalTextRepresentation"
+  },
+  "GanttChartIntervalsSelectionMode": {
+    "xdto_name": "GanttChartIntervalsSelectionMode"
+  },
+  "GanttChartLinkType": {
+    "xdto_name": "GanttChartLinkType"
+  },
+  "GanttChartScaleKeeping": {
+    "xdto_name": "GanttChartScaleKeeping"
+  },
+  "GanttChartTableLocation": {
+    "xdto_name": "GanttChartTableLocation"
+  },
+  "GanttChartTextPlacementType": {
+    "xdto_name": "GanttChartTextPlacementType"
+  },
+  "GanttChartValueTextRepresentation": {
+    "xdto_name": "GanttChartValueTextRepresentation"
+  },
+  "GanttChartValuesSelectionMode": {
+    "xdto_name": "GanttChartValuesSelectionMode"
+  },
+  "GanttChartVerticalStretch": {
+    "xdto_name": "GanttChartVerticalStretch"
+  },
+  "GaugeChartQualityBand": {
+    "xdto_name": "GaugeChartQualityBand"
+  },
+  "GaugeChartQualityBands": {
+    "xdto_name": "GaugeChartQualityBands"
+  },
+  "GaugeChartValueRepresentation": {
+    "xdto_name": "GaugeChartValueRepresentation"
+  },
+  "GaugeChartValuesScaleLabelsLocation": {
+    "xdto_name": "GaugeChartValuesScaleLabelsLocation"
+  },
+  "GeographicCoordinates": {
+    "xdto_name": "GeographicCoordinates"
+  },
+  "GeographicalSchema": {
+    "xdto_name": "GeographicalSchema"
+  },
+  "GeographicalSchemaDataSourceOrganizationType": {
+    "xdto_name": "GeographicalSchemaDataSourceOrganizationType"
+  },
+  "GeographicalSchemaLayerSeriesShowMode": {
+    "xdto_name": "GeographicalSchemaLayerSeriesShowMode"
+  },
+  "GeographicalSchemaLegendItemShowScaleType": {
+    "xdto_name": "GeographicalSchemaLegendItemShowScaleType"
+  },
+  "GeographicalSchemaMarkerType": {
+    "xdto_name": "GeographicalSchemaMarkerType"
+  },
+  "GeographicalSchemaPointObjectDrawingType": {
+    "xdto_name": "GeographicalSchemaPointObjectDrawingType"
+  },
+  "GeographicalSchemaProjection": {
+    "xdto_name": "GeographicalSchemaProjection"
+  },
+  "GeographicalSchemaShowMode": {
+    "xdto_name": "GeographicalSchemaShowMode"
+  },
+  "GraphicalSchema": {
+    "xdto_name": "FlowchartContextType"
+  },
+  "HTTPServiceModule": {
+    "english_name": "HTTP-service module",
+    "name": "Модуль HTTP-сервиса"
+  },
+  "HorizontalAlign": {
+    "xdto_name": "HorizontalAlign"
+  },
+  "IAssignmentRule": {
+    "name": "Требование назначения сервисов"
+  },
+  "IBinaryDataStorageInfo": {
+    "name": "Хранилище двоичных данных"
+  },
+  "IClusterInfo": {
+    "name": "Кластер серверов"
+  },
+  "IClusterManagerInfo": {
+    "name": "Менеджер кластера"
+  },
+  "IClusterServiceInfo": {
+    "name": "Сервис кластера"
+  },
+  "IConnectionShort": {
+    "name": "Описание соединения"
+  },
+  "IInfoBaseInfo": {
+    "name": "Информационная база"
+  },
+  "IInfoBaseShort": {
+    "name": "Описание информационной базы"
+  },
+  "IPortRangeInfo": {
+    "name": "Диапазон портов"
+  },
+  "ISecurityProfile": {
+    "name": "Профиль безопасности"
+  },
+  "ISecurityProfileAddIn": {
+    "name": "Внешний компонент"
+  },
+  "ISecurityProfileCOMClass": {
+    "name": "COM-класс"
+  },
+  "ISecurityProfileExternalModule": {
+    "name": "Внешний модуль"
+  },
+  "ISecurityProfileInternetResource": {
+    "name": "Ресурс интернет"
+  },
+  "ISecurityProfileVirtualDirectory": {
+    "name": "Виртуальный каталог"
+  },
+  "IServerAgentConnection": {
+    "name": "Соединение с агентом сервера"
+  },
+  "IServiceDataDirForTransferInfo": {
+    "name": "Каталог данных сервиса"
+  },
+  "IServiceSetting": {
+    "name": "Настройка сервиса"
+  },
+  "IWorkingProcessConnection": {
+    "name": "Соединение с рабочим процессом"
+  },
+  "IWorkingProcessInfo": {
+    "name": "Рабочий процесс"
+  },
+  "IWorkingServerInfo": {
+    "name": "Рабочий сервер"
+  },
+  "InAppPurchaseReceipt": {
+    "xdto_name": "InAppPurchaseReceipt"
+  },
+  "InAppPurchaseService": {
+    "xdto_name": "InAppPurchaseService"
+  },
+  "InfoBaseUserAuthenticationMethod": {
+    "name": "СпособАутентификации"
+  },
+  "InformationRegisterListInformationRegisterName": {
+    "english_name": "InformationRegisterList.&lt;Information register name&gt;",
+    "name": "РегистрСведенийСписок.&lt;Имя регистра сведений&gt;"
+  },
+  "InformationRegisterManagerInformationRegisterName": {
+    "english_name": "InformationRegisterManager.&lt;Information register name&gt;",
+    "name": "РегистрСведенийМенеджер.&lt;Имя регистра сведений&gt;"
+  },
+  "InformationRegisterRecordFormExtension": {
+    "english_name": "Information register record form extension",
+    "name": "Расширение формы записи регистра сведений"
+  },
+  "InformationRegisterRecordInformationRegisterName": {
+    "english_name": "InformationRegisterRecord.&lt;Information register name&gt;",
+    "name": "РегистрСведенийЗапись.&lt;Имя регистра сведений&gt;"
+  },
+  "InformationRegisterRecordKeyInformationRegisterName": {
+    "english_name": "InformationRegisterRecordKey.&lt;Information register name&gt;",
+    "name": "РегистрСведенийКлючЗаписи.&lt;Имя регистра сведений&gt;",
+    "xdto_name": "InformationRegisterRecordKey"
+  },
+  "InformationRegisterRecordListFormExtension": {
+    "english_name": "Information register record list form extension",
+    "name": "Расширение формы списка записей регистра сведений"
+  },
+  "InformationRegisterRecordListTableBoxColumnExtension": {
+    "english_name": "Information register record list table box column extension",
+    "name": "Расширение колонки табличного поля списка записей регистра сведений"
+  },
+  "InformationRegisterRecordListTableBoxExtension": {
+    "english_name": "Information register record list table box extension",
+    "name": "Расширение табличного поля списка записей регистра сведений"
+  },
+  "InformationRegisterRecordManagerInformationRegisterName": {
+    "english_name": "InformationRegisterRecordManager.&lt;Information register name&gt;",
+    "name": "РегистрСведенийМенеджерЗаписи.&lt;Имя регистра сведений&gt;"
+  },
+  "InformationRegisterRecordSetFormExtension": {
+    "english_name": "Information register record set form extension",
+    "name": "Расширение формы набора записей регистра сведений"
+  },
+  "InformationRegisterRecordSetInformationRegisterName": {
+    "english_name": "InformationRegisterRecordSet.&lt;Information register name&gt;",
+    "name": "РегистрСведенийНаборЗаписей.&lt;Имя регистра сведений&gt;",
+    "xdto_name": "InformationRegisterRecordSet"
+  },
+  "InformationRegisterRecordsetTableBoxExtension": {
+    "english_name": "Information register recordset table box extension",
+    "name": "Расширение табличного поля набора записей регистра сведений"
+  },
+  "InformationRegisterSelectionInformationRegisterName": {
+    "english_name": "InformationRegisterSelection.&lt;Information register name&gt;",
+    "name": "РегистрСведенийВыборка.&lt;Имя регистра сведений&gt;"
+  },
+  "IntegrationServiceChannel": {
+    "english_name": "MetadataObject: IntegrationServiceChannel",
+    "name": "ОбъектМетаданных: КаналСервисаИнтеграции"
+  },
+  "IntegrationServiceChannelManagerIntegrationServiceChannelName": {
+    "english_name": "IntegrationServiceChannelManager.&lt;Integration service channel name&gt;",
+    "name": "КаналСервисаИнтеграцииМенеджер.&lt;Имя канала сервиса интеграции&gt;"
+  },
+  "IntegrationServiceChannelMessageDirection": {
+    "xdto_name": "IntegrationServiceChannelMessageDirection"
+  },
+  "IntegrationServiceManagerIntegrationServiceName": {
+    "english_name": "IntegrationServiceManager.&lt;Integration service name&gt;",
+    "name": "СервисИнтеграцииМенеджер.&lt;Имя сервиса интеграции&gt;"
+  },
+  "IntegrationServiceModule": {
+    "english_name": "Integration service module",
+    "name": "Модуль сервиса интеграции"
+  },
+  "JobSchedule": {
+    "xdto_name": "JobSchedule"
+  },
+  "KeyAndValue": {
+    "xdto_name": "KeyAndValue"
+  },
+  "LeadingCalculationTypesChartOfCalculationTypesName": {
+    "english_name": "LeadingCalculationTypes.&lt;Chart of calculation types name&gt;",
+    "name": "ВедущиеВидыРасчета.&lt;Имя плана видов расчета&gt;"
+  },
+  "LeadingCalculationTypesRowChartOfCalculationTypesName": {
+    "english_name": "LeadingCalculationTypesRow.&lt;Chart of calculation types name&gt;",
+    "name": "ВедущиеВидыРасчетаСтрока.&lt;Имя плана видов расчета&gt;"
+  },
+  "LicenseAcquisitionKeyAssociationParameters": {
+    "english_name": "LicenseAcquisitionKeyFingerprintParameters"
+  },
+  "LicensingCenterAvailability": {
+    "english_name": "LicenseAcquisitionLicensingCenterAvailability"
+  },
+  "Line": {
+    "xdto_name": "Line"
+  },
+  "LineOfATabularSection": {
+    "english_name": "Line of a tabular section",
+    "name": "Строка табличной части"
+  },
+  "LinkedValueChangeMode": {
+    "xdto_name": "LinkedValueChangeMode"
+  },
+  "LoadForm": {
+    "english_name": "Load form",
+    "name": "Форма загрузки"
+  },
+  "LocationData": {
+    "xdto_name": "LocationData"
+  },
+  "MMSAttachment": {
+    "xdto_name": "MMSAttachment"
+  },
+  "ManagedFormExtensionForRecordSet": {
+    "english_name": "Managed form extension for record set",
+    "name": "Расширение формы клиентского приложения для набора записей"
+  },
+  "ManagedFormExtensionForTasks": {
+    "english_name": "Managed form extension for tasks",
+    "name": "Расширение формы клиентского приложения для задачи"
+  },
+  "Map": {
+    "xdto_name": "Map"
+  },
+  "MaxSeries": {
+    "xdto_name": "MaxSeries"
+  },
+  "MetadataObjectAccountingFlag": {
+    "english_name": "MetadataObject: AccountingFlag",
+    "name": "ОбъектМетаданных: ПризнакУчетаПланаСчетов"
+  },
+  "MetadataObjectAccountingRegister": {
+    "english_name": "MetadataObject: AccountingRegister",
+    "name": "ОбъектМетаданных: РегистрБухгалтерии"
+  },
+  "MetadataObjectAccumulationRegister": {
+    "english_name": "MetadataObject: AccumulationRegister",
+    "name": "ОбъектМетаданных: РегистрНакопления"
+  },
+  "MetadataObjectAddressingAttribute": {
+    "english_name": "MetadataObject: AddressingAttribute",
+    "name": "ОбъектМетаданных: РеквизитАдресации"
+  },
+  "MetadataObjectAttribute": {
+    "english_name": "MetadataObject: Attribute",
+    "name": "ОбъектМетаданных: Реквизит"
+  },
+  "MetadataObjectBot": {
+    "english_name": "MetadataObject: Bot",
+    "name": "ОбъектМетаданных: Бот"
+  },
+  "MetadataObjectBusinessProcess": {
+    "english_name": "MetadataObject: BusinessProcess",
+    "name": "ОбъектМетаданных: БизнесПроцесс"
+  },
+  "MetadataObjectCalculationRegister": {
+    "english_name": "MetadataObject: CalculationRegister",
+    "name": "ОбъектМетаданных: РегистрРасчета"
+  },
+  "MetadataObjectCatalog": {
+    "english_name": "MetadataObject: Catalog",
+    "name": "ОбъектМетаданных: Справочник"
+  },
+  "MetadataObjectChartOfAccounts": {
+    "english_name": "MetadataObject: ChartOfAccounts",
+    "name": "ОбъектМетаданных: ПланСчетов"
+  },
+  "MetadataObjectChartOfCalculationTypes": {
+    "english_name": "MetadataObject: ChartOfCalculationTypes",
+    "name": "ОбъектМетаданных: ПланВидовРасчета"
+  },
+  "MetadataObjectChartOfCharacteristicTypes": {
+    "english_name": "MetadataObject: ChartOfCharacteristicTypes",
+    "name": "ОбъектМетаданных: ПланВидовХарактеристик"
+  },
+  "MetadataObjectCommand": {
+    "english_name": "MetadataObject: Command",
+    "name": "ОбъектМетаданных: Команда"
+  },
+  "MetadataObjectCommandGroup": {
+    "english_name": "MetadataObject: CommandGroup",
+    "name": "ОбъектМетаданных: ГруппаКоманд"
+  },
+  "MetadataObjectCommonAttribute": {
+    "english_name": "MetadataObject: CommonAttribute",
+    "name": "ОбъектМетаданных: ОбщийРеквизит"
+  },
+  "MetadataObjectCommonCommand": {
+    "english_name": "MetadataObject: CommonCommand",
+    "name": "ОбъектМетаданных: ОбщаяКоманда"
+  },
+  "MetadataObjectCommonModule": {
+    "english_name": "MetadataObject: CommonModule",
+    "name": "ОбъектМетаданных: ОбщийМодуль"
+  },
+  "MetadataObjectCommonPicture": {
+    "english_name": "MetadataObject: CommonPicture",
+    "name": "ОбъектМетаданных: ОбщаяКартинка"
+  },
+  "MetadataObjectConstant": {
+    "english_name": "MetadataObject: Constant",
+    "name": "ОбъектМетаданных: Константа"
+  },
+  "MetadataObjectCube": {
+    "english_name": "MetadataObject: Cube",
+    "name": "ОбъектМетаданных: Куб"
+  },
+  "MetadataObjectDataProcessor": {
+    "english_name": "MetadataObject: DataProcessor",
+    "name": "ОбъектМетаданных: Обработка"
+  },
+  "MetadataObjectDefinedType": {
+    "english_name": "MetadataObject: DefinedType",
+    "name": "ОбъектМетаданных: ОпределяемыйТип"
+  },
+  "MetadataObjectDimension": {
+    "english_name": "MetadataObject: Dimension",
+    "name": "ОбъектМетаданных: Измерение"
+  },
+  "MetadataObjectDimensionTable": {
+    "english_name": "MetadataObject: DimensionTable",
+    "name": "ОбъектМетаданных: ТаблицаИзмерения"
+  },
+  "MetadataObjectDocument": {
+    "english_name": "MetadataObject: Document",
+    "name": "ОбъектМетаданных: Документ"
+  },
+  "MetadataObjectDocumentJournal": {
+    "english_name": "MetadataObject: DocumentJournal",
+    "name": "ОбъектМетаданных: ЖурналДокументов"
+  },
+  "MetadataObjectDocumentNumerator": {
+    "english_name": "MetadataObject: DocumentNumerator",
+    "name": "ОбъектМетаданных: Нумератор"
+  },
+  "MetadataObjectEnum": {
+    "english_name": "MetadataObject: Enum",
+    "name": "ОбъектМетаданных: Перечисление"
+  },
+  "MetadataObjectEnumValue": {
+    "english_name": "MetadataObject: EnumValue",
+    "name": "ОбъектМетаданных: ЗначениеПеречисления"
+  },
+  "MetadataObjectEventSubscription": {
+    "english_name": "MetadataObject: EventSubscription",
+    "name": "ОбъектМетаданных: ПодпискаНаСобытие"
+  },
+  "MetadataObjectExchangePlan": {
+    "english_name": "MetadataObject: ExchangePlan",
+    "name": "ОбъектМетаданных: ПланОбмена"
+  },
+  "MetadataObjectExtDimensionAccountingFlag": {
+    "english_name": "MetadataObject: ExtDimensionAccountingFlag",
+    "name": "ОбъектМетаданных: ПризнакУчетаСубконтоПланаСчетов"
+  },
+  "MetadataObjectExternalDataSource": {
+    "english_name": "MetadataObject: ExternalDataSource",
+    "name": "ОбъектМетаданных: ВнешнийИсточникДанных"
+  },
+  "MetadataObjectField": {
+    "english_name": "MetadataObject: Field",
+    "name": "ОбъектМетаданных: Поле"
+  },
+  "MetadataObjectFilterCriterion": {
+    "english_name": "MetadataObject: FilterCriterion",
+    "name": "ОбъектМетаданных: КритерийОтбора"
+  },
+  "MetadataObjectForm": {
+    "english_name": "MetadataObject: Form",
+    "name": "ОбъектМетаданных: Форма"
+  },
+  "MetadataObjectFunction": {
+    "english_name": "MetadataObject: Function",
+    "name": "ОбъектМетаданных: Функция"
+  },
+  "MetadataObjectFunctionalOption": {
+    "english_name": "MetadataObject: FunctionalOption",
+    "name": "ОбъектМетаданных: ФункциональнаяОпция"
+  },
+  "MetadataObjectFunctionalOptionsParameter": {
+    "english_name": "MetadataObject: FunctionalOptionsParameter",
+    "name": "ОбъектМетаданных: ПараметрФункциональныхОпций"
+  },
+  "MetadataObjectGraph": {
+    "english_name": "MetadataObject: Graph",
+    "name": "ОбъектМетаданных: Графа"
+  },
+  "MetadataObjectHTTPService": {
+    "english_name": "MetadataObject: HTTPService",
+    "name": "ОбъектМетаданных: HTTPСервис"
+  },
+  "MetadataObjectHTTPServiceURLTemplate": {
+    "english_name": "MetadataObject: HTTPServiceURLTemplate",
+    "name": "ОбъектМетаданных: ШаблонURLHTTPСервиса"
+  },
+  "MetadataObjectHttpServiceMethod": {
+    "english_name": "MetadataObject: HttpServiceMethod",
+    "name": "ОбъектМетаданных: МетодHTTPСервиса"
+  },
+  "MetadataObjectInformationRegister": {
+    "english_name": "MetadataObject: InformationRegister",
+    "name": "ОбъектМетаданных: РегистрСведений"
+  },
+  "MetadataObjectIntegrationService": {
+    "english_name": "MetadataObject: IntegrationService",
+    "name": "ОбъектМетаданных: СервисИнтеграции"
+  },
+  "MetadataObjectIntegrationServiceChannel": {
+    "english_name": "MetadataObject: IntegrationServiceChannel",
+    "name": "ОбъектМетаданных: КаналСервисаИнтеграции"
+  },
+  "MetadataObjectInterface": {
+    "english_name": "MetadataObject: Interface",
+    "name": "ОбъектМетаданных: Интерфейс"
+  },
+  "MetadataObjectLanguage": {
+    "english_name": "MetadataObject: Language",
+    "name": "ОбъектМетаданных: Язык"
+  },
+  "MetadataObjectPaletteColor": {
+    "english_name": "MetadataObject: PaletteColor",
+    "name": "ОбъектМетаданных: ЦветПалитры"
+  },
+  "MetadataObjectRecalculation": {
+    "english_name": "MetadataObject: Recalculation",
+    "name": "ОбъектМетаданных: Перерасчет"
+  },
+  "MetadataObjectReport": {
+    "english_name": "MetadataObject: Report",
+    "name": "ОбъектМетаданных: Отчет"
+  },
+  "MetadataObjectResource": {
+    "english_name": "MetadataObject: Resource",
+    "name": "ОбъектМетаданных: Ресурс"
+  },
+  "MetadataObjectRole": {
+    "english_name": "MetadataObject: Role",
+    "name": "ОбъектМетаданных: Роль"
+  },
+  "MetadataObjectScheduledJob": {
+    "english_name": "MetadataObject: ScheduledJob",
+    "name": "ОбъектМетаданных: РегламентноеЗадание"
+  },
+  "MetadataObjectSequence": {
+    "english_name": "MetadataObject: Sequence",
+    "name": "ОбъектМетаданных: Последовательность"
+  },
+  "MetadataObjectSessionParameter": {
+    "english_name": "MetadataObject: SessionParameter",
+    "name": "ОбъектМетаданных: ПараметрСеанса"
+  },
+  "MetadataObjectSettingsStorage": {
+    "english_name": "MetadataObject: SettingsStorage",
+    "name": "ОбъектМетаданных: ХранилищеНастроек"
+  },
+  "MetadataObjectStyle": {
+    "english_name": "MetadataObject: Style",
+    "name": "ОбъектМетаданных: Стиль"
+  },
+  "MetadataObjectStyleItem": {
+    "english_name": "MetadataObject: StyleItem",
+    "name": "ОбъектМетаданных: ЭлементСтиля"
+  },
+  "MetadataObjectSubsystem": {
+    "english_name": "MetadataObject: Subsystem",
+    "name": "ОбъектМетаданных: Подсистема"
+  },
+  "MetadataObjectTable": {
+    "english_name": "MetadataObject: Table",
+    "name": "ОбъектМетаданных: Таблица"
+  },
+  "MetadataObjectTabularSection": {
+    "english_name": "MetadataObject: TabularSection",
+    "name": "ОбъектМетаданных: ТабличнаяЧасть"
+  },
+  "MetadataObjectTask": {
+    "english_name": "MetadataObject: Task",
+    "name": "ОбъектМетаданных: Задача"
+  },
+  "MetadataObjectTemplate": {
+    "english_name": "MetadataObject: Template",
+    "name": "ОбъектМетаданных: Макет"
+  },
+  "MetadataObjectWSReference": {
+    "english_name": "MetadataObject: WSReference",
+    "name": "ОбъектМетаданных: WSСсылка"
+  },
+  "MetadataObjectWebService": {
+    "english_name": "MetadataObject: WebService",
+    "name": "ОбъектМетаданных: WebСервис"
+  },
+  "MetadataObjectWebServiceOperation": {
+    "english_name": "MetadataObject: WebServiceOperation",
+    "name": "ОбъектМетаданных: ОперацияWebСервиса"
+  },
+  "MetadataObjectWebServiceParameter": {
+    "english_name": "MetadataObject: WebServiceParameter",
+    "name": "ОбъектМетаданных: ПараметрWebСервиса"
+  },
+  "MetadataObjectWebSocketClient": {
+    "english_name": "MetadataObject: WebSocketClient",
+    "name": "ОбъектМетаданных: WebSocketКлиент"
+  },
+  "MetadataObjectXDTOPackage": {
+    "english_name": "MetadataObject: XDTOPackage",
+    "name": "ОбъектМетаданных: ПакетXDTO"
+  },
+  "MobileDeviceApplicationLaunchExtrasData": {
+    "english_name": "MobileDeviceApplicationRunAdditionalData"
+  },
+  "MultimediaData": {
+    "xdto_name": "MultimediaData"
+  },
+  "NDEFMessage": {
+    "english_name": "MessageNDEF"
+  },
+  "NDEFTag": {
+    "english_name": "TagNDEF"
+  },
+  "NDEFTagManager": {
+    "english_name": "TagManagerNDEF"
+  },
+  "NestedDataCompositionSchema": {
+    "xdto_name": "NestedDataCompositionSchema"
+  },
+  "NodeFormExtension": {
+    "english_name": "Node form extension",
+    "name": "Расширение формы узла"
+  },
+  "NodeListFormExtension": {
+    "english_name": "Node list form extension",
+    "name": "Расширение формы списка узлов"
+  },
+  "NodeListTableBoxColumnExtension": {
+    "english_name": "Node list table box column extension",
+    "name": "Расширение колонки табличного поля списка узлов"
+  },
+  "NodeListTableBoxExtension": {
+    "english_name": "Node list table box extension",
+    "name": "Расширение табличного поля списка узлов"
+  },
+  "NodeTextBoxExtension": {
+    "english_name": "Node text box extension",
+    "name": "Расширение поля ввода узла"
+  },
+  "NonnumericChartValueUse": {
+    "xdto_name": "NonnumericChartValuesUse"
+  },
+  "ObjectDeletion": {
+    "xdto_name": "ObjectDeletion"
+  },
+  "OrderTableBoxExtension": {
+    "english_name": "Order table box extension",
+    "name": "Расширение табличного поля порядка"
+  },
+  "PaintingReferencePointPosition": {
+    "xdto_name": "PaintingReferencePointPosition"
+  },
+  "PanelControlsExtension": {
+    "english_name": "Panel controls extension",
+    "name": "Расширение элементов управления, расположенных на панели"
+  },
+  "Picture": {
+    "xdto_name": "Picture"
+  },
+  "PictureFormat": {
+    "xdto_name": "PictureFormat"
+  },
+  "PivotChart": {
+    "xdto_name": "PivotChart"
+  },
+  "PivotChartType": {
+    "xdto_name": "PivotChartType"
+  },
+  "Planner": {
+    "xdto_name": "Planner"
+  },
+  "PlannerBackgroundInterval": {
+    "xdto_name": "PlannerBackgroundInterval"
+  },
+  "PlannerFieldStandardCommand": {
+    "name": "СтандартнаяКомандаПоляПланировщика"
+  },
+  "PlannerItemSchedule": {
+    "xdto_name": "PlannerItemSchedule"
+  },
+  "PlannerItemsBehaviorWhenSpaceInsufficient": {
+    "english_name": "PlannerItemsBehaviorOnLackOfSpace"
+  },
+  "PlannerRepresentationPeriod": {
+    "xdto_name": "PlannerRepresentationPeriod"
+  },
+  "PointInTimeWithPeriodAdjustment": {
+    "xdto_name": "PointOfTimeWithPeriodAdjustment"
+  },
+  "PointsConnectionAcrossSkippedChartValuesType": {
+    "xdto_name": "PointConnectionAcrossSkippedChartValuesType"
+  },
+  "PredefinedDataUpdate": {
+    "xdto_name": "PredefinedDataUpdate"
+  },
+  "PredictionModelColumnListTableBoxExtension": {
+    "english_name": "Prediction model column list table box extension",
+    "name": "Расширение табличного поля списка колонок модели прогноза"
+  },
+  "PredictionModelColumnType": {
+    "xdto_name": "PredictionModelColumnType"
+  },
+  "RadarChartScaleType": {
+    "xdto_name": "RadarChartScaleType"
+  },
+  "RecalcsManagerCalculationRegisterName": {
+    "english_name": "RecalcsManager.&lt;Calculation register name&gt;",
+    "name": "ПерерасчетыМенеджер.&lt;Имя регистра расчета&gt;"
+  },
+  "RecalculationManagerRecalculationName": {
+    "english_name": "RecalculationManager.&lt;Recalculation name&gt;",
+    "name": "ПерерасчетМенеджер.&lt;Имя перерасчета&gt;"
+  },
+  "RecalculationRecordRecalculationName": {
+    "english_name": "RecalculationRecord.&lt;Recalculation name&gt;",
+    "name": "ПерерасчетЗапись.&lt;Имя перерасчета&gt;"
+  },
+  "RecalculationRecordSetRecalculationName": {
+    "english_name": "RecalculationRecordSet.&lt;Recalculation name&gt;",
+    "name": "ПерерасчетНаборЗаписей.&lt;Имя перерасчета&gt;",
+    "xdto_name": "RecalculationRecordSet"
+  },
+  "ReplacementMode": {
+    "xdto_name": "ReplaceMode"
+  },
+  "ReportFormExtension": {
+    "english_name": "Report form extension",
+    "name": "Расширение формы отчета"
+  },
+  "ReportFormType": {
+    "xdto_name": "ReportFormType"
+  },
+  "ReportManagerReportName": {
+    "english_name": "ReportManager.&lt;Report name&gt;",
+    "name": "ОтчетМенеджер.&lt;Имя отчета&gt;"
+  },
+  "ReportObjectReportName": {
+    "english_name": "ReportObject.&lt;Report name&gt;",
+    "name": "ОтчетОбъект.&lt;Имя отчета&gt;"
+  },
+  "RepresentableDocumentBatch": {
+    "xdto_name": "RepresentableDocumentBatch"
+  },
+  "RepresentableDocumentBatchFileType": {
+    "xdto_name": "RepresentableDocumentBatchFileType"
+  },
+  "RepresentableDocumentBatchItem": {
+    "xdto_name": "RepresentableDocumentBatchItem"
+  },
+  "ResultAutoCompositionOnOpenMode": {
+    "xdto_name": "ResultAutoCompositionOnOpenMode"
+  },
+  "ResultAutoCompositionOnSettingsChangeMode": {
+    "xdto_name": "ResultAutoCompositionOnSettingsChangeMode"
+  },
+  "ResultCompositionMode": {
+    "xdto_name": "ResultCompositionMode"
+  },
+  "ResultOfSearchByRegularExpression": {
+    "xdto_name": "SearchResultByRegularExpression"
+  },
+  "RowDataExtensionForDynamicList": {
+    "english_name": "Row data extension for dynamic list",
+    "name": "Расширение данных строки для динамического списка"
+  },
+  "SMSMessage": {
+    "xdto_name": "SMSMessage"
+  },
+  "SaveDataCompositionAppearance": {
+    "xdto_name": "SaveReportAppearence"
+  },
+  "SaveForm": {
+    "english_name": "Save form",
+    "name": "Форма сохранения"
+  },
+  "SearchStringModeOnInputByString": {
+    "xdto_name": "SearchStringModeOnInputByString"
+  },
+  "SelectionShowMode": {
+    "xdto_name": "SelectionShowMode"
+  },
+  "SequenceManagerSequenceName": {
+    "english_name": "SequenceManager.&lt;Sequence name&gt;",
+    "name": "ПоследовательностьМенеджер.&lt;Имя последовательности&gt;"
+  },
+  "SequenceRecordSequenceName": {
+    "english_name": "SequenceRecord.&lt;Sequence name&gt;",
+    "name": "ПоследовательностьЗапись.&lt;Имя последовательности&gt;"
+  },
+  "SequenceRecordSetSequenceName": {
+    "english_name": "SequenceRecordSet.&lt;Sequence name&gt;",
+    "name": "ПоследовательностьНаборЗаписей.&lt;Имя последовательности&gt;",
+    "xdto_name": "SequenceRecordSet"
+  },
+  "SeriesValuesDrawingMode": {
+    "xdto_name": "SeriesValuesDrawingMode"
+  },
+  "SettingFieldsTableBoxExtension": {
+    "english_name": "Setting fields table box extension",
+    "name": "Расширение табличного поля полей настройки"
+  },
+  "SettingsStorageManagerStorageName": {
+    "english_name": "SettingsStorageManager.&lt;Storage name&gt;",
+    "name": "ХранилищеНастроекМенеджер.&lt;Имя хранилища&gt;"
+  },
+  "SettingsStructureTableBoxExtension": {
+    "english_name": "Settings structure table box extension",
+    "name": "Расширение табличного поля структуры настроек компоновки данных"
+  },
+  "Shortcut": {
+    "xdto_name": "ShortCutType"
+  },
+  "ShowChartPopupReferenceLine": {
+    "xdto_name": "ChartDropLinesShowMode"
+  },
+  "ShowChartScaleTitle": {
+    "xdto_name": "ShowChartScaleTitle"
+  },
+  "ShowInChart": {
+    "xdto_name": "ShowOnChart"
+  },
+  "ShowInChartLegend": {
+    "xdto_name": "ShowInChartLegend"
+  },
+  "ShowInGanttChart": {
+    "xdto_name": "ShowInGanttChart"
+  },
+  "SizeChangeMode": {
+    "xdto_name": "SizeChangeMode"
+  },
+  "SpeechToTextDelayedID": {
+    "xdto_name": "SpeechToTextDelayedID"
+  },
+  "SpeechToTextModelParameters": {
+    "xdto_name": "SpeechToTextModelParameters"
+  },
+  "SpeechToTextPhraseData": {
+    "xdto_name": "SpeechToTextPhraseData"
+  },
+  "SpreadsheetDocument": {
+    "xdto_name": "SpreadsheetDocument"
+  },
+  "SpreadsheetDocumentAreaFillType": {
+    "xdto_name": "SpreadsheetDocumentAreaFillType"
+  },
+  "SpreadsheetDocumentCellLineType": {
+    "xdto_name": "SpreadsheetDocumentCellLineType"
+  },
+  "SpreadsheetDocumentControlsExtension": {
+    "english_name": "Spreadsheet document controls extension",
+    "name": "Расширение элементов управления принадлежащих табличному документу"
+  },
+  "SpreadsheetDocumentDetailUse": {
+    "xdto_name": "SpreadsheetDocumentDetailUse"
+  },
+  "SpreadsheetDocumentDrawingLineType": {
+    "xdto_name": "SpreadsheetDocumentDrawingLineType"
+  },
+  "SpreadsheetDocumentDrawingType": {
+    "xdto_name": "SpreadsheetDocumentDrawingType"
+  },
+  "SpreadsheetDocumentMultipleSelectionPanelViewMode": {
+    "xdto_name": "CellActionsButtonShowMode"
+  },
+  "SpreadsheetDocumentPatternType": {
+    "xdto_name": "SpreadsheetDocumentPatternType"
+  },
+  "SpreadsheetDocumentPointerType": {
+    "xdto_name": "SpreadsheetDocumentPointerType"
+  },
+  "SpreadsheetDocumentStepDirectionType": {
+    "xdto_name": "SpreadsheetDocumentStepDirectionType"
+  },
+  "SpreadsheetDocumentTextPlacementType": {
+    "xdto_name": "SpreadsheetDocumentTextPlacementType"
+  },
+  "StandardBeginningDate": {
+    "xdto_name": "StandardBeginningDate"
+  },
+  "StandardPeriod": {
+    "xdto_name": "StandardPeriod"
+  },
+  "StatePresentation": {
+    "xdto_name": "ShowState"
+  },
+  "StockChartUsedPointValue": {
+    "xdto_name": "StockChartUsedPointValue"
+  },
+  "StreamingSpeechToTextParameters": {
+    "english_name": "SpeechToTextStreamingParameters"
+  },
+  "StringQualifiers": {
+    "xdto_name": "StringQualifiers"
+  },
+  "Structure": {
+    "xdto_name": "Structure"
+  },
+  "SystemEnumerationTextBoxExtension": {
+    "english_name": "System enumeration text box extension",
+    "name": "Расширение поля ввода системного перечисления"
+  },
+  "SystemFormForTheDataHistoryModificationHistory": {
+    "english_name": "System form for the Data history modification history",
+    "name": "Системная форма истории изменений истории данных"
+  },
+  "SystemFormForTheDataHistoryVersion": {
+    "english_name": "System form for the Data history version",
+    "name": "Системная форма данных версии истории данных"
+  },
+  "SystemFormForTheDataHistoryVersionDifferences": {
+    "english_name": "System form for the Data history version differences",
+    "name": "Системная форма различий версий истории данных"
+  },
+  "TabularSection": {
+    "english_name": "Tabular section",
+    "name": "Табличная часть"
+  },
+  "TabularSectionTableBoxColumnExtension": {
+    "english_name": "Tabular section table box column extension",
+    "name": "Расширение колонки табличного поля табличной части"
+  },
+  "TabularSectionTableBoxExtension": {
+    "english_name": "Tabular section table box extension",
+    "name": "Расширение табличного поля табличной части"
+  },
+  "TaskFormExtension": {
+    "english_name": "Task form extension",
+    "name": "Расширение формы задачи"
+  },
+  "TaskListFormExtension": {
+    "english_name": "Task list form extension",
+    "name": "Расширение формы списка задач"
+  },
+  "TaskListTableBoxExtension": {
+    "english_name": "Task list table box extension",
+    "name": "Расширение табличного поля списка задач"
+  },
+  "TaskListTaskName": {
+    "english_name": "TaskList.&lt;Task name&gt;",
+    "name": "ЗадачаСписок.&lt;Имя задачи&gt;"
+  },
+  "TaskManagerTaskName": {
+    "english_name": "TaskManager.&lt;Task name&gt;",
+    "name": "ЗадачаМенеджер.&lt;Имя задачи&gt;"
+  },
+  "TaskObjectTaskName": {
+    "english_name": "TaskObject.&lt;Task name&gt;",
+    "name": "ЗадачаОбъект.&lt;Имя задачи&gt;",
+    "xdto_name": "TaskObject"
+  },
+  "TaskRefTaskName": {
+    "english_name": "TaskRef.&lt;Task name&gt;",
+    "name": "ЗадачаСсылка.&lt;Имя задачи&gt;",
+    "xdto_name": "TaskRef"
+  },
+  "TaskSelectionTaskName": {
+    "english_name": "TaskSelection.&lt;Task name&gt;",
+    "name": "ЗадачаВыборка.&lt;Имя задачи&gt;"
+  },
+  "TestedFormFieldExtensionForACalendarField": {
+    "english_name": "Tested form field extension for a calendar field",
+    "name": "Расширение тестируемого поля формы для поля календаря"
+  },
+  "TestedFormFieldExtensionForACheckBoxField": {
+    "english_name": "Tested form field extension for a check box field",
+    "name": "Расширение тестируемого поля формы для поля флажка"
+  },
+  "TestedFormFieldExtensionForAFormattedDocument": {
+    "english_name": "Tested form field extension for a formatted document",
+    "name": "Расширение тестируемого поля формы для форматированного документа"
+  },
+  "TestedFormFieldExtensionForAHTMLDocument": {
+    "english_name": "Tested form field extension for a HTML-document",
+    "name": "Расширение тестируемого поля формы для HTML- документа"
+  },
+  "TestedFormFieldExtensionForALabelField": {
+    "english_name": "Tested form field extension for a label field",
+    "name": "Расширение тестируемого поля формы для поля надписи"
+  },
+  "TestedFormFieldExtensionForAPictureField": {
+    "english_name": "Tested form field extension for a picture field",
+    "name": "Расширение тестируемого поля формы для поля картинки"
+  },
+  "TestedFormFieldExtensionForARadioButtonField": {
+    "english_name": "Tested form field extension for a radio button field",
+    "name": "Расширение тестируемого поля формы для поля переключателя"
+  },
+  "TestedFormFieldExtensionForASpreadsheetDocument": {
+    "english_name": "Tested form field extension for a spreadsheet document",
+    "name": "Расширение тестируемого поля формы для табличного документа"
+  },
+  "TestedFormFieldExtensionForATextDocument": {
+    "english_name": "Tested form field extension for a text document",
+    "name": "Расширение тестируемого поля формы для текстового документа"
+  },
+  "TestedFormFieldExtensionForATrackBarField": {
+    "english_name": "Tested form field extension for a track bar field",
+    "name": "Расширение тестируемого поля формы для поля полосы регулирования"
+  },
+  "TestedFormFieldExtensionForAnInputField": {
+    "english_name": "Tested form field extension for an input field",
+    "name": "Расширение тестируемого поля формы для поля ввода"
+  },
+  "TestedFormItemAdditionExtensionForASearchStringRepresentation": {
+    "english_name": "Tested form item addition extension for a search string representation",
+    "name": "Расширение тестируемого дополнения элемента формы для отображения строки поиска"
+  },
+  "TestedFormItemAdditionExtensionForAViewStatusRepresentation": {
+    "english_name": "Tested form item addition extension for a view status representation",
+    "name": "Расширение тестируемого дополнения элемента формы для отображения состояния просмотра"
+  },
+  "TextBoxForTypeDescriptionExtension": {
+    "english_name": "Text box for type description extension",
+    "name": "Расширение поля ввода для описания типа"
+  },
+  "TextNDEFRecord": {
+    "english_name": "TextRecordNDEF"
+  },
+  "TextPositionRelativeToPicture": {
+    "xdto_name": "TextPositionRelativeToPicture"
+  },
+  "TextToSpeechVoiceDescription": {
+    "name": "ОписаниеМоделиСинтезаРечи"
+  },
+  "TimeScaleDayFormat": {
+    "xdto_name": "TimeScaleDayFormat"
+  },
+  "TimeScalePosition": {
+    "xdto_name": "TimeScalePosition"
+  },
+  "TimeScaleUnitType": {
+    "xdto_name": "TimeScaleUnitType"
+  },
+  "ToolTipRepresentation": {
+    "xdto_name": "TooltipRepresentation"
+  },
+  "TransferableFileDescription": {
+    "xdto_name": "TFInDescription"
+  },
+  "TransferredFileDescription": {
+    "xdto_name": "TFOutDescription"
+  },
+  "TrueEffectivePeriodItem": {
+    "english_name": "ActualActionPeriodItem"
+  },
+  "URINDEFRecord": {
+    "english_name": "URIRecordNDEF"
+  },
+  "UUID": {
+    "xdto_name": "UUID"
+  },
+  "UnknownNDEFRecord": {
+    "english_name": "UnknownRecordNDEF"
+  },
+  "UseOutput": {
+    "xdto_name": "UseOutput"
+  },
+  "UsedChartValuesAxis": {
+    "xdto_name": "UsedChartValuesAxis"
+  },
+  "ValueList": {
+    "xdto_name": "ValueListType"
+  },
+  "ValueListTableBoxExtension": {
+    "english_name": "Value list table box extension",
+    "name": "Расширение табличного поля списка значений"
+  },
+  "ValueListTextBoxExtension": {
+    "english_name": "Value list text box extension",
+    "name": "Расширение поля ввода списка значений"
+  },
+  "ValueStorage": {
+    "xdto_name": "ValueStorage"
+  },
+  "ValueTable": {
+    "xdto_name": "ValueTable"
+  },
+  "ValueTableTableBoxColumnExtension": {
+    "english_name": "Value table table box column extension",
+    "name": "Расширение колонки табличного поля таблицы значений"
+  },
+  "ValueTableTableBoxExtension": {
+    "english_name": "Value table table box extension",
+    "name": "Расширение табличного поля таблицы значений"
+  },
+  "ValueTree": {
+    "xdto_name": "ValueTree"
+  },
+  "ValueTreeTableBoxColumnExtension": {
+    "english_name": "Value tree table box column extension",
+    "name": "Расширение колонки табличного поля дерева значений"
+  },
+  "ValueTreeTableBoxExtension": {
+    "english_name": "Value tree table box extension",
+    "name": "Расширение табличного поля дерева значений"
+  },
+  "VerticalAlign": {
+    "xdto_name": "VerticalAlign"
+  },
+  "WSReferenceManagerWSReferenceName": {
+    "english_name": "WSReferenceManager.&lt;WS-reference name&gt;",
+    "name": "WSСсылкаМенеджер.&lt;Имя WS-Ссылки&gt;"
+  },
+  "WebServiceModule": {
+    "english_name": "Web service module",
+    "name": "Модуль Web-сервиса"
+  },
+  "WebSocketClientModule": {
+    "english_name": "WebSocket client module",
+    "name": "Модуль WebSocket клиента"
+  },
+  "XMLExpandedName": {
+    "xdto_name": "QName"
+  },
+  "XMLForm": {
+    "xdto_name": "Form"
+  }
+}

@@ -33,7 +33,15 @@ const FIELDS_ONLY: (bool, bool) = (false, true);
 const RECORD_KEYS: &[(&str, &[&str])] = &[
     (
         "types",
-        &["name", "english_name", "min_version", "context", "iter_element_types", "xdto_name"],
+        &[
+            "name",
+            "english_name",
+            "min_version",
+            "removed_in",
+            "context",
+            "iter_element_types",
+            "xdto_name",
+        ],
     ),
     (
         "methods",
@@ -46,6 +54,7 @@ const RECORD_KEYS: &[(&str, &[&str])] = &[
             "parameters",
             "variants",
             "min_version",
+            "removed_in",
             "context",
             "documentation",
         ],
@@ -60,6 +69,7 @@ const RECORD_KEYS: &[(&str, &[&str])] = &[
             "parameters",
             "variants",
             "min_version",
+            "removed_in",
             "context",
             "documentation",
         ],
@@ -86,6 +96,7 @@ const RECORD_KEYS: &[(&str, &[&str])] = &[
             "property_types",
             "is_readonly",
             "min_version",
+            "removed_in",
             "context",
             "documentation",
         ],
@@ -190,6 +201,49 @@ fn the_structural_check_rejects_a_description() {
 }
 
 #[test]
+fn runtime_hbk_8_5_4_corpus_loads_cleanly_with_shipped_overlays() {
+    use bsl_platform::{PlatformHelpOrigin, PlatformSnapshot};
+
+    let mut corpus: Value = serde_json::from_str(FACTS).expect("bundled facts JSON");
+    corpus["global_functions"].as_array_mut().unwrap().push(serde_json::json!({
+        "id": 99999,
+        "name": "ПолучитьКонтрольнуюСуммуКонфигурации",
+        "english_name": "GetConfigurationChecksum",
+        "return_type": "Строка",
+        "min_version": "8.5.4",
+        "context": {
+            "thick_client": true,
+            "thin_client": false,
+            "web_client": false,
+            "server": true,
+            "mobile_client": false,
+            "external_connection": true
+        },
+        "documentation": { "syntax": "ПолучитьКонтрольнуюСуммуКонфигурации()" }
+    }));
+    let bytes = serde_json::to_vec(&corpus).unwrap();
+    let snapshot = PlatformSnapshot::from_corpus_json(&bytes)
+        .expect("runtime 8.5.4 HBK-shaped corpus must decode with shipped overlays");
+    let data = PlatformData::from_help(PlatformHelp::loaded(
+        PlatformHelpRequest::ExternalPath("hbk-8.5.4.json".into()),
+        snapshot,
+        PlatformHelpOrigin {
+            source: PlatformHelpSourceKind::External,
+            location: Some("hbk-8.5.4.json".into()),
+            platform_version: Some("8.5.4.2072".into()),
+            digest: None,
+        },
+    ));
+    assert_eq!(data.help_status_for_target(Some("8.3.27")), PlatformHelpStatus::Available);
+    assert_eq!(data.help_status_for_target(Some("8.5.4")), PlatformHelpStatus::Available);
+    assert!(data.get_global_function("ПолучитьКонтрольнуюСуммуКонфигурации").is_some());
+    assert!(data.get_property("SpreadsheetDocumentRange", "Значение").unwrap().is_readonly);
+    let removed = data.get_property("SpreadsheetDocument", "ЦветФонаГруппировки").unwrap();
+    assert!(removed.is_removed_in(Some("8.5.4")));
+    assert!(!removed.is_removed_in(Some("8.3.27")));
+}
+
+#[test]
 fn the_built_in_facts_serve_signatures_without_texts() {
     let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
     let origin = help.origin.clone().unwrap_or_else(|| panic!("{:?}", help.missing_reason));
@@ -199,7 +253,7 @@ fn the_built_in_facts_serve_signatures_without_texts() {
     let data = PlatformData::from_help(help);
     assert_eq!(data.help_status_for_target(Some("8.3.27")), PlatformHelpStatus::Available);
     assert_eq!(data.help_status_for_target(Some("8.5.1")), PlatformHelpStatus::Available);
-    assert_eq!(data.help_status_for_target(Some("8.5.4")), PlatformHelpStatus::Available);
+    assert_eq!(data.help_status_for_target(Some("8.5.4")), PlatformHelpStatus::UnsupportedTarget);
     assert_eq!(data.help_status_for_target(Some("8.5.5")), PlatformHelpStatus::UnsupportedTarget);
 
     // Facts: names in both languages, signature, parameters, return type,
@@ -252,11 +306,11 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     let value = data
         .get_property("SpreadsheetDocumentRange", "Значение")
         .expect("the correction's target must exist in the built-in facts");
-    assert_eq!(value.id, 13646);
+    assert_eq!(value.id, 12229);
     assert!(value.is_readonly, "ОбластьЯчеекТабличногоДокумента.Значение is read-only at run time");
     assert_eq!(
         data.get_property("ОбластьЯчеекТабличногоДокумента", "Value").map(|p| p.id),
-        Some(13646)
+        Some(12229)
     );
 
     // Only the named property moved: its neighbours and the identically named
@@ -491,13 +545,13 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     assert_eq!(data.get_type_properties("ValueTable").len(), 2);
     assert!(data.get_method("ТаблицаЗначений", "Прочитать").is_none());
 
-    // Methods whose extracted record lost the result, under both spellings of the type.
+    // Methods whose extracted record carries `Число` in EDT (previously missing in HBK).
     for (id, english, russian, method) in [
-        (1587, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
-        (1696, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
-        (249, "DataSourceDescriptionColumns", "КолонкиОписанияИсточникаДанных", "Индекс"),
-        (348, "ConditionalAppearance", "УсловноеОформление", "Индекс"),
-        (5888, "AdditionalIndexes", "ДополнительныеИндексы", "Количество"),
+        (932, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
+        (5491, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
+        (2096, "DataSourceDescriptionColumns", "КолонкиОписанияИсточникаДанных", "Индекс"),
+        (1141, "ConditionalAppearance", "УсловноеОформление", "Индекс"),
+        (141, "AdditionalIndexes", "ДополнительныеИндексы", "Количество"),
     ] {
         for type_name in [english, russian] {
             let found = data
@@ -507,10 +561,9 @@ fn the_curated_overlays_reach_the_built_in_facts() {
             assert_eq!(found.return_type.as_deref(), Some("Число"), "{type_name}.{method}");
         }
     }
-    // Same shape as the corrected records but named by no entry: the corrections are
-    // targeted and no blanket rule over the empty return types was applied.
+    // Control: UserWorkFavorites.Количество still has no declared return type.
     let favorites = data.get_method("UserWorkFavorites", "Количество").expect("the control exists");
-    assert_eq!(favorites.id, 1412);
+    assert_eq!(favorites.id, 6403);
     assert_eq!(favorites.return_type, None);
 }
 
@@ -525,12 +578,12 @@ fn the_curated_return_type_correction_reaches_the_built_in_facts() {
     let create = data
         .get_method("ФабрикаXDTO", "Создать")
         .expect("the correction's target must exist in the built-in facts");
-    assert_eq!(create.id, 2127);
+    assert_eq!(create.id, 6594);
     assert_eq!(create.return_type.as_deref(), Some("ОбъектXDTO, ЗначениеXDTO"));
-    assert_eq!(data.get_method("XDTOFactory", "Create").map(|m| m.id), Some(2127));
+    assert_eq!(data.get_method("XDTOFactory", "Create").map(|m| m.id), Some(6594));
 
     assert_eq!(
-        data.get_method("XDTOFactory", "ПрочитатьXML").and_then(|m| m.return_type.as_deref()),
+        data.get_method("XDTOFactory", "ПрочитатьJSON").and_then(|m| m.return_type.as_deref()),
         Some("ОбъектXDTO"),
         "only the named method moved"
     );
@@ -1024,10 +1077,10 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
 
     let form_extensions: Vec<_> =
         data.all_types().iter().filter(|ty| spaced(ty).contains("form extension")).collect();
-    assert_eq!(form_extensions.len(), 47, "`form extension` types of the corpus");
+    assert_eq!(form_extensions.len(), 46, "`form extension` types of the corpus");
     assert_eq!(
         form_extensions.iter().filter(|ty| has_properties(ty)).count(),
-        37,
+        36,
         "`form extension` types that carry properties"
     );
     let field_family: Vec<_> = form_extensions
@@ -1039,11 +1092,7 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
         .collect();
     assert_eq!(
         field_family,
-        [
-            "Form extension for a HTML document field",
-            "Form extension for a PDF document field",
-            "Form extension for a Representable document field",
-        ],
+        ["Form extension for a HTML document field", "Form extension for a PDF document field"],
         "the `Form extension for a … field` family"
     );
 

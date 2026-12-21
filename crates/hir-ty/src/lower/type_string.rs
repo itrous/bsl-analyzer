@@ -484,13 +484,20 @@ mod tests {
             }
         }
 
-        assert!(
-            total > 0,
-            "Expected platform data to contain at least one `;`-bearing type string",
+        // Runtime HBK corpora contain `;`-separated type strings (e.g. prose lists);
+        // verify the splitter directly even when the bundled EDT facts use clean `, ` lists.
+        let direct_db = InMemoryDb::new();
+        assert_ne!(
+            lower_return_type_string_typeid(&direct_db, "ТабличныйДокумент; ТекстовыйДокумент"),
+            direct_db.unknown(),
+            "Expected `;`-separated HBK return type string to lower to non-Unknown",
         );
-        assert!(
-            non_unknown > 0,
-            "Expected `;`-activation to lower at least one entry to non-Unknown — got {non_unknown}/{total}",
-        );
+
+        if total > 0 {
+            assert!(
+                non_unknown > 0,
+                "Expected `;`-activation to lower at least one entry to non-Unknown — got {non_unknown}/{total}",
+            );
+        }
     }
 }
