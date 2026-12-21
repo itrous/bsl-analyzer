@@ -248,20 +248,23 @@ fn narrow_arg(
             if index.is_unreachable(result, expr_id.to_idx()) {
                 return base;
             }
-            // The enclosing-guard repair runs only where the dataflow had no answer: an
-            // answer is authoritative, and a write inside the guarded branch must keep its type.
+            // The exhausted-undefined repair runs only where the dataflow had no surfaced
+            // narrowed answer: a surfaced answer (including a proven `Неопределено` literal or a
+            // write inside the guarded branch) is authoritative.
             let flow = match index.narrowed_type_at(db, result, body, expr_id.to_idx(), name) {
                 Some(narrowed) => crate::narrow::prefer_refined_base(db, narrowed, base),
-                None => crate::narrow::refine_by_enclosing_undefined_guard(
+                None if index.is_undefined_guard_exhausted(
                     db,
+                    result,
                     body,
                     expr_id.to_idx(),
                     name,
                     base,
-                    &mut guard_shadowed,
-                    index.read_rebound_before(body, result, expr_id.to_idx(), name),
-                    &mut |root| result.expr_tree_may_rebind(body, root, name),
-                ),
+                ) =>
+                {
+                    db.unknown()
+                }
+                None => base,
             };
             index.refine_by_expr_guards(
                 db,

@@ -10634,11 +10634,66 @@ pub(crate) fn argument_passing_of(
     bindings: &[CallArgBinding],
     arg: ExprId,
 ) -> Option<bsl_platform::ParamPassing> {
+    let (binding, position) = bindings.iter().find_map(|binding| {
+        binding.args.iter().position(|a| *a == arg).map(|position| (binding, position))
+    })?;
+    argument_passing_in_binding(binding, position, |method, pos| {
+        user_param_passing(db, method, pos)
+    })
+}
+
+fn argument_passing_in_binding(
+    binding: &CallArgBinding,
+    position: usize,
+    user_passing: impl Fn(
+        crate::call_resolution::UserMethodId,
+        usize,
+    ) -> Option<bsl_platform::ParamPassing>,
+) -> Option<bsl_platform::ParamPassing> {
+    use crate::call_resolution::{
+        CallRejection, CallSelection, CandidateDisposition, CandidateRejection,
+    };
+
+    if let Some(candidate) = binding.candidate.resolution.selection.sole_candidate() {
+        return signature_param_passing(binding, candidate, position, &user_passing);
+    }
+    if binding.candidate.resolution.selection != CallSelection::Rejected(CallRejection::Type) {
+        return None;
+    }
+    // Pre-narrowing inference may reject a call solely on an unnarrowed argument type (e.g.
+    // `СтрСоединить(Адреса, "; ")` where `Адреса` starts as `Неопределено`). Arity-matching
+    // candidates rejected only on types still determine parameter passing when all agree.
+    let mut consensus: Option<bsl_platform::ParamPassing> = None;
+    for fact in binding.candidate.resolution.candidates.iter() {
+        if !matches!(
+            fact.disposition,
+            CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible { .. })
+        ) {
+            continue;
+        }
+        let passing = signature_param_passing(binding, fact.id, position, &user_passing)?;
+        match consensus {
+            None => consensus = Some(passing),
+            Some(prev) if prev == passing => {}
+            Some(_) => return None,
+        }
+    }
+    consensus
+}
+
+fn signature_param_passing(
+    binding: &CallArgBinding,
+    candidate: crate::call_resolution::CandidateId,
+    position: usize,
+    user_passing: &impl Fn(
+        crate::call_resolution::UserMethodId,
+        usize,
+    ) -> Option<bsl_platform::ParamPassing>,
+) -> Option<bsl_platform::ParamPassing> {
     use crate::call_resolution::{BuiltinCallableId, CandidateId};
 
-    let (binding, position, candidate) = sole_callee_of_argument(bindings, arg)?;
     match candidate {
-        CandidateId::User { method, .. } => user_param_passing(db, method, position),
+        CandidateId::User { method, .. } => user_passing(method, position),
         CandidateId::Platform { .. }
         | CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. } => {
             // Forwarded as it is: every consumer reads a variant it cannot name like `None`.
@@ -10648,7 +10703,9 @@ pub(crate) fn argument_passing_of(
                 .as_slice()
                 .iter()
                 .find(|signature| signature.id == candidate)
-                .and_then(|signature| signature.params.get(position))
+                .and_then(|signature| {
+                    signature.params.get(position).or_else(|| signature.variadic_param())
+                })
                 .and_then(|param| param.passing)
         }
         _ => None,
@@ -12257,5 +12314,258 @@ mod tests {
                 "standalone PlatformObject(ТабличноеПоле) must not be closed for {surface:?}"
             );
         }
+    }
+
+    fn synthetic_type_rejected_binding(
+        db: &InMemoryDb,
+        sigs: Vec<(
+            crate::call_resolution::CallSignature,
+            crate::call_resolution::CandidateDisposition,
+        )>,
+    ) -> CallArgBinding {
+        use crate::call_resolution::{
+            ArityUsage, CallCandidateSet, CallRejection, CallResolution, CallSelection,
+            CandidateApplicability, CandidateEvaluation, CandidateFact,
+        };
+
+        let mut signatures = Vec::with_capacity(sigs.len());
+        let mut facts = Vec::with_capacity(sigs.len());
+        for (sig, disposition) in sigs {
+            let id = sig.id;
+            let return_ty = sig.return_ty;
+            signatures.push(sig);
+            facts.push(CandidateFact {
+                id,
+                return_ty,
+                evaluation: CandidateEvaluation::ArityCompatible {
+                    usage: ArityUsage { actual: 3, defaults_used: 0, variadic_arguments: 0 },
+                    applicability: CandidateApplicability::Incompatible { arguments: Box::new([]) },
+                },
+                score: None,
+                disposition,
+            });
+        }
+        let set = CallCandidateSet::merge_by_id(db, signatures).expect("unique candidate ids");
+        CallArgBinding {
+            owner: DefWithBodyId::ModuleCode,
+            call_expr: make_expr(0),
+            args: vec![make_expr(1), make_expr(2), make_expr(3)],
+            candidate: CandidateCallBinding {
+                candidates: set,
+                resolution: CallResolution {
+                    candidates: facts.into_boxed_slice(),
+                    selection: CallSelection::Rejected(CallRejection::Type),
+                    return_ty: db.unknown(),
+                },
+            },
+            in_dead_branch: false,
+            min_platform: None,
+        }
+    }
+
+    fn platform_global_sig(
+        db: &InMemoryDb,
+        ordinal: usize,
+        params: Vec<(crate::call_resolution::CallParamMode, Option<ParamPassing>)>,
+    ) -> crate::call_resolution::CallSignature {
+        use crate::call_resolution::{
+            BuiltinCallableId, CallParam, CallSignature, CandidateId, CandidateOrigin,
+            CandidateProvenance,
+        };
+
+        let built: Vec<CallParam> = params
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (mode, passing))| CallParam {
+                name: format!("П{idx}").into(),
+                ty: db.string(None, false),
+                has_default: false,
+                mode,
+                passing,
+                result_follows_argument_text: false,
+                min_version: None,
+            })
+            .collect();
+        let max_args =
+            if built.iter().any(|p| p.mode == crate::call_resolution::CallParamMode::Variadic) {
+                None
+            } else {
+                Some(built.len())
+            };
+        CallSignature {
+            id: CandidateId::Builtin {
+                callable: BuiltinCallableId::PlatformGlobal(1),
+                signature_ordinal: ordinal,
+            },
+            required_args: built.len(),
+            max_args,
+            params: built.into_boxed_slice(),
+            return_ty: db.string(None, false),
+            origin: CandidateOrigin::Builtin,
+            environment: hir_def::execution_env::EnvFlags::ALL,
+            provenance: CandidateProvenance::Builtin(BuiltinCallableId::PlatformGlobal(1)),
+            from_doc_comment: false,
+        }
+    }
+
+    #[test]
+    fn argument_passing_consensus_on_type_rejected_candidates() {
+        use crate::call_resolution::{
+            ArityMismatch, CallParamMode, CandidateDisposition, CandidateRejection,
+        };
+
+        let db = InMemoryDb::new();
+        let type_rej = || {
+            CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible {
+                arguments: Box::new([]),
+            })
+        };
+        let arity_rej = || {
+            CandidateDisposition::Rejected(CandidateRejection::Arity(ArityMismatch::TooMany {
+                actual: 3,
+                maximum: 1,
+            }))
+        };
+
+        // Two agreeing ByVal candidates -> Some(ByVal), while sole_candidate() stays None.
+        let both_val = synthetic_type_rejected_binding(
+            &db,
+            vec![
+                (
+                    platform_global_sig(
+                        &db,
+                        0,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByVal))],
+                    ),
+                    type_rej(),
+                ),
+                (
+                    platform_global_sig(
+                        &db,
+                        1,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByVal))],
+                    ),
+                    type_rej(),
+                ),
+            ],
+        );
+        assert_eq!(both_val.candidate.resolution.selection.sole_candidate(), None);
+        assert_eq!(
+            argument_passing_in_binding(&both_val, 0, |_, _| None),
+            Some(ParamPassing::ByVal)
+        );
+
+        // Disagreement [ByVal, ByRef] -> None (conservative Unattested).
+        let mixed = synthetic_type_rejected_binding(
+            &db,
+            vec![
+                (
+                    platform_global_sig(
+                        &db,
+                        0,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByVal))],
+                    ),
+                    type_rej(),
+                ),
+                (
+                    platform_global_sig(
+                        &db,
+                        1,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByRef))],
+                    ),
+                    type_rej(),
+                ),
+            ],
+        );
+        assert_eq!(argument_passing_in_binding(&mixed, 0, |_, _| None), None);
+
+        // One unattested [ByVal, None] -> None.
+        let unattested = synthetic_type_rejected_binding(
+            &db,
+            vec![
+                (
+                    platform_global_sig(
+                        &db,
+                        0,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByVal))],
+                    ),
+                    type_rej(),
+                ),
+                (platform_global_sig(&db, 1, vec![(CallParamMode::Positional, None)]), type_rej()),
+            ],
+        );
+        assert_eq!(argument_passing_in_binding(&unattested, 0, |_, _| None), None);
+
+        // Arity-rejected ByRef candidate is ignored when the only TypeIncompatible candidate is ByVal.
+        let with_arity = synthetic_type_rejected_binding(
+            &db,
+            vec![
+                (
+                    platform_global_sig(
+                        &db,
+                        0,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByVal))],
+                    ),
+                    type_rej(),
+                ),
+                (
+                    platform_global_sig(
+                        &db,
+                        1,
+                        vec![(CallParamMode::Positional, Some(ParamPassing::ByRef))],
+                    ),
+                    arity_rej(),
+                ),
+            ],
+        );
+        assert_eq!(
+            argument_passing_in_binding(&with_arity, 0, |_, _| None),
+            Some(ParamPassing::ByVal)
+        );
+    }
+
+    #[test]
+    fn argument_passing_variadic_tail_on_type_rejected_candidate() {
+        use crate::call_resolution::{CallParamMode, CandidateDisposition, CandidateRejection};
+
+        let db = InMemoryDb::new();
+        let type_rej = CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible {
+            arguments: Box::new([]),
+        });
+        let variadic = synthetic_type_rejected_binding(
+            &db,
+            vec![(
+                platform_global_sig(
+                    &db,
+                    0,
+                    vec![
+                        (CallParamMode::Positional, Some(ParamPassing::ByVal)),
+                        (CallParamMode::Variadic, Some(ParamPassing::ByVal)),
+                    ],
+                ),
+                type_rej.clone(),
+            )],
+        );
+        // Position 2 falls beyond the 2 declared params onto the variadic tail.
+        assert_eq!(
+            argument_passing_in_binding(&variadic, 2, |_, _| None),
+            Some(ParamPassing::ByVal)
+        );
+
+        let fixed = synthetic_type_rejected_binding(
+            &db,
+            vec![(
+                platform_global_sig(
+                    &db,
+                    0,
+                    vec![
+                        (CallParamMode::Positional, Some(ParamPassing::ByVal)),
+                        (CallParamMode::Positional, Some(ParamPassing::ByVal)),
+                    ],
+                ),
+                type_rej,
+            )],
+        );
+        assert_eq!(argument_passing_in_binding(&fixed, 2, |_, _| None), None);
     }
 }
