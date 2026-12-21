@@ -24,6 +24,9 @@ fn annotated_item(p: &mut Parser) {
                 | Some(T![AnnAfter])
                 | Some(T![AnnAround])
                 | Some(T![AnnChangeAndValidate])
+                | Some(T![AnnOnMethodExtensionErrorProhibitModifyModule])
+                | Some(T![AnnOnMethodExtensionErrorProhibitApplyExtension])
+                | Some(T![AnnOnMethodExtensionErrorDontWarn])
                 | Some(T![AnnCustom])
         ) {
             p.check_iteration_limit();
@@ -129,6 +132,9 @@ pub fn source_file(p: &mut Parser) {
             | Some(T![AnnAfter])
             | Some(T![AnnAround])
             | Some(T![AnnChangeAndValidate])
+            | Some(T![AnnOnMethodExtensionErrorProhibitModifyModule])
+            | Some(T![AnnOnMethodExtensionErrorProhibitApplyExtension])
+            | Some(T![AnnOnMethodExtensionErrorDontWarn])
             | Some(T![AnnCustom]) => {
                 annotated_item(p);
             }
@@ -326,6 +332,9 @@ fn at_declaration_start(p: &Parser) -> bool {
                 | T![AnnAfter]
                 | T![AnnAround]
                 | T![AnnChangeAndValidate]
+                | T![AnnOnMethodExtensionErrorProhibitModifyModule]
+                | T![AnnOnMethodExtensionErrorProhibitApplyExtension]
+                | T![AnnOnMethodExtensionErrorDontWarn]
                 | T![AnnCustom]
                 | T![PreRegion]
                 | T![PreEndRegion]
@@ -377,6 +386,9 @@ fn preproc_content(p: &mut Parser) {
             | Some(T![AnnAfter])
             | Some(T![AnnAround])
             | Some(T![AnnChangeAndValidate])
+            | Some(T![AnnOnMethodExtensionErrorProhibitModifyModule])
+            | Some(T![AnnOnMethodExtensionErrorProhibitApplyExtension])
+            | Some(T![AnnOnMethodExtensionErrorDontWarn])
             | Some(T![AnnCustom]) => {
                 annotated_item(p);
             }

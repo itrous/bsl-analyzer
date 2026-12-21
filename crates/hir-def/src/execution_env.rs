@@ -437,7 +437,10 @@ pub fn directive_env(
             AnnotationKind::Before
             | AnnotationKind::After
             | AnnotationKind::Instead
-            | AnnotationKind::ChangeAndValidate,
+            | AnnotationKind::ChangeAndValidate
+            | AnnotationKind::OnMethodExtensionErrorProhibitModifyModule
+            | AnnotationKind::OnMethodExtensionErrorProhibitApplyExtension
+            | AnnotationKind::OnMethodExtensionErrorDontWarn,
         ) => EnvFlags::ALL,
         None => match module_type {
             ModuleType::FormModule | ModuleType::CommandModule => opts.server_envs(),

@@ -366,7 +366,7 @@ impl MetadataXmlSource {
                 let shape = root.attributes().all(|attribute| {
                     attribute.namespace().is_none()
                         && attribute.name() == "version"
-                        && attribute.value() == "2.20"
+                        && is_known_format_version(attribute.value())
                 }) && configuration
                     .attributes()
                     .all(|attribute| attribute.namespace().is_none() && attribute.name() == "uuid")
@@ -857,6 +857,10 @@ fn element_content(node: roxmltree::Node<'_, '_>) -> bool {
         .all(|child| child.text().is_none_or(|text| text.trim().is_empty()))
 }
 
+fn is_known_format_version(version: &str) -> bool {
+    matches!(version, "2.17" | "2.18" | "2.19" | "2.20" | "2.21" | "2.22")
+}
+
 fn external_root_attributes(root: roxmltree::Node<'_, '_>) -> bool {
     root.attributes().len() == 0
         || (root.tag_name().namespace() == Some(EXTERNAL)
@@ -864,7 +868,7 @@ fn external_root_attributes(root: roxmltree::Node<'_, '_>) -> bool {
             && root.attributes().all(|attribute| {
                 attribute.namespace().is_none()
                     && attribute.name() == "version"
-                    && attribute.value() == "2.20"
+                    && is_known_format_version(attribute.value())
             }))
 }
 
@@ -973,7 +977,12 @@ mod tests {
             (include_str!("../fixtures/rename/full-corpus/base-additions/Ext/CommandInterface.xml"), 4),
             (include_str!("../fixtures/rename/full-corpus/base-additions/ExchangePlans/BA252Exchange/Ext/Content.xml"), 2),
         ] {
-            for source in [xml.to_string(), xml.replacen(" version=\"2.20\"", "", 1)] {
+            for source in [
+                xml.to_string(),
+                xml.replacen(" version=\"2.20\"", "", 1),
+                xml.replacen("version=\"2.20\"", "version=\"2.21\"", 1),
+                xml.replacen("version=\"2.20\"", "version=\"2.22\"", 1),
+            ] {
                 let facts = MetadataXmlSource::decode(source.as_bytes()).unwrap().inspect(None);
                 assert!(facts.problems.is_empty(), "{:?}", facts.problems);
                 assert_eq!(facts.references.len(), expected);
@@ -984,7 +993,7 @@ mod tests {
                 }
             }
             for invalid in [
-                xml.replacen("version=\"2.20\"", "version=\"2.21\"", 1),
+                xml.replacen("version=\"2.20\"", "version=\"2.99\"", 1),
                 xml.replacen("version=\"2.20\"", "xmlns:f=\"urn:foreign\" f:version=\"2.20\"", 1),
                 xml.replacen("version=\"2.20\"", "version=\"2.20\" extra=\"unknown\"", 1),
                 xml.replacen("http://v8.1c.ru/8.3/xcf/extrnprops", "urn:foreign", 1),
@@ -997,12 +1006,19 @@ mod tests {
     #[test]
     fn native_configuration_common_form_child_is_known_without_admitting_unknown_classes() {
         let xml = include_str!("../fixtures/rename/full-corpus/extension/Configuration.xml");
-        assert!(MetadataXmlSource::decode(xml.as_bytes())
-            .unwrap()
-            .inspect(None)
-            .problems
-            .is_empty());
+        for valid in [
+            xml.to_string(),
+            xml.replacen("version=\"2.20\"", "version=\"2.21\"", 1),
+            xml.replacen("version=\"2.20\"", "version=\"2.22\"", 1),
+        ] {
+            assert!(MetadataXmlSource::decode(valid.as_bytes())
+                .unwrap()
+                .inspect(None)
+                .problems
+                .is_empty());
+        }
         for invalid in [
+            xml.replacen("version=\"2.20\"", "version=\"2.99\"", 1),
             xml.replace(
                 "<CommonForm>BA252OverlayCard</CommonForm>",
                 "<UnknownClass>BA252OverlayCard</UnknownClass>",
