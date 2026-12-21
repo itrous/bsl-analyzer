@@ -55,4 +55,8 @@ impl QueryMetadataResolver for AcrossRootsQueryResolver<'_> {
     fn resolve_register(&self, mdo_type: MdoType, name: &str) -> Option<Arc<Register>> {
         self.db.resolve_register_across_designer_roots(mdo_type, name)
     }
+
+    fn document_journal_exists(&self, name: &str) -> Option<bool> {
+        self.db.document_journal_exists_across_designer_roots(name)
+    }
 }

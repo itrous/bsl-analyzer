@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use stdx::case::CaseExt;
+use stdx::case::{eq_ignore_case, CaseExt};
 use stdx::path_exclusion::ExcludedPaths;
 
 use crate::scoped_fs::ScopedFs;
@@ -76,17 +76,22 @@ fn load_from_directory_impl(
         );
     }
 
-    let loaded = off_exclusive_pool(|| {
-        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
-    });
-    let mut config = build_configuration(loaded);
-    if let Some(header) = bsl_conventions::find_stored_child_ci_in(
+    let header_path = bsl_conventions::find_stored_child_ci_in(
         &scope,
         path,
         bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
     )
-    .and_then(|file| stdx::read_gate::read_to_string(file).ok())
-    .and_then(|xml| Configuration::from_xml_str(&xml).ok())
+    .filter(|path| path.is_file());
+    let has_configuration_header = header_path.is_some();
+    let external = crate::external_object::load_external_object_in(path, &scope);
+    let journals_complete = has_configuration_header || external.is_some();
+    let loaded = off_exclusive_pool(|| {
+        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+    });
+    let mut config = build_configuration(loaded, journals_complete);
+    if let Some(header) = header_path
+        .and_then(|file| stdx::read_gate::read_to_string(file).ok())
+        .and_then(|xml| Configuration::from_xml_str(&xml).ok())
     {
         config.apply_source_header(&header);
     }
@@ -102,7 +107,7 @@ fn load_from_directory_impl(
     }
     // An export root holds no collection at all; its one object is the whole
     // configuration this root contributes to a visibility chain.
-    if let Some(mut external) = crate::external_object::load_external_object_in(path, &scope) {
+    if let Some(mut external) = external {
         if include_inspection {
             if let Some(main) = crate::external_object::external_object_xml(path, &scope) {
                 let origin = source_origin(&main);
@@ -209,6 +214,7 @@ struct LoadedMetadata {
     reports: Vec<MetadataObject>,
     subsystems: Vec<crate::subsystem::Subsystem>,
     common_attributes: crate::common_attribute::CommonAttributeSet,
+    document_journals: Vec<String>,
 }
 
 fn load_all_metadata_parallel(
@@ -245,6 +251,7 @@ fn load_all_metadata_parallel(
     let reports = Mutex::new(Vec::new());
     let subsystems = Mutex::new(Vec::new());
     let common_attributes = Mutex::new(crate::common_attribute::CommonAttributeSet::default());
+    let document_journals = Mutex::new(Vec::new());
 
     rayon::scope(|s| {
         s.spawn(|_| {
@@ -440,6 +447,9 @@ fn load_all_metadata_parallel(
             *common_attributes.lock().unwrap() =
                 load_common_attributes(scope, &collection_dir(scope, path, "CommonAttributes"))
         });
+        s.spawn(|_| {
+            *document_journals.lock().unwrap() = discover_document_journal_structure(path, scope)
+        });
     });
 
     let result = LoadedMetadata {
@@ -470,6 +480,7 @@ fn load_all_metadata_parallel(
         reports: reports.into_inner().unwrap(),
         subsystems: subsystems.into_inner().unwrap(),
         common_attributes: common_attributes.into_inner().unwrap(),
+        document_journals: document_journals.into_inner().unwrap(),
     };
 
     tracing::info!(
@@ -486,7 +497,7 @@ fn load_all_metadata_parallel(
     result
 }
 
-fn build_configuration(loaded: LoadedMetadata) -> Configuration {
+fn build_configuration(loaded: LoadedMetadata, journals_complete: bool) -> Configuration {
     let mut config = Configuration::new("Configuration");
     let objects = [
         loaded.catalogs.len(),
@@ -590,6 +601,11 @@ fn build_configuration(loaded: LoadedMetadata) -> Configuration {
         config.add_subsystem(subsystem);
     }
     config.apply_common_attributes(&loaded.common_attributes);
+    if journals_complete {
+        config.set_document_journals(loaded.document_journals);
+    } else {
+        config.set_document_journals_partial(loaded.document_journals);
+    }
 
     config
 }
@@ -1517,6 +1533,23 @@ pub fn discover_common_attribute_structure(
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
+}
+
+/// Names of the document journals one config root declares, from the `DocumentJournals/`
+/// collection alone. Only the NAME of a journal is known to the analyzer: it decides whether a
+/// query source `ЖурналДокументов.<Имя>` exists, and nothing about the journal's columns.
+pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> Vec<String> {
+    let dir = collection_dir(tree, root, "DocumentJournals");
+    let mut names: Vec<String> =
+        loose_xml_children(tree, &dir).into_iter().map(|(name, _)| name).collect();
+    names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
+    let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        if !unique.iter().any(|known| eq_ignore_case(known, &name)) {
+            unique.push(name);
+        }
+    }
+    unique
 }
 
 pub fn parse_common_module_from_text(main_xml: &str) -> Option<crate::common_module::CommonModule> {
@@ -2465,6 +2498,79 @@ mod tests {
         assert!(
             discovered.contains(&(MdoType::Catalog, "Справочник1".to_string())),
             "fixture sanity: Справочник1 catalog is present"
+        );
+    }
+
+    #[test]
+    fn the_designer_fixture_lists_its_journal_and_the_loaded_configuration_agrees() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/designer"));
+
+        assert_eq!(
+            discover_document_journal_structure(path, &bsl_conventions::RealFs),
+            ["ЖурналДокументов1"]
+        );
+
+        let config = load_from_directory(path).unwrap();
+        assert_eq!(config.has_document_journal("ЖурналДокументов1"), Some(true));
+        assert_eq!(config.has_document_journal("НетТакогоЖурнала"), Some(false));
+    }
+
+    #[test]
+    fn journal_names_that_lookup_as_different_are_not_deduplicated() {
+        let dir = PathBuf::from("root").join("DocumentJournals");
+        let files = [dir.join("AΣ.xml"), dir.join("aς.xml")];
+        let scan = |paths: [PathBuf; 2]| {
+            discover_document_journal_structure(
+                Path::new("root"),
+                &bsl_conventions::PathSetTree::from_files(paths),
+            )
+        };
+
+        let names = scan(files.clone());
+        assert_eq!(names, ["AΣ", "aς"]);
+        assert_eq!(names, scan([files[1].clone(), files[0].clone()]));
+    }
+
+    #[test]
+    fn a_source_only_root_without_configuration_header_cannot_prove_journal_absence() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(root.path().join("Test.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+
+        let config = load_from_directory(root.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let directory_header = stdx::test_temp::tempdir().unwrap();
+        std::fs::create_dir(directory_header.path().join("Configuration.xml")).unwrap();
+        let config = load_from_directory(directory_header.path()).unwrap();
+        assert_eq!(config.has_document_journal("Продажи"), None);
+
+        let with_journal = stdx::test_temp::tempdir().unwrap();
+        let journals = with_journal.path().join("DocumentJournals");
+        std::fs::create_dir(&journals).unwrap();
+        std::fs::write(journals.join("Sales.xml"), "<x/>").unwrap();
+        let config = load_from_directory(with_journal.path()).unwrap();
+        assert_eq!(config.has_document_journal("Sales"), Some(true));
+        assert_eq!(config.has_document_journal("Other"), None);
+    }
+
+    #[test]
+    fn journal_discovery_reads_only_loose_xml_of_the_collection_directory() {
+        let root = stdx::test_temp::tempdir().unwrap();
+        // The directory name is matched case-insensitively, like every other collection.
+        let dir = root.path().join("documentjournals");
+        std::fs::create_dir_all(dir.join("Бета").join("Forms")).unwrap();
+        std::fs::write(dir.join("Бета.xml"), "<x/>").unwrap();
+        std::fs::write(dir.join("Альфа.xml"), "<x/>").unwrap();
+        std::fs::write(dir.join("Заметка.txt"), "not a journal").unwrap();
+
+        assert_eq!(
+            discover_document_journal_structure(root.path(), &bsl_conventions::RealFs),
+            ["Альфа", "Бета"]
+        );
+
+        let empty = stdx::test_temp::tempdir().unwrap();
+        assert!(
+            discover_document_journal_structure(empty.path(), &bsl_conventions::RealFs).is_empty()
         );
     }
 

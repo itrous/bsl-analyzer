@@ -1175,6 +1175,8 @@ impl RootDatabaseImpl {
             integration_services,
             subsystems,
             common_attributes,
+            document_journals,
+            document_journals_incomplete,
         } = listing;
         match self.metadata_listings.get(&key).map(|e| *e.value()) {
             Some(input) => {
@@ -1197,6 +1199,8 @@ impl RootDatabaseImpl {
                     integration_services => set_integration_services,
                     subsystems => set_subsystems,
                     common_attributes => set_common_attributes,
+                    document_journals => set_document_journals,
+                    document_journals_incomplete => set_document_journals_incomplete,
                 );
             }
             None => {
@@ -1212,6 +1216,8 @@ impl RootDatabaseImpl {
                     integration_services,
                     subsystems,
                     common_attributes,
+                    document_journals,
+                    document_journals_incomplete,
                 )
                 .durability(salsa::Durability::MEDIUM)
                 .new(self);
@@ -1247,6 +1253,8 @@ impl RootDatabaseImpl {
             integration_services: snapshot.integration_services.as_ref().clone(),
             subsystems: snapshot.subsystems.as_ref().clone(),
             common_attributes: snapshot.common_attributes.as_ref().clone(),
+            document_journals: snapshot.document_journals.as_ref().clone(),
+            document_journals_incomplete: snapshot.document_journals_incomplete,
         })
     }
 
@@ -1269,6 +1277,8 @@ impl RootDatabaseImpl {
             integration_services: input.integration_services(self).clone(),
             subsystems: input.subsystems(self).clone(),
             common_attributes: input.common_attributes(self).clone(),
+            document_journals: input.document_journals(self).clone(),
+            document_journals_incomplete: *input.document_journals_incomplete(self),
         })
     }
 
@@ -1627,6 +1637,53 @@ impl RootDatabaseImpl {
             }
         }
         merged.map(Arc::new)
+    }
+
+    /// Whether the document journal `name` exists for `file_id`: in the base config or in the
+    /// file's own visibility chain. `None` when that cannot be proven either way - the
+    /// per-root listings are absent, one of them is incomplete, or the whole-config fallback
+    /// has not scanned journals - so a caller reports a journal missing only on `Some(false)`.
+    pub fn document_journal_exists_for_file(&self, file_id: FileId, name: &str) -> Option<bool> {
+        let (main_listing, chain_listings, bootstrapped) =
+            self.metadata_listings_for_file(file_id)?;
+
+        if !bootstrapped {
+            use hir::ConfigsDatabase;
+            return self.merged_visible_configuration(file_id)?.has_document_journal(name);
+        }
+
+        let mut incomplete = false;
+        for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
+            match metadata::listing_document_journal_exists(self, listing, name) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => incomplete = true,
+            }
+        }
+        (!incomplete).then_some(false)
+    }
+
+    /// [`Self::document_journal_exists_for_file`] over the designer's view alone, for a query
+    /// that belongs to no file. A root without a complete listing leaves the answer unknown
+    /// unless another root already holds the journal.
+    pub fn document_journal_exists_across_designer_roots(&self, name: &str) -> Option<bool> {
+        let roots = self.designer_config_roots();
+        if roots.is_empty() {
+            return None;
+        }
+        let mut incomplete = false;
+        for root in roots {
+            let Some(listing) = self.metadata_listing(&root) else {
+                incomplete = true;
+                continue;
+            };
+            match metadata::listing_document_journal_exists(self, listing, name) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => incomplete = true,
+            }
+        }
+        (!incomplete).then_some(false)
     }
 
     /// The defined-type counterpart of [`resolve_metadata_object_for_file`]:
@@ -3906,6 +3963,10 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         name: &str,
     ) -> Option<Arc<bsl_metadata::CommonModule>> {
         RootDatabaseImpl::resolve_common_module_for_file(self, file_id, name)
+    }
+
+    fn document_journal_exists(&self, file_id: FileId, name: &str) -> Option<bool> {
+        RootDatabaseImpl::document_journal_exists_for_file(self, file_id, name)
     }
 
     fn resolve_mdo_module_file_candidates(
