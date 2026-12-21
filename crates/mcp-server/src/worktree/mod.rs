@@ -278,6 +278,10 @@ impl View {
         use crate::WorkspaceRead;
         if let Err(message) = self.validate_read() {
             return if message == LOADING {
+                let path = self.client_path(path);
+                if self.permits_document(&path).unwrap_or(false) {
+                    self.notify(&path);
+                }
                 WorkspaceRead::Busy
             } else {
                 WorkspaceRead::Failed(message)

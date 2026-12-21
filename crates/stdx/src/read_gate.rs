@@ -273,7 +273,7 @@ static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
 /// configuration can later stop covering it.
 static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-type ThreadCancelHook = Box<dyn Fn() -> bool>;
+type ThreadCancelHook = std::rc::Rc<dyn Fn() -> bool>;
 
 thread_local! {
     static THREAD_CANCEL: std::cell::RefCell<Vec<(u64, ThreadCancelHook)>> =
@@ -289,9 +289,16 @@ pub struct ThreadCancelGuard {
 impl Drop for ThreadCancelGuard {
     fn drop(&mut self) {
         let id = self.id;
-        THREAD_CANCEL.with(|slot| {
-            slot.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+        // Drop the removed closure outside the TLS borrow so captured values (including
+        // nested ThreadCancelGuards) can safely touch THREAD_CANCEL in their own Drop.
+        let removed = THREAD_CANCEL.with(|slot| {
+            let mut slots = slot.borrow_mut();
+            slots
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id)
+                .map(|index| slots.remove(index).1)
         });
+        drop(removed);
     }
 }
 
@@ -304,34 +311,17 @@ pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuar
         next.set(id.wrapping_add(1));
         id
     });
-    THREAD_CANCEL.with(|slot| slot.borrow_mut().push((id, Box::new(hook))));
+    THREAD_CANCEL.with(|slot| slot.borrow_mut().push((id, std::rc::Rc::new(hook))));
     ThreadCancelGuard { id, _not_send: std::marker::PhantomData }
 }
 
 fn cancel_requested() -> bool {
-    struct Restore(Vec<(u64, ThreadCancelHook)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let mut restored = std::mem::take(&mut self.0);
-            if !restored.is_empty() {
-                THREAD_CANCEL.with(|slot| {
-                    let mut current = slot.borrow_mut();
-                    restored.append(&mut current);
-                    *current = restored;
-                });
-            }
-        }
-    }
-
-    let hooks = THREAD_CANCEL.with(|slot| {
-        // Invoke outside the TLS borrow so a hook may itself inspect gate state.
-        std::mem::take(&mut *slot.borrow_mut())
+    let hooks: Vec<ThreadCancelHook> = THREAD_CANCEL.with(|slot| {
+        // Snapshot handles under a short shared borrow so hooks can unwind or drop
+        // guards reentrantly without losing outer registrations or reviving removed ones.
+        slot.borrow().iter().map(|(_, hook)| std::rc::Rc::clone(hook)).collect()
     });
-    if hooks.is_empty() {
-        return false;
-    }
-    let restore = Restore(hooks);
-    restore.0.iter().any(|(_, hook)| hook())
+    hooks.iter().any(|hook| hook())
 }
 thread_local! {
     static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
@@ -3475,6 +3465,30 @@ mod tests {
         drop(outer);
         assert!(!cancel_requested(), "dropping outer must clear its own hook");
         drop(inner);
+        assert!(!cancel_requested());
+
+        // Reentrant drop from inside a hook must not revive the removed guard.
+        let slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let other = std::rc::Rc::clone(&slot);
+        let a = with_thread_cancel(move || {
+            drop(other.take());
+            false
+        });
+        slot.set(Some(with_thread_cancel(|| true)));
+        let _ = cancel_requested();
+        drop(a);
+        assert!(!cancel_requested());
+
+        // Dropping a guard whose closure captures another guard must not re-borrow TLS.
+        let slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let captured = std::rc::Rc::clone(&slot);
+        let outer = with_thread_cancel(move || {
+            let _ = &captured;
+            false
+        });
+        slot.set(Some(with_thread_cancel(|| true)));
+        drop(slot);
+        drop(outer);
         assert!(!cancel_requested());
     }
 }

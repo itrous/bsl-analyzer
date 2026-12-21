@@ -613,6 +613,16 @@ fn worktree_read_syntax_and_opener_respect_source_pause() {
             "worktree refresh on the LSP loop must defer immediately while source_pause is active"
         );
         assert!(started.elapsed() < Duration::from_secs(2), "refresh blocked during pause");
+        let second = path.with_file_name("Second.bsl");
+        fs::write(&second, "Procedure Second()\nEndProcedure\n").unwrap();
+        assert!(matches!(view.refresh(&second), WorkspaceRead::Busy));
+        {
+            let pending = lock_recover(&view.control.pending);
+            assert!(
+                pending.full || pending.paths.contains(&second),
+                "subsequent saves during pause must still queue for reconciliation"
+            );
+        }
         let opener = view.control.opener().unwrap();
         assert!(
             opener.open_unless_paused(path).unwrap().is_none(),
