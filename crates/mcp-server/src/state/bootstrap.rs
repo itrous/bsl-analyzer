@@ -5540,6 +5540,7 @@ mod tests {
                 parameters: vec![],
                 variants: vec![],
                 min_version: None,
+                removed_in: None,
                 context: None,
             }],
             ..PlatformSnapshot::default()

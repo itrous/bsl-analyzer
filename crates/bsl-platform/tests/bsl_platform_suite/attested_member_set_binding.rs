@@ -37,7 +37,9 @@ fn a_truncated_attested_surface_drops_its_attestation() {
     assert!(intact.platform_type_member_surface_verified("HTTPRequest", MemberSurface::Fields));
 
     let truncated = served(Some("8.3.27"), |corpus| {
-        corpus["properties"].as_array_mut().unwrap().retain(|property| property["id"] != 12498);
+        corpus["properties"].as_array_mut().unwrap().retain(|property| {
+            !(property["type_name"] == "HTTPRequest" && property["english_name"] == "Headers")
+        });
     });
     assert!(truncated.get_property("HTTPRequest", "Headers").is_none());
     assert!(!truncated.platform_type_member_surface_verified("HTTPRequest", MemberSurface::Fields));
@@ -51,7 +53,9 @@ fn a_replaced_attested_member_drops_the_attestation() {
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|property| property["id"] == 12498)
+            .find(|property| {
+                property["type_name"] == "HTTPRequest" && property["english_name"] == "Headers"
+            })
             .unwrap();
         property["name"] = Value::String("ДругиеЗаголовки".to_owned());
         property["english_name"] = Value::String("OtherHeaders".to_owned());

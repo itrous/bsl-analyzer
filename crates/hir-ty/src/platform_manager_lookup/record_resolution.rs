@@ -215,6 +215,7 @@ mod tests {
                 ],
             }],
             min_version: None,
+            removed_in: None,
             context: None,
         };
         let result = build_method_record_resolution(

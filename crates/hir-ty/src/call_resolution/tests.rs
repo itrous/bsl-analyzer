@@ -154,6 +154,7 @@ fn platform_candidate_preserves_incomplete_variadic_metadata() {
         ],
         variants: Vec::new(),
         min_version: None,
+        removed_in: None,
         context: None,
     };
 
@@ -202,6 +203,7 @@ fn bare_kind_parameter_is_narrowed_only_for_a_concrete_receiver() {
         ],
         variants: Vec::new(),
         min_version: None,
+        removed_in: None,
         context: None,
     };
 
@@ -248,6 +250,7 @@ fn object_kind_parameter_is_not_narrowed_but_reference_kind_is() {
         }],
         variants: Vec::new(),
         min_version: None,
+        removed_in: None,
         context: None,
     };
     let name = Name::new("Хозрасчетный");
@@ -310,6 +313,7 @@ fn lower_to_platform_drops_flat_base_when_a_variant_is_capped() {
             },
         ],
         min_version: Some("8.3.10".into()),
+        removed_in: None,
         context: None,
     };
 
