@@ -249,17 +249,10 @@ impl SourceReader {
             .chain(&self.aliases)
             .try_for_each(|reader| reader.validate_binding())
     }
-}
-
-impl base_db::DiskFileOpener for SourceReader {
-    fn validate_binding(&self) -> io::Result<()> {
-        SourceReader::validate_binding(self)
-    }
-
-    fn open(&self, path: &Path) -> io::Result<std::fs::File> {
+    fn reader_for(&self, path: &Path) -> io::Result<&project_model::WorktreeRootReader> {
         for (root, reader) in &self.replacements {
             if root.relative_path(path).is_some() {
-                return reader.open(path);
+                return Ok(reader);
             }
             if root.covers_original(path) {
                 return Err(io::Error::new(
@@ -271,8 +264,29 @@ impl base_db::DiskFileOpener for SourceReader {
         self.common
             .iter()
             .find(|reader| reader.covers(path))
-            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?
-            .open(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+}
+
+impl base_db::DiskFileOpener for SourceReader {
+    fn validate_binding(&self) -> io::Result<()> {
+        SourceReader::validate_binding(self)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.reader_for(path)?.open(path)
+    }
+
+    fn open_unless_paused(&self, path: &Path) -> io::Result<Option<std::fs::File>> {
+        self.reader_for(path)?.open_unless_paused(path)
+    }
+
+    fn open_until(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Option<std::fs::File>> {
+        self.reader_for(path)?.open_until(path, cancelled)
     }
 }
 

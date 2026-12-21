@@ -498,7 +498,7 @@ pub(crate) fn answer(
         Err(refusal) => return Ok(refusal.into_result(mode)),
     };
     let read = match view {
-        Some(view) => view.read_syntax(&file.abs).map(Some),
+        Some(view) => view.read_syntax(&file.abs),
         None => base_db::read_disk_text_unless_paused_aliased(&file.abs, &file.walked),
     };
     let text = match read {

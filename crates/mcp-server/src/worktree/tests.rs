@@ -584,3 +584,90 @@ fn worktree_graph_status_during_publication_is_structured_without_retrying() {
         );
     });
 }
+
+#[test]
+fn worktree_read_syntax_and_opener_respect_source_pause() {
+    with_saved_module(None, |_, session, _pool, path| {
+        struct Unregister(PathBuf);
+        impl Drop for Unregister {
+            fn drop(&mut self) {
+                let _ = stdx::read_gate::resume(&self.0);
+                stdx::read_gate::unregister(&self.0);
+            }
+        }
+        let view = session.diagnostics().worktree.as_ref().unwrap();
+        let root = view.project().root.as_path();
+        stdx::read_gate::register(root);
+        let _guard = Unregister(root.to_path_buf());
+        assert!(view.read_syntax(path).unwrap().is_some());
+
+        stdx::read_gate::pause(root, Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            view.read_syntax(path).unwrap(),
+            None,
+            "worktree syntax read must defer while source_pause is active"
+        );
+        let opener = view.control.opener().unwrap();
+        assert!(
+            opener.open_unless_paused(path).unwrap().is_none(),
+            "worktree DiskFileOpener must defer while source_pause is active"
+        );
+
+        stdx::read_gate::resume(root).unwrap();
+        assert!(view.read_syntax(path).unwrap().is_some());
+    });
+}
+
+#[test]
+fn worktree_close_cancels_read_gate_wait_and_releases_pool() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["main", "original", "small"] {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("Configuration.xml"),
+            r#"<MetaDataObject><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name></Properties></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        fs::write(path.join("Module.bsl"), "Procedure P()\nEndProcedure").unwrap();
+    }
+    let form_dir = root.join("small/CommonForms/Local/Ext");
+    fs::create_dir_all(&form_dir).unwrap();
+    fs::write(form_dir.join("Form.bin"), b"first").unwrap();
+    fs::write(
+        root.join("bsl-analyzer.toml"),
+        "[source]\nroot='main'\nextensions=[{name='Extra',path='original'}]\n",
+    )
+    .unwrap();
+    let project = project_model::Project::new(&root).unwrap();
+    let cache_dir = stdx::test_temp::tempdir().unwrap();
+    let cache =
+        WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
+    let state =
+        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
+            .unwrap();
+    let base = state.workspace_handle();
+    wait(|| ready(&base));
+    let pool = Pool::new(5 * pool::INITIAL, 1, Duration::from_secs(1));
+    let view = project.with_worktree_extensions(&[("Extra".into(), "small".into())]).unwrap();
+    let handle = state.worktree_handle(pool.admit(view, cache, None).unwrap().unwrap());
+    wait(|| ready(&handle));
+
+    struct Unregister(PathBuf);
+    impl Drop for Unregister {
+        fn drop(&mut self) {
+            let _ = stdx::read_gate::resume(&self.0);
+            stdx::read_gate::unregister(&self.0);
+        }
+    }
+    stdx::read_gate::register(&root);
+    let _guard = Unregister(root.clone());
+    stdx::read_gate::pause(&root, Duration::from_secs(120)).unwrap();
+    // Force the background worktree worker into a read_gate wait on the replacement root.
+    assert!(handle.notify_changed_path(&root.join("small/Module.bsl")));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(handle);
+    // Closing the handle must cancel the pause wait and release pool memory before resume.
+    wait(|| pool.used() == 0);
+}

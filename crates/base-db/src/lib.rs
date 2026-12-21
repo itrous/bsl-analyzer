@@ -36,6 +36,18 @@ pub trait DiskFileOpener: Send + Sync {
     fn validate_binding(&self) -> std::io::Result<()>;
     /// Open the admitted file; a changed binding must fail before reading its bytes.
     fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File>;
+    /// Open the admitted file unless a source pause is currently active.
+    fn open_unless_paused(&self, path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+        self.open(path).map(Some)
+    }
+    /// Open the admitted file, waiting for any active source pause until `cancelled` fires.
+    fn open_until(
+        &self,
+        path: &std::path::Path,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<std::fs::File>> {
+        self.open(path).map(Some)
+    }
 }
 
 /// Frozen file inputs used by immutable batch databases that lazily read files

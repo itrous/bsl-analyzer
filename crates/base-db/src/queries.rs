@@ -416,9 +416,28 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
         Failed(std::io::Error),
     }
     let outcome = if let Some(opener) = db.disk_file_opener() {
-        match opener.open(&path).and_then(std::io::read_to_string) {
-            Ok(text) => DiskRead::Text(text),
-            Err(err) => DiskRead::Failed(err),
+        if defer_on_pause_active(db) {
+            match opener.open_unless_paused(&path) {
+                Ok(Some(file)) => match std::io::read_to_string(file) {
+                    Ok(text) => DiskRead::Text(text),
+                    Err(err) => DiskRead::Failed(err),
+                },
+                Ok(None) => DiskRead::Paused,
+                Err(err) => DiskRead::Failed(err),
+            }
+        } else {
+            let cancelled = || {
+                db.unwind_if_revision_cancelled();
+                false
+            };
+            match opener.open_until(&path, &cancelled) {
+                Ok(Some(file)) => match std::io::read_to_string(file) {
+                    Ok(text) => DiskRead::Text(text),
+                    Err(err) => DiskRead::Failed(err),
+                },
+                Ok(None) => DiskRead::Cancelled,
+                Err(err) => DiskRead::Failed(err),
+            }
         }
     } else {
         let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));

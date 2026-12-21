@@ -785,14 +785,22 @@ fn gates_for_paths(watched: &[&Path]) -> Vec<Arc<PauseGate>> {
     out
 }
 
-fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs::File>> {
+/// Open a file through a custom authority unless a pause is in force for any path in `watched`,
+/// checked fresh AFTER the open.
+///
+/// `Ok(None)` means a pause began (or was in force) and the handle has already been given back,
+/// so nothing is held.
+pub fn open_with_unless_paused(
+    watched: &[&Path],
+    open: impl FnOnce() -> io::Result<std::fs::File>,
+) -> io::Result<Option<std::fs::File>> {
     let gates = gates_for_paths(watched);
     // An already-known pause is refused without opening the file at all: the open handle itself
     // is what collides with the writer's exclusive open, not only the bytes read from it.
     if gates.iter().any(|gate| gate.deadline().is_some()) {
         return Ok(None);
     }
-    let opened = std::fs::File::open(primary);
+    let opened = open();
     let paused = gates.iter().any(|gate| gate.deadline_fresh().is_some());
     match (opened, paused) {
         // A missing path stays missing even if a pause appeared meanwhile: turning NotFound
@@ -804,6 +812,10 @@ fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs:
         (Ok(file), false) => Ok(Some(file)),
         (Err(error), false) => Err(error),
     }
+}
+
+fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs::File>> {
+    open_with_unless_paused(watched, || std::fs::File::open(primary))
 }
 
 fn read_file(mut file: std::fs::File) -> io::Result<Vec<u8>> {
@@ -948,19 +960,53 @@ pub fn read_to_string_aliased_until(
     }
 }
 
-/// [`open_settled`] for a canonical path with a walked spelling checked too.
-pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::fs::File> {
+/// Open a file through a custom authority, waiting for pauses covering any path in `watched`,
+/// and ending with `Ok(None)` as soon as `cancelled` or a thread cancel hook fires.
+pub fn open_with_until(
+    watched: &[&Path],
+    cancelled: &dyn Fn() -> bool,
+    mut open: impl FnMut() -> io::Result<std::fs::File>,
+) -> io::Result<Option<std::fs::File>> {
     loop {
-        if refuse_pause_requested(canonical) || refuse_pause_requested(walked) {
+        if cancelled() || cancel_requested() {
+            return Ok(None);
+        }
+        for path in watched {
+            if wait_until_open(path, cancelled) == Wait::Cancelled {
+                return Ok(None);
+            }
+        }
+        match open_with_unless_paused(watched, &mut open) {
+            Ok(Some(file)) => {
+                if cancelled() || cancel_requested() {
+                    return Ok(None);
+                }
+                return Ok(Some(file));
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Open a file through a custom authority, waiting for pauses covering any path in `watched`.
+pub fn open_with_settled(
+    watched: &[&Path],
+    mut open: impl FnMut() -> io::Result<std::fs::File>,
+) -> io::Result<std::fs::File> {
+    loop {
+        if watched.iter().any(|path| refuse_pause_requested(path)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
         }
-        if wait_until_open(canonical, &|| false) == Wait::Cancelled
-            || (walked != canonical && wait_until_open(walked, &|| false) == Wait::Cancelled)
-            || cancel_requested()
-        {
+        for path in watched {
+            if wait_until_open(path, &|| false) == Wait::Cancelled {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+            }
+        }
+        if cancel_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
         }
-        match open_watched(canonical, &[canonical, walked]) {
+        match open_with_unless_paused(watched, &mut open) {
             Ok(Some(file)) => return Ok(file),
             Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
                 note_pause_refusal();
@@ -970,6 +1016,11 @@ pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::
             Err(error) => return Err(error),
         }
     }
+}
+
+/// [`open_settled`] for a canonical path with a walked spelling checked too.
+pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::fs::File> {
+    open_with_settled(&[canonical, walked], || std::fs::File::open(canonical))
 }
 
 /// `std::fs::read_to_string` behind the pause gate; see [`read`].

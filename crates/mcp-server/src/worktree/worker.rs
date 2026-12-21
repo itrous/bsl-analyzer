@@ -132,6 +132,8 @@ pub(super) fn run(
     mcp: bool,
     events: Receiver<()>,
 ) -> io::Result<()> {
+    let cancel_control = Arc::clone(control);
+    let _cancel_gate = stdx::read_gate::with_thread_cancel(move || cancel_control.stopped());
     let search = mcp
         .then(|| {
             WorktreeSearchSession::with_request_timeout(
@@ -235,11 +237,22 @@ impl Builder<'_> {
 
     fn replacement_sources_changed(&self) -> bool {
         use std::collections::HashMap;
+        if self.control.stopped()
+            || self.ticket.view.replacements.iter().any(|root| {
+                stdx::read_gate::is_paused_tree(&root.declared)
+                    || stdx::read_gate::is_paused_tree(&root.canonical)
+            })
+        {
+            return false;
+        }
         let Ok(snapshot) = self.disk.workspace_snapshot() else { return false };
         let Some(opener) = snapshot.disk_file_opener() else { return false };
         let forms: HashMap<_, _> = snapshot.ordinary_form_fingerprints.iter().cloned().collect();
         let mut expected = HashMap::new();
         for file in &snapshot.files {
+            if self.control.stopped() {
+                return false;
+            }
             if file.root_id != base_db::BSL_SOURCE_ROOT
                 && file.root_id != base_db::METADATA_SOURCE_ROOT
             {
@@ -257,8 +270,15 @@ impl Builder<'_> {
             expected.insert(file.path.clone(), file.state);
             match file.state {
                 DiskFileState::Readable { revision: 0 } => {
-                    let current =
-                        bsl_metadata::inspection_sources::binary_fingerprint(&file.path).ok();
+                    let current = bsl_metadata::inspection_sources::binary_fingerprint_with(
+                        &file.path,
+                        &bsl_conventions::RealFs,
+                        |path| opener.open(path),
+                    )
+                    .ok();
+                    if self.control.stopped() {
+                        return false;
+                    }
                     if !file.path.exists() || forms.get(&file.path).cloned().flatten() != current {
                         return true;
                     }
@@ -266,12 +286,14 @@ impl Builder<'_> {
                 DiskFileState::Readable { revision } => {
                     match base_db::read_disk_revision_with(|| opener.open(&file.path)) {
                         Ok((actual, _)) if actual == revision => {}
+                        _ if self.control.stopped() => return false,
                         _ => return true,
                     }
                 }
                 DiskFileState::Unreadable => {
                     match base_db::read_disk_revision_with(|| opener.open(&file.path)) {
                         Ok(_) => return true,
+                        Err(_) if self.control.stopped() => return false,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
                         Err(_) => {}
                     }
@@ -280,11 +302,22 @@ impl Builder<'_> {
             }
         }
         for (path, stored) in &forms {
+            if self.control.stopped() {
+                return false;
+            }
             if !self.ticket.view.replacements.iter().any(|root| root.relative_path(path).is_some())
             {
                 continue;
             }
-            let current = bsl_metadata::inspection_sources::binary_fingerprint(path).ok();
+            let current = bsl_metadata::inspection_sources::binary_fingerprint_with(
+                path,
+                &bsl_conventions::RealFs,
+                |path| opener.open(path),
+            )
+            .ok();
+            if self.control.stopped() {
+                return false;
+            }
             if !path.exists() || current != *stored {
                 return true;
             }
@@ -614,6 +647,10 @@ impl Builder<'_> {
             std::thread::Builder::new().name("bsl-worktree-embed".into()).spawn(move || {
                 let _live = live;
                 let _permit = permit;
+                let cancel_embed = control.clone();
+                let _cancel_gate = stdx::read_gate::with_thread_cancel(move || {
+                    cancel_embed.upgrade().is_none_or(|c| c.stopped())
+                });
                 // Even if the generation has already retired, release the
                 // temporary HTTP charge before waking a waiting publisher.
                 let mut retained = reservation;

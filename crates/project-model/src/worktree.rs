@@ -229,10 +229,36 @@ impl WorktreeRootReader {
         self.0.binding.relative_path(path).is_some()
     }
 
-    /// Opens a regular file whose declared and physical locations are both permitted.
+    /// Opens a regular file whose declared and physical locations are both permitted,
+    /// waiting for any active source pause covering the file or its pinned root.
+    pub fn open(&self, path: &Path) -> io::Result<fs::File> {
+        let watched = self.watched_paths(path);
+        stdx::read_gate::open_with_settled(&watched, || self.open_raw(path))
+    }
+
+    /// Opens a regular file unless a source pause is currently in force for it or its root.
+    pub fn open_unless_paused(&self, path: &Path) -> io::Result<Option<fs::File>> {
+        let watched = self.watched_paths(path);
+        stdx::read_gate::open_with_unless_paused(&watched, || self.open_raw(path))
+    }
+
+    /// Opens a regular file, waiting for any active source pause until `cancelled` fires.
+    pub fn open_until(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Option<fs::File>> {
+        let watched = self.watched_paths(path);
+        stdx::read_gate::open_with_until(&watched, cancelled, || self.open_raw(path))
+    }
+
+    fn watched_paths<'a>(&'a self, path: &'a Path) -> [&'a Path; 3] {
+        [path, &self.0.binding.declared, &self.0.binding.canonical]
+    }
+
     /// A link within the extension is resolved once. The subsequent open walks the
     /// resolved suffix with no-follow handles so racing links cannot redirect it.
-    pub fn open(&self, path: &Path) -> io::Result<fs::File> {
+    fn open_raw(&self, path: &Path) -> io::Result<fs::File> {
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
         let relative = self.permitted_relative(path)?;
         let parent = descend(&self.0.dir, relative.parent().ok_or_else(denied)?)?;

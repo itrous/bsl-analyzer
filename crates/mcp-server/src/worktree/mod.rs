@@ -248,16 +248,19 @@ impl View {
         self.control.owner.disk_gate()
     }
 
-    pub(crate) fn read_syntax(&self, path: &Path) -> io::Result<String> {
+    pub(crate) fn read_syntax(&self, path: &Path) -> io::Result<Option<String>> {
         use std::io::Read;
         if !permits_document(&self.control.view, path)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let reader = self.control.opener()?;
+        let Some(mut file) = reader.open_unless_paused(path)? else {
+            return Ok(None);
+        };
         let mut text = String::new();
-        reader.open(path)?.read_to_string(&mut text)?;
+        file.read_to_string(&mut text)?;
         reader.validate_binding()?;
-        Ok(text)
+        Ok(Some(text))
     }
 
     pub(crate) fn client_path(&self, path: &Path) -> PathBuf {
