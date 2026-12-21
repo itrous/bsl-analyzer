@@ -1364,6 +1364,11 @@ fn apply_docs_gap_method_variant_overlay(methods: &mut [PlatformMethod]) {
                             .all(|(a, b)| a.name == b.name && a.is_optional && !b.is_optional)) =>
             {
                 variant.parameters = parameters;
+                let max_variant_len =
+                    method.variants.iter().map(|v| v.parameters.len()).max().unwrap_or(0);
+                if method.parameters.len() > max_variant_len {
+                    method.parameters = method.variants[0].parameters.clone();
+                }
             }
             Some(_) => {}
             None => method.variants.push(MethodVariant {
