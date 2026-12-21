@@ -428,6 +428,9 @@ fn is_method_header_token(kind: SyntaxKind, parent: &SyntaxNode) -> bool {
         | SyntaxKind::ANN_AFTER
         | SyntaxKind::ANN_AROUND
         | SyntaxKind::ANN_CHANGE_AND_VALIDATE
+        | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE
+        | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION
+        | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN
         | SyntaxKind::ANN_CUSTOM => {
             matches!(parent.kind(), SyntaxKind::COMPILER_DIRECTIVE | SyntaxKind::ANNOTATION)
                 && parent.parent().is_some_and(|decl| is_method_def(decl.kind()))

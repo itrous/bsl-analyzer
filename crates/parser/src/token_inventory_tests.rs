@@ -124,6 +124,18 @@ const WITNESSES: &[Witness] = &[
         TokenKind::AnnChangeAndValidate,
         "&ИзменениеИКонтроль(\"М\")\nПроцедура П() КонецПроцедуры",
     ),
+    bsl(
+        TokenKind::AnnOnMethodExtensionErrorProhibitModifyModule,
+        "&ПриОшибкеРасширенияМетодаЗапрещатьИзменениеМодуля\nПроцедура П() КонецПроцедуры",
+    ),
+    bsl(
+        TokenKind::AnnOnMethodExtensionErrorProhibitApplyExtension,
+        "&ПриОшибкеРасширенияМетодаЗапрещатьПрименениеРасширения\nПроцедура П() КонецПроцедуры",
+    ),
+    bsl(
+        TokenKind::AnnOnMethodExtensionErrorDontWarn,
+        "&ПриОшибкеРасширенияМетодаНеПредупреждать\nПроцедура П() КонецПроцедуры",
+    ),
     bsl(TokenKind::AnnCustom, "&МояАннотация\nПроцедура П() КонецПроцедуры"),
     bsl(TokenKind::Eq, "Процедура П() А = 1; КонецПроцедуры"),
     bsl(TokenKind::Neq, "Процедура П() Если А <> Б Тогда КонецЕсли; КонецПроцедуры"),
@@ -201,7 +213,7 @@ fn the_witness_table_covers_every_kind_exactly_once() {
     ];
     expected.sort_by_key(|k| format!("{k:?}"));
     assert_eq!(sdbl, expected, "канал SDBL принадлежит ровно этим видам");
-    assert_eq!(WITNESSES.iter().filter(|w| w.channel == Channel::Bsl).count(), 94);
+    assert_eq!(WITNESSES.iter().filter(|w| w.channel == Channel::Bsl).count(), 97);
     assert_eq!(TokenKind::ALL.iter().filter(|k| k.is_trivia()).count(), 4);
 }
 
@@ -616,6 +628,24 @@ const PREFIXED_WORDS: &[Word] = &[
     word("4.8.2", TokenKind::AnnAfter, "&После", "&After"),
     word("4.8.2", TokenKind::AnnAround, "&Вместо", "&Around"),
     word("4.8.2", TokenKind::AnnChangeAndValidate, "&ИзменениеИКонтроль", "&ChangeAndValidate"),
+    word(
+        "8.5.4",
+        TokenKind::AnnOnMethodExtensionErrorProhibitModifyModule,
+        "&ПриОшибкеРасширенияМетодаЗапрещатьИзменениеМодуля",
+        "&OnMethodExtensionErrorProhibitModifyModule",
+    ),
+    word(
+        "8.5.4",
+        TokenKind::AnnOnMethodExtensionErrorProhibitApplyExtension,
+        "&ПриОшибкеРасширенияМетодаЗапрещатьПрименениеРасширения",
+        "&OnMethodExtensionErrorProhibitApplyExtension",
+    ),
+    word(
+        "8.5.4",
+        TokenKind::AnnOnMethodExtensionErrorDontWarn,
+        "&ПриОшибкеРасширенияМетодаНеПредупреждать",
+        "&OnMethodExtensionErrorDontWarn",
+    ),
 ];
 
 /// Символы препроцессора 4.8.1.2 — тринадцать пар.

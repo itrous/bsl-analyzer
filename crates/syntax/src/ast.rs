@@ -753,6 +753,9 @@ impl Annotation {
                     | SyntaxKind::ANN_AFTER
                     | SyntaxKind::ANN_AROUND
                     | SyntaxKind::ANN_CHANGE_AND_VALIDATE
+                    | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE
+                    | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION
+                    | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN
                     | SyntaxKind::ANN_CUSTOM
                     | SyntaxKind::IDENT
             )

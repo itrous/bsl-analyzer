@@ -242,6 +242,18 @@ impl Ctx {
                     "изменениеиконтроль" | "changeandvalidate" => {
                         AnnotationKind::ChangeAndValidate
                     }
+                    "приошибкерасширенияметодазапрещатьизменениемодуля"
+                    | "onmethodextensionerrorprohibitmodifymodule" => {
+                        AnnotationKind::OnMethodExtensionErrorProhibitModifyModule
+                    }
+                    "приошибкерасширенияметодазапрещатьприменениерасширения"
+                    | "onmethodextensionerrorprohibitapplyextension" => {
+                        AnnotationKind::OnMethodExtensionErrorProhibitApplyExtension
+                    }
+                    "приошибкерасширенияметоданепредупреждать"
+                    | "onmethodextensionerrordontwarn" => {
+                        AnnotationKind::OnMethodExtensionErrorDontWarn
+                    }
                     _ => {
                         debug!(text = %token.text(), "unknown annotation kind, skipping");
                         return None;
