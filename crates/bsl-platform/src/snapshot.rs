@@ -183,6 +183,7 @@ impl PlatformSnapshot {
         let overlay_error = |error: crate::overlays::OverlayError| {
             SnapshotDecodeError(format!("platform overlay: {error}"))
         };
+        crate::overlays::apply_removed_members(&mut data, overlays).map_err(overlay_error)?;
         crate::overlays::apply_method_parameter_overlays(&mut data, overlays)
             .map_err(overlay_error)?;
         crate::overlays::apply_global_function_parameter_overlays(&mut data, overlays)
@@ -494,6 +495,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
             name: string(ty, "name"),
             english_name: string(ty, "english_name"),
             min_version: opt_string(ty, "min_version"),
+            removed_in: opt_string(ty, "removed_in"),
             context: context(ty),
             iter_element_types: string_list(ty, "iter_element_types"),
             xdto_name: opt_string(ty, "xdto_name"),
@@ -514,6 +516,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
                 .map(|(variant_name, parameters)| MethodVariant { variant_name, parameters })
                 .collect(),
             min_version: opt_string(method, "min_version"),
+            removed_in: opt_string(method, "removed_in"),
             context: context(method),
         });
         if let Some(docs) = method.get("documentation").and_then(Value::as_object) {
@@ -537,6 +540,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
                 })
                 .collect(),
             min_version: opt_string(function, "min_version"),
+            removed_in: opt_string(function, "removed_in"),
             context: context(function),
         });
         if let Some(docs) = function.get("documentation").and_then(Value::as_object) {
@@ -577,6 +581,7 @@ fn decode(data: &Value) -> Result<PlatformSnapshot, SnapshotDecodeError> {
             property_types: string_list(prop, "property_types"),
             is_readonly: prop.get("is_readonly").and_then(Value::as_bool).unwrap_or(false),
             min_version: opt_string(prop, "min_version"),
+            removed_in: opt_string(prop, "removed_in"),
             context: context(prop),
         });
         if let Some(docs) = prop.get("documentation").and_then(Value::as_object) {

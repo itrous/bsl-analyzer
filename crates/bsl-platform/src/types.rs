@@ -5,6 +5,7 @@ pub struct PlatformType {
     pub name: SmolStr,
     pub english_name: SmolStr,
     pub min_version: Option<SmolStr>,
+    pub removed_in: Option<SmolStr>,
     pub context: Option<ContextAvailability>,
     pub iter_element_types: Vec<SmolStr>,
     /// XDTO type name declared by the type's help page, when present. Some
@@ -81,10 +82,15 @@ impl PlatformType {
     /// `platform_type_query` for Salsa's `heap_size` hook: its name/version/XDTO
     /// `SmolStr`s (spilled ones only) plus the element-type vec. `context` is
     /// `Copy` and owns no heap. New heap-owning fields must be added here too.
+    pub fn is_removed_in(&self, target: Option<&str>) -> bool {
+        crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
+    }
+
     pub fn estimated_heap_size(&self) -> usize {
         stdx::heap::smol_str_bytes(self.name.len())
             + stdx::heap::smol_str_bytes(self.english_name.len())
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
+            + self.removed_in.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
             + self.xdto_name.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
             + stdx::heap::vec_bytes::<SmolStr>(self.iter_element_types.len())
             + self
@@ -105,6 +111,7 @@ pub struct PlatformMethod {
     pub parameters: Vec<MethodParam>,
     pub variants: Vec<MethodVariant>,
     pub min_version: Option<SmolStr>,
+    pub removed_in: Option<SmolStr>,
     pub context: Option<ContextAvailability>,
 }
 
@@ -115,6 +122,10 @@ pub struct MethodVariant {
 }
 
 impl PlatformMethod {
+    pub fn is_removed_in(&self, target: Option<&str>) -> bool {
+        crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
+    }
+
     /// Heap bytes owned by this method, memoised by `bsl-platform`'s
     /// `platform_method_query`/`type_methods_query`/`manager_methods_query`/
     /// `prefixed_method_query`/`global_member_method_query` for Salsa's
@@ -131,6 +142,7 @@ impl PlatformMethod {
             + stdx::heap::vec_bytes::<MethodVariant>(self.variants.len())
             + self.variants.iter().map(MethodVariant::estimated_heap_size).sum::<usize>()
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
+            + self.removed_in.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
     }
 }
 
@@ -153,6 +165,7 @@ pub struct GlobalFunction {
     pub parameters: Vec<MethodParam>,
     pub variants: Vec<GlobalFunctionVariant>,
     pub min_version: Option<SmolStr>,
+    pub removed_in: Option<SmolStr>,
     pub context: Option<ContextAvailability>,
 }
 
@@ -163,6 +176,10 @@ pub struct GlobalFunctionVariant {
 }
 
 impl GlobalFunction {
+    pub fn is_removed_in(&self, target: Option<&str>) -> bool {
+        crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
+    }
+
     /// Heap bytes owned by this global function, memoised by `bsl-platform`'s
     /// `global_function_query` for Salsa's `heap_size` hook: its name/version
     /// `SmolStr`s plus the parameter and overload-variant vecs. New
@@ -176,6 +193,7 @@ impl GlobalFunction {
             + stdx::heap::vec_bytes::<GlobalFunctionVariant>(self.variants.len())
             + self.variants.iter().map(GlobalFunctionVariant::estimated_heap_size).sum::<usize>()
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
+            + self.removed_in.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
     }
 }
 
@@ -222,10 +240,14 @@ pub struct PlatformProperty {
     pub property_types: Vec<SmolStr>,
     pub is_readonly: bool,
     pub min_version: Option<SmolStr>,
+    pub removed_in: Option<SmolStr>,
     pub context: Option<ContextAvailability>,
 }
 
 impl PlatformProperty {
+    pub fn is_removed_in(&self, target: Option<&str>) -> bool {
+        crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
+    }
     /// Heap bytes owned by this property, memoised by `bsl-platform`'s
     /// `platform_property_query`/`type_properties_query`/`global_property_query`
     /// for Salsa's `heap_size` hook: its name/version `SmolStr`s plus the
@@ -238,6 +260,7 @@ impl PlatformProperty {
             + stdx::heap::vec_bytes::<SmolStr>(self.property_types.len())
             + self.property_types.iter().map(|s| stdx::heap::smol_str_bytes(s.len())).sum::<usize>()
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
+            + self.removed_in.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
     }
 }
 
@@ -342,6 +365,13 @@ pub struct RawPlatformGlobalCatalogMetadata {
     pub complete_system_enums: bool,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct RawPlatformGlobalCatalogRelease {
+    pub metadata: RawPlatformGlobalCatalogMetadata,
+    pub symbols: &'static [RawPlatformGlobalSymbol],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodDocs {
     pub method_id: u32,
@@ -430,6 +460,7 @@ mod tests {
             ],
             variants: vec![],
             min_version: None,
+            removed_in: None,
             context: None,
         };
 

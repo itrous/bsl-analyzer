@@ -182,7 +182,92 @@ const OVERLAY_ROOT_FIELDS: &[&str] = &[
     "type_member_surface_attestations",
     "parameter_passing_attestations",
     "call_value_effects",
+    "removed_members",
 ];
+
+#[derive(Debug)]
+pub(crate) struct RemovedMemberOverlay {
+    pub(crate) kind: String,
+    pub(crate) canonical_type: Option<String>,
+    pub(crate) russian_name: String,
+    pub(crate) english_name: String,
+    pub(crate) return_type: Option<String>,
+    pub(crate) property_types: Vec<String>,
+    pub(crate) is_readonly: bool,
+    pub(crate) parameters: Vec<Value>,
+    pub(crate) min_version: Option<String>,
+    pub(crate) removed_in: String,
+    pub(crate) context: Option<Value>,
+}
+
+pub(crate) fn parse_removed_members(
+    overlay_source: &str,
+) -> Result<Vec<RemovedMemberOverlay>, OverlayError> {
+    let root: Value = serde_json::from_str(overlay_source)
+        .map_err(|error| OverlayError(format!("malformed overlay JSON: {error}")))?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| OverlayError("overlay root must be an object".to_owned()))?;
+    require_only_fields(object, OVERLAY_ROOT_FIELDS, "overlay root")?;
+    validate_schema_version(object)?;
+    let entries = match object.get("removed_members") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| OverlayError("overlay removed_members must be an array".to_owned()))?,
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let obj = entry.as_object().ok_or_else(|| {
+                OverlayError(format!("removed_members[{index}] must be an object"))
+            })?;
+            let kind = required_string(obj, "kind", index)?;
+            let russian_name = required_string(obj, "russian_name", index)?;
+            let english_name = required_string(obj, "english_name", index)?;
+            let removed_in = required_string(obj, "removed_in", index)?;
+            if crate::PlatformVersion::parse_release(&removed_in).is_none() {
+                return Err(OverlayError(format!(
+                    "removed_members[{index}] removed_in must be a platform version, got {removed_in}"
+                )));
+            }
+            required_string(obj, "evidence_source", index)?;
+            let canonical_type =
+                obj.get("canonical_type").and_then(Value::as_str).map(str::to_owned);
+            let return_type = obj.get("return_type").and_then(Value::as_str).map(str::to_owned);
+            let property_types = obj
+                .get("property_types")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let is_readonly =
+                obj.get("is_readonly").and_then(Value::as_bool).unwrap_or(false);
+            let parameters = obj
+                .get("parameters")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let min_version = obj.get("min_version").and_then(Value::as_str).map(str::to_owned);
+            let context = obj.get("context").filter(|v| !v.is_null()).cloned();
+            Ok(RemovedMemberOverlay {
+                kind,
+                canonical_type,
+                russian_name,
+                english_name,
+                return_type,
+                property_types,
+                is_readonly,
+                parameters,
+                min_version,
+                removed_in,
+                context,
+            })
+        })
+        .collect()
+}
 
 pub(crate) fn call_value_effect_entries(overlay_source: &str) -> Result<Vec<Value>, OverlayError> {
     let mut root: Value = serde_json::from_str(overlay_source)

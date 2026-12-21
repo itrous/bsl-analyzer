@@ -77,6 +77,17 @@ impl PlatformVersion {
         (self.major, self.minor, self.patch) > (other.major, other.minor, other.patch)
     }
 
+    /// Whether an element with `removed_in` is absent in `target` (`target >= removed_in`).
+    /// Unconfigured targets (`None`) or records without `removed_in` stay available.
+    pub fn is_removed_in_target(removed_in: Option<&str>, target: Option<&str>) -> bool {
+        let (Some(rem), Some(target)) =
+            (removed_in.and_then(Self::parse_catalog), target.and_then(Self::parse_release))
+        else {
+            return false;
+        };
+        !rem.release_newer_than(target)
+    }
+
     /// A configuration's compatibility mode, as `Configuration.xml` spells it
     /// (`Version8_2_13`, `DontUse`) or as a person writes it in a project setting
     /// (`8.2.13`, `Версия8_2_13`, `НеИспользовать`). `Some(None)` is "no mode": the
@@ -178,6 +189,16 @@ pub struct PlatformGlobalCatalogMetadata {
     pub system_enums_sha256: &'static str,
 }
 
+/// One release-pinned global catalog inside [`PlatformGlobalCatalog`].
+struct PlatformGlobalRelease {
+    status: PlatformCatalogStatus,
+    metadata: PlatformGlobalCatalogMetadata,
+    version: Option<PlatformVersion>,
+    symbols: Vec<PlatformGlobalSymbol>,
+    by_name: FxHashMap<SmolStr, usize>,
+    ambiguous_names: FxHashSet<SmolStr>,
+}
+
 /// Immutable, process-wide exact index. Membership comes only from the attested
 /// EDT manifest; HBK help data enriches matching entries but cannot add names.
 pub struct PlatformGlobalCatalog {
@@ -186,6 +207,7 @@ pub struct PlatformGlobalCatalog {
     symbols: Vec<PlatformGlobalSymbol>,
     by_name: FxHashMap<SmolStr, usize>,
     ambiguous_names: FxHashSet<SmolStr>,
+    releases: Vec<PlatformGlobalRelease>,
 }
 
 impl PlatformGlobalCatalog {
@@ -199,24 +221,33 @@ impl PlatformGlobalCatalog {
         self.status
     }
 
+    fn release_for_target(&self, target: Option<&str>) -> Option<&PlatformGlobalRelease> {
+        let target_version = match target {
+            Some(value) => value.parse::<PlatformVersion>().ok()?,
+            None => return self.releases.first(),
+        };
+        self.releases
+            .iter()
+            .find(|rel| rel.version.is_some_and(|ver| target_version.same_release(ver)))
+    }
+
     pub fn status_for_target(&self, target: Option<&str>) -> PlatformCatalogStatus {
         if self.status != PlatformCatalogStatus::Complete {
             return self.status;
         }
-        let Some(catalog_version) = self.catalog_version() else {
-            return PlatformCatalogStatus::Unverified;
+        let Some(target) = target else {
+            return self.releases.first().map_or(PlatformCatalogStatus::Unverified, |r| r.status);
         };
-        let target_version = match target {
-            Some(value) => match value.parse::<PlatformVersion>() {
-                Ok(version) => version,
-                Err(_) => return PlatformCatalogStatus::UnsupportedTarget,
-            },
-            None => catalog_version,
+        let Ok(target_version) = target.parse::<PlatformVersion>() else {
+            return PlatformCatalogStatus::UnsupportedTarget;
         };
-        if target_version.same_release(catalog_version) {
-            PlatformCatalogStatus::Complete
-        } else {
-            PlatformCatalogStatus::UnsupportedTarget
+        match self
+            .releases
+            .iter()
+            .find(|rel| rel.version.is_some_and(|ver| target_version.same_release(ver)))
+        {
+            Some(rel) => rel.status,
+            None => PlatformCatalogStatus::UnsupportedTarget,
         }
     }
 
@@ -224,11 +255,22 @@ impl PlatformGlobalCatalog {
         self.metadata?.platform_version.parse().ok()
     }
 
+    pub fn supported_versions(&self) -> Vec<PlatformVersion> {
+        self.releases.iter().filter_map(|rel| rel.version).collect()
+    }
+
     pub fn metadata(&self) -> Option<PlatformGlobalCatalogMetadata> {
         self.metadata
     }
 
     pub fn symbols(&self) -> &[PlatformGlobalSymbol] {
+        &self.symbols
+    }
+
+    pub fn symbols_for_target(&self, target: Option<&str>) -> &[PlatformGlobalSymbol] {
+        if let Some(rel) = self.release_for_target(target) {
+            return &rel.symbols;
+        }
         &self.symbols
     }
 
@@ -240,9 +282,27 @@ impl PlatformGlobalCatalog {
         self.by_name.get(&key).and_then(|&idx| self.symbols.get(idx))
     }
 
+    /// Release-specific lookup when `target` matches one of the attested releases,
+    /// falling back to the default catalog otherwise.
+    pub fn lookup_for_target(
+        &self,
+        target: Option<&str>,
+        name: &str,
+    ) -> Option<&PlatformGlobalSymbol> {
+        let key = SmolStr::from(name.fold_lower());
+        if let Some(rel) = self.release_for_target(target) {
+            return rel.by_name.get(&key).and_then(|&idx| rel.symbols.get(idx));
+        }
+        self.by_name.get(&key).and_then(|&idx| self.symbols.get(idx))
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         let key = SmolStr::from(name.fold_lower());
         self.by_name.contains_key(&key)
+    }
+
+    pub fn contains_for_target(&self, target: Option<&str>, name: &str) -> bool {
+        self.lookup_for_target(target, name).is_some()
     }
 
     pub fn ambiguous_names(&self) -> &FxHashSet<SmolStr> {
@@ -250,32 +310,89 @@ impl PlatformGlobalCatalog {
     }
 
     fn build(platform: &PlatformDataInner) -> Self {
-        let raw_metadata = generated::PLATFORM_GLOBAL_CATALOG_METADATA;
-        let complete = raw_metadata.is_some_and(|metadata| {
-            metadata.complete_global_context && metadata.complete_system_enums
-        });
-        let mut catalog = Self {
-            status: if raw_metadata.is_none() || generated::PLATFORM_GLOBAL_CATALOG.is_empty() {
+        let raw_releases = generated::PLATFORM_GLOBAL_CATALOG_RELEASES;
+        if raw_releases.is_empty() {
+            return Self {
+                status: PlatformCatalogStatus::Missing,
+                metadata: None,
+                symbols: Vec::new(),
+                by_name: FxHashMap::default(),
+                ambiguous_names: FxHashSet::default(),
+                releases: Vec::new(),
+            };
+        }
+
+        let mut releases = Vec::with_capacity(raw_releases.len());
+        for raw_rel in raw_releases {
+            let meta = raw_rel.metadata;
+            let complete = meta.complete_global_context && meta.complete_system_enums;
+            let status = if raw_rel.symbols.is_empty() {
                 PlatformCatalogStatus::Missing
             } else if complete {
                 PlatformCatalogStatus::Complete
             } else {
                 PlatformCatalogStatus::Unverified
-            },
-            metadata: raw_metadata.map(|metadata| PlatformGlobalCatalogMetadata {
-                schema_version: metadata.schema_version,
-                platform_version: metadata.platform_version,
-                edt_version: metadata.edt_version,
-                global_context_sha256: metadata.global_context_sha256,
-                system_enums_sha256: metadata.system_enums_sha256,
-            }),
-            symbols: Vec::with_capacity(generated::PLATFORM_GLOBAL_CATALOG.len()),
+            };
+            let mut rel = PlatformGlobalRelease {
+                status,
+                metadata: PlatformGlobalCatalogMetadata {
+                    schema_version: meta.schema_version,
+                    platform_version: meta.platform_version,
+                    edt_version: meta.edt_version,
+                    global_context_sha256: meta.global_context_sha256,
+                    system_enums_sha256: meta.system_enums_sha256,
+                },
+                version: meta.platform_version.parse().ok(),
+                symbols: Vec::with_capacity(raw_rel.symbols.len()),
+                by_name: FxHashMap::default(),
+                ambiguous_names: FxHashSet::default(),
+            };
+            for raw in raw_rel.symbols {
+                let sym = Self::materialize(raw, platform);
+                let idx = rel.symbols.len();
+                let aliases = [sym.canonical_ru.clone(), sym.canonical_en.clone()];
+                rel.symbols.push(sym);
+                for alias in aliases.iter().filter(|a| !a.is_empty()) {
+                    let key = SmolStr::from(alias.as_str().fold_lower());
+                    match rel.by_name.get(&key).copied() {
+                        None => {
+                            rel.by_name.insert(key, idx);
+                        }
+                        Some(prev) if prev == idx => {}
+                        Some(_) => {
+                            rel.ambiguous_names.insert(key);
+                        }
+                    }
+                }
+            }
+            releases.push(rel);
+        }
+
+        let primary = &releases[0];
+        let mut catalog = Self {
+            status: primary.status,
+            metadata: Some(primary.metadata),
+            symbols: Vec::with_capacity(primary.symbols.len()),
             by_name: FxHashMap::default(),
             ambiguous_names: FxHashSet::default(),
+            releases,
         };
-
-        for raw in generated::PLATFORM_GLOBAL_CATALOG {
+        // Populate default index with the primary release first, then append any
+        // symbols introduced in newer attested releases (e.g. 8.5.1) so bare
+        // `lookup()` recognizes all attested globals without losing 8.3.27 precedence.
+        for raw in raw_releases[0].symbols {
             catalog.push(Self::materialize(raw, platform));
+        }
+        for raw_rel in &raw_releases[1..] {
+            for raw in raw_rel.symbols {
+                let ru_key = SmolStr::from(raw.canonical_ru.fold_lower());
+                let en_key = SmolStr::from(raw.canonical_en.fold_lower());
+                let exists = (!ru_key.is_empty() && catalog.by_name.contains_key(&ru_key))
+                    || (!en_key.is_empty() && catalog.by_name.contains_key(&en_key));
+                if !exists {
+                    catalog.push(Self::materialize(raw, platform));
+                }
+            }
         }
         catalog
     }
@@ -444,10 +561,24 @@ mod tests {
         let catalog = PlatformGlobalCatalog::instance();
         assert_eq!(catalog.status(), PlatformCatalogStatus::Complete);
         assert_eq!(catalog.status_for_target(None), PlatformCatalogStatus::Complete);
+        assert_eq!(catalog.status_for_target(Some("8.3.27")), PlatformCatalogStatus::Complete);
         assert_eq!(catalog.status_for_target(Some("8.3.27.1644")), PlatformCatalogStatus::Complete);
+        assert_eq!(catalog.status_for_target(Some("8.5.1")), PlatformCatalogStatus::Complete);
+        assert_eq!(catalog.status_for_target(Some("8.5.1.1234")), PlatformCatalogStatus::Complete);
         assert_eq!(
             catalog.status_for_target(Some("8.3.28")),
             PlatformCatalogStatus::UnsupportedTarget
+        );
+        assert_eq!(
+            catalog.status_for_target(Some("8.5.4")),
+            PlatformCatalogStatus::UnsupportedTarget
+        );
+        assert_eq!(
+            catalog.supported_versions(),
+            vec![
+                PlatformVersion { major: 8, minor: 3, patch: 27, build: None },
+                PlatformVersion { major: 8, minor: 5, patch: 1, build: None },
+            ]
         );
         let metadata = catalog.metadata().expect("attested metadata");
         assert_eq!(metadata.platform_version, "8.3.27");
@@ -526,16 +657,25 @@ mod tests {
     #[test]
     fn catalog_shape_matches_the_attested_edt_resources() {
         let catalog = PlatformGlobalCatalog::instance();
-        let mut functions = 0;
-        let mut properties = 0;
-        let mut enums = 0;
-        for symbol in catalog.symbols() {
-            match symbol.kind {
-                PlatformGlobalKind::Function => functions += 1,
-                PlatformGlobalKind::Property => properties += 1,
-                PlatformGlobalKind::SystemEnum => enums += 1,
+        let count = |symbols: &[PlatformGlobalSymbol]| {
+            let (mut functions, mut properties, mut enums) = (0, 0, 0);
+            for symbol in symbols {
+                match symbol.kind {
+                    PlatformGlobalKind::Function => functions += 1,
+                    PlatformGlobalKind::Property => properties += 1,
+                    PlatformGlobalKind::SystemEnum => enums += 1,
+                }
             }
-        }
-        assert_eq!((functions, properties, enums), (507, 100, 628));
+            (functions, properties, enums)
+        };
+        assert_eq!(count(catalog.symbols_for_target(Some("8.3.27"))), (507, 100, 628));
+        assert_eq!(count(catalog.symbols_for_target(Some("8.5.1"))), (513, 100, 668));
+        assert_eq!(count(catalog.symbols()), (514, 100, 668));
+        assert!(catalog
+            .lookup_for_target(Some("8.3.27"), "УдалитьНедопустимыеСимволыXML")
+            .is_some());
+        assert!(catalog
+            .lookup_for_target(Some("8.5.1"), "УдалитьНедопустимыеСимволыXML")
+            .is_none());
     }
 }
