@@ -224,6 +224,12 @@ impl WorkspaceHandle {
         self.diagnostics.notify_changed_path(path)
     }
 
+    /// Queue a replacement-root path hint directly into a worktree session's pending set
+    /// without locking the shared base resident.
+    pub fn notify_worktree_replacement_path(&self, path: &std::path::Path) -> bool {
+        self.diagnostics.worktree.as_ref().is_some_and(|view| view.notify_replacement(path))
+    }
+
     /// The bootstrap-validated project, available during loading. Once the resident is
     /// ready this returns the project accepted with that resident generation.
     pub fn project(&self) -> WorkspaceRead<project_model::Project> {

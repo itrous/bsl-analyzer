@@ -102,7 +102,11 @@ pub fn generate_workdir_diff_report(
     // at a time, waiting for the pause before each new file, instead of installing a
     // progress callback through git2's read-only raw-options pointer.
     let files = loop {
-        stdx::read_gate::wait_until_open_tree(&workdir, &|| false);
+        if stdx::read_gate::wait_until_open_tree(&workdir, &|| false)
+            == stdx::read_gate::Wait::Cancelled
+        {
+            return Err(anyhow!("workdir diff cancelled while waiting for source pause"));
+        }
         let candidates = workdir_candidate_paths(&repo, &base_tree, bsl_only, &workdir)?;
         if stdx::read_gate::is_paused_tree(&workdir) {
             continue;

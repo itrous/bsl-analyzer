@@ -359,6 +359,20 @@ impl View {
         }
     }
 
+    pub(crate) fn notify_replacement(&self, path: &Path) -> bool {
+        let path = self.client_path(path);
+        for root in &self.control.view.replacements {
+            if let Some(suffix) = root.relative_path(&path) {
+                self.control.send(root.canonical.join(suffix));
+                return true;
+            }
+            if root.covers_original(&path) {
+                return false;
+            }
+        }
+        false
+    }
+
     pub(crate) fn notify(&self, path: &Path) -> bool {
         let path = self.client_path(path);
         for root in &self.control.view.replacements {

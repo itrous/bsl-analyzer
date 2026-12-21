@@ -1561,6 +1561,9 @@ impl DiagnosticsState {
         }
         self.mark_pending_rescope(root, base, expected_generation);
         let (scope, identity) = super::resident::build_scope(root, base);
+        if scope.is_none() && stdx::read_gate::is_paused_tree(root) {
+            return;
+        }
         let mut inner = lock_inner(&self.inner);
         if inner.reload == ReloadState::Running || inner.invalid_configuration.is_some() {
             return;

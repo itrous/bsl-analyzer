@@ -1072,11 +1072,12 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
                     if !project_model::is_bsl_source_path(&path)
                         || owner.permits_worktree_document(&path).unwrap_or(false)
                     {
-                        owner.notify_changed_path(&path);
+                        owner.notify_worktree_replacement_path(&path);
                     }
                 }
             }
         }
+        state.scope_dirty_docs.remove(&uri);
         state.metadata_rename.buffers_deferred = true;
         state.enqueue_pending_diagnostics(uri);
         state.request_scope_rebuild();
