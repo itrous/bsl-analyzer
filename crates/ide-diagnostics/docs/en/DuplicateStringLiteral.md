@@ -14,6 +14,7 @@ The duplicated text can usually be moved into a local variable, a named constant
 ### Features of the implementation of diagnostic
 
 - By default the diagnostic compares literals case-insensitively, so `"AAAA"` and `"AaaA"` are treated as the same text.
+- The diagnostic ignores a literal format string in the second argument of the built-in `Format` (`Формат`) function. It still checks the value in the first argument.
 - The minimum analyzed literal length cannot be set below the default threshold. Short service strings such as `""`, `"0"` or `"1"` would otherwise create too many false positives.
 - The repetition threshold cannot be lower than `1`.
 
