@@ -131,6 +131,7 @@ mod type_mismatch_access_right_form_items;
 mod type_mismatch_xml_string_argument;
 mod type_of_expr;
 mod type_system_invariants;
+mod undefined_guard_over_exhausted_arms;
 mod unload_arg_narrowing;
 mod unload_iteration_projection;
 mod value_manager_calls;

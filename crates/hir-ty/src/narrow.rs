@@ -1581,6 +1581,14 @@ impl NarrowSolution {
         narrow_value_arms(val)
     }
 
+    /// Whether the expression tree `root` holds a call or property output that may rebind
+    /// `name`.
+    pub(crate) fn expr_tree_may_rebind(&self, body: &Body, root: ExprIdx, name: &Name) -> bool {
+        (self.syntactic_property_outputs && expression_writes_property_output(body, root, name))
+            || (!self.rebound_calls.is_empty()
+                && expression_holds_rebound_call(body, root, &fold_name(name), &self.rebound_calls))
+    }
+
     /// Whether any call inside `within` recorded in `self.rebound_calls` for `name` may run
     /// before `read`.
     pub(crate) fn expr_has_rebound_call_before_read(
@@ -2453,6 +2461,201 @@ pub fn refine_by_ternary_guard(
         &mut never_rebound,
         guard_shadowed,
     )
+}
+
+/// Whether the branch of `guard` that `on_true` names proves the value is not `Неопределено`.
+fn guard_excludes_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool) -> bool {
+    match (guard, on_true) {
+        (Guard::IsNotUndefined { .. }, true) | (Guard::IsUndefined { .. }, false) => true,
+        (Guard::NotTypeCheck { type_name, .. }, true)
+        | (Guard::TypeCheck { type_name, .. }, false) => {
+            bare_name_to_typeid(db, type_name.trim()) == db.undefined()
+        }
+        _ => false,
+    }
+}
+
+/// A value known only as `Неопределено`, read where an enclosing `Если` / `Пока` proves it is
+/// not `Неопределено`, is a value nothing is known about: `unknown`, not that lone type.
+///
+/// The dataflow cannot say this. Excluding the only arm leaves nothing to narrow to, so the
+/// state is left as it was and the read falls back to the base type. Storing `Unknown` there
+/// would poison the join (`Narrowed ⊔ Unknown = Unknown`), and `Opaque` is never surfaced, so
+/// the repair is lexical, the way [`refine_by_ternary_guard`] reads a ternary. A union is left
+/// alone: the dataflow already narrows it correctly. The caller must ask this only when the
+/// dataflow had no answer for the read, so an assignment inside the branch keeps its type.
+///
+/// A guard proves the value as of the test, so a guarded region that writes `name` anywhere
+/// proves nothing about the read. Lexical order is not enough to tell a write before the read
+/// from one after it (an inner loop carries the later write back to the read), so any write in
+/// the region refuses. `rebinds` answers for the call and property-output rebinds of one
+/// expression tree, which only the dataflow solution knows; the statement holding the read is
+/// judged by `read_rebound` instead, because a call there rebinding the argument it was passed
+/// writes it after the read.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller supplies the shadowing and rebinding predicates directly"
+)]
+pub fn refine_by_enclosing_undefined_guard(
+    db: &dyn TypeKernelDb,
+    body: &Body,
+    expr_idx: ExprIdx,
+    name: &Name,
+    base: TypeId,
+    guard_shadowed: &mut dyn FnMut(&Name) -> bool,
+    read_rebound: bool,
+    rebinds: &mut dyn FnMut(ExprIdx) -> bool,
+) -> TypeId {
+    let arms = arm_set_from_type_id(db, base);
+    if arms.is_empty() || !ty_difference(db, &arms, db.undefined()).is_empty() {
+        return base;
+    }
+    let index = body.build_enclosing_stmt_index();
+    let slot = ExprId::from_idx(expr_idx).into_raw().into_u32() as usize;
+    let Some(use_stmt) = index.get(slot).copied().flatten() else {
+        return base;
+    };
+    let use_idx = use_stmt.to_idx();
+    let covered_by_if = branch_guards_for_stmt(body, use_stmt).iter().any(|branch| {
+        guard_var(&branch.guard).eq_ignore_case(name)
+            && !branch.callees.iter().any(&mut *guard_shadowed)
+            && guard_excludes_undefined(db, &branch.guard, branch.on_true)
+            && !region_may_rebind(
+                body,
+                guarded_branch_stmts(body, branch.if_stmt, use_idx),
+                name,
+                &RebindProbe { use_idx, read_rebound },
+                &mut *rebinds,
+            )
+    });
+    if covered_by_if {
+        return db.unknown();
+    }
+    let covered_by_loop = body.stmts_iter().any(|(loop_id, stmt)| {
+        let Stmt::While { condition, body: inner } = stmt else {
+            return false;
+        };
+        let loop_idx = loop_id.to_idx();
+        if loop_idx == use_idx
+            || !stmt_covers_stmt(body, loop_idx, use_idx)
+            || contains_label(body, inner)
+        {
+            return false;
+        }
+        recognize_guard_callees(*condition, body).is_some_and(|(guard, callees)| {
+            guard_var(&guard).eq_ignore_case(name)
+                && !callees.iter().any(&mut *guard_shadowed)
+                && guard_excludes_undefined(db, &guard, true)
+                && !region_may_rebind(
+                    body,
+                    inner,
+                    name,
+                    &RebindProbe { use_idx, read_rebound },
+                    &mut *rebinds,
+                )
+        })
+    });
+    if covered_by_loop {
+        db.unknown()
+    } else {
+        base
+    }
+}
+
+/// The branch of the `Если` `if_stmt` that holds `use_idx`; empty when none does.
+fn guarded_branch_stmts(body: &Body, if_stmt: StmtIdx, use_idx: StmtIdx) -> &[StmtIdx] {
+    let Stmt::If(node) = body.stmt_idx(if_stmt) else {
+        return &[];
+    };
+    let holds = |stmts: &[StmtIdx]| stmts.iter().any(|s| stmt_covers_stmt(body, *s, use_idx));
+    if holds(&node.then_branch) {
+        return &node.then_branch;
+    }
+    if let Some((_, branch)) = node.elsif_branches.iter().find(|(_, branch)| holds(branch)) {
+        return branch;
+    }
+    node.else_branch.as_deref().unwrap_or(&[])
+}
+
+/// Where the read sits, and whether a call evaluated before it already rebinds the name.
+struct RebindProbe {
+    use_idx: StmtIdx,
+    read_rebound: bool,
+}
+
+/// Whether anything in `stmts`, nested statements and their headers included, may rebind
+/// `name`: an assignment to it, a loop variable of that name, or what `rebinds` reports for
+/// an expression tree.
+fn region_may_rebind(
+    body: &Body,
+    stmts: &[StmtIdx],
+    name: &Name,
+    probe: &RebindProbe,
+    rebinds: &mut dyn FnMut(ExprIdx) -> bool,
+) -> bool {
+    let mut found = false;
+    for &stmt_idx in stmts {
+        if found {
+            break;
+        }
+        let holds_read = stmt_idx == probe.use_idx;
+        if holds_read {
+            found = probe.read_rebound;
+        } else {
+            for_each_stmt_expr_root(body, stmt_idx, &mut |root| {
+                found = found || rebinds(root);
+            });
+        }
+        let mut nested: Vec<&[StmtIdx]> = Vec::new();
+        let mut headers: Vec<ExprIdx> = Vec::new();
+        match body.stmt_idx(stmt_idx) {
+            Stmt::Assign { target, .. } => {
+                found = found
+                    || matches!(body.expr_idx(*target), Expr::Path(n) if n.eq_ignore_case(name));
+            }
+            Stmt::If(node) => {
+                headers.push(node.condition);
+                nested.push(&node.then_branch);
+                for (condition, branch) in node.elsif_branches.iter() {
+                    headers.push(*condition);
+                    nested.push(branch);
+                }
+                nested.extend(node.else_branch.as_deref());
+            }
+            Stmt::PreprocIf(pre) => {
+                nested.push(&pre.then_branch);
+                nested.extend(pre.elsif_branches.iter().map(|(_, _, branch)| &branch[..]));
+                nested.extend(pre.else_branch.as_deref());
+            }
+            Stmt::While { condition, body: inner } => {
+                headers.push(*condition);
+                nested.push(inner);
+            }
+            Stmt::For { var, from, to, body: inner } => {
+                found = found
+                    || body.binding(hir_def::BindingId::from_idx(*var)).name.eq_ignore_case(name);
+                headers.extend([*from, *to]);
+                nested.push(inner);
+            }
+            Stmt::ForEach { var, collection, body: inner } => {
+                found = found
+                    || body.binding(hir_def::BindingId::from_idx(*var)).name.eq_ignore_case(name);
+                headers.push(*collection);
+                nested.push(inner);
+            }
+            Stmt::Try { body: inner, except } => {
+                nested.push(inner);
+                nested.push(except);
+            }
+            _ => {}
+        }
+        found = found || (!holds_read && headers.into_iter().any(&mut *rebinds));
+        found = found
+            || nested
+                .into_iter()
+                .any(|inner| region_may_rebind(body, inner, name, probe, &mut *rebinds));
+    }
+    found
 }
 
 /// `ty`, the type of `name`, after the branch of `guard` that `on_true` names.
@@ -3386,6 +3589,20 @@ impl NarrowExprIndex {
             return false;
         };
         result.result.block_in(node).is_some_and(|state| state.unreachable)
+    }
+
+    /// Whether a call that may rebind `name` runs before `expr_idx` is read, in its own
+    /// expression tree or a sibling root of the same statement.
+    pub(crate) fn read_rebound_before(
+        &self,
+        body: &Body,
+        result: &NarrowSolution,
+        expr_idx: ExprIdx,
+        name: &Name,
+    ) -> bool {
+        self.site_of(expr_idx).is_none_or(|(_, stmt, root)| {
+            expr_rebound_before_read(body, stmt, root, expr_idx, name, result)
+        })
     }
 
     /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the
@@ -5361,6 +5578,238 @@ mod tests {
             None,
             "expression not reachable from any CFG vertex must return None"
         );
+    }
+
+    /// `var <op> Неопределено`, or `ТипЗнч(var) <op> Тип("Неопределено")` when `by_type`.
+    fn undefined_condition(b: &mut ExprBuilder, var: &str, op: BinaryOp, by_type: bool) -> ExprIdx {
+        let x = b.path(var);
+        if by_type {
+            let typznc = b.path("ТипЗнч");
+            let lhs = b.call(typznc, vec![x]);
+            let tip = b.path("Тип");
+            let name = b.string_lit("Неопределено");
+            let rhs = b.call(tip, vec![name]);
+            b.bin(lhs, rhs, op)
+        } else {
+            let undefined = b.undefined();
+            b.bin(x, undefined, op)
+        }
+    }
+
+    /// `У = Х` as the statement holding the read, and the read itself.
+    fn read_stmt(b: &mut ExprBuilder) -> (StmtIdx, ExprIdx) {
+        let target = b.path("У");
+        let read = b.path("Х");
+        (b.assign(target, read), read)
+    }
+
+    fn refine_read(db: &InMemoryDb, b: &ExprBuilder, read: ExprIdx, base: TypeId) -> TypeId {
+        refine_by_enclosing_undefined_guard(
+            db,
+            &b.body,
+            read,
+            &Name::new("Х"),
+            base,
+            &mut |_: &Name| false,
+            false,
+            &mut |_| false,
+        )
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_then_of_not_undefined_is_unknown() {
+        for by_type in [false, true] {
+            let mut b = ExprBuilder::new();
+            let cond = undefined_condition(&mut b, "Х", BinaryOp::Neq, by_type);
+            let (use_stmt, read) = read_stmt(&mut b);
+            let if_stmt = b.if_then(cond, use_stmt);
+            b.set_top_level(vec![if_stmt]);
+            let db = kdb();
+            assert_eq!(
+                refine_read(&db, &b, read, db.undefined()),
+                db.unknown(),
+                "by_type={by_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_else_of_is_undefined_is_unknown() {
+        for by_type in [false, true] {
+            let mut b = ExprBuilder::new();
+            let cond = undefined_condition(&mut b, "Х", BinaryOp::Eq, by_type);
+            let (then_stmt, _) = read_stmt(&mut b);
+            let (else_stmt, read) = read_stmt(&mut b);
+            let if_stmt = b.if_then_else(cond, then_stmt, else_stmt);
+            b.set_top_level(vec![if_stmt]);
+            let db = kdb();
+            assert_eq!(
+                refine_read(&db, &b, read, db.undefined()),
+                db.unknown(),
+                "by_type={by_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_elsif_clause_counts_for_its_own_branch() {
+        let mut b = ExprBuilder::new();
+        let first = undefined_condition(&mut b, "Другая", BinaryOp::Eq, false);
+        let (then_stmt, _) = read_stmt(&mut b);
+        let second = undefined_condition(&mut b, "Х", BinaryOp::Neq, false);
+        let (elsif_stmt, read) = read_stmt(&mut b);
+        let if_stmt = b.if_then_elsif(first, then_stmt, second, elsif_stmt);
+        b.set_top_level(vec![if_stmt]);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.unknown());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_while_body_is_unknown() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Х", BinaryOp::Neq, false);
+        let (use_stmt, read) = read_stmt(&mut b);
+        let loop_stmt = b.while_stmt(cond, use_stmt);
+        b.set_top_level(vec![loop_stmt]);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.unknown());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_leaves_a_union_alone() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Х", BinaryOp::Neq, false);
+        let (use_stmt, read) = read_stmt(&mut b);
+        let if_stmt = b.if_then(cond, use_stmt);
+        b.set_top_level(vec![if_stmt]);
+        let db = kdb();
+        let union = db.union(vec![db.number(None, None), db.undefined()]);
+        assert_eq!(refine_read(&db, &b, read, union), union);
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_does_not_cover_a_read_after_the_branch() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Х", BinaryOp::Neq, false);
+        let (inner, _) = read_stmt(&mut b);
+        let if_stmt = b.if_then(cond, inner);
+        let (after, read) = read_stmt(&mut b);
+        b.set_top_level(vec![if_stmt, after]);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.undefined());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_over_another_variable_changes_nothing() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Другая", BinaryOp::Neq, false);
+        let (use_stmt, read) = read_stmt(&mut b);
+        let if_stmt = b.if_then(cond, use_stmt);
+        b.set_top_level(vec![if_stmt]);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.undefined());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_on_the_undefined_side_changes_nothing() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Х", BinaryOp::Eq, false);
+        let (use_stmt, read) = read_stmt(&mut b);
+        let if_stmt = b.if_then(cond, use_stmt);
+        b.set_top_level(vec![if_stmt]);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.undefined());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_shadowed_type_callee_changes_nothing() {
+        let mut b = ExprBuilder::new();
+        let cond = undefined_condition(&mut b, "Х", BinaryOp::Neq, true);
+        let (use_stmt, read) = read_stmt(&mut b);
+        let if_stmt = b.if_then(cond, use_stmt);
+        b.set_top_level(vec![if_stmt]);
+        let db = kdb();
+        let refined = refine_by_enclosing_undefined_guard(
+            &db,
+            &b.body,
+            read,
+            &Name::new("Х"),
+            db.undefined(),
+            &mut |_: &Name| true,
+            false,
+            &mut |_| false,
+        );
+        assert_eq!(refined, db.undefined());
+    }
+
+    fn guarded_pair(b: &mut ExprBuilder, first: StmtIdx, second: StmtIdx) {
+        let cond = undefined_condition(b, "Х", BinaryOp::Neq, false);
+        let if_stmt = b.body.stmts_mut().alloc(Stmt::If(Box::new(hir_def::hir::IfStmt {
+            condition: cond,
+            then_branch: Box::from([first, second]),
+            elsif_branches: Box::from([]),
+            else_branch: None,
+        })));
+        b.set_top_level(vec![if_stmt]);
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_refuses_a_write_before_or_after_the_read() {
+        for write_first in [true, false] {
+            let mut b = ExprBuilder::new();
+            let target = b.path("Х");
+            let value = b.path("Другая");
+            let write = b.assign(target, value);
+            let (use_stmt, read) = read_stmt(&mut b);
+            if write_first {
+                guarded_pair(&mut b, write, use_stmt);
+            } else {
+                guarded_pair(&mut b, use_stmt, write);
+            }
+            let db = kdb();
+            assert_eq!(
+                refine_read(&db, &b, read, db.undefined()),
+                db.undefined(),
+                "write_first={write_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_ignores_a_write_to_another_variable() {
+        let mut b = ExprBuilder::new();
+        let target = b.path("Другая");
+        let value = b.path("Х");
+        let write = b.assign(target, value);
+        let (use_stmt, read) = read_stmt(&mut b);
+        guarded_pair(&mut b, write, use_stmt);
+        let db = kdb();
+        assert_eq!(refine_read(&db, &b, read, db.undefined()), db.unknown());
+    }
+
+    #[test]
+    fn enclosing_undefined_guard_refuses_when_the_solution_reports_a_rebind() {
+        // `(read_rebound, tree_rebinds)`: a rebind ahead of the read, or one in a sibling statement.
+        for (read_rebound, tree_rebinds) in [(true, false), (false, true)] {
+            let mut b = ExprBuilder::new();
+            let target = b.path("Другая");
+            let value = b.path("Третья");
+            let sibling = b.assign(target, value);
+            let (use_stmt, read) = read_stmt(&mut b);
+            guarded_pair(&mut b, sibling, use_stmt);
+            let db = kdb();
+            let refined = refine_by_enclosing_undefined_guard(
+                &db,
+                &b.body,
+                read,
+                &Name::new("Х"),
+                db.undefined(),
+                &mut |_: &Name| false,
+                read_rebound,
+                &mut |_| tree_rebinds,
+            );
+            assert_eq!(refined, db.undefined(), "{read_rebound} {tree_rebinds}");
+        }
     }
 
     #[test]
