@@ -10704,7 +10704,7 @@ fn signature_param_passing(
                 .iter()
                 .find(|signature| signature.id == candidate)
                 .and_then(|signature| {
-                    signature.params.get(position).or_else(|| signature.variadic_param())
+                    crate::call_resolution::parameter_at_position(signature, position)
                 })
                 .and_then(|param| param.passing)
         }
@@ -12567,5 +12567,38 @@ mod tests {
             )],
         );
         assert_eq!(argument_passing_in_binding(&fixed, 2, |_, _| None), None);
+    }
+
+    #[test]
+    fn malformed_variadic_tail_does_not_infer_by_val() {
+        use crate::call_resolution::{
+            resolve_candidates, CallParamMode, CandidateDisposition, CandidateRejection,
+        };
+
+        let db = InMemoryDb::new();
+        let sig = platform_global_sig(
+            &db,
+            0,
+            vec![
+                (CallParamMode::Variadic, Some(ParamPassing::ByVal)),
+                (CallParamMode::Positional, Some(ParamPassing::ByRef)),
+            ],
+        );
+        let mut binding = synthetic_type_rejected_binding(
+            &db,
+            vec![(
+                sig,
+                CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible {
+                    arguments: Box::new([]),
+                }),
+            )],
+        );
+        binding.candidate.resolution = resolve_candidates(
+            &db,
+            &binding.candidate.candidates,
+            &[db.string(None, false), db.string(None, false), db.string(None, false)],
+        );
+        assert_eq!(argument_passing_in_binding(&binding, 2, |_, _| None), None);
+        assert_eq!(argument_passing_in_binding(&binding, 0, |_, _| None), None);
     }
 }

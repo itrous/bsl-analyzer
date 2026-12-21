@@ -484,6 +484,9 @@ pub(crate) struct NarrowingTransfer<'db> {
     exception_loop_vars: FxHashSet<hir_def::BindingId>,
     /// Current-module `Перем` declarations referenced in the body.
     own_module_vars: FxHashSet<intern::NormName>,
+    /// By-reference parameters (`!is_val`) of the body, folded. Two by-ref parameters (or a
+    /// by-ref parameter and a module variable) may alias the same storage cell at the caller.
+    by_ref_params: FxHashSet<Name>,
     /// Module-level and application-module exported `Перем` variables invalidated by any
     /// mutating call or `Выполнить` (filtered per compilation-environment class).
     call_mutable_module_vars: Vec<Name>,
@@ -519,6 +522,7 @@ impl<'db> NarrowingTransfer<'db> {
             exception_headers: FxHashSet::default(),
             exception_loop_vars: FxHashSet::default(),
             own_module_vars: FxHashSet::default(),
+            by_ref_params: FxHashSet::default(),
             call_mutable_module_vars: Vec::new(),
             module_mutating_stmts: FxHashSet::default(),
             module_mutating_headers: FxHashSet::default(),
@@ -528,6 +532,12 @@ impl<'db> NarrowingTransfer<'db> {
     }
 
     fn with_cfg_metadata(mut self, cfg: &cfg::ControlFlowGraph, body: &Body) -> Self {
+        for param_id in body.params() {
+            let binding = body.binding(param_id);
+            if !binding.is_val {
+                self.by_ref_params.insert(fold_name(&binding.name));
+            }
+        }
         for (_, stmt) in body.stmts_iter() {
             if let Stmt::ForEach { var, .. } = stmt {
                 self.for_each_loop_vars.insert(hir_def::BindingId::from_idx(*var));
@@ -649,21 +659,54 @@ impl<'db> NarrowingTransfer<'db> {
         self
     }
 
-    fn forget_folded(state: &mut NarrowState, folded: Name) {
-        state.not_undefined.remove(&folded);
+    fn kill_not_undefined_and_aliases(
+        &self,
+        state: &mut NarrowState,
+        folded: &Name,
+        on_kill_not_undefined: &mut impl FnMut(&Name),
+    ) {
+        if state.not_undefined.remove(folded) {
+            on_kill_not_undefined(folded);
+        }
+        if state.not_undefined.is_empty() {
+            return;
+        }
+        let is_by_ref = self.by_ref_params.contains(folded);
+        let is_own_module =
+            self.own_module_vars.contains(&intern::NormName::intern(folded.as_str()));
+        if !is_by_ref && !is_own_module {
+            return;
+        }
+        for alias in &self.by_ref_params {
+            if state.not_undefined.remove(alias) {
+                on_kill_not_undefined(alias);
+            }
+        }
+        if is_by_ref {
+            for &var_norm in &self.own_module_vars {
+                let mod_name = Name::new(var_norm.as_str());
+                if state.not_undefined.remove(&mod_name) {
+                    on_kill_not_undefined(&mod_name);
+                }
+            }
+        }
+    }
+
+    fn forget_folded(&self, state: &mut NarrowState, folded: Name) {
+        self.kill_not_undefined_and_aliases(state, &folded, &mut |_| {});
         state.narrowed.insert(folded, NarrowValue::Opaque(Box::new([])));
     }
 
-    fn forget_name(state: &mut NarrowState, name: &Name) {
-        Self::forget_folded(state, fold_name(name));
+    fn forget_name(&self, state: &mut NarrowState, name: &Name) {
+        self.forget_folded(state, fold_name(name));
     }
 
-    fn forget_property_outputs(body: &Body, expr: ExprIdx, state: &mut NarrowState) {
+    fn forget_property_outputs(&self, body: &Body, expr: ExprIdx, state: &mut NarrowState) {
         for_each_expr_child(body, expr, &mut |child| {
-            Self::forget_property_outputs(body, child, state);
+            self.forget_property_outputs(body, child, state);
         });
         if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
-            Self::forget_name(state, output);
+            self.forget_name(state, output);
         }
     }
 
@@ -832,15 +875,14 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
     fn set_and_notify(
+        &self,
         state: &mut NarrowState,
         folded: Name,
         val: NarrowValue,
         on_change: &mut impl FnMut(&Name, &NarrowValue),
         on_kill_not_undefined: &mut impl FnMut(&Name),
     ) {
-        if state.not_undefined.remove(&folded) {
-            on_kill_not_undefined(&folded);
-        }
+        self.kill_not_undefined_and_aliases(state, &folded, on_kill_not_undefined);
         if state.narrowed.get(&folded) != Some(&val) {
             on_change(&folded, &val);
             state.narrowed.insert(folded, val);
@@ -848,6 +890,7 @@ impl<'db> NarrowingTransfer<'db> {
     }
 
     fn forget_property_outputs_notify(
+        &self,
         body: &Body,
         expr: ExprIdx,
         state: &mut NarrowState,
@@ -855,7 +898,7 @@ impl<'db> NarrowingTransfer<'db> {
         on_kill_not_undefined: &mut impl FnMut(&Name),
     ) {
         for_each_expr_child(body, expr, &mut |child| {
-            Self::forget_property_outputs_notify(
+            self.forget_property_outputs_notify(
                 body,
                 child,
                 state,
@@ -864,7 +907,7 @@ impl<'db> NarrowingTransfer<'db> {
             );
         });
         if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
-            Self::set_and_notify(
+            self.set_and_notify(
                 state,
                 fold_name(output),
                 NarrowValue::Opaque(Box::new([])),
@@ -890,7 +933,7 @@ impl<'db> NarrowingTransfer<'db> {
         }
         if self.syntactic_property_outputs {
             for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
-                Self::forget_property_outputs_notify(
+                self.forget_property_outputs_notify(
                     body,
                     expr,
                     state,
@@ -901,7 +944,7 @@ impl<'db> NarrowingTransfer<'db> {
         }
         if let Some(names) = self.call_rebound.get(&stmt_idx) {
             for name in names.iter() {
-                Self::set_and_notify(
+                self.set_and_notify(
                     state,
                     name.clone(),
                     NarrowValue::Opaque(Box::new([])),
@@ -919,7 +962,7 @@ impl<'db> NarrowingTransfer<'db> {
             && self.module_mutating_stmts.contains(&stmt_idx)
         {
             for name in &self.call_mutable_module_vars {
-                Self::set_and_notify(
+                self.set_and_notify(
                     state,
                     name.clone(),
                     NarrowValue::Opaque(Box::new([])),
@@ -947,7 +990,7 @@ impl<'db> NarrowingTransfer<'db> {
                         return;
                     }
                     if self.form_member_targets.contains(target) {
-                        Self::set_and_notify(
+                        self.set_and_notify(
                             state,
                             fold_name(name),
                             NarrowValue::Opaque(Box::new([])),
@@ -957,7 +1000,7 @@ impl<'db> NarrowingTransfer<'db> {
                         return;
                     }
                     let next = self.infer_rhs_value(*value, state, body);
-                    Self::set_and_notify(
+                    self.set_and_notify(
                         state,
                         fold_name(name),
                         next,
@@ -973,7 +1016,7 @@ impl<'db> NarrowingTransfer<'db> {
                             match write_target {
                                 crate::infer::SelfWriteTarget::Name(var_norm) => {
                                     if self.own_module_vars.contains(&var_norm) {
-                                        Self::set_and_notify(
+                                        self.set_and_notify(
                                             state,
                                             Name::new(var_norm.as_str()),
                                             NarrowValue::Opaque(Box::new([])),
@@ -984,7 +1027,7 @@ impl<'db> NarrowingTransfer<'db> {
                                 }
                                 crate::infer::SelfWriteTarget::AnyDynamic => {
                                     for &var_norm in &self.own_module_vars {
-                                        Self::set_and_notify(
+                                        self.set_and_notify(
                                             state,
                                             Name::new(var_norm.as_str()),
                                             NarrowValue::Opaque(Box::new([])),
@@ -1066,18 +1109,18 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             return NarrowState::unreachable_bottom();
         }
         if self.syntactic_property_outputs {
-            Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+            self.forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
         }
         if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
             for name in names.iter() {
-                Self::forget_folded(&mut new_state, name.clone());
+                self.forget_folded(&mut new_state, name.clone());
             }
         }
         if !self.call_mutable_module_vars.is_empty()
             && self.module_mutating_headers.contains(&expr_id.to_idx())
         {
             for name in &self.call_mutable_module_vars {
-                Self::forget_folded(&mut new_state, name.clone());
+                self.forget_folded(&mut new_state, name.clone());
             }
         }
         if self.exception_headers.contains(&expr_id.to_idx()) {
@@ -1173,7 +1216,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 not_undefined: state.not_undefined.clone(),
             });
         }
-        Self::forget_name(state, &body.binding(loop_var).name);
+        self.forget_name(state, &body.binding(loop_var).name);
         if self.exception_loop_vars.contains(&loop_var) {
             state.exceptional = Some(match &state.exceptional {
                 Some(prev) => merge_snapshots(prev, &state.narrowed, &state.not_undefined),
@@ -1415,6 +1458,8 @@ pub struct NarrowSolution {
     header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
     rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
     shadowed_guards: FxHashSet<Name>,
+    by_ref_params: FxHashSet<Name>,
+    own_module_vars: FxHashSet<Name>,
     syntactic_property_outputs: bool,
 }
 
@@ -1528,6 +1573,12 @@ impl NarrowSolution {
             header_not_undefined_kills,
             rebound_calls,
             shadowed_guards: transfer.shadowed_guard_callees.clone(),
+            by_ref_params: transfer.by_ref_params.clone(),
+            own_module_vars: transfer
+                .own_module_vars
+                .iter()
+                .map(|norm| Name::new(norm.as_str()))
+                .collect(),
             syntactic_property_outputs: transfer.syntactic_property_outputs,
         }
     }
@@ -1726,6 +1777,8 @@ impl NarrowSolution {
                 }
             }
         }
+        self.by_ref_params.extend(other.by_ref_params);
+        self.own_module_vars.extend(other.own_module_vars);
         self.result.join_with(&other.result);
     }
 
@@ -1964,6 +2017,7 @@ fn solve_narrow_solution(
         *body_clone_ns += clone_start.elapsed().as_nanos();
         let mut solver = dataflow::DataflowSolver::new(cfg, body_cloned, transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
         solver.set_initial_state(initial);
         let result = solver.solve().filter(|r| r.converged())?;
         return Some(NarrowSolution::new(
@@ -1989,6 +2043,7 @@ fn solve_narrow_solution(
         let mut solver =
             dataflow::DataflowSolver::new(Arc::clone(&cfg), body_cloned, class_transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
         solver.set_initial_state(initial.clone());
         let part_result = solver.solve().filter(|r| r.converged())?;
         let part = NarrowSolution::new(
@@ -2682,7 +2737,9 @@ pub fn refine_by_ternary_guard(
 /// Whether the branch of `guard` that `on_true` names proves the value is not `Неопределено`.
 fn guard_excludes_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool) -> bool {
     match (guard, on_true) {
-        (Guard::IsNotUndefined { .. }, true) | (Guard::IsUndefined { .. }, false) => true,
+        (Guard::IsNotUndefined { .. }, true)
+        | (Guard::IsUndefined { .. }, false)
+        | (Guard::ValueFilled { .. }, true) => true,
         (Guard::NotTypeCheck { type_name, .. }, true)
         | (Guard::TypeCheck { type_name, .. }, false) => {
             checked_type_by_name(db, type_name) == Some(db.undefined())
@@ -2693,7 +2750,14 @@ fn guard_excludes_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool)
 
 /// Whether the branch of `guard` that `on_true` names proves the value is `Неопределено`.
 fn guard_confirms_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool) -> bool {
-    guard_excludes_undefined(db, guard, !on_true)
+    match (guard, on_true) {
+        (Guard::IsUndefined { .. }, true) | (Guard::IsNotUndefined { .. }, false) => true,
+        (Guard::TypeCheck { type_name, .. }, true)
+        | (Guard::NotTypeCheck { type_name, .. }, false) => {
+            checked_type_by_name(db, type_name) == Some(db.undefined())
+        }
+        _ => false,
+    }
 }
 
 /// `ty`, the type of `name`, after the branch of `guard` that `on_true` names.
@@ -3659,7 +3723,29 @@ impl NarrowExprIndex {
         if !lone_undefined_flow {
             return false;
         }
-        !expr_rebound_before_read(body, stmt, root, expr_idx, name, result)
+        if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
+            return false;
+        }
+        let folded = fold_name(name);
+        let is_by_ref = result.by_ref_params.contains(&folded);
+        let is_own_module = result.own_module_vars.contains(&folded);
+        if is_by_ref || is_own_module {
+            if result.by_ref_params.iter().any(|alias| {
+                alias != &folded
+                    && expr_rebound_before_read(body, stmt, root, expr_idx, alias, result)
+            }) {
+                return false;
+            }
+            if is_by_ref
+                && result.own_module_vars.iter().any(|alias| {
+                    alias != &folded
+                        && expr_rebound_before_read(body, stmt, root, expr_idx, alias, result)
+                })
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the
@@ -5766,7 +5852,7 @@ mod tests {
         let union = db.union(vec![db.number(None, None), db.string(None, false)]);
         let tr = transfer_with_bases(&db, &[("Х", union)]);
         let mut s = NarrowState::new();
-        NarrowingTransfer::forget_name(&mut s, &Name::new("Х"));
+        tr.forget_name(&mut s, &Name::new("Х"));
         tr.apply_guard(
             &mut s,
             &Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Число".to_string() },
@@ -6124,6 +6210,15 @@ mod branch_guard_tests {
                 "confirming branch of {guard:?} must clear existing not_undefined"
             );
         }
+
+        // `ЗначениеЗаполнено(Х)` proves `Х <> Неопределено` on its true branch, and its false
+        // branch does not prove `Х = Неопределено` (empty string/zero/empty collection).
+        let value_filled = Guard::ValueFilled { var };
+        let mut vf_state = NarrowState::new();
+        transfer.apply_guard(&mut vf_state, &value_filled, true);
+        assert!(vf_state.not_undefined.contains(&folded));
+        transfer.apply_guard(&mut vf_state, &value_filled, false);
+        assert!(vf_state.not_undefined.contains(&folded));
     }
 
     #[test]

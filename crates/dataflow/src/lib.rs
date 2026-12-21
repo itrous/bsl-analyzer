@@ -162,6 +162,11 @@ pub struct DataflowSolver<L: Lattice, T: Transfer<L>> {
     max_iterations: usize,
 
     direction: Direction,
+
+    /// Join freshly merged predecessor states with the block's prior `block_in` so a transfer
+    /// with intentional non-monotone no-op arms ascends monotonically to a sound post-fixpoint
+    /// instead of oscillating. For monotone transfers this is a no-op (`old_in ⊑ new_in`).
+    inflationary_join: bool,
 }
 
 impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
@@ -174,6 +179,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             block_out: FxHashMap::default(),
             max_iterations: DEFAULT_MAX_ITERATIONS,
             direction: Direction::Forward,
+            inflationary_join: false,
         }
     }
 
@@ -183,6 +189,10 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
 
     pub fn set_max_iterations(&mut self, max_iterations: usize) {
         self.max_iterations = max_iterations;
+    }
+
+    pub fn set_inflationary_join(&mut self, enabled: bool) {
+        self.inflationary_join = enabled;
     }
 
     pub fn set_initial_state(&mut self, initial: L) {
@@ -304,7 +314,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             let has_predecessors = self.cfg.incoming_edges(block_idx).next().is_some();
             let is_entry = Some(block_idx) == entry;
 
-            let in_state = if is_entry && !has_predecessors {
+            let mut in_state = if is_entry && !has_predecessors {
                 let stored = self.block_in.get(&block_idx).expect("block_in should be initialized");
                 if !spend_for_state(spend, stored) {
                     converged = false;
@@ -357,6 +367,16 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                     }
                 }
             };
+
+            if self.inflationary_join {
+                if let Some(old_in) = self.block_in.get(&block_idx) {
+                    if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
+                        converged = false;
+                        break;
+                    }
+                    in_state.join_in_place(old_in);
+                }
+            }
 
             if !spend_for_state(spend, &in_state) {
                 converged = false;
