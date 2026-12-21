@@ -2613,6 +2613,9 @@ impl McpServer {
         }
         if let Some(index) = index {
             return tokio::task::spawn_blocking(move || {
+                let gate_cancel = ct.clone();
+                let _cancel_gate =
+                    stdx::read_gate::with_thread_cancel(move || gate_cancel.is_cancelled());
                 graph.read_optional(|snapshot| {
                     let response = index.graph.answer(
                         &index.files,

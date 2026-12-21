@@ -299,6 +299,9 @@ impl View {
                     }
                 });
             if paused {
+                // Record the path for the background worker so a missed watcher event
+                // (e.g. via a hard link) still reconciles as soon as the pause ends.
+                self.notify(path);
                 return WorkspaceRead::Busy;
             }
             let unchanged = match (&current, file.state) {

@@ -252,9 +252,7 @@ impl SessionFiles {
     fn read_current(&self, path: &Path) -> io::Result<Arc<str>> {
         let revision =
             self.revisions.get(path).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let Some(input) = self.opener.open_unless_paused(path)? else {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "source files are paused"));
-        };
+        let input = self.opener.open(path)?;
         let len = input.metadata()?.len();
         read_version(input, *revision, len)
     }

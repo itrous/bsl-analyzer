@@ -276,31 +276,53 @@ static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
 type ThreadCancelHook = Box<dyn Fn() -> bool>;
 
 thread_local! {
-    static THREAD_CANCEL: std::cell::RefCell<Vec<ThreadCancelHook>> =
+    static THREAD_CANCEL: std::cell::RefCell<Vec<(u64, ThreadCancelHook)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_THREAD_CANCEL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 pub struct ThreadCancelGuard {
-    _private: (),
+    id: u64,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ThreadCancelGuard {
     fn drop(&mut self) {
+        let id = self.id;
         THREAD_CANCEL.with(|slot| {
-            slot.borrow_mut().pop();
+            slot.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
         });
     }
 }
 
 /// Install a cancellation predicate consulted by blocking pause waits on this thread.
 /// Nested guards compose with logical OR so an inner Salsa cancellation hook never masks
-/// an outer worker or request cancellation hook; each guard pops itself on drop.
+/// an outer worker or request cancellation hook; each guard removes its own registration on drop.
 pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuard {
-    THREAD_CANCEL.with(|slot| slot.borrow_mut().push(Box::new(hook)));
-    ThreadCancelGuard { _private: () }
+    let id = NEXT_THREAD_CANCEL_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    THREAD_CANCEL.with(|slot| slot.borrow_mut().push((id, Box::new(hook))));
+    ThreadCancelGuard { id, _not_send: std::marker::PhantomData }
 }
 
 fn cancel_requested() -> bool {
+    struct Restore(Vec<(u64, ThreadCancelHook)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let mut restored = std::mem::take(&mut self.0);
+            if !restored.is_empty() {
+                THREAD_CANCEL.with(|slot| {
+                    let mut current = slot.borrow_mut();
+                    restored.append(&mut current);
+                    *current = restored;
+                });
+            }
+        }
+    }
+
     let hooks = THREAD_CANCEL.with(|slot| {
         // Invoke outside the TLS borrow so a hook may itself inspect gate state.
         std::mem::take(&mut *slot.borrow_mut())
@@ -308,14 +330,8 @@ fn cancel_requested() -> bool {
     if hooks.is_empty() {
         return false;
     }
-    let result = hooks.iter().any(|hook| hook());
-    THREAD_CANCEL.with(|slot| {
-        let mut current = slot.borrow_mut();
-        let mut restored = hooks;
-        restored.append(&mut current);
-        *current = restored;
-    });
-    result
+    let restore = Restore(hooks);
+    restore.0.iter().any(|(_, hook)| hook())
 }
 thread_local! {
     static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
@@ -3438,5 +3454,27 @@ mod tests {
         assert!(std::fs::metadata(&file).is_ok(), "a stat is fine");
         let error = std::fs::read(&file).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(32), "a read hits the sharing violation: {error}");
+    }
+
+    #[test]
+    fn nested_thread_cancel_survives_inner_unwind_and_non_lifo_drop() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let outer = with_thread_cancel(move || flag.load(Ordering::SeqCst));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = with_thread_cancel(|| -> bool { panic!("simulated salsa cancel") });
+            let _ = cancel_requested();
+        }));
+        assert!(caught.is_err());
+        assert!(!cancel_requested());
+        stop.store(true, Ordering::SeqCst);
+        assert!(cancel_requested(), "outer hook must survive inner hook unwind");
+
+        // Non-LIFO drop removes only its own registration.
+        let inner = with_thread_cancel(|| false);
+        drop(outer);
+        assert!(!cancel_requested(), "dropping outer must clear its own hook");
+        drop(inner);
+        assert!(!cancel_requested());
     }
 }
