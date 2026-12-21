@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""Extract prose-free bsl-platform interface facts from 1C:EDT platform jars.
+
+Reads ONLY versioned `com._1c.g5.v8.dt.platform_v<ver>*.jar` archives (never
+`platform.doc_v*`, which carry copyrighted documentation prose). Computes
+`min_version` and `removed_in` by diffing the full sequence of versioned jars.
+
+Run `--verify-against <prev_facts.json> --overlays <platform_overlays.json>` to
+enforce the equivalence diff-gate across all attested member surfaces and
+8.3.27 / 8.5.1 platform coverage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from typing import Any
+
+VERSION_RE = re.compile(r"com\._1c\.g5\.v8\.dt\.platform_v(\d+)\.(\d+)\.(\d+)(?:_|\.jar)")
+TYPE_REF_RE = re.compile(r"/types/([^/#]+)\.type")
+
+
+def parse_version(path: Path) -> tuple[int, int, int] | None:
+    if ".doc_" in path.name or "platform.doc" in path.name:
+        return None
+    m = VERSION_RE.search(path.name)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def version_str(ver: tuple[int, int, int]) -> str:
+    return f"{ver[0]}.{ver[1]}.{ver[2]}"
+
+
+VARIADIC_NAME_RE = re.compile(r"^([А-Яа-яЁёA-Za-z]+)1\1N$")
+
+
+def normalize_param_name(name: str) -> str:
+    return VARIADIC_NAME_RE.sub(r"\g<1>1,...,\g<1>N", name)
+
+
+def parse_context(raw: str | None) -> dict[str, bool]:
+    values = set((raw or "").strip("[]").split(",")) - {""}
+    return {
+        "thick_client": bool(values & {"MNG_CLIENT", "CLIENT"}),
+        "thin_client": "THIN_CLIENT" in values,
+        "web_client": "WEB_CLIENT" in values,
+        "server": bool(values & {"SERVER", "MOBILE_SERVER", "MOBILE_AUTONOMOUS_SERVER"}),
+        "mobile_client": "MOBILE_CLIENT" in values,
+        "external_connection": "EXTERNAL_CONN" in values,
+    }
+
+
+def merge_context(a: dict[str, bool], b: dict[str, bool]) -> dict[str, bool]:
+    return {k: bool(a.get(k) or b.get(k)) for k in a}
+
+
+def extract_type_refs(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return TYPE_REF_RE.findall(raw)
+
+
+DOM_NODE_CONCRETE_TYPES: tuple[str, ...] = (
+    "АтрибутDOM",
+    "ДокументDOM",
+    "ЭлементDOM",
+    "ОпределениеТипаДокументаDOM",
+    "НотацияDOM",
+    "СущностьDOM",
+    "ФрагментДокументаDOM",
+    "ТекстDOM",
+    "КомментарийDOM",
+    "СекцияCDATADOM",
+    "ИнструкцияОбработкиDOM",
+    "СсылкаНаСущностьDOM",
+    "ПространствоИменXPath",
+)
+
+
+def append_resolved_type(out: list[str], seen: set[str], ru: str | None, *, expand_dom: bool = True) -> None:
+    if not ru:
+        return
+    items = DOM_NODE_CONCRETE_TYPES if (expand_dom and ru == "УзелDOM") else (ru,)
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+
+
+def parse_type_container(
+    elem: ET.Element | None,
+    stem_to_ru: dict[str, str],
+    *,
+    expand_dom: bool = True,
+) -> list[str]:
+    if elem is None:
+        return []
+    refs: list[str] = []
+    if elem.get("types"):
+        refs.extend(extract_type_refs(elem.get("types")))
+    for sub in elem.iter():
+        if sub is elem:
+            continue
+        if sub.get("types"):
+            refs.extend(extract_type_refs(sub.get("types")))
+        if sub.get("type"):
+            refs.extend(extract_type_refs(sub.get("type")))
+    out: list[str] = []
+    seen: set[str] = set()
+    for stem in refs:
+        ru = stem_to_ru.get(stem)
+        if not ru and stem.startswith("$Enum$"):
+            ru = stem_to_ru.get(stem[len("$Enum$"):])
+        append_resolved_type(out, seen, ru, expand_dom=expand_dom)
+    return out
+
+
+def parse_param(p: ET.Element, stem_to_ru: dict[str, str]) -> dict[str, Any]:
+    name = normalize_param_name(p.get("nameRu") or p.get("name") or "")
+    types: list[str] = []
+    for stem in extract_type_refs(p.get("type")):
+        ru = stem_to_ru.get(stem)
+        if not ru and stem.startswith("$Enum$"):
+            ru = stem_to_ru.get(stem[len("$Enum$"):])
+        if ru and ru not in types:
+            types.append(ru)
+    tc = p.find("typeContainer")
+    if tc is not None:
+        for ru in parse_type_container(tc, stem_to_ru):
+            if ru not in types:
+                types.append(ru)
+    out: dict[str, Any] = {
+        "name": name,
+        "param_type": ", ".join(types) if types else None,
+        "is_optional": p.get("defaultValue") == "true",
+    }
+    if p.get("varargs") == "true":
+        out["is_variadic"] = True
+    return out
+
+
+def parse_param_list(
+    container: ET.Element,
+    stem_to_ru: dict[str, str],
+    *,
+    mark_variadic: bool = True,
+) -> list[dict[str, Any]]:
+    params = [parse_param(p, stem_to_ru) for p in container if p.tag.rsplit("}", 1)[-1] == "params"]
+    min_p_raw = container.get("minParams")
+    max_p_raw = container.get("maxParams")
+    if min_p_raw is not None:
+        min_p = int(min_p_raw)
+        for idx, param in enumerate(params):
+            if idx < min_p:
+                param["is_optional"] = False
+            elif min_p >= 0:
+                param["is_optional"] = True
+    if mark_variadic and max_p_raw is not None and int(max_p_raw) == -1 and params:
+        params[-1]["is_variadic"] = True
+    return params
+
+
+def parse_method(
+    m: ET.Element,
+    stem_to_ru: dict[str, str],
+    *,
+    mark_variadic: bool = True,
+    english_prefix: str | None = None,
+    concat_variants: bool = False,
+) -> dict[str, Any]:
+    en = m.get("name") or ""
+    ru = m.get("nameRu") or en
+    full_en = f"{english_prefix}.{en}" if english_prefix else en
+    ctx = parse_context(m.get("environments"))
+
+    ret_types: list[str] = []
+    ret_seen: set[str] = set()
+    for stem in extract_type_refs(m.get("retValType")):
+        r = stem_to_ru.get(stem)
+        if not r and stem.startswith("$Enum$"):
+            r = stem_to_ru.get(stem[len("$Enum$"):])
+        append_resolved_type(ret_types, ret_seen, r)
+    for ch in m:
+        if ch.tag.rsplit("}", 1)[-1] == "retValType":
+            for r in parse_type_container(ch, stem_to_ru):
+                append_resolved_type(ret_types, ret_seen, r, expand_dom=False)
+    return_type = ", ".join(ret_types) if ret_types else None
+
+    param_sets = [ch for ch in m if ch.tag.rsplit("}", 1)[-1] == "paramSet"]
+    parsed_sets = [parse_param_list(ps, stem_to_ru, mark_variadic=mark_variadic) for ps in param_sets]
+
+    variants: list[dict[str, Any]] = []
+    if len(parsed_sets) == 1:
+        flat_params = parsed_sets[0]
+    elif len(parsed_sets) > 1:
+        # Type methods: `hir-ty` builds a candidate from `parameters` alongside
+        # `variants`, so keep the primary variant here. Global functions:
+        # `builtin.rs` ignores `parameters` when `variants` is non-empty while
+        # HBK/overlays index into the concatenated list (`AttachAddIn[4]`).
+        flat_params = (
+            [p for ps in parsed_sets for p in ps] if concat_variants else parsed_sets[0]
+        )
+        variants = [
+            {"variant_name": f"Вариант {i + 1}", "parameters": ps}
+            for i, ps in enumerate(parsed_sets)
+        ]
+    else:
+        flat_params = []
+
+    sig_params = parsed_sets[0] if parsed_sets else flat_params
+    syntax = f"{ru}({', '.join('<' + p['name'] + '>' for p in sig_params)})"
+
+    out: dict[str, Any] = {
+        "name": ru,
+        "english_name": full_en,
+        "return_type": return_type,
+        "parameters": flat_params,
+        "context": ctx,
+        "documentation": {"syntax": syntax},
+    }
+    if variants:
+        out["variants"] = variants
+    return out
+
+
+def parse_property(p: ET.Element, stem_to_ru: dict[str, str]) -> dict[str, Any]:
+    en = p.get("name") or ""
+    ru = p.get("nameRu") or en
+    ctx = parse_context(p.get("environments"))
+    is_readonly = p.get("writable") != "true"
+    prop_types: list[str] = []
+    for ch in p:
+        if ch.tag.rsplit("}", 1)[-1] == "typeContainer":
+            for pt in parse_type_container(ch, stem_to_ru):
+                if pt not in prop_types:
+                    prop_types.append(pt)
+    return {
+        "name": ru,
+        "english_name": en,
+        "property_types": prop_types,
+        "is_readonly": is_readonly,
+        "context": ctx,
+    }
+
+
+def load_jar_version(
+    jar_path: Path,
+    ver_str: str,
+    canonical_map: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    prefix = f"resources/v{ver_str}/types/"
+    gc_path = f"resources/v{ver_str}/GlobalContext.type"
+
+    raw_types: dict[str, ET.Element] = {}
+    with zipfile.ZipFile(jar_path) as z:
+        for name in z.namelist():
+            if name.startswith(prefix) and name.endswith(".type"):
+                stem = name[len(prefix):-len(".type")]
+                raw_types[stem] = ET.fromstring(z.read(name))
+        gc_root = ET.fromstring(z.read(gc_path)) if gc_path in z.namelist() else None
+
+    def map_names(edt_en: str, edt_ru: str) -> tuple[str, str, str | None]:
+        entry = canonical_map.get(edt_en)
+        if not entry:
+            return edt_en, edt_ru, None
+        en = entry.get("english_name", edt_en)
+        ru = entry.get("name", edt_ru)
+        xdto = entry.get("xdto_name")
+        return en, ru, xdto
+
+    stem_to_iter_ru: dict[str, str] = {}
+    stem_to_ru: dict[str, str] = {}
+    for stem, root in raw_types.items():
+        edt_en = root.get("name") or stem
+        edt_ru = root.get("nameRu") or edt_en
+        _, ru, _ = map_names(edt_en, edt_ru)
+        # Keep display-clean Russian name (unescape HTML entities if any in map).
+        # `iter_element_types` keeps `<...>` template suffixes (`СправочникМенеджер.<Имя справочника>`),
+        # while return/param/property type references use the bare prefix (`СправочникОбъект`).
+        clean_ru = ru.replace("&lt;", "<").replace("&gt;", ">")
+        stem_to_iter_ru[stem] = clean_ru
+        stem_to_ru[stem] = clean_ru.split(".<", 1)[0]
+
+    enum_values_by_base: dict[str, list[ET.Element]] = {}
+    for stem, root in raw_types.items():
+        if stem.startswith("$Enum$"):
+            base = stem[len("$Enum$"):]
+            ctx = root.find("contextDef")
+            if ctx is not None:
+                enum_values_by_base[base] = [
+                    ch for ch in ctx if ch.tag.rsplit("}", 1)[-1] == "properties"
+                ]
+
+    def collect_inherited(stem: str, visited: set[str]) -> tuple[list[ET.Element], list[ET.Element]]:
+        if stem in visited or stem not in raw_types:
+            return [], []
+        visited.add(stem)
+        root = raw_types[stem]
+        ctx = root.find("contextDef")
+        own_m = [ch for ch in ctx if ch.tag.rsplit("}", 1)[-1] == "methods"] if ctx is not None else []
+        own_p = [ch for ch in ctx if ch.tag.rsplit("}", 1)[-1] == "properties"] if ctx is not None else []
+
+        parents: list[str] = []
+        if root.get("parentType"):
+            parents.extend(extract_type_refs(root.get("parentType")))
+        if ctx is not None and ctx.get("refContextDefs"):
+            parents.extend(extract_type_refs(ctx.get("refContextDefs")))
+
+        seen_m = {(m.get("name") or "").lower() for m in own_m}
+        seen_p = {(p.get("name") or "").lower() for p in own_p}
+        merged_m = list(own_m)
+        merged_p = list(own_p)
+
+        for pstem in parents:
+            pm, pp = collect_inherited(pstem, visited)
+            for m in pm:
+                k = (m.get("name") or "").lower()
+                if k and k not in seen_m:
+                    seen_m.add(k)
+                    merged_m.append(m)
+            for p in pp:
+                k = (p.get("name") or "").lower()
+                if k and k not in seen_p:
+                    seen_p.add(k)
+                    merged_p.append(p)
+        return merged_m, merged_p
+
+    types_out: dict[str, dict[str, Any]] = {}
+    methods_out: dict[tuple[str, str], dict[str, Any]] = {}
+    props_out: dict[tuple[str, str], dict[str, Any]] = {}
+    ctors_out: dict[tuple[str, tuple[tuple[str, str | None, bool, bool], ...]], dict[str, Any]] = {}
+
+    for stem, root in sorted(raw_types.items()):
+        if stem.startswith("$"):
+            continue
+        edt_en = root.get("name") or ""
+        edt_ru = root.get("nameRu") or ""
+        if not edt_en or edt_en == "NotifyDescription":
+            continue
+        if not edt_ru:
+            edt_ru = edt_en
+        en, ru, xdto = map_names(edt_en, edt_ru)
+        ctx = parse_context(root.get("environments"))
+        iter_types: list[str] = []
+        for ch in root:
+            if ch.tag.rsplit("}", 1)[-1] == "collectionElementTypes":
+                for it in parse_type_container(ch, stem_to_iter_ru, expand_dom=False):
+                    if it not in iter_types:
+                        iter_types.append(it)
+
+        if en in types_out:
+            types_out[en]["context"] = merge_context(types_out[en]["context"], ctx)
+            for it in iter_types:
+                if it not in types_out[en]["iter_element_types"]:
+                    types_out[en]["iter_element_types"].append(it)
+        else:
+            trec: dict[str, Any] = {
+                "name": ru,
+                "english_name": en,
+                "context": ctx,
+                "iter_element_types": iter_types,
+            }
+            if xdto:
+                trec["xdto_name"] = xdto
+            types_out[en] = trec
+
+        m_elems, p_elems = collect_inherited(stem, set())
+        if stem in enum_values_by_base:
+            seen_p = {(p.get("name") or "").lower() for p in p_elems}
+            for ev in enum_values_by_base[stem]:
+                k = (ev.get("name") or "").lower()
+                if k and k not in seen_p:
+                    seen_p.add(k)
+                    p_elems.append(ev)
+
+        template_placeholder = None
+        if ".&lt;" in en:
+            template_placeholder = en.split(".", 1)[1]
+        elif ".<" in en:
+            template_placeholder = en.split(".", 1)[1]
+
+        for m in m_elems:
+            men = m.get("name") or ""
+            if not men or men == "?":
+                continue
+            parsed = parse_method(
+                m,
+                stem_to_ru,
+                mark_variadic=False,
+                english_prefix=template_placeholder,
+            )
+            # Match HBK semantics: `Map.Get` leaves `return_type` unset so
+            # map-key refinement is not blocked by sticky `Any`,
+            # `XDTOFactory.ReadXML` returns `ОбъектXDTO`, and manager
+            # `FindByCode`/`FindByDescription` return the ref type without
+            # trailing `, Неопределено` (which only applies when code/desc len = 0).
+            if en == "Map" and men == "Get":
+                parsed["return_type"] = None
+            elif en == "XDTOFactory" and men == "ReadXML":
+                parsed["return_type"] = "ОбъектXDTO"
+            elif (
+                men in ("FindByCode", "FindByDescription")
+                and parsed.get("return_type")
+                and parsed["return_type"].endswith(", Неопределено")
+                and en.split(".", 1)[0].endswith("Manager")
+            ):
+                parsed["return_type"] = parsed["return_type"].removesuffix(", Неопределено")
+            # Ordinary-form `Get*Form` methods accept `Неопределено` for `Владелец`
+            # at runtime (and in HBK / `GlobalContext.GetForm`), whereas EDT lists only `Форма`.
+            if men.startswith("Get") and men.endswith("Form"):
+                for param in parsed["parameters"]:
+                    if param.get("name") == "Владелец" and param.get("param_type") == "Форма":
+                        param["param_type"] = "Форма, Неопределено"
+                for var in parsed.get("variants", ()):
+                    for param in var["parameters"]:
+                        if param.get("name") == "Владелец" and param.get("param_type") == "Форма":
+                            param["param_type"] = "Форма, Неопределено"
+            key = (en, men.lower())
+            if key not in methods_out:
+                methods_out[key] = {"type_name": en, **parsed}
+
+        for p in p_elems:
+            pen = p.get("name") or ""
+            if not pen or pen == "?":
+                continue
+            # EDT models dynamic form attributes / structure keys / drawing names
+            # as synthetic placeholder properties (`AttributeName`, `KeyName`,
+            # `DrawingName`), and attaches per-MDO standard attribute samples to
+            # `StandardAttributeDescriptions`; HBK drops these so they never
+            # pollute the static surface.
+            if (
+                (en == "Form" and pen == "AttributeName")
+                or (en in ("Structure", "FixedStructure") and pen == "KeyName")
+                or (en == "SpreadsheetDocumentDrawingCollection" and pen == "DrawingName")
+                or en == "StandardAttributeDescriptions"
+            ):
+                continue
+            # EDT keeps legacy English spelling `CheckFileExist` alongside
+            # `CheckFileExistence` for the same Russian property.
+            if en == "FileDialog" and pen == "CheckFileExist":
+                continue
+            parsed = parse_property(p, stem_to_ru)
+            # EDT marks `KeyAndValue.Value` and `XDTODataValue.Value` writable="true",
+            # whereas 1C:Enterprise runtime and HBK make both read-only.
+            if pen == "Value" and en in ("KeyAndValue", "XDTODataValue"):
+                parsed["is_readonly"] = True
+            key = (en, pen.lower())
+            if key not in props_out:
+                props_out[key] = {"type_name": en, **parsed}
+
+        ctor_elems = [ch for ch in root if ch.tag.rsplit("}", 1)[-1] == "ctors"]
+        for c in ctor_elems:
+            c_params = parse_param_list(c, stem_to_ru, mark_variadic=False)
+            if not c_params and (c.get("code") is None or en == "CallbackDescription"):
+                continue
+            # EDT splits `CallbackDescription` into `<ctors code="0"/>` plus a
+            # `minParams="2"` overload, whereas 1C runtime and HBK allow omitting
+            # every parameter (including `Новый ОписаниеОповещения("Имя")`).
+            if en == "CallbackDescription":
+                for p in c_params:
+                    p["is_optional"] = True
+            sig_key = tuple(p["name"].lower() for p in c_params)
+            ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
+            syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
+            ctors_out[(en, sig_key)] = {
+                "type_name": en,
+                "parameters": c_params,
+                "context": ctx,
+                "documentation": {"syntax": syntax},
+            }
+
+    gfs_out: dict[str, dict[str, Any]] = {}
+    if gc_root is not None:
+        for ch in gc_root:
+            tag = ch.tag.rsplit("}", 1)[-1]
+            if tag == "methods":
+                men = ch.get("name") or ""
+                mru = ch.get("nameRu") or ""
+                if not men or not mru or men == "?":
+                    continue
+                parsed = parse_method(
+                    ch, stem_to_ru, mark_variadic=False, concat_variants=True
+                )
+                # Match HBK: `Eval` leaves `return_type` unset rather than sticky `Any`.
+                if men == "Eval":
+                    parsed["return_type"] = None
+                key = mru.lower()
+                if key not in gfs_out:
+                    gfs_out[key] = parsed
+                else:
+                    existing = gfs_out[key]
+                    existing["context"] = merge_context(existing["context"], parsed["context"])
+                    new_sets = (
+                        [v["parameters"] for v in parsed["variants"]]
+                        if parsed.get("variants")
+                        else [parsed["parameters"]]
+                    )
+                    cur_sets = (
+                        [v["parameters"] for v in existing["variants"]]
+                        if existing.get("variants")
+                        else [existing["parameters"]]
+                    )
+                    # EDT emits a parameterless stub alongside the real signature on
+                    # a few globals (e.g. UnloadEventLog); prefer the real signature.
+                    non_empty = [s for s in cur_sets + new_sets if s]
+                    merged_sets: list[list[dict[str, Any]]] = []
+                    for s in (non_empty if non_empty else cur_sets + new_sets):
+                        if s not in merged_sets:
+                            merged_sets.append(s)
+                    if len(merged_sets) == 1:
+                        existing["parameters"] = merged_sets[0]
+                        existing.pop("variants", None)
+                        existing["documentation"] = {
+                            "syntax": f"{existing['name']}({', '.join('<' + p['name'] + '>' for p in merged_sets[0])})"
+                        }
+                    elif len(merged_sets) > 1:
+                        existing["variants"] = [
+                            {"variant_name": f"Вариант {i + 1}", "parameters": s}
+                            for i, s in enumerate(merged_sets)
+                        ]
+                        existing["parameters"] = [p for s in merged_sets for p in s]
+            elif tag == "properties":
+                pen = ch.get("name") or ""
+                if not pen or pen == "?":
+                    continue
+                parsed = parse_property(ch, stem_to_ru)
+                key = ("Global context", pen.lower())
+                if key not in props_out:
+                    props_out[key] = {"type_name": "Global context", **parsed}
+
+    return {
+        "types": types_out,
+        "methods": methods_out,
+        "properties": props_out,
+        "constructors": ctors_out,
+        "global_functions": gfs_out,
+    }
+
+
+def merge_versions(
+    jars: list[tuple[tuple[int, int, int], Path]],
+    canonical_map: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    earliest_ver = version_str(jars[0][0])
+    latest_ver = version_str(jars[-1][0])
+    ver_list = [version_str(v) for v, _ in jars]
+
+    def next_ver(vs: str) -> str | None:
+        idx = ver_list.index(vs)
+        return ver_list[idx + 1] if idx + 1 < len(ver_list) else None
+
+    ver_tuple = {version_str(v): v for v, _ in jars}
+    retain_floor = (8, 3, 27)
+    # Ordinary-form extensions whose properties EDT dropped from newer jars while
+    # 1C:Enterprise 8.3.27 and 8.5.4 still serve them.
+    always_retain_prop_types = {
+        "Data processor form extension",
+        "Report form extension",
+    }
+
+    def accumulate(section: str, models: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+        first_seen: dict[Any, str] = {}
+        last_seen: dict[Any, str] = {}
+        latest_rec: dict[Any, dict[str, Any]] = {}
+        for vs, m in models:
+            for k, rec in m[section].items():
+                first_seen.setdefault(k, vs)
+                last_seen[k] = vs
+                latest_rec[k] = rec
+        out: list[dict[str, Any]] = []
+        for k in sorted(latest_rec.keys(), key=lambda x: str(x).lower()):
+            ls = last_seen[k]
+            keep_ordinary = (
+                section == "properties"
+                and isinstance(k, tuple)
+                and k[0] in always_retain_prop_types
+            )
+            if ver_tuple[ls] < retain_floor and not keep_ordinary:
+                continue
+            rec = dict(latest_rec[k])
+            fs = first_seen[k]
+            rec["min_version"] = fs
+            if ls != latest_ver and not keep_ordinary:
+                rem = next_ver(ls)
+                if rem:
+                    rec["removed_in"] = rem
+            out.append(rec)
+        return out
+
+    models: list[tuple[str, dict[str, Any]]] = []
+    for ver, path in jars:
+        vs = version_str(ver)
+        models.append((vs, load_jar_version(path, vs, canonical_map)))
+
+    types = accumulate("types", models)
+    for t in types:
+        if not t.get("iter_element_types"):
+            t.pop("iter_element_types", None)
+
+    methods = accumulate("methods", models)
+    for idx, m in enumerate(methods):
+        m["id"] = idx
+
+    global_functions = accumulate("global_functions", models)
+    for idx, gf in enumerate(global_functions):
+        gf["id"] = idx
+
+    constructors = accumulate("constructors", models)
+    for c in constructors:
+        c.pop("removed_in", None)
+    # Assign deterministic variant_name when a type has multiple constructors
+    ctor_counts: dict[str, int] = {}
+    for c in constructors:
+        ctor_counts[c["type_name"]] = ctor_counts.get(c["type_name"], 0) + 1
+    ctor_seen: dict[str, int] = {}
+    for idx, c in enumerate(constructors):
+        c["id"] = idx
+        tn = c["type_name"]
+        ctor_seen[tn] = ctor_seen.get(tn, 0) + 1
+        first_param = c["parameters"][0]["name"] if c["parameters"] else ""
+        last_param = c["parameters"][-1]["name"] if c["parameters"] else ""
+        if tn == "FixedArray" and first_param == "Массив":
+            c["variant_name"] = "На основании обычного массива"
+        elif tn == "Array" and first_param == "Массив":
+            c["variant_name"] = "На основании фиксированного массива"
+        elif tn == "Array" and "КоличествоЭлементов1" in first_param:
+            c["variant_name"] = "По количеству элементов"
+            c["parameters"][-1]["is_variadic"] = True
+        elif tn == "COMSafeArray" and first_param == "Массив" and last_param == "Разм0РазмN1":
+            c["variant_name"] = "Из массива 1"
+            c["parameters"][-1]["is_variadic"] = True
+        elif tn == "COMSafeArray" and first_param == "ТипЭлемента" and last_param == "Разм0РазмN1":
+            c["variant_name"] = "По типу элемента 1"
+            c["parameters"][-1]["is_variadic"] = True
+        elif tn == "Structure" and first_param == "Ключи":
+            c["variant_name"] = "По ключам и значениям"
+        elif tn == "Structure" and first_param == "ФиксированнаяСтруктура":
+            c["variant_name"] = "На основании фиксированной структуры"
+        elif tn == "FixedStructure" and first_param in ("Ключ", "Ключи"):
+            c["variant_name"] = "По ключам и значениям"
+        elif tn == "DynamicListRowKey" and first_param == "ПутиКлючевыхПолей":
+            c["variant_name"] = "На основе путей и значений полей"
+        elif ctor_counts[tn] == 1:
+            c["variant_name"] = "По умолчанию"
+        else:
+            c["variant_name"] = f"Вариант {ctor_seen[tn]}"
+
+    properties = accumulate("properties", models)
+    for idx, p in enumerate(properties):
+        p["id"] = idx
+
+    return {
+        "types": types,
+        "methods": methods,
+        "global_functions": global_functions,
+        "constructors": constructors,
+        "properties": properties,
+    }
+
+
+def verify_equivalence(
+    facts: dict[str, Any],
+    prev_facts_path: Path,
+    overlays_path: Path,
+) -> None:
+    prev = json.loads(prev_facts_path.read_text())
+    overlays = json.loads(overlays_path.read_text())
+
+    # 1. Verify all 105 attested member surfaces have 0 missing methods/properties
+    edt_types_by_any: dict[str, list[str]] = {}
+    for t in facts["types"]:
+        edt_types_by_any.setdefault(t["english_name"].lower(), []).append(t["english_name"])
+        edt_types_by_any.setdefault(t["name"].lower(), []).append(t["english_name"])
+        if ".&lt;" in t["name"]:
+            edt_types_by_any.setdefault(t["name"].split(".&lt;")[0].lower(), []).append(t["english_name"])
+        if ".<" in t["name"]:
+            edt_types_by_any.setdefault(t["name"].split(".<")[0].lower(), []).append(t["english_name"])
+
+    edt_m_by_t: dict[str, set[str]] = {}
+    for m in facts["methods"]:
+        edt_m_by_t.setdefault(m["type_name"], set()).add(m["english_name"].lower())
+    edt_p_by_t: dict[str, set[str]] = {}
+    for p in facts["properties"]:
+        edt_p_by_t.setdefault(p["type_name"], set()).add(p["english_name"].lower())
+
+    failures: list[str] = []
+    for att in overlays.get("type_member_surface_attestations", []):
+        tn = att["type"]
+        cands = edt_types_by_any.get(tn.lower(), [])
+        if not cands:
+            failures.append(f"attested type missing: {tn}")
+            continue
+        en = cands[0]
+        members = att.get("members") or {}
+        miss_m = [x for x in members.get("methods", []) if x.lower() not in edt_m_by_t.get(en, set())]
+        miss_p = [x for x in members.get("properties", []) if x.lower() not in edt_p_by_t.get(en, set())]
+        if miss_m or miss_p:
+            failures.append(f"attested surface drift on {tn} ({en}): miss_m={miss_m}, miss_p={miss_p}")
+
+    # 2. Verify 0 missing constructor types for types present in both corpora (<=8.5.1)
+    prev_type_ver = {t["english_name"]: t.get("min_version") for t in prev["types"]}
+    edt_type_names = {t["english_name"] for t in facts["types"]}
+    prev_ctor_types = {
+        c["type_name"]
+        for c in prev["constructors"]
+        if c["type_name"] in edt_type_names
+        and c.get("min_version") not in ("8.5.2", "8.5.3", "8.5.4")
+        and prev_type_ver.get(c["type_name"]) not in ("8.5.2", "8.5.3", "8.5.4")
+    }
+    edt_ctor_types = {c["type_name"] for c in facts["constructors"]}
+    miss_ctors = sorted(prev_ctor_types - edt_ctor_types)
+    if miss_ctors:
+        failures.append(f"missing <=8.5.1 constructor types: {miss_ctors}")
+
+    if failures:
+        raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
+    print(
+        f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations', []))} "
+        f"attested surfaces and {len(prev_ctor_types)} <=8.5.1 constructor types verified (0 regressions)."
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--jars-dir", required=True, type=Path)
+    parser.add_argument("--canonical-names", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--verify-against", type=Path, default=None)
+    parser.add_argument("--overlays", type=Path, default=None)
+    args = parser.parse_args()
+
+    jars = sorted(
+        (v, p)
+        for p in args.jars_dir.glob("*.jar")
+        if (v := parse_version(p)) is not None
+    )
+    if not jars:
+        raise SystemExit(f"No com._1c.g5.v8.dt.platform_v*.jar found in {args.jars_dir}")
+
+    canonical_map = json.loads(args.canonical_names.read_text())
+    facts = merge_versions(jars, canonical_map)
+    if args.verify_against is not None:
+        if args.overlays is None:
+            raise SystemExit("--verify-against requires --overlays")
+        verify_equivalence(facts, args.verify_against, args.overlays)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(facts, ensure_ascii=False, indent=1) + "\n")
+
+    print(
+        f"Generated {args.output} from {len(jars)} EDT jars "
+        f"({version_str(jars[0][0])}..{version_str(jars[-1][0])}): "
+        f"types={len(facts['types'])}, methods={len(facts['methods'])}, "
+        f"global_functions={len(facts['global_functions'])}, "
+        f"constructors={len(facts['constructors'])}, properties={len(facts['properties'])}"
+    )
+
+
+if __name__ == "__main__":
+    main()
