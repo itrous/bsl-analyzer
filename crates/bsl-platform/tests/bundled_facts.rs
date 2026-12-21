@@ -488,6 +488,28 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     assert_eq!(data.get_type_methods("ValueTable").len(), 19);
     assert_eq!(data.get_type_properties("ValueTable").len(), 2);
     assert!(data.get_method("ТаблицаЗначений", "Прочитать").is_none());
+
+    // Methods whose extracted record lost the result, under both spellings of the type.
+    for (id, english, russian, method) in [
+        (1528, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
+        (1635, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
+        (248, "DataSourceDescriptionColumns", "КолонкиОписанияИсточникаДанных", "Индекс"),
+        (350, "ConditionalAppearance", "УсловноеОформление", "Индекс"),
+        (5768, "AdditionalIndexes", "ДополнительныеИндексы", "Количество"),
+    ] {
+        for type_name in [english, russian] {
+            let found = data
+                .get_method(type_name, method)
+                .unwrap_or_else(|| panic!("{type_name}.{method} must resolve"));
+            assert_eq!(found.id, id, "{type_name}.{method}");
+            assert_eq!(found.return_type.as_deref(), Some("Число"), "{type_name}.{method}");
+        }
+    }
+    // Same shape as the corrected records but named by no entry: the corrections are
+    // targeted and no blanket rule over the empty return types was applied.
+    let favorites = data.get_method("UserWorkFavorites", "Количество").expect("the control exists");
+    assert_eq!(favorites.id, 1358);
+    assert_eq!(favorites.return_type, None);
 }
 
 /// The curated return-type correction reaches the built-in facts under both

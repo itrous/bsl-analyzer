@@ -327,6 +327,14 @@ of a property correction: an entry whose type or method a corpus does not have
 does not apply to it, two entries resolving to one method are refused, and the
 curated entries are guarded by `crates/bsl-platform/tests/bundled_facts.rs`.
 
+A record that carries no return type at all is corrected the same way, but an
+empty return type is not by itself a defect: 2481 of the 6666 extracted methods
+name no result, and in the mass those really are procedures. An entry therefore
+rests on a measurement of that one method and never on a rule over the empty
+ones. It is also worth a grep over the tests first, because an empty return type
+can be load-bearing: `Соответствие.Получить` carries none, and the report that a
+key may be absent stands on exactly that.
+
 ## Type version correction schema
 
 <!-- overlay-document -->

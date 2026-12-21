@@ -5,6 +5,7 @@ mod accounting_record_sides;
 mod call_name_navigation;
 mod cascade_typing;
 mod code_actions_convert_method;
+mod collection_count_return_type;
 mod common_attribute_separator;
 mod common_module_assign_resolver;
 mod completion_baseline;
