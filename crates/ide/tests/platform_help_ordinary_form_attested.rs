@@ -132,6 +132,7 @@ fn install_attested_ordinary_form_help() {
                 name: SmolStr::new(ru),
                 english_name: SmolStr::new(en),
                 min_version: None,
+                removed_in: None,
                 context: None,
                 iter_element_types: Vec::new(),
                 xdto_name: None,

@@ -13,6 +13,7 @@ fn platform_method_adapter_keeps_deprecation_outside_source_docs() {
         parameters: Vec::new(),
         variants: Vec::new(),
         min_version: None,
+        removed_in: None,
         context: None,
     };
     let docs = MethodDocs {
@@ -55,6 +56,7 @@ fn global_function_adapter_keeps_deprecation_outside_source_docs() {
         parameters: Vec::new(),
         variants: Vec::new(),
         min_version: None,
+        removed_in: None,
         context: None,
     };
     let docs = MethodDocs {

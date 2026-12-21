@@ -83,6 +83,9 @@ pub enum SyntaxKind {
     ANN_AFTER,
     ANN_AROUND,
     ANN_CHANGE_AND_VALIDATE,
+    ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE,
+    ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION,
+    ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN,
     ANN_CUSTOM,
 
     EQ,
@@ -383,6 +386,9 @@ impl SyntaxKind {
                 | SyntaxKind::ANN_AFTER
                 | SyntaxKind::ANN_AROUND
                 | SyntaxKind::ANN_CHANGE_AND_VALIDATE
+                | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE
+                | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION
+                | SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN
                 | SyntaxKind::ANN_CUSTOM
         )
     }

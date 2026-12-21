@@ -300,7 +300,10 @@ impl MethodDispatch {
                 AnnotationKind::Before
                 | AnnotationKind::After
                 | AnnotationKind::Instead
-                | AnnotationKind::ChangeAndValidate,
+                | AnnotationKind::ChangeAndValidate
+                | AnnotationKind::OnMethodExtensionErrorProhibitModifyModule
+                | AnnotationKind::OnMethodExtensionErrorProhibitApplyExtension
+                | AnnotationKind::OnMethodExtensionErrorDontWarn,
             )
             | None => Self { can_run_on_client: true, can_run_on_server: false, no_context: false },
         }

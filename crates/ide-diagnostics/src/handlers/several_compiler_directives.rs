@@ -175,7 +175,20 @@ mod tests {
     fn extension_interception_annotation_is_not_a_compiler_directive() {
         let code = r#"&НаСервере
 &После("Записать")
+&ПриОшибкеРасширенияМетодаЗапрещатьИзменениеМодуля
 Процедура ПослеЗаписи()
+КонецПроцедуры
+
+&AtServer
+&Instead("Write")
+&OnMethodExtensionErrorProhibitApplyExtension
+Procedure InsteadWrite()
+EndProcedure
+
+&НаКлиенте
+&ИзменениеИКонтроль("ПриОткрытии")
+&ПриОшибкеРасширенияМетодаНеПредупреждать
+Процедура ПриОткрытииРасш()
 КонецПроцедуры
 "#;
         let diagnostics = check_ast_diagnostic(code, super::check);

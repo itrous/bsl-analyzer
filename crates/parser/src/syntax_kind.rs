@@ -194,6 +194,13 @@ pub fn token_kind_to_syntax(kind: TokenKind) -> syntax::SyntaxKind {
         TokenKind::AnnAfter => SK::ANN_AFTER,
         TokenKind::AnnAround => SK::ANN_AROUND,
         TokenKind::AnnChangeAndValidate => SK::ANN_CHANGE_AND_VALIDATE,
+        TokenKind::AnnOnMethodExtensionErrorProhibitModifyModule => {
+            SK::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE
+        }
+        TokenKind::AnnOnMethodExtensionErrorProhibitApplyExtension => {
+            SK::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION
+        }
+        TokenKind::AnnOnMethodExtensionErrorDontWarn => SK::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN,
         TokenKind::AnnCustom => SK::ANN_CUSTOM,
 
         TokenKind::Eq => SK::EQ,

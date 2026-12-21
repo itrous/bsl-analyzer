@@ -219,32 +219,54 @@ impl Ctx {
                 // регистр по Unicode так же, как `(?i)` в лексере, где `ſ`
                 // равна `s`. Один лишь спуск `ſ` не трогает, и слой написаний
                 // расходился бы с тем, что лексер уже принял.
-                let spelling = token.text().trim_start_matches('&').to_uppercase().to_lowercase();
-
-                let kind = match spelling.as_str() {
-                    "наклиенте" | "atclient" => AnnotationKind::AtClient,
-                    "насервере" | "atserver" => AnnotationKind::AtServer,
-                    "наклиентенасервере" | "atclientatserver" => {
-                        AnnotationKind::AtClientAtServer
+                let kind = match token.kind() {
+                    SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE => {
+                        return Some(Annotation {
+                            kind: AnnotationKind::OnMethodExtensionErrorProhibitModifyModule,
+                            range,
+                        });
                     }
-                    "наклиентенасерверебезконтекста" | "atclientatservernocontext" => {
-                        AnnotationKind::AtClientAtServerNoContext
+                    SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION => {
+                        return Some(Annotation {
+                            kind: AnnotationKind::OnMethodExtensionErrorProhibitApplyExtension,
+                            range,
+                        });
                     }
-                    "насерверебезконтекста" | "atservernocontext" => {
-                        AnnotationKind::AtServerNoContext
-                    }
-                    "перед" | "before" => AnnotationKind::Before,
-                    "после" | "after" => AnnotationKind::After,
-                    // `instead` источником не задан и принимается разрешением
-                    // совместимости: 4.8.2 даёт английское имя `Вместо` как
-                    // `Around`.
-                    "вместо" | "around" | "instead" => AnnotationKind::Instead,
-                    "изменениеиконтроль" | "changeandvalidate" => {
-                        AnnotationKind::ChangeAndValidate
+                    SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN => {
+                        return Some(Annotation {
+                            kind: AnnotationKind::OnMethodExtensionErrorDontWarn,
+                            range,
+                        });
                     }
                     _ => {
-                        debug!(text = %token.text(), "unknown annotation kind, skipping");
-                        return None;
+                        let spelling =
+                            token.text().trim_start_matches('&').to_uppercase().to_lowercase();
+                        match spelling.as_str() {
+                            "наклиенте" | "atclient" => AnnotationKind::AtClient,
+                            "насервере" | "atserver" => AnnotationKind::AtServer,
+                            "наклиентенасервере" | "atclientatserver" => {
+                                AnnotationKind::AtClientAtServer
+                            }
+                            "наклиентенасерверебезконтекста" | "atclientatservernocontext" => {
+                                AnnotationKind::AtClientAtServerNoContext
+                            }
+                            "насерверебезконтекста" | "atservernocontext" => {
+                                AnnotationKind::AtServerNoContext
+                            }
+                            "перед" | "before" => AnnotationKind::Before,
+                            "после" | "after" => AnnotationKind::After,
+                            // `instead` источником не задан и принимается разрешением
+                            // совместимости: 4.8.2 даёт английское имя `Вместо` как
+                            // `Around`.
+                            "вместо" | "around" | "instead" => AnnotationKind::Instead,
+                            "изменениеиконтроль" | "changeandvalidate" => {
+                                AnnotationKind::ChangeAndValidate
+                            }
+                            _ => {
+                                debug!(text = %token.text(), "unknown annotation kind, skipping");
+                                return None;
+                            }
+                        }
                     }
                 };
 

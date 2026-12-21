@@ -245,6 +245,16 @@ pub enum TokenKind {
     #[regex(r"&(?i)изменениеиконтроль|&(?i)changeandvalidate", |lex| finish_identifier(lex, TokenKind::AnnChangeAndValidate))]
     AnnChangeAndValidate,
 
+    // Аннотации обработки ошибок расширения метода (1С 8.5.4).
+    #[regex(r"&(?i)приошибкерасширенияметодазапрещатьизменениемодуля|&(?i)onmethodextensionerrorprohibitmodifymodule", |lex| finish_identifier(lex, TokenKind::AnnOnMethodExtensionErrorProhibitModifyModule))]
+    AnnOnMethodExtensionErrorProhibitModifyModule,
+
+    #[regex(r"&(?i)приошибкерасширенияметодазапрещатьприменениерасширения|&(?i)onmethodextensionerrorprohibitapplyextension", |lex| finish_identifier(lex, TokenKind::AnnOnMethodExtensionErrorProhibitApplyExtension))]
+    AnnOnMethodExtensionErrorProhibitApplyExtension,
+
+    #[regex(r"&(?i)приошибкерасширенияметоданепредупреждать|&(?i)onmethodextensionerrordontwarn", |lex| finish_identifier(lex, TokenKind::AnnOnMethodExtensionErrorDontWarn))]
+    AnnOnMethodExtensionErrorDontWarn,
+
     /// Языковой формой не является: 4.8.2 гласит, что система не поддерживает
     /// пользовательских аннотаций. Разрешение IDE — неизвестное написание
     /// после `&` должно оставаться опознаваемой аннотацией, иначе
@@ -516,6 +526,9 @@ impl TokenKind {
         TokenKind::AnnAfter,
         TokenKind::AnnAround,
         TokenKind::AnnChangeAndValidate,
+        TokenKind::AnnOnMethodExtensionErrorProhibitModifyModule,
+        TokenKind::AnnOnMethodExtensionErrorProhibitApplyExtension,
+        TokenKind::AnnOnMethodExtensionErrorDontWarn,
         TokenKind::AnnCustom,
         TokenKind::Eq,
         TokenKind::Neq,
@@ -896,7 +909,7 @@ mod tests {
         }
 
         let ampersand_keywords = source_regex_spellings("&(?i)");
-        assert_eq!(ampersand_keywords.len(), 19);
+        assert_eq!(ampersand_keywords.len(), 25);
         for keyword in ampersand_keywords {
             let exact = tokenize(&keyword);
             assert_eq!(exact.len(), 1, "exact directive/annotation {keyword:?}");

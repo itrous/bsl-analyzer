@@ -912,6 +912,7 @@ mod tests {
             }],
             variants: Vec::new(),
             min_version: Some("8.0".into()),
+            removed_in: None,
             context: Some(ContextAvailability {
                 thick_client: true,
                 thin_client: true,

@@ -287,6 +287,7 @@ fn is_concrete_to_generic_platform_bridge(from: &TypeKind, to: &TypeKind) -> boo
             MetadataKind::ConstantValueManager => {
                 matches(("КонстантаМенеджерЗначения", "ConstantValueManager"))
             }
+            MetadataKind::QueueMessage => matches(("ОчередьСообщение", "QueueMessage")),
             kind => object_mdo_of_kind(kind).and_then(generic_object_names).is_some_and(matches),
         },
         TypeKind::FormControl { kind, .. } => {

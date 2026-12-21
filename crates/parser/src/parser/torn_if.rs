@@ -292,6 +292,9 @@ fn walk(
                     | T![AnnAfter]
                     | T![AnnAround]
                     | T![AnnChangeAndValidate]
+                    | T![AnnOnMethodExtensionErrorProhibitModifyModule]
+                    | T![AnnOnMethodExtensionErrorProhibitApplyExtension]
+                    | T![AnnOnMethodExtensionErrorDontWarn]
                     | T![AnnCustom]
             ) {
                 annotated = true;

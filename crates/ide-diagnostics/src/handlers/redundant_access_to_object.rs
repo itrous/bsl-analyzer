@@ -144,6 +144,8 @@ fn get_plural_collection_name(
         MdoType::Constant => Some(("константы", "constants")),
         MdoType::DataProcessor => Some(("обработки", "dataprocessors")),
         MdoType::Report => Some(("отчеты", "reports")),
+        MdoType::Queue => Some(("очереди", "queues")),
+        MdoType::PaletteColor => Some(("цветапалитры", "palettecolors")),
         MdoType::ExternalDataProcessor
         | MdoType::ExternalReport
         | MdoType::CommonModule

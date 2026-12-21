@@ -3526,14 +3526,17 @@ impl<'db> InferenceContext<'db> {
             return;
         }
         let platform = bsl_platform::PlatformDataInner::instance();
+        let target = self.db.target_platform_version();
+        let removed_type =
+            platform.get_type(raw).is_some_and(|ty| ty.is_removed_in(target.as_deref()));
         if !platform.serves_complete_type_list()
-            || platform.get_type(raw).is_some()
-            || !platform.get_constructors(raw).is_empty()
+            || (!removed_type
+                && (platform.get_type(raw).is_some() || !platform.get_constructors(raw).is_empty()))
         {
             return;
         }
         let served = platform.help_origin().and_then(|origin| origin.platform_version.as_deref());
-        if !served_help_covers_target(served, self.db.target_platform_version().as_deref()) {
+        if !served_help_covers_target(served, target.as_deref()) {
             return;
         }
         self.push_inference_diagnostic(InferenceDiagnostic::UnknownTypeInNew {
@@ -3642,12 +3645,33 @@ impl<'db> InferenceContext<'db> {
         if self.min_platform.is_none() {
             return;
         }
-        let Some(owner) = self.exact_platform_owner(receiver_ty) else {
+        let Some(owner) = self
+            .exact_platform_owner(receiver_ty)
+            .or_else(|| self.closed_platform_type_candidate(receiver_ty).map(|n| Name::new(&n)))
+        else {
             return;
         };
         self.check_min_platform(expr, member, || {
             crate::min_platform::type_member(owner.as_str(), member.as_str(), is_property)
         });
+    }
+
+    fn is_platform_member_removed(&self, ty: TypeId, member: &Name, is_property: bool) -> bool {
+        let target = self.db.target_platform_version();
+        let Some(target) = target.as_deref() else {
+            return false;
+        };
+        let Some(owner) = self.closed_platform_type_candidate(ty) else {
+            return false;
+        };
+        let data = bsl_platform::PlatformDataInner::instance();
+        if is_property {
+            data.get_property(&owner, member.as_str())
+                .is_some_and(|prop| prop.is_removed_in(Some(target)))
+        } else {
+            data.get_method(&owner, member.as_str())
+                .is_some_and(|method| method.is_removed_in(Some(target)))
+        }
     }
 
     /// True when a bare manager-collection name is shadowed by a user symbol
@@ -6130,7 +6154,8 @@ impl<'db> InferenceContext<'db> {
     ) -> bool {
         self.miss_holds_on_every_path(receiver_expr, |ty| {
             self.is_closed_platform_object(ty, MemberSurface::Methods)
-                && crate::method_lookup::lookup_method(self.db, ty, method).is_none()
+                && (self.is_platform_member_removed(ty, method, false)
+                    || crate::method_lookup::lookup_method(self.db, ty, method).is_none())
         })
     }
 
@@ -6268,8 +6293,9 @@ impl<'db> InferenceContext<'db> {
         let TypeKind::PlatformObject(facet) = self.db.lookup_type(ty) else {
             return false;
         };
+        let target = self.db.target_platform_version();
         bsl_platform::PlatformGlobalCatalog::instance()
-            .lookup(&facet.name)
+            .lookup_for_target(target.as_deref(), &facet.name)
             .is_some_and(|symbol| symbol.kind == bsl_platform::PlatformGlobalKind::SystemEnum)
             // The values of a system enumeration are listed among its properties.
             && self.is_closed_platform_object(ty, MemberSurface::Fields)
@@ -6377,7 +6403,12 @@ impl<'db> InferenceContext<'db> {
     fn lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
         let obj_resolver =
             crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
-        crate::field_lookup::lookup_field(self.db, &obj_resolver, ty, field).is_none()
+        crate::field_lookup::lookup_field(self.db, &obj_resolver, ty, field)
+            .filter(|info| {
+                !matches!(info.origin, crate::field_enum::FieldOrigin::PlatformProperty { .. })
+                    || !self.is_platform_member_removed(ty, field, true)
+            })
+            .is_none()
             && crate::manager_lookup::lookup_manager_field(self.db, &obj_resolver, ty, field)
                 .is_none()
     }
@@ -7290,7 +7321,21 @@ impl<'db> InferenceContext<'db> {
                         let resolver = self.get_resolver();
                         if let Some(info) = crate::form_items::lookup_form_item_field(
                             self.db, &resolver, base_ty, field,
-                        ) {
+                        )
+                        .filter(|info| {
+                            !matches!(
+                                info.origin,
+                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                            ) || !self.is_platform_member_removed(base_ty, field, true)
+                        }) {
+                            if matches!(
+                                info.origin,
+                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                            ) {
+                                self.check_min_platform_type_member(
+                                    target_id, base_ty, field, true,
+                                );
+                            }
                             if info.is_readonly {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
@@ -7319,7 +7364,13 @@ impl<'db> InferenceContext<'db> {
                             &obj_resolver,
                             base_ty,
                             field,
-                        ) {
+                        )
+                        .filter(|info| {
+                            !matches!(
+                                info.origin,
+                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                            ) || !self.is_platform_member_removed(base_ty, field, true)
+                        }) {
                             self.push_deprecated_platform_member_diagnostic(
                                 target_id, base_ty, field, true,
                             );
@@ -7590,7 +7641,10 @@ impl<'db> InferenceContext<'db> {
                     self.infer_expr(ExprId::from_idx(arg));
                 }
 
-                match crate::method_lookup::lookup_method(self.db, receiver_ty, method) {
+                match (!self.is_platform_member_removed(receiver_ty, method, false))
+                    .then(|| crate::method_lookup::lookup_method(self.db, receiver_ty, method))
+                    .flatten()
+                {
                     Some(info) => {
                         self.check_member_env(expr_id, method, info.env, EnvMemberKind::Method);
                         self.check_min_platform_type_member(expr_id, receiver_ty, method, false);
@@ -7632,10 +7686,28 @@ impl<'db> InferenceContext<'db> {
                     ty
                 } else if let Some(info) =
                     crate::form_items::lookup_form_item_field(self.db, &resolver, base_ty, field)
+                        .filter(|info| {
+                            !matches!(
+                                info.origin,
+                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                            ) || !self.is_platform_member_removed(base_ty, field, true)
+                        })
                 {
+                    if matches!(
+                        info.origin,
+                        crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                    ) {
+                        self.check_min_platform_type_member(expr_id, base_ty, field, true);
+                    }
                     info.ty
                 } else if let Some(info) =
                     crate::field_lookup::lookup_field(self.db, &obj_resolver, base_ty, field)
+                        .filter(|info| {
+                            !matches!(
+                                info.origin,
+                                crate::field_enum::FieldOrigin::PlatformProperty { .. }
+                            ) || !self.is_platform_member_removed(base_ty, field, true)
+                        })
                 {
                     if self.loop_depth > 0 && self.is_object_reference(base_ty) {
                         let predefined = match self.body.expr(ExprId::from_idx(*base)) {
@@ -8363,7 +8435,9 @@ impl<'db> InferenceContext<'db> {
         // and the availability diagnostic stay in agreement.
         if !workspace_owns_common_module {
             if let Some(mdo_type) = bsl_metadata::MdoType::from_plural(name.as_str()) {
-                if mdo_type.manager_type_prefix().is_some() {
+                if mdo_type.manager_type_prefix().is_some()
+                    || mdo_type == bsl_metadata::MdoType::PaletteColor
+                {
                     trace!("resolved {} as manager collection {:?}", name, mdo_type);
                     self.check_manager_collection_env(expr_id, name, mdo_type);
                     let availability =
@@ -9012,12 +9086,17 @@ impl<'db> InferenceContext<'db> {
                 receiver_expr_id: base_id,
                 call_args: args,
             };
-            let result = match crate::method_lookup::lookup_method_with_refinement(
-                self.db,
-                receiver_ty,
-                &method_name,
-                Some(&refine_ctx),
-            ) {
+            let result = match (!self.is_platform_member_removed(receiver_ty, &method_name, false))
+                .then(|| {
+                    crate::method_lookup::lookup_method_with_refinement(
+                        self.db,
+                        receiver_ty,
+                        &method_name,
+                        Some(&refine_ctx),
+                    )
+                })
+                .flatten()
+            {
                 Some(info) => {
                     self.push_deprecated_platform_member_diagnostic(
                         callee,
@@ -9255,7 +9334,15 @@ impl<'db> InferenceContext<'db> {
         if let Some(name) = &bare_callee_name {
             if !self.bare_module_method_exists(name) || is_proceed_with_call_name(name) {
                 let name = name.clone();
-                if let Some(sigs) = builtin::builtin_functions().get(name.as_str()) {
+                let target = self.db.target_platform_version();
+                let removed_global = !is_proceed_with_call_name(&name)
+                    && bsl_platform::PlatformDataInner::instance()
+                        .get_global_function(name.as_str())
+                        .is_some_and(|f| f.is_removed_in(target.as_deref()));
+                if let Some(sigs) = (!removed_global)
+                    .then(|| builtin::builtin_functions().get(name.as_str()))
+                    .flatten()
+                {
                     debug_assert!(
                         !sigs.is_empty(),
                         "BuiltinFunctions::get must never return an empty overload set"
@@ -9409,8 +9496,9 @@ impl<'db> InferenceContext<'db> {
         // unknown until a signature is available.
         if let Some(name) = &bare_callee_name {
             if !self.bare_module_method_exists(name) {
-                if let Some(symbol) =
-                    bsl_platform::PlatformGlobalCatalog::instance().lookup(name.as_str())
+                let target = self.db.target_platform_version();
+                if let Some(symbol) = bsl_platform::PlatformGlobalCatalog::instance()
+                    .lookup_for_target(target.as_deref(), name.as_str())
                 {
                     if symbol.kind == bsl_platform::PlatformGlobalKind::Function
                         && symbol.capabilities.callable == Some(true)
@@ -10797,6 +10885,7 @@ fn mdo_kind_to_receiver_label(kind: hir_def::ty::MetadataKind) -> Option<&'stati
         | MetadataKind::ExternalDataProcessorObject
         | MetadataKind::ExternalReportObject
         | MetadataKind::ConstantValueManager
+        | MetadataKind::QueueMessage
         | MetadataKind::ExchangePlanRef
         | MetadataKind::ExchangePlanObject
         | MetadataKind::ChartOfAccountsRef

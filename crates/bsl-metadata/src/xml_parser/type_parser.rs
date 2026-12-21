@@ -29,6 +29,8 @@ static REF_TYPE_MAP: &[(&str, MdoType)] = &[
     ("cfg:ExternalDataProcessorObject", MdoType::ExternalDataProcessor),
     ("cfg:ExternalReportObject", MdoType::ExternalReport),
     ("cfg:ConstantValueManager", MdoType::Constant),
+    ("cfg:QueueMessage", MdoType::Queue),
+    ("cfg:QueueManager", MdoType::Queue),
     ("cfg:InformationRegisterRecordSet", MdoType::InformationRegister),
     ("cfg:AccumulationRegisterRecordSet", MdoType::AccumulationRegister),
     ("cfg:AccountingRegisterRecordSet", MdoType::AccountingRegister),

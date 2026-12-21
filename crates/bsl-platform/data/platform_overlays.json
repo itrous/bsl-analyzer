@@ -607,7 +607,10 @@
       "rationale": "The array is emptied in place."
     },
     {
-      "target": {"kind": "function", "name": "Find"},
+      "target": {
+        "kind": "function",
+        "name": "Find"
+      },
       "effect": "text_search",
       "parameter_index": 0,
       "needle_index": 1,
@@ -615,7 +618,10 @@
       "rationale": "Two strings and a number do not identify the search direction or distinguish a position from a length."
     },
     {
-      "target": {"kind": "function", "name": "StrStartsWith"},
+      "target": {
+        "kind": "function",
+        "name": "StrStartsWith"
+      },
       "effect": "text_search",
       "parameter_index": 0,
       "needle_index": 1,
@@ -623,7 +629,10 @@
       "rationale": "The string parameters have the same type; only the second is the prefix to match."
     },
     {
-      "target": {"kind": "function", "name": "StrEndsWith"},
+      "target": {
+        "kind": "function",
+        "name": "StrEndsWith"
+      },
       "effect": "text_search",
       "parameter_index": 0,
       "needle_index": 1,
@@ -631,14 +640,20 @@
       "rationale": "The string parameters have the same type; only the second is the suffix to match."
     },
     {
-      "target": {"kind": "function", "name": "NStr"},
+      "target": {
+        "kind": "function",
+        "name": "NStr"
+      },
       "effect": "localized_text",
       "parameter_index": 0,
       "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, НСтр(<ИсходнаяСтрока>, <КодЯзыка>): selects a translation from the source string.",
       "rationale": "Only the first string supplies the text. The other string selects a language."
     },
     {
-      "target": {"kind": "function", "name": "Left"},
+      "target": {
+        "kind": "function",
+        "name": "Left"
+      },
       "effect": "text_prefix",
       "parameter_index": 0,
       "evidence_source": "1C:Enterprise 8.3.27 Syntax Assistant, Лев(<Строка>, <ЧислоСимволов>): takes the requested number of leading characters.",
@@ -728,42 +743,55 @@
     {
       "type": "XDTOFactory",
       "name": "Создать",
-      "return_types": ["ОбъектXDTO", "ЗначениеXDTO"],
+      "return_types": [
+        "ОбъектXDTO",
+        "ЗначениеXDTO"
+      ],
       "evidence_source": "A runtime probe on platforms 8.3.17.1549 and 8.3.27.2214 (server code, a factory built from an XML schema with one complex and one simple type, and the global ФабрикаXDTO): `ТипЗнч(Ф.Создать(<ТипОбъектаXDTO>))` is «Объект XDTO» and equals `Тип(\"ОбъектXDTO\")`; `ТипЗнч(Ф.Создать(<ТипЗначенияXDTO>, \"x\"))` is «Значение XDTO»; `ФабрикаXDTO.Создать(ФабрикаXDTO.Тип(\"http://v8.1c.ru/8.1/data/core\", \"TypeDescription\"))` is «Объект XDTO». The extracted record (method id 2070) lists the variant «Создание объекта» with a `ТипОбъектаXDTO` parameter but carries `return_type: ЗначениеXDTO` for every variant.",
       "rationale": "With `ЗначениеXDTO` alone every object created by the factory is typed as a value, and a write to a property of the object that is spelled like a property of ЗначениеXDTO (`Объект.Значение = …`, `Объект.Value = …`) is reported as ReadOnlyPropertyAssignment although the platform accepts it. The call returns one of the two types depending on the kind of its `Тип` argument, so the result is their union; a write to `Значение` of a value that is known to be a ЗначениеXDTO (an element of `Список`, for instance) is still reported."
     },
     {
       "type": "ClientApplicationWindows",
       "name": "Количество",
-      "return_types": ["Число"],
+      "return_types": [
+        "Число"
+      ],
       "evidence_source": "A runtime probe in the client context on platforms 8.3.27.2214 and 8.3.17.1549: ТипЗнч(ПолучитьОкна().Количество()) is Число on both, and the receiver prints as «Окна приложения». The extracted record (method id 1528) carries no return type at all.",
       "rationale": "Without a result the window count is typed Неопределено, which is also the type of a value nothing is known about, so a numeric slot it flows into is reported: Лев(\"абвгде\", ПолучитьОкна().Количество()) produced «Несоответствие типов: ожидалось 'Число', получено 'Неопределено'» while the same shape over Новый Массив was clean. The receiver is reachable from the corpus through the global ПолучитьОкна."
     },
     {
       "type": "QuerySchemaOperators",
       "name": "Индекс",
-      "return_types": ["Число"],
+      "return_types": [
+        "Число"
+      ],
       "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Новый СхемаЗапроса, УстановитьТекстЗапроса(\"ВЫБРАТЬ 1 КАК П\"), Операторы = Схема.ПакетЗапросов[0].Операторы, then ТипЗнч(Операторы.Индекс(Операторы[0])) is Число on both. The extracted record (method id 1635) carries no return type.",
       "rationale": "Unlike the other collection entries this one repairs no observed report: a probe through the analyzer leaves the receiver untyped, because ПакетЗапросовСхемыЗапроса.Получить answers with a union (ЗапросВыбораСхемыЗапроса, ЗапросУничтоженияТаблицыСхемыЗапроса) and only one of the two carries Операторы, so member resolution rightly declines to choose - with the step spelled [0] and with .Получить(0) alike. The entry is the platform fact itself, so that the hole does not surface the moment that receiver is typed."
     },
     {
       "type": "DataSourceDescriptionColumns",
       "name": "Индекс",
-      "return_types": ["Число"],
+      "return_types": [
+        "Число"
+      ],
       "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Описание = Новый ОписаниеИсточникаДанных(<ТаблицаЗначений with one column>), Колонки = Описание.Колонки, then ТипЗнч(Колонки.Индекс(Колонки[0])) is Число on both. The extracted record (method id 248) carries no return type.",
       "rationale": "The receiver is reachable from the corpus through DataSourceDescription.Колонки, so an index read out of it is typed Неопределено and every numeric slot it reaches is reported."
     },
     {
       "type": "ConditionalAppearance",
       "name": "Индекс",
-      "return_types": ["Число"],
+      "return_types": [
+        "Число"
+      ],
       "evidence_source": "A runtime probe on the server on 8.3.27.2214 and 8.3.17.1549: Построитель = Новый ПостроительОтчета, Элемент = Построитель.УсловноеОформление.Добавить(\"Зонд\"), then ТипЗнч(Построитель.УсловноеОформление.Индекс(Элемент)) is Число on both. The extracted record (method id 350) carries no return type.",
       "rationale": "The receiver is reachable from the corpus through ReportBuilder.УсловноеОформление. The identically named property of a form and of a dynamic list is a different type (УсловноеОформлениеКомпоновкиДанных) and is not part of this correction."
     },
     {
       "type": "AdditionalIndexes",
       "name": "Количество",
-      "return_types": ["Число"],
+      "return_types": [
+        "Число"
+      ],
       "evidence_source": "A runtime probe on the server: ТипЗнч(Метаданные.Справочники[0].ДополнительныеИндексы.Количество()) is Число on 8.3.27.2214, the release the built-in corpus describes. On 8.3.17.1549 the same probe answers «Поле объекта не обнаружено (ДополнительныеИндексы)» - the property does not exist in that release, so there is nothing to measure and nothing to type there. The extracted record (method id 5768) carries no return type.",
       "rationale": "The receiver is reachable from the corpus through the ДополнительныеИндексы property of a catalog's and a document's metadata object, so the count is typed Неопределено and every numeric slot it reaches is reported."
     }
@@ -819,14 +847,18 @@
     {
       "type": "SpreadsheetDocumentDrawingCollection",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus documents КоллекцияРисунковТабличногоДокумента / SpreadsheetDocumentDrawingCollection with exactly 6 methods (ids 6355-6360: Удалить, Очистить, Получить, Количество, Добавить, Индекс) and no property; platform_facts.json holds exactly these records. The type is not among the corpus types without members, its name is unique, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it. The collection addresses its elements by name, so an element name is answered as a property, which is why only the method surface is attested. A live run on 8.3.17.1549 and 8.3.27.2214 finds no method `Найти` on the collection, measured live, while `ТабДок.Рисунки.<имя рисунка>` resolves to the drawing of that name.",
       "rationale": "The collection has no property of its own, and a name read from it is the name of an element, not a miss in the extract: attesting the property surface would make the absent-field check report every element name. The method list is the platform's own, so a call like `Рисунки.Найти(...)` is a call the platform does not answer, and the method-miss check may say so. The field surface is deliberately left unattested."
     },
     {
       "type": "StandardAttributeDescriptions",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus documents ОписанияСтандартныхРеквизитов / StandardAttributeDescriptions with exactly one method (id 5746: Количество) and no property; platform_facts.json holds exactly this record. The type is not among the corpus types without members, its name is unique, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it. The collection addresses its elements by name, so an element name is answered as a property, which is why only the method surface is attested. A live run on 8.3.17.1549 and 8.3.27.2214 finds no method `Найти` on the collection, measured live, while `<объект>.СтандартныеРеквизиты.<имя реквизита>` resolves to the description of that attribute.",
       "rationale": "The collection has no property of its own, and a name read from it is the name of a standard attribute, not a miss in the extract: attesting the property surface would make the absent-field check report every attribute name. The single method is the platform's own surface, so a call such as `СтандартныеРеквизиты.Найти(...)` is a call the platform does not answer, and the method-miss check may say so. The field surface is deliberately left unattested."
     },
@@ -869,70 +901,98 @@
     {
       "type": "СправочникОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents СправочникОбъект.<Имя справочника> with 14 property records (ДополнительныеСвойства, Код, ОбменДанными, ВерсияДанных, ПометкаУдаления, Наименование, ЭтоГруппа, Владелец, Родитель, Предопределенный, ИмяПредопределенныхДанных, Ссылка, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 14 property records. The extract's 23 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 23 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолноеНаименование, ПолныйКод, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПринадлежитЭлементу, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, Уровень, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйКод, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix СправочникОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type СправочникОбъект.<Имя справочника>: СправочникОбъект.<Имя справочника> is the only corpus type whose name has СправочникОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ДокументОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ДокументОбъект.<Имя документа> with 12 property records (ДополнительныеСвойства, ПринадлежностьПоследовательностям, ОбменДанными, ВерсияДанных, Дата, ПометкаУдаления, Номер, Проведен, Ссылка, Движения, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 12 property records. The extract's 21 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 21 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, МоментВремени, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, УстановитьВремя, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйНомер, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ДокументОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ДокументОбъект.<Имя документа>: ДокументОбъект.<Имя документа> is the only corpus type whose name has ДокументОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ПланВидовХарактеристикОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланВидовХарактеристикОбъект.<Имя плана видов характеристик> with 14 property records (ДополнительныеСвойства, Код, ОбменДанными, ВерсияДанных, ПометкаУдаления, Наименование, ЭтоГруппа, Родитель, Предопределенный, ИмяПредопределенныхДанных, Ссылка, ЭтотОбъект, ТипЗначения, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 14 property records. The extract's 21 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 21 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолноеНаименование, ПолучитьСсылкуНового, ПолучитьФорму, ПринадлежитЭлементу, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, Уровень, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйКод, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ПланВидовХарактеристикОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ПланВидовХарактеристикОбъект.<Имя плана видов характеристик>: ПланВидовХарактеристикОбъект.<Имя плана видов характеристик> is the only corpus type whose name has ПланВидовХарактеристикОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ПланСчетовОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланСчетовОбъект.<Имя плана счетов> with 16 property records (ДополнительныеСвойства, Код, ОбменДанными, ВерсияДанных, ПометкаУдаления, Наименование, ВидыСубконто, Забалансовый, Порядок, Родитель, Предопределенный, ИмяПредопределенныхДанных, Ссылка, ЭтотОбъект, Вид, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 16 property records. The extract's 21 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 21 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолучитьМакет, ПолучитьПорядокКода, ПолучитьСсылкуНового, ПолучитьФорму, ПринадлежитЭлементу, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, Уровень, УстановитьКомментарийВерсииИсторииДанных, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ПланСчетовОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ПланСчетовОбъект.<Имя плана счетов>: ПланСчетовОбъект.<Имя плана счетов> is the only corpus type whose name has ПланСчетовОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ПланВидовРасчетаОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланВидовРасчетаОбъект.<Имя плана видов расчета> with 15 property records (ПериодДействияБазовый, ДополнительныеСвойства, БазовыеВидыРасчета, Код, ОбменДанными, ВерсияДанных, ПометкаУдаления, Наименование, ВытесняющиеВидыРасчета, ВедущиеВидыРасчета, Предопределенный, ИмяПредопределенныхДанных, Ссылка, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 15 property records. The extract's 18 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 18 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, УстановитьКомментарийВерсииИсторииДанных, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ПланВидовРасчетаОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ПланВидовРасчетаОбъект.<Имя плана видов расчета>: ПланВидовРасчетаОбъект.<Имя плана видов расчета> is the only corpus type whose name has ПланВидовРасчетаОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ПланОбменаОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ПланОбменаОбъект.<Имя плана обмена> with 13 property records (ДополнительныеСвойства, Код, ОбменДанными, ВерсияДанных, ПометкаУдаления, Наименование, ДатаОбмена, НомерПринятого, Ссылка, НомерОтправленного, ЭтотУзел, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 13 property records. The extract's 19 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 19 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйКод, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ПланОбменаОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ПланОбменаОбъект.<Имя плана обмена>: ПланОбменаОбъект.<Имя плана обмена> is the only corpus type whose name has ПланОбменаОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "БизнесПроцессОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents БизнесПроцессОбъект.<Имя бизнес-процесса> with 12 property records (ДополнительныеСвойства, Завершен, ОбменДанными, ВерсияДанных, Дата, ПометкаУдаления, ВедущаяЗадача, Номер, Ссылка, Стартован, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 12 property records. The extract's 23 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 23 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (АктивироватьИнтерактивно, Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолучитьКартуМаршрута, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Старт, Удалить, УстановитьВремя, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйНомер, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix БизнесПроцессОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type БизнесПроцессОбъект.<Имя бизнес-процесса>: БизнесПроцессОбъект.<Имя бизнес-процесса> is the only corpus type whose name has БизнесПроцессОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ЗадачаОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["fields", "methods"],
+      "verified_surface": [
+        "fields",
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ЗадачаОбъект.<Имя задачи> with 13 property records (ДополнительныеСвойства, БизнесПроцесс, ОбменДанными, ВерсияДанных, Дата, ПометкаУдаления, Наименование, Выполнена, Номер, Ссылка, ТочкаМаршрута, ЭтотОбъект, ЗаписьИсторииДанных), the standard attributes and members the platform help lists for this kind of object; platform_facts.json holds exactly those 13 property records. The extract's 24 method records for the type carry the truncated placeholder `<Имя` in their `name` field, but each record's documentation syntax holds the real Russian name, and the loader restores it before indexing (`recover_template_method_names` in crates/bsl-platform/src/db.rs, pinned by the test `placeholder_typed_members_resolve_under_their_real_names`): all 24 resolve under their real names, none is left truncated, and the list is the platform's documented method set for the kind (АктивироватьИнтерактивно, ВыполнитьЗадачу, ВыполнитьЗадачуИнтерактивно, Заблокирован, Заблокировать, Записать, Заполнить, Метаданные, Модифицированность, ПолучитьМакет, ПолучитьСсылкуНового, ПолучитьФорму, ПроверитьВыполнение, ПроверитьЗаполнение, Прочитать, Разблокировать, Скопировать, Удалить, УстановитьВремя, УстановитьКомментарийВерсииИсторииДанных, УстановитьНовыйНомер, УстановитьПометкуУдаления, УстановитьСсылкуНового, ЭтоНовый). The method surface is therefore attested too, which is what lets a bare call in an object module be judged. The entry names the bare kind prefix ЗадачаОбъект, the name the implicit-receiver gate of the checker asks for, and is bound to the placeholder-suffixed corpus type ЗадачаОбъект.<Имя задачи>: ЗадачаОбъект.<Имя задачи> is the only corpus type whose name has ЗадачаОбъект before its first dot, and the placeholder suffix is the corpus's spelling for the configuration object, not a second type.",
       "rationale": "A bare value read can only land on a property, never on a method, so the extracted property list is what decides whether a bare name read in an object module is absent. The list is the platform's documented standard set for the kind, so a bare read of a name outside it (and outside the object's own metadata) is a defect of the checked code. The method surface is attested as well: the extract's truncated method names are restored from the documentation syntax at load time, so a bare call of a real platform method resolves, and a bare call of a name outside both this list and the object module's own exports is a defect of the checked code."
     },
     {
       "type": "ОбработкаОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОбработкаОбъект.<Имя обработки> with 4 method records — Метаданные, ПолучитьМакет, ПолучитьФорму, ПроверитьЗаполнение — the platform's whole documented method set for this kind, and the loader restores each of the four real names from the documentation syntax (`recover_template_method_names`). The type's single property record is ЭтотОбъект, which is NOT a standard set: a data processor's properties are the attributes the configuration gives it, so `verified_surface` covers the methods ONLY. The entry names the bare kind prefix ОбработкаОбъект, the name the implicit-receiver gate asks for, and binds to the single placeholder-suffixed corpus type ОбработкаОбъект.<Имя обработки>: it is the only corpus type whose name has ОбработкаОбъект before its first dot.",
       "rationale": "A bare call in a data processor's object module, or in an ordinary form whose main attribute is that object, rests on this method list together with the object module's own exports. With both complete, a bare call of a name in neither is a defect of the checked code — the case the platform's own module check reports and the checker stayed silent about. The property surface stays unattested, because it is the configuration's attributes and not the platform's."
     },
     {
       "type": "ОтчетОбъект",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "The pinned 8.3.27 corpus (PROVENANCE.md) documents ОтчетОбъект.<Имя отчета> with 6 method records — Метаданные, ПолучитьМакет, ПолучитьФорму, ПолучитьФормуНастроек, ПроверитьЗаполнение, СкомпоноватьРезультат — the platform's whole documented method set for this kind, with every real name restored from the documentation syntax (`recover_template_method_names`). Its three property records (СхемаКомпоновкиДанных, КомпоновщикНастроек, ЭтотОбъект) are not a standard set either: a report object's remaining properties are the attributes the configuration gives it, so `verified_surface` covers the methods ONLY. The entry names the bare kind prefix ОтчетОбъект and binds to the single placeholder-suffixed corpus type ОтчетОбъект.<Имя отчета>.",
       "rationale": "The same reason as ОбработкаОбъект: a bare call in a report's object module or in an ordinary form built on it rests on this method list plus the object module's exports, and both are complete. The property surface stays unattested."
     },
@@ -951,7 +1011,9 @@
     {
       "type": "Structure",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "platform_facts.json holds Структура / Structure with 5 methods (ids 1785-1789, one contiguous block bounded by records of other types) and no property. The installed 8.3.17 platform help (HBK) lists the same 5 methods and no property. A structure's keys are reached as properties, so only the method surface is attested. The type name is unique in the facts in both languages (Структура / Structure resolve to one type).",
       "rationale": "A structure's keys are reached as properties, so a name read from it is not a miss in the extract and its field surface can never be closed; the method list is the platform's own, so a call such as `Структура.НетТакогоМетода()` is a call the platform does not answer. Only the method surface is attested; the field surface is deliberately left unattested."
     },
@@ -994,21 +1056,27 @@
     {
       "type": "NumberQualifiers",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["fields"],
+      "verified_surface": [
+        "fields"
+      ],
       "evidence_source": "platform_facts.json holds КвалификаторыЧисла / NumberQualifiers with 3 properties (ids 12317-12319, one contiguous block bounded by records of other types) and no method. The installed 8.3.17 platform help (HBK) lists the same three (Разрядность, РазрядностьДробнойЧасти, ДопустимыйЗнак). Its answer carries three further names (КвалификаторыЧисла, КвалификаторыСтроки, КвалификаторыДаты, each typed Unknown) which are the properties of ОписаниеТипов that the help index mis-attributes to the types they return, not members of this type. The type name is unique in the facts in both languages, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it.",
       "rationale": "A qualifier is a value object whose properties real code reads and writes constantly (8 631 constructions over the measured corpus), and they are not element names, so a mistyped property silently reads Undefined instead of the intended digits. Only the property surface is attested: a help index that mis-attributes properties is no evidence that the type has no method."
     },
     {
       "type": "StringQualifiers",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["fields"],
+      "verified_surface": [
+        "fields"
+      ],
       "evidence_source": "platform_facts.json holds КвалификаторыСтроки / StringQualifiers with 2 properties (ids 12320-12321, one contiguous block bounded by records of other types) and no method. The installed 8.3.17 platform help (HBK) lists the same two (ДопустимаяДлина, Длина). Its answer carries three further names (КвалификаторыЧисла, КвалификаторыСтроки, КвалификаторыДаты, each typed Unknown) which are the properties of ОписаниеТипов that the help index mis-attributes to the types they return, not members of this type. The type name is unique in the facts in both languages, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it.",
       "rationale": "A qualifier is a value object whose properties real code reads and writes constantly (7 579 constructions over the measured corpus), and they are not element names, so a mistyped property silently reads Undefined instead of the intended length. Only the property surface is attested: a help index that mis-attributes properties is no evidence that the type has no method."
     },
     {
       "type": "DateQualifiers",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["fields"],
+      "verified_surface": [
+        "fields"
+      ],
       "evidence_source": "platform_facts.json holds КвалификаторыДаты / DateQualifiers with 1 property (id 12316) and no method. The installed 8.3.17 platform help (HBK) lists the same one (ЧастиДаты). Its answer carries three further names (КвалификаторыЧисла, КвалификаторыСтроки, КвалификаторыДаты, each typed Unknown) which are the properties of ОписаниеТипов that the help index mis-attributes to the types they return, not members of this type. The type name is unique in the facts in both languages, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it.",
       "rationale": "A qualifier is a value object whose properties real code reads and writes constantly (1 270 constructions over the measured corpus), and they are not element names, so a mistyped property silently reads Undefined instead of the intended date parts. Only the property surface is attested: a help index that mis-attributes properties is no evidence that the type has no method."
     },
@@ -1021,14 +1089,18 @@
     {
       "type": "ОписаниеОповещения",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["fields"],
+      "verified_surface": [
+        "fields"
+      ],
       "evidence_source": "platform_facts.json holds ОписаниеОповещения / CallbackDescription with 5 properties (ids 2216-2220: ДополнительныеПараметры, МодульОбработкиОшибки, ИмяПроцедурыОбработкиОшибки, Модуль, ИмяПроцедуры), one contiguous block with no foreign id inside, and no method. The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343. The 0 methods and 5 properties agree across the three builds.",
       "rationale": "Only the property surface is attested: the type has no methods, and an empty surface is left open because closing it buys no misspelling check. Types are matched by their Russian name, because the platform renames English names between builds (NotifyDescription in 8.3.17 became CallbackDescription in 8.3.27)."
     },
     {
       "type": "ValueStorage",
       "verified_against_version": "8.3.17",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "evidence_source": "platform_facts.json holds ХранилищеЗначения / ValueStorage with 1 method (id 2032: Получить) and no property. The composition was checked by an oracle independent of the help-index MCP server that mis-attributes members: the repository's own extractor (html-parser hbk, crates/bsl-platform/tools/html-parser) reads the platform help archives directly, and the corpora of three installed builds were compared - 8.3.17.1549, 8.3.27.2214 (the pinned build the facts come from) and 8.5.1.1343. The 1 method and 0 properties agree across the three builds.",
       "rationale": "Only the method surface is attested: the type has no properties, and an empty surface is left open because closing it buys no misspelling check. Types are matched by their Russian name, because the platform renames English names between builds (NotifyDescription in 8.3.17 became CallbackDescription in 8.3.27)."
     },
@@ -1215,10 +1287,71 @@
     {
       "type": "Form",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["SetAction", "CheckFilling", "GetAction", "DoModal", "AttachIdleHandler", "Open", "IsOpen", "DetachIdleHandler", "DetachDataChangeHandler", "NotifyWriteNewObject", "NotifyChoice", "OpenFormHelp", "NotifyActivateObject", "Refresh", "Close", "ChooseFromMenu", "IsInputAvailable", "Activate", "AttachDataChangeHandler", "ChooseFromList"],
-        "properties": ["AllowAutohideState", "AllowClose", "AllowDockedState", "AllowFloatState", "AllowJoinWindow", "AllowNormalState", "AutoTitle", "Caption", "CaptionPicture", "ChangeWindowAppearanceMode", "ChoiceInitialValue", "ChoiceMode", "CloseOnChoice", "CloseOnOwnerClose", "ConnectableWindow", "Controls", "CurrentControl", "DesktopMode", "EnterKeyBehavior", "FormOwner", "Height", "ModalMode", "Modified", "MultipleChoice", "Panel", "ReadOnly", "SizeChange", "Style", "ThisForm", "UniqueKey", "Width", "WindowAppearanceMode", "WindowDockLocation", "WindowLocation", "WindowOptionsKey", "WindowOptionsName", "WindowState"]
+        "methods": [
+          "SetAction",
+          "CheckFilling",
+          "GetAction",
+          "DoModal",
+          "AttachIdleHandler",
+          "Open",
+          "IsOpen",
+          "DetachIdleHandler",
+          "DetachDataChangeHandler",
+          "NotifyWriteNewObject",
+          "NotifyChoice",
+          "OpenFormHelp",
+          "NotifyActivateObject",
+          "Refresh",
+          "Close",
+          "ChooseFromMenu",
+          "IsInputAvailable",
+          "Activate",
+          "AttachDataChangeHandler",
+          "ChooseFromList"
+        ],
+        "properties": [
+          "AllowAutohideState",
+          "AllowClose",
+          "AllowDockedState",
+          "AllowFloatState",
+          "AllowJoinWindow",
+          "AllowNormalState",
+          "AutoTitle",
+          "Caption",
+          "CaptionPicture",
+          "ChangeWindowAppearanceMode",
+          "ChoiceInitialValue",
+          "ChoiceMode",
+          "CloseOnChoice",
+          "CloseOnOwnerClose",
+          "ConnectableWindow",
+          "Controls",
+          "CurrentControl",
+          "DesktopMode",
+          "EnterKeyBehavior",
+          "FormOwner",
+          "Height",
+          "ModalMode",
+          "Modified",
+          "MultipleChoice",
+          "Panel",
+          "ReadOnly",
+          "SizeChange",
+          "Style",
+          "ThisForm",
+          "UniqueKey",
+          "Width",
+          "WindowAppearanceMode",
+          "WindowDockLocation",
+          "WindowLocation",
+          "WindowOptionsKey",
+          "WindowOptionsName",
+          "WindowState"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Форма / Form with 20 methods (ids 1890-1909: УстановитьДействие, ПроверитьЗаполнение, ПолучитьДействие, ОткрытьМодально, ПодключитьОбработчикОжидания, Открыть, Открыта, ОтключитьОбработчикОжидания, ОтключитьОбработчикИзмененияДанных, ОповеститьОЗаписиНовогоОбъекта, ОповеститьОВыборе, ОткрытьСправкуФормы, ОповеститьОбАктивизацииОбъекта, Обновить, Закрыть, ВыбратьИзМеню, ВводДоступен, Активизировать, ПодключитьОбработчикИзмененияДанных, ВыбратьИзСписка) and 37 properties (ids 6058-6094: РазрешитьСостояниеПрячущееся, РазрешитьЗакрытие, РазрешитьСостояниеПрикрепленное, РазрешитьСостояниеСвободное, РазрешитьСоединятьОкно, РазрешитьСостояниеОбычное, АвтоЗаголовок, Заголовок, КартинкаЗаголовка, ИзменятьСпособОтображенияОкна, НачальноеЗначениеВыбора, РежимВыбора, ЗакрыватьПриВыборе, ЗакрыватьПриЗакрытииВладельца, СоединяемоеОкно, ЭлементыФормы, ТекущийЭлемент, РежимРабочегоСтола, ПоведениеКлавишиEnter, ВладелецФормы, Высота, МодальныйРежим, Модифицированность, МножественныйВыбор, Панель, ТолькоПросмотр, ИзменениеРазмера, Стиль, ЭтаФорма, КлючУникальности, Ширина, СпособОтображенияОкна, ПоложениеПрикрепленногоОкна, ПоложениеОкна, КлючСохраненияПоложенияОкна, ИмяСохраненияПоложенияОкна, СостояниеОкна); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists exactly the same 20 method names for the type. Its property list differs in three places, none of which touches the method surface: the assistant carries the placeholder <Имя реквизита>, which is dynamic access to the form's own attributes and which the extractor drops for every type (the corpus holds no placeholder record among its 13410 properties); it carries a ТекущаяСтрока entry whose page is an event page of the form (objects/catalog56/catalog246/Form/events/ObjectActivationProcessing1.html) with neither a type nor an availability line, so it is an index artifact of a code sample rather than a declared property; and the corpus carries ИмяСохраненияПоложенияОкна / WindowOptionsName (id 6093, min_version 8.2), which the local 8.3.17 index lacks. The type is not one of the 57 corpus types the extract records with neither a method nor a property, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it. Its Russian name is unique, while the English Form is also the XDTO name of ФормаXML / XMLForm: the loader therefore holds Form as an ambiguous key and refuses every lookup by that spelling, which is the cautious direction and costs nothing here, because the implicit receiver of an ordinary form module is named Форма.",
       "rationale": "Form is the thick-client ordinary form object, and the 20 methods of the extract are its own: the 31 <owner> form extension types are mixed in alongside it (14 of them adding extension methods such as ЗаписатьВФорме and Обновить) and are attested separately. Its properties stay open by the curating rule of the project - Form is a target of a form extension family (FORM_EXTENSION_TARGETS in crates/bsl-platform/src/types.rs) and a form attribute is answered by its own name - so only the methods are attested. That is the platform-data half a bare call in an ordinary form module rests on: with the method surface of the whole form family attested, a consumer checking bare calls on methods alone has the complete platform method surface of the form family (on the bundled corpus the bare-call gate stays closed while it requires both surfaces and while owner-object methods remain unattested)."
@@ -1226,10 +1359,19 @@
     {
       "type": "Catalog item form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter", "UseForFoldersAndItems"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "Autonumeration",
+          "BasisParameter",
+          "CopyingObjectParameter",
+          "UseForFoldersAndItems"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента справочника / Catalog item form extension with 1 method (id 0: ЗаписатьВФорме) and 4 properties (ids 100-103: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ИспользованиеДляГруппИЭлементов); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы элемента справочника is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1237,10 +1379,17 @@
     {
       "type": "Catalog list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["ChoiceByOwnerParameter", "ChoiceFoldersAndItemsParameter", "CurrentLineParameter", "FilterByOwnerParameter"]
+        "properties": [
+          "ChoiceByOwnerParameter",
+          "ChoiceFoldersAndItemsParameter",
+          "CurrentLineParameter",
+          "FilterByOwnerParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка справочника / Catalog list form extension with no method at all and 4 properties (ids 104-107: ПараметрВыборПоВладельцу, ПараметрВыборГруппИЭлементов, ПараметрТекущаяСтрока, ПараметрОтборПоВладельцу); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка справочника adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1248,10 +1397,14 @@
     {
       "type": "Enumeration list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка перечисления / Enumeration list form extension with no method at all and 1 property (id 169: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка перечисления adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1259,9 +1412,13 @@
     {
       "type": "Constant form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
+        "methods": [
+          "WriteInForm"
+        ],
         "properties": []
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы констант / Constant form extension with 1 method (id 73: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
@@ -1270,10 +1427,14 @@
     {
       "type": "Data processor form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["RestoreValuesOnOpen"]
+        "properties": [
+          "RestoreValuesOnOpen"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы обработки / Data processor form extension with no method at all and 1 property (id 176: ВосстанавливатьЗначенияПриОткрытии); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы обработки adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1281,10 +1442,21 @@
     {
       "type": "Document form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["AutoTime", "Autonumeration", "BasisParameter", "CopyingObjectParameter", "RepostOnWrite", "UsePostingMode"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "AutoTime",
+          "Autonumeration",
+          "BasisParameter",
+          "CopyingObjectParameter",
+          "RepostOnWrite",
+          "UsePostingMode"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы документа / Document form extension with 1 method (id 98: ЗаписатьВФорме) and 6 properties (ids 178-183: АвтоВремя, Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ПриЗаписиПерепроводить, ИспользоватьРежимПроведения); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 6 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы документа is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1292,10 +1464,14 @@
     {
       "type": "Document list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка документов / Document list form extension with no method at all and 1 property (id 184: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка документов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1303,10 +1479,14 @@
     {
       "type": "Document journal form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы журнала документов / Document journal form extension with no method at all and 1 property (id 222: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы журнала документов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1314,10 +1494,16 @@
     {
       "type": "Information register record form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы записи регистра сведений / Information register record form extension with 1 method (id 155: ЗаписатьВФорме) and 1 property (id 238: ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы записи регистра сведений is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1325,10 +1511,16 @@
     {
       "type": "Information register record list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter", "FilterByDimensionParameter", "FilterByRecorderParameter"]
+        "properties": [
+          "CurrentLineParameter",
+          "FilterByDimensionParameter",
+          "FilterByRecorderParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра сведений / Information register record list form extension with no method at all and 3 properties (ids 239-241: ПараметрТекущаяСтрока, ПараметрОтборПоИзмерению, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка записей регистра сведений adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1336,9 +1528,13 @@
     {
       "type": "Information register record set form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
+        "methods": [
+          "WriteInForm"
+        ],
         "properties": []
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра сведений / Information register record set form extension with 1 method (id 156: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
@@ -1347,10 +1543,14 @@
     {
       "type": "Filter criterion form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["FilterByValueParameter"]
+        "properties": [
+          "FilterByValueParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы критерия отбора / Filter criterion form extension with no method at all and 1 property (id 285: ПараметрОтборПоЗначению); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы критерия отбора adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1358,10 +1558,15 @@
     {
       "type": "Accumulation register record list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+        "properties": [
+          "CurrentLineParameter",
+          "FilterByRecorderParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра накопления / Accumulation register record list form extension with no method at all and 2 properties (ids 423-424: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка записей регистра накопления adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1369,9 +1574,13 @@
     {
       "type": "Accumulation register record set form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
+        "methods": [
+          "WriteInForm"
+        ],
         "properties": []
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра накопления / Accumulation register record set form extension with 1 method (id 467: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
@@ -1380,10 +1589,16 @@
     {
       "type": "Report form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["DetailsData", "ReportResult", "RestoreValuesOnOpen"]
+        "properties": [
+          "DetailsData",
+          "ReportResult",
+          "RestoreValuesOnOpen"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы отчета / Report form extension with no method at all and 3 properties (ids 481-483: ДанныеРасшифровки, РезультатОтчета, ВосстанавливатьЗначенияПриОткрытии); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы отчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1391,10 +1606,19 @@
     {
       "type": "Characteristic type item form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter", "UseForFoldersAndItems"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "Autonumeration",
+          "BasisParameter",
+          "CopyingObjectParameter",
+          "UseForFoldersAndItems"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента вида характеристик / Characteristic type item form extension with 1 method (id 577: ЗаписатьВФорме) and 4 properties (ids 494-497: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования, ИспользованиеДляГруппИЭлементов); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 4 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы элемента вида характеристик is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1402,10 +1626,15 @@
     {
       "type": "Characteristic type list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["ChoiceFoldersAndItemsParameter", "CurrentLineParameter"]
+        "properties": [
+          "ChoiceFoldersAndItemsParameter",
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка видов характеристик / Characteristic type list form extension with no method at all and 2 properties (ids 498-499: ПараметрВыборГруппИЭлементов, ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка видов характеристик adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1413,10 +1642,17 @@
     {
       "type": "Chart of accounts item form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["BasisParameter", "CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "BasisParameter",
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы элемента плана счетов / Chart of accounts item form extension with 1 method (id 635: ЗаписатьВФорме) and 2 properties (ids 556-557: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы элемента плана счетов is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1424,10 +1660,14 @@
     {
       "type": "Chart of accounts list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка плана счетов / Chart of accounts list form extension with no method at all and 1 property (id 558: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка плана счетов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1435,10 +1675,15 @@
     {
       "type": "Accounting register record list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+        "properties": [
+          "CurrentLineParameter",
+          "FilterByRecorderParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра бухгалтерии / Accounting register record list form extension with no method at all and 2 properties (ids 622-623: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка записей регистра бухгалтерии adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1446,9 +1691,14 @@
     {
       "type": "Accounting register record set form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["Refresh", "WriteInForm"],
+        "methods": [
+          "Refresh",
+          "WriteInForm"
+        ],
         "properties": []
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра бухгалтерии / Accounting register record set form extension with 2 methods (ids 707-708: Обновить, ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 2 method names and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
@@ -1457,10 +1707,17 @@
     {
       "type": "Calculation type form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["BasisParameter", "CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "BasisParameter",
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы вида расчета / Calculation type form extension with 1 method (id 765: ЗаписатьВФорме) and 2 properties (ids 675-676: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы вида расчета is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1468,10 +1725,14 @@
     {
       "type": "Calculation type list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка видов расчета / Calculation type list form extension with no method at all and 1 property (id 677: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка видов расчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1479,10 +1740,15 @@
     {
       "type": "Calculation register record list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter", "FilterByRecorderParameter"]
+        "properties": [
+          "CurrentLineParameter",
+          "FilterByRecorderParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка записей регистра расчета / Calculation register record list form extension with no method at all and 2 properties (ids 740-741: ПараметрТекущаяСтрока, ПараметрОтборПоРегистратору); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка записей регистра расчета adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1490,9 +1756,13 @@
     {
       "type": "Calculation register record set form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
+        "methods": [
+          "WriteInForm"
+        ],
         "properties": []
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы набора записей регистра расчета / Calculation register record set form extension with 1 method (id 862: ЗаписатьВФорме) and no property; platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method name and no property; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
@@ -1501,10 +1771,17 @@
     {
       "type": "Node form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["BasisParameter", "CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "BasisParameter",
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы узла / Node form extension with 1 method (id 943: ЗаписатьВФорме) and 2 properties (ids 811-812: ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 2 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы узла is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1512,10 +1789,14 @@
     {
       "type": "Node list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка узлов / Node list form extension with no method at all and 1 property (id 813: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка узлов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1523,10 +1804,14 @@
     {
       "type": "Business process list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка бизнес-процессов / Business process list form extension with no method at all and 1 property (id 858: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка бизнес-процессов adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1534,10 +1819,18 @@
     {
       "type": "Business process object form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "Autonumeration",
+          "BasisParameter",
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы объекта бизнес-процесс / Business process object form extension with 1 method (id 987: ЗаписатьВФорме) and 3 properties (ids 870-872: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы объекта бизнес-процесс is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1545,10 +1838,18 @@
     {
       "type": "Task form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["WriteInForm"],
-        "properties": ["Autonumeration", "BasisParameter", "CopyingObjectParameter"]
+        "methods": [
+          "WriteInForm"
+        ],
+        "properties": [
+          "Autonumeration",
+          "BasisParameter",
+          "CopyingObjectParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы задачи / Task form extension with 1 method (id 1045: ЗаписатьВФорме) and 3 properties (ids 912-914: Автонумерация, ПараметрОснование, ПараметрОбъектКопирования); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists the same 1 method and 3 property names; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы задачи is mixed into an ordinary form through its main attribute, and the extract records its whole method surface (ЗаписатьВФорме). Its properties stay open: the type is an extension type, which is a surface a configuration widens, so the extract cannot call its property list complete. Attesting the methods supplies this extension's part of the ordinary-form method surface for any consumer that judges bare calls on methods alone (it does not open the bare-call gate by itself while properties and owner-object methods remain open)."
@@ -1556,10 +1857,14 @@
     {
       "type": "Task list form extension",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
         "methods": [],
-        "properties": ["CurrentLineParameter"]
+        "properties": [
+          "CurrentLineParameter"
+        ]
       },
       "evidence_source": "The pinned 8.3.27 corpus documents Расширение формы списка задач / Task list form extension with no method at all and 1 property (id 915: ПараметрТекущаяСтрока); platform_facts.json holds exactly those records. The locally indexed 8.3.17 syntax assistant (shcntx_ru.hbk) lists no method of the type and the same 1 property name; the comparison was run over all 31 ordinary-form extension types at once and no name differed in either direction. The type is not one of the 57 corpus types the extract records with neither a method nor a property, its name is unique in both spellings, and no docs-gap overlay of crates/bsl-platform/src/db.rs synthesizes or withholds a member of it.",
       "rationale": "Расширение формы списка задач adds properties to an ordinary form and no method of its own: the pinned corpus records none and the 8.3.17 assistant lists none. Attesting that empty method surface is a statement, not a gap - a bare call cannot land on this extension - and it is needed because a bare call in a form module is judged only where every type of the receiver is attested. The properties stay open: an extension type is a surface a configuration widens."
@@ -1568,8 +1873,24 @@
       "type": "QueryBuilder",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["GetQuery", "FillSettings", "Execute", "InitDetails"],
-        "properties": ["AvailableFields", "DataSource", "Dimensions", "Filter", "Order", "Parameters", "PresentationAdding", "Result", "SelectedFields", "Text"]
+        "methods": [
+          "GetQuery",
+          "FillSettings",
+          "Execute",
+          "InitDetails"
+        ],
+        "properties": [
+          "AvailableFields",
+          "DataSource",
+          "Dimensions",
+          "Filter",
+          "Order",
+          "Parameters",
+          "PresentationAdding",
+          "Result",
+          "SelectedFields",
+          "Text"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods and 10 properties of ПостроительЗапроса; a by-name lookup of the locally indexed 8.3.17 syntax assistant returns the same 4 and 10 names and nothing beyond them, so neither surface hides a member the extract dropped",
       "rationale": "the builder's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1577,10 +1898,45 @@
     {
       "type": "DataCompositionSettings",
       "verified_against_version": "8.3.27",
-      "verified_surface": ["methods"],
+      "verified_surface": [
+        "methods"
+      ],
       "members": {
-        "methods": ["GetIDByObject", "ClearItemConditionalAppearance", "ClearItemOrder", "ClearItemOutputParameters", "ClearItemSelection", "ItemSettings", "HasItemConditionalAppearance", "HasItemOutputParameters", "GetObjectByID", "HasItemSelection", "HasItemOrder", "ClearItemFilter", "HasItemFilter"],
-        "properties": ["AdditionalFilterAvailableFields", "AdditionalProperties", "AvailableObjects", "ConditionalAppearance", "DataParameters", "DataParametersAvailableFields", "Filter", "FilterAvailableFields", "GroupAvailableFields", "Order", "OrderAvailableFields", "OutputParameters", "Parent", "Selection", "SelectionAvailableFields", "Structure", "StructureItemsFilterAvailableFields", "UserFields"]
+        "methods": [
+          "GetIDByObject",
+          "ClearItemConditionalAppearance",
+          "ClearItemOrder",
+          "ClearItemOutputParameters",
+          "ClearItemSelection",
+          "ItemSettings",
+          "HasItemConditionalAppearance",
+          "HasItemOutputParameters",
+          "GetObjectByID",
+          "HasItemSelection",
+          "HasItemOrder",
+          "ClearItemFilter",
+          "HasItemFilter"
+        ],
+        "properties": [
+          "AdditionalFilterAvailableFields",
+          "AdditionalProperties",
+          "AvailableObjects",
+          "ConditionalAppearance",
+          "DataParameters",
+          "DataParametersAvailableFields",
+          "Filter",
+          "FilterAvailableFields",
+          "GroupAvailableFields",
+          "Order",
+          "OrderAvailableFields",
+          "OutputParameters",
+          "Parent",
+          "Selection",
+          "SelectionAvailableFields",
+          "Structure",
+          "StructureItemsFilterAvailableFields",
+          "UserFields"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 13 methods and 18 properties of НастройкиКомпоновкиДанных. The 8.3.17 assistant appears to add two methods (Выполнить, ЗагрузитьНастройки) and one property (Настройки), but the corpus owns all three elsewhere - on КомпоновщикНастроекКомпоновкиДанных and its neighbours - so the by-name lookup matched the composer pages through the shared name rather than finding a member of this type",
       "rationale": "the data composition type is extended by a configuration, so its properties stay open and only the methods are complete at that release, so a method missing from the extract is a defect; the field surface is left out of the attestation"
@@ -1589,8 +1945,13 @@
       "type": "PointInTime",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["Compare"],
-        "properties": ["Date", "Ref"]
+        "methods": [
+          "Compare"
+        ],
+        "properties": [
+          "Date",
+          "Ref"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records the one method Сравнить and the properties Дата and Ссылка of МоментВремени. The 8.3.17 assistant appears to add ПолучитьГраницу and a row named after the type; the row is the constructor, and a live run on 8.3.27.2214 answers «Метод объекта не обнаружен (ПолучитьГраницу)» on a point in time taken from a document reference, with Сравнить returning 0 as the positive control and an invented method name failing the same way as the negative one",
       "rationale": "the type carries only a date and a reference plus the comparison method, so a member missing from the extract is a defect"
@@ -1599,8 +1960,33 @@
       "type": "HTTPConnection",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["DeleteAsync", "Delete", "HeadAsync", "Head", "Post", "Get", "PatchAsync", "PostAsync", "Patch", "GetAsync", "Put", "CallHTTPMethodAsync", "PutAsync", "CallHTTPMethod"],
-        "properties": ["Host", "IsSecure", "Password", "Port", "Proxy", "SecureConnection", "Timeout", "UseOSAuthentication", "User"]
+        "methods": [
+          "DeleteAsync",
+          "Delete",
+          "HeadAsync",
+          "Head",
+          "Post",
+          "Get",
+          "PatchAsync",
+          "PostAsync",
+          "Patch",
+          "GetAsync",
+          "Put",
+          "CallHTTPMethodAsync",
+          "PutAsync",
+          "CallHTTPMethod"
+        ],
+        "properties": [
+          "Host",
+          "IsSecure",
+          "Password",
+          "Port",
+          "Proxy",
+          "SecureConnection",
+          "Timeout",
+          "UseOSAuthentication",
+          "User"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 14 methods and 9 properties of HTTPСоединение and the 8.3.17 assistant returns nothing beyond them (it predates the asynchronous counterparts). The DOCS_GAP overlay this type carries restores the client contexts of its synchronous methods and patches no member list, which is the distinction docs_gap_synthesized_member_types draws",
       "rationale": "the connection's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1613,7 +1999,10 @@
       ],
       "members": {
         "methods": [],
-        "properties": ["Begin", "End"]
+        "properties": [
+          "Begin",
+          "End"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of Диапазон (Начало, Конец) and no method. The 8.3.17 assistant appears to add HighBound and LowBound, but the corpus owns that pair on Диапазон портов (IPortRangeInfo): the by-name lookup matched a type whose name contains this one",
       "rationale": "the type only names the bounds of a range, so a property missing from the extract is a defect; it declares no methods"
@@ -1626,7 +2015,10 @@
       ],
       "members": {
         "methods": [],
-        "properties": ["Columns", "DataSource"]
+        "properties": [
+          "Columns",
+          "DataSource"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of ОписаниеИсточникаДанных and no method; the type has no page in the 8.3.17 archive at all, so the evidence is the 8.3.27 corpus alone - the release the attestation names",
       "rationale": "the descriptor names the data source and the columns selected from it, so a property missing from the extract is a defect; it declares no methods"
@@ -1638,8 +2030,68 @@
         "methods"
       ],
       "members": {
-        "methods": ["CreateColumns", "CopyRow", "Collapse", "Expand", "Expanded", "RowAppearance", "RefreshRows", "EndEditRow", "CheckRow", "AddRow", "RowData", "ChangeRow"],
-        "properties": ["AlternationRowBackColor", "AutoInsertNewRow", "Border", "BorderColor", "ChangePositionOfColumns", "ChangeRowSet", "ChangeSettingOfColumns", "ChoiceMode", "Columns", "CurrentColumn", "CurrentData", "CurrentParent", "CurrentRow", "EnableDrag", "EnableStartDrag", "Enabled", "FieldBackColor", "FixedLeft", "FixedRight", "Font", "Footer", "FooterBackColor", "FooterFont", "FooterHeight", "FooterTextColor", "Header", "HeaderBackColor", "HeaderFont", "HeaderHeight", "HeaderTextColor", "HorizontalLines", "HorizontalScrollBar", "InitialListView", "InitialTreeView", "Output", "ReadOnly", "RowInputMode", "RowSelectionMode", "SelectedRows", "SelectionBackColor", "SelectionMode", "SelectionTextColor", "ToolTip", "UseAlternationRowColor", "VerticalLines", "VerticalScrollBar"]
+        "methods": [
+          "CreateColumns",
+          "CopyRow",
+          "Collapse",
+          "Expand",
+          "Expanded",
+          "RowAppearance",
+          "RefreshRows",
+          "EndEditRow",
+          "CheckRow",
+          "AddRow",
+          "RowData",
+          "ChangeRow"
+        ],
+        "properties": [
+          "AlternationRowBackColor",
+          "AutoInsertNewRow",
+          "Border",
+          "BorderColor",
+          "ChangePositionOfColumns",
+          "ChangeRowSet",
+          "ChangeSettingOfColumns",
+          "ChoiceMode",
+          "Columns",
+          "CurrentColumn",
+          "CurrentData",
+          "CurrentParent",
+          "CurrentRow",
+          "EnableDrag",
+          "EnableStartDrag",
+          "Enabled",
+          "FieldBackColor",
+          "FixedLeft",
+          "FixedRight",
+          "Font",
+          "Footer",
+          "FooterBackColor",
+          "FooterFont",
+          "FooterHeight",
+          "FooterTextColor",
+          "Header",
+          "HeaderBackColor",
+          "HeaderFont",
+          "HeaderHeight",
+          "HeaderTextColor",
+          "HorizontalLines",
+          "HorizontalScrollBar",
+          "InitialListView",
+          "InitialTreeView",
+          "Output",
+          "ReadOnly",
+          "RowInputMode",
+          "RowSelectionMode",
+          "SelectedRows",
+          "SelectionBackColor",
+          "SelectionMode",
+          "SelectionTextColor",
+          "ToolTip",
+          "UseAlternationRowColor",
+          "VerticalLines",
+          "VerticalScrollBar"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 12 methods and 46 properties of ТабличноеПоле, and a second independent extraction of the same help archive lists exactly those names (13 method rows: ОбновитьСтроки is documented twice, with and without an argument) and the same 46 properties. The one extra name a by-name lookup of the 8.3.17 archive returns, ОповеститьОЗаписиНовогоОбъекта, is a method of the ordinary form, which is where the corpus records it",
       "rationale": "the ordinary-form table box's own methods are complete at that release, so a method missing from the extract is a defect; its properties stay open because the per-owner table box extension types widen the control with binding-dependent properties"
@@ -1652,7 +2104,10 @@
       ],
       "members": {
         "methods": [],
-        "properties": ["Location", "Name"]
+        "properties": [
+          "Location",
+          "Name"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records both properties of ОписаниеПередаваемогоФайла and no method; the type has no page in the 8.3.17 archive at all, so the evidence is the 8.3.27 corpus alone - the release the attestation names",
       "rationale": "the descriptor only names the file and its storage address, so a property missing from the extract is a defect; it declares no methods"
@@ -1664,7 +2119,12 @@
         "methods"
       ],
       "members": {
-        "methods": ["WriteLine", "Write", "Close", "Open"],
+        "methods": [
+          "WriteLine",
+          "Write",
+          "Close",
+          "Open"
+        ],
         "properties": []
       },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods of ЗаписьТекста and no property, and the 8.3.17 assistant returns the same 4 names and no property, so the method surface hides nothing",
@@ -1677,7 +2137,12 @@
         "methods"
       ],
       "members": {
-        "methods": ["Open", "Read", "Close", "ReadLine"],
+        "methods": [
+          "Open",
+          "Read",
+          "Close",
+          "ReadLine"
+        ],
         "properties": []
       },
       "evidence_source": "the pinned 8.3.27 corpus records all 4 methods of ЧтениеТекста and no property, and the 8.3.17 assistant returns the same 4 names and no property, so the method surface hides nothing",
@@ -1687,8 +2152,20 @@
       "type": "HTTPRequest",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["SetBodyFromString", "SetBodyFromBinaryData", "SetBodyFileName", "GetBodyAsString", "GetBodyAsBinaryData", "GetBodyFileName", "AddAccessToken", "GetBodyAsStream"],
-        "properties": ["Headers", "ResourceAddress"]
+        "methods": [
+          "SetBodyFromString",
+          "SetBodyFromBinaryData",
+          "SetBodyFileName",
+          "GetBodyAsString",
+          "GetBodyAsBinaryData",
+          "GetBodyFileName",
+          "AddAccessToken",
+          "GetBodyAsStream"
+        ],
+        "properties": [
+          "Headers",
+          "ResourceAddress"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 8 methods and 2 properties of HTTPЗапрос; the 8.3.17 assistant returns 7 of those methods, both properties and nothing beyond them",
       "rationale": "the request object's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1697,8 +2174,20 @@
       "type": "HTTPServiceResponse",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["SetBodyFromString", "SetBodyFromBinaryData", "SetBodyFileName", "GetBodyAsString", "GetBodyAsBinaryData", "GetBodyAsStream", "GetBodyFileName"],
-        "properties": ["Headers", "Reason", "StatusCode"]
+        "methods": [
+          "SetBodyFromString",
+          "SetBodyFromBinaryData",
+          "SetBodyFileName",
+          "GetBodyAsString",
+          "GetBodyAsBinaryData",
+          "GetBodyAsStream",
+          "GetBodyFileName"
+        ],
+        "properties": [
+          "Headers",
+          "Reason",
+          "StatusCode"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 7 methods and 3 properties of HTTPСервисОтвет and the 8.3.17 assistant returns the same 7 and 3 names",
       "rationale": "the service response's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1711,7 +2200,11 @@
       ],
       "members": {
         "methods": [],
-        "properties": ["CertificationAuthorityCertificates", "ClientCertificate", "ServerTLSCertificateRevocationCheckMode"]
+        "properties": [
+          "CertificationAuthorityCertificates",
+          "ClientCertificate",
+          "ServerTLSCertificateRevocationCheckMode"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records all 3 properties of ЗащищенноеСоединениеOpenSSL and no method; the 8.3.17 assistant returns two of those properties and nothing beyond them",
       "rationale": "the connection descriptor carries its certificates and the server certificate revocation check mode, so a property missing from the extract is a defect; it declares no methods"
@@ -1720,8 +2213,55 @@
       "type": "ReportBuilder",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["GetQuery", "InitDetails", "GetSettings", "ApplyAppearanceTemplate", "FillSettings", "SetSettings", "Execute", "Put"],
-        "properties": ["AppearanceTemplate", "AutoDetailRecords", "AvailableFields", "ColumnDimensions", "ConditionalAppearance", "DataSource", "DetailFillType", "DetailRecordsTemplate", "DimensionAttributePlacementInColumns", "DimensionAttributePlacementInRows", "DimensionsPlacementOnColumns", "DimensionsPlacementOnRows", "Filter", "HeaderText", "Order", "OverallsTemplate", "Parameters", "PresentationAdding", "ProcessUserInterruption", "PutDetailRecords", "PutOveralls", "PutReportFooter", "PutReportHeader", "PutTableFooter", "PutTableHeader", "ReportFooterTemplate", "ReportHeaderTemplate", "Result", "RowDimensions", "SelectedFields", "ShowStatus", "TableFooterTemplate", "TableHeaderTemplate", "Template", "Text", "TotalsPlacementOnColumns", "TotalsPlacementOnRows"]
+        "methods": [
+          "GetQuery",
+          "InitDetails",
+          "GetSettings",
+          "ApplyAppearanceTemplate",
+          "FillSettings",
+          "SetSettings",
+          "Execute",
+          "Put"
+        ],
+        "properties": [
+          "AppearanceTemplate",
+          "AutoDetailRecords",
+          "AvailableFields",
+          "ColumnDimensions",
+          "ConditionalAppearance",
+          "DataSource",
+          "DetailFillType",
+          "DetailRecordsTemplate",
+          "DimensionAttributePlacementInColumns",
+          "DimensionAttributePlacementInRows",
+          "DimensionsPlacementOnColumns",
+          "DimensionsPlacementOnRows",
+          "Filter",
+          "HeaderText",
+          "Order",
+          "OverallsTemplate",
+          "Parameters",
+          "PresentationAdding",
+          "ProcessUserInterruption",
+          "PutDetailRecords",
+          "PutOveralls",
+          "PutReportFooter",
+          "PutReportHeader",
+          "PutTableFooter",
+          "PutTableHeader",
+          "ReportFooterTemplate",
+          "ReportHeaderTemplate",
+          "Result",
+          "RowDimensions",
+          "SelectedFields",
+          "ShowStatus",
+          "TableFooterTemplate",
+          "TableHeaderTemplate",
+          "Template",
+          "Text",
+          "TotalsPlacementOnColumns",
+          "TotalsPlacementOnRows"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 8 methods and 37 properties of ПостроительОтчета and the 8.3.17 assistant returns the same 8 and 37 names",
       "rationale": "the report builder's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1730,8 +2270,34 @@
       "type": "BinaryDataBuffer",
       "verified_against_version": "8.3.27",
       "members": {
-        "methods": ["Set", "Concat", "Split", "ReadInt64", "ReadInt16", "Read", "Get", "Reverse", "ReadInt32", "Invert", "WriteInt64", "WriteInt32", "WriteInt16", "WriteBitwiseXor", "GetSlice", "SetReadOnly", "WriteBitwiseAndNot", "WriteBitwiseOr", "WriteBitwiseAnd", "Copy", "Write"],
-        "properties": ["ByteOrder", "ReadOnly", "Size"]
+        "methods": [
+          "Set",
+          "Concat",
+          "Split",
+          "ReadInt64",
+          "ReadInt16",
+          "Read",
+          "Get",
+          "Reverse",
+          "ReadInt32",
+          "Invert",
+          "WriteInt64",
+          "WriteInt32",
+          "WriteInt16",
+          "WriteBitwiseXor",
+          "GetSlice",
+          "SetReadOnly",
+          "WriteBitwiseAndNot",
+          "WriteBitwiseOr",
+          "WriteBitwiseAnd",
+          "Copy",
+          "Write"
+        ],
+        "properties": [
+          "ByteOrder",
+          "ReadOnly",
+          "Size"
+        ]
       },
       "evidence_source": "the pinned 8.3.27 corpus records 21 methods and 3 properties of БуферДвоичныхДанных. A by-name lookup of the 8.3.17 archive returns eleven further names, and the corpus owns every one of them elsewhere - global-context functions (ПолучитьБуферДвоичныхДанныхИзСтроки, СоединитьБуферыДвоичныхДанных and their kin) or methods of ЧтениеДанных and РезультатЧтенияДанных - so what the lookup widened is the page group, not the type",
       "rationale": "the buffer's surface is closed at that release, so a member missing from the extract is a defect"
@@ -1768,6 +2334,374 @@
       ],
       "evidence_source": "Every parameter inside the attested scope was read in the pinned 8.3.27 corpus (PROVENANCE.md). 500 global functions declare 859 parameters at the top level and 194 more across call variants; the 23 variant-bearing functions of unverified_functions take 388 of those 1053 out, which leaves 665 parameters the attestation speaks for. Three passes judged them, and the claim rests on the third. (1) A net of write-back wordings over the descriptions. Its first form matched whole word forms and missed three of the records shipped beside this entry, because «возвращает» is not «возвращается» and «помещенный» is not «будет помещено»; widened to stems (возвраща, помещ, записыв, заполн, устанавл, присваив, выходн, сохран, получ) it leaves 140 descriptions to read by hand instead of 38. (2) A scan for a parameter named in angle brackets inside ANOTHER parameter's description beside a write-back verb, which catches an output documented only in a sibling's prose: 11 hits, of which 8 describe an input or a parameter of a callback, 2 reproduce the records of ПоместитьФайл, and 1 was new (УдалитьОбъекты «НайденныеДанные»). The strongest discriminator found in these two passes was neither wording nor cross-reference but the declared type: ПоместитьФайлы and ПолучитьФайлы each take ОписаниеПередаваемогоФайла in and give ОписаниеПереданногоФайла back, while the descriptions of the two parameters are nearly the same sentence. (3) A run of the analyzer over five working configurations, with the fact in place and without it. This is the pass that caught the error: of the 7279 findings the fact adds, 5021 are arguments of a call to an attested global function, spread over 128 distinct (function, parameter) pairs, and every pair was judged by hand; exactly one finding stood on a parameter the platform fills, ПоместитьФайлы «ПомещенныеФайлы», now recorded. Of the rest, 476 are arguments of calls this attestation does not reach — methods of a type and methods of the configuration, whose passing was already known — and 1782 are ordinary reads that follow from a suppression no longer taken. What no pass discharges: a parameter whose description says nothing about write-back, and which no call in those configurations passes a variable to, is claimed to be passed by value on the strength of its type and its prose alone. The arithmetic above is not left to prose — the_unverified_functions_are_exactly_the_global_functions_with_call_variants and the_passing_attestation_covers_every_parameter_outside_its_exclusion_list in tests/bundled_facts.rs hold the exclusion list and the coverage to the shipped corpus.",
       "rationale": "A record says that one parameter is passed by reference; this attestation is what lets the absence of a record mean «passed by value» for the rest of the scope, which is the inference a rule about the origin of a value needs. The claim is deliberately narrower than the scope: for the 23 listed functions the extract does not document every parameter, so a consumer must treat their arguments as unknown rather than as passed by value. Without the exclusion list the same silence would read as proof, and a by-reference parameter hidden in an undocumented call variant would turn into a false finding."
+    }
+  ],
+  "removed_members": [
+    {
+      "kind": "type",
+      "russian_name": "РезультатРаспознаванияРечи",
+      "english_name": "SpeechToTextResult",
+      "min_version": "8.3.23",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "global_function",
+      "russian_name": "УдалитьНедопустимыеСимволыXML",
+      "english_name": "DeleteDisallowedXMLCharacters",
+      "return_type": "Строка",
+      "parameters": [
+        {
+          "name": "СтрокаСимволов",
+          "param_type": "Строка",
+          "is_optional": false
+        },
+        {
+          "name": "Версия",
+          "param_type": "Строка",
+          "is_optional": true
+        }
+      ],
+      "min_version": "8.3.20",
+      "removed_in": "8.5.1",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": false,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.1)."
+    },
+    {
+      "kind": "method",
+      "canonical_type": "IServerAgentConnection",
+      "russian_name": "GetSettingActive",
+      "english_name": "GetSettingActive",
+      "return_type": "Булево",
+      "parameters": [
+        {
+          "name": "Кластер",
+          "param_type": "Кластер серверов",
+          "is_optional": false
+        },
+        {
+          "name": "Сервер",
+          "param_type": "Рабочий сервер",
+          "is_optional": false
+        },
+        {
+          "name": "Настройка",
+          "param_type": "Настройка сервиса",
+          "is_optional": false
+        }
+      ],
+      "min_version": "8.3.26",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": false,
+        "thin_client": false,
+        "web_client": false,
+        "server": false,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "method",
+      "canonical_type": "ClientApplicationForm",
+      "russian_name": "ПолучитьОбсуждениеАсинх",
+      "english_name": "GetConversationAsync",
+      "return_type": "Обещание",
+      "parameters": [
+        {
+          "name": "Идентификатор",
+          "param_type": "ИдентификаторОбсужденияСистемыВзаимодействия",
+          "is_optional": false
+        },
+        {
+          "name": "Ключ",
+          "param_type": "Строка",
+          "is_optional": true
+        }
+      ],
+      "min_version": "8.3.18",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": false,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "method",
+      "canonical_type": "FullTextSearchManager",
+      "russian_name": "УстановитьРежимПолнотекстовогоПоиска",
+      "english_name": "SetFullTextMode",
+      "return_type": null,
+      "parameters": [
+        {
+          "name": "РежимПолнотекстовогоПоиска",
+          "is_optional": false
+        }
+      ],
+      "min_version": "8.1",
+      "removed_in": "8.5.1",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.1)."
+    },
+    {
+      "kind": "method",
+      "canonical_type": "FullTextSearchManager",
+      "russian_name": "ПолучитьРежимПолнотекстовогоПоиска",
+      "english_name": "GetFullTextSearchMode",
+      "return_type": "РежимПолнотекстовогоПоиска",
+      "parameters": [],
+      "min_version": "8.2",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "ISecurityProfile",
+      "russian_name": "FullPrivilegedMode",
+      "english_name": "PrivilegedModeInSafeModeAllowed",
+      "property_types": [
+        "Булево"
+      ],
+      "is_readonly": false,
+      "min_version": "8.3.16",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": false,
+        "thin_client": false,
+        "web_client": false,
+        "server": false,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "ClientApplicationForm",
+      "russian_name": "РежимОткрытияОкнаФормы",
+      "english_name": "FormWindowOpeningMode",
+      "property_types": [
+        "РежимОткрытияОкнаФормы"
+      ],
+      "is_readonly": false,
+      "min_version": "8.2",
+      "removed_in": "8.5.1",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.1)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "ColumnEditMode",
+      "russian_name": "Непосредственно",
+      "english_name": "Directly",
+      "property_types": [],
+      "is_readonly": false,
+      "min_version": "8.0",
+      "removed_in": "8.5.1",
+      "context": null,
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.1)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "ColumnEditMode",
+      "russian_name": "Вход",
+      "english_name": "Enter",
+      "property_types": [],
+      "is_readonly": false,
+      "min_version": "8.0",
+      "removed_in": "8.5.1",
+      "context": null,
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.1)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "CryptoCertificate",
+      "russian_name": "РасширенныеСвойства",
+      "english_name": "Extensions",
+      "property_types": [
+        "ФиксированнаяСтруктура"
+      ],
+      "is_readonly": true,
+      "min_version": "8.2",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "DelayedSpeechToTextResult",
+      "russian_name": "Ключ",
+      "english_name": "Key",
+      "property_types": [
+        "ИдентификаторОтложенногоРаспознаванияРечи"
+      ],
+      "is_readonly": true,
+      "min_version": "8.3.23",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "SpeechToTextResult",
+      "russian_name": "РаспознаваниеФразыЗавершено",
+      "english_name": "PhraseRecognitionCompleted",
+      "property_types": [
+        "Булево"
+      ],
+      "is_readonly": true,
+      "min_version": "8.3.23",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "SpeechToTextResult",
+      "russian_name": "ДанныеФраз",
+      "english_name": "PhrasesData",
+      "property_types": [
+        "Массив"
+      ],
+      "is_readonly": true,
+      "min_version": "8.3.23",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "SpreadsheetDocument",
+      "russian_name": "ЦветФонаГруппировки",
+      "english_name": "GroupBackColor",
+      "property_types": [
+        "Цвет"
+      ],
+      "is_readonly": false,
+      "min_version": "8.0",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "SpreadsheetDocument",
+      "russian_name": "ЦветФонаЗаголовков",
+      "english_name": "HeaderBackColor",
+      "property_types": [
+        "Цвет"
+      ],
+      "is_readonly": false,
+      "min_version": "8.0",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": true,
+        "web_client": true,
+        "server": true,
+        "mobile_client": true,
+        "external_connection": true
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
+    },
+    {
+      "kind": "property",
+      "canonical_type": "SecondAuthenticationFactorSettingTemplate",
+      "russian_name": "HTTPЗапросНаАутентификацию",
+      "english_name": "AuthenticationHTTPRequest",
+      "property_types": [
+        "HTTPЗапрос"
+      ],
+      "is_readonly": false,
+      "min_version": "8.3.14",
+      "removed_in": "8.5.4",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": false
+      },
+      "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
     }
   ]
 }

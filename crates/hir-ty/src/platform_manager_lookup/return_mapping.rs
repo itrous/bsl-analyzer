@@ -52,6 +52,7 @@ pub(crate) fn metadata_kind_to_prefix_and_mdo(
             MdoType::CalculationRegister
         }
         MetadataKind::ConstantValueManager => MdoType::Constant,
+        MetadataKind::QueueMessage => MdoType::Queue,
         // The external kinds have no prefix; `?` above already answered for them.
         MetadataKind::ExternalDataProcessorObject
         | MetadataKind::ExternalReportObject
@@ -167,6 +168,10 @@ pub(crate) fn map_generic_metadata_return_type(
         // `Константы.<Имя>.СоздатьМенеджерЗначения()`.
         ("КонстантаМенеджерЗначения" | "ConstantValueManager", MdoType::Constant) => {
             MetadataKind::ConstantValueManager
+        }
+        // `Очереди.<Имя>.СоздатьСообщение()`.
+        ("ОчередьСообщение" | "QueueMessage", MdoType::Queue) => {
+            MetadataKind::QueueMessage
         }
         _ => return None,
     };

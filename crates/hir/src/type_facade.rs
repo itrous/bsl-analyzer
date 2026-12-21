@@ -233,6 +233,7 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             | MetadataKind::CalculationRegisterRecordSet
             | MetadataKind::CalculationRegisterRecord
             | MetadataKind::ConstantValueManager
+            | MetadataKind::QueueMessage
             | MetadataKind::RegisterDimension { .. }
             | MetadataKind::RegisterResource { .. }
             | MetadataKind::RegisterAttribute { .. }

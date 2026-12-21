@@ -198,7 +198,9 @@ fn the_built_in_facts_serve_signatures_without_texts() {
     assert!(help.missing_reason.is_none());
     let data = PlatformData::from_help(help);
     assert_eq!(data.help_status_for_target(Some("8.3.27")), PlatformHelpStatus::Available);
-    assert_eq!(data.help_status_for_target(Some("8.3.28")), PlatformHelpStatus::UnsupportedTarget);
+    assert_eq!(data.help_status_for_target(Some("8.5.1")), PlatformHelpStatus::Available);
+    assert_eq!(data.help_status_for_target(Some("8.5.4")), PlatformHelpStatus::Available);
+    assert_eq!(data.help_status_for_target(Some("8.5.5")), PlatformHelpStatus::UnsupportedTarget);
 
     // Facts: names in both languages, signature, parameters, return type,
     // version and context, and the curated overlays on top.
@@ -250,11 +252,11 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     let value = data
         .get_property("SpreadsheetDocumentRange", "Значение")
         .expect("the correction's target must exist in the built-in facts");
-    assert_eq!(value.id, 12748);
+    assert_eq!(value.id, 13646);
     assert!(value.is_readonly, "ОбластьЯчеекТабличногоДокумента.Значение is read-only at run time");
     assert_eq!(
         data.get_property("ОбластьЯчеекТабличногоДокумента", "Value").map(|p| p.id),
-        Some(12748)
+        Some(13646)
     );
 
     // Only the named property moved: its neighbours and the identically named
@@ -479,7 +481,7 @@ fn the_curated_overlays_reach_the_built_in_facts() {
         11,
         "the attested surface is the 8.3 one"
     );
-    assert_eq!(data.get_type_properties("SpreadsheetDocumentRange").len(), 63);
+    assert_eq!(data.get_type_properties("SpreadsheetDocumentRange").len(), 65);
     assert!(data.get_property("SpreadsheetDocumentRange", "ТекущаяОбласть").is_none());
     assert!(data.get_method("JSONWriter", "ЗаписатьНачалоТаблицы").is_none());
     assert_eq!(data.get_type_methods("Array").len(), 9);
@@ -491,11 +493,11 @@ fn the_curated_overlays_reach_the_built_in_facts() {
 
     // Methods whose extracted record lost the result, under both spellings of the type.
     for (id, english, russian, method) in [
-        (1528, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
-        (1635, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
-        (248, "DataSourceDescriptionColumns", "КолонкиОписанияИсточникаДанных", "Индекс"),
-        (350, "ConditionalAppearance", "УсловноеОформление", "Индекс"),
-        (5768, "AdditionalIndexes", "ДополнительныеИндексы", "Количество"),
+        (1587, "ClientApplicationWindows", "ОкнаКлиентскогоПриложения", "Количество"),
+        (1696, "QuerySchemaOperators", "ОператорыСхемыЗапроса", "Индекс"),
+        (249, "DataSourceDescriptionColumns", "КолонкиОписанияИсточникаДанных", "Индекс"),
+        (348, "ConditionalAppearance", "УсловноеОформление", "Индекс"),
+        (5888, "AdditionalIndexes", "ДополнительныеИндексы", "Количество"),
     ] {
         for type_name in [english, russian] {
             let found = data
@@ -508,7 +510,7 @@ fn the_curated_overlays_reach_the_built_in_facts() {
     // Same shape as the corrected records but named by no entry: the corrections are
     // targeted and no blanket rule over the empty return types was applied.
     let favorites = data.get_method("UserWorkFavorites", "Количество").expect("the control exists");
-    assert_eq!(favorites.id, 1358);
+    assert_eq!(favorites.id, 1412);
     assert_eq!(favorites.return_type, None);
 }
 
@@ -523,9 +525,9 @@ fn the_curated_return_type_correction_reaches_the_built_in_facts() {
     let create = data
         .get_method("ФабрикаXDTO", "Создать")
         .expect("the correction's target must exist in the built-in facts");
-    assert_eq!(create.id, 2070);
+    assert_eq!(create.id, 2127);
     assert_eq!(create.return_type.as_deref(), Some("ОбъектXDTO, ЗначениеXDTO"));
-    assert_eq!(data.get_method("XDTOFactory", "Create").map(|m| m.id), Some(2070));
+    assert_eq!(data.get_method("XDTOFactory", "Create").map(|m| m.id), Some(2127));
 
     assert_eq!(
         data.get_method("XDTOFactory", "ПрочитатьXML").and_then(|m| m.return_type.as_deref()),
@@ -1022,10 +1024,10 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
 
     let form_extensions: Vec<_> =
         data.all_types().iter().filter(|ty| spaced(ty).contains("form extension")).collect();
-    assert_eq!(form_extensions.len(), 46, "`form extension` types of the corpus");
+    assert_eq!(form_extensions.len(), 47, "`form extension` types of the corpus");
     assert_eq!(
         form_extensions.iter().filter(|ty| has_properties(ty)).count(),
-        36,
+        37,
         "`form extension` types that carry properties"
     );
     let field_family: Vec<_> = form_extensions
@@ -1037,7 +1039,11 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
         .collect();
     assert_eq!(
         field_family,
-        ["Form extension for a HTML document field", "Form extension for a PDF document field"],
+        [
+            "Form extension for a HTML document field",
+            "Form extension for a PDF document field",
+            "Form extension for a Representable document field",
+        ],
         "the `Form extension for a … field` family"
     );
 

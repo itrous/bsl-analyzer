@@ -85,6 +85,7 @@ def main() -> None:
     parser.add_argument("--expected-functions", required=True, type=int)
     parser.add_argument("--expected-properties", required=True, type=int)
     parser.add_argument("--expected-system-enums", required=True, type=int)
+    parser.add_argument("--merge-into", type=Path, default=None)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
 
@@ -116,8 +117,7 @@ def main() -> None:
         ),
     )
 
-    document = {
-        "schema_version": 1,
+    release_entry = {
         "source": {
             "provider": "1C:EDT platform model",
             "edt_version": args.edt_version,
@@ -139,6 +139,35 @@ def main() -> None:
         "attestation": {"expected_symbol_counts": expected_counts},
         "symbols": ordered,
     }
+
+    if args.merge_into is not None:
+        existing = json.loads(args.merge_into.read_text())
+        if existing.get("schema_version") == 2:
+            releases = list(existing["releases"])
+        else:
+            releases = [
+                {
+                    "source": existing["source"],
+                    "completeness": existing["completeness"],
+                    "attestation": existing["attestation"],
+                    "symbols": existing["symbols"],
+                }
+            ]
+        releases = [
+            rel
+            for rel in releases
+            if rel["source"]["platform_version"] != args.platform_version
+        ]
+        releases.append(release_entry)
+        releases.sort(
+            key=lambda rel: tuple(
+                int(part) for part in rel["source"]["platform_version"].split(".")
+            )
+        )
+        document = {"schema_version": 2, "releases": releases}
+    else:
+        document = {"schema_version": 1, **release_entry}
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
 

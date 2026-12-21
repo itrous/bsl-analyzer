@@ -139,6 +139,24 @@ fn check_token_canonical(token: &SyntaxToken) -> Option<String> {
             actual,
             &["&НаКлиентеНаСервереБезКонтекста", "&AtClientAtServerNoContext"],
         ),
+        SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_MODIFY_MODULE => check_keyword(
+            actual,
+            &[
+                "&ПриОшибкеРасширенияМетодаЗапрещатьИзменениеМодуля",
+                "&OnMethodExtensionErrorProhibitModifyModule",
+            ],
+        ),
+        SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_PROHIBIT_APPLY_EXTENSION => check_keyword(
+            actual,
+            &[
+                "&ПриОшибкеРасширенияМетодаЗапрещатьПрименениеРасширения",
+                "&OnMethodExtensionErrorProhibitApplyExtension",
+            ],
+        ),
+        SyntaxKind::ANN_ON_METHOD_EXTENSION_ERROR_DONT_WARN => check_keyword(
+            actual,
+            &["&ПриОшибкеРасширенияМетодаНеПредупреждать", "&OnMethodExtensionErrorDontWarn"],
+        ),
 
         SyntaxKind::IDENT if is_in_preprocessor(token) => check_preproc_symbol(actual),
 
@@ -534,6 +552,44 @@ mod tests {
         let config = DiagnosticsConfig::default();
         let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn test_platform_8_5_4_extension_error_annotations_canonical_and_non_canonical() {
+        let canonical = r#"&НаСервере
+&Вместо("БазовыйМетод")
+&ПриОшибкеРасширенияМетодаЗапрещатьИзменениеМодуля
+Процедура Расш_М1()
+КонецПроцедуры
+
+&AtServer
+&ChangeAndValidate("BaseMethod2")
+&OnMethodExtensionErrorProhibitApplyExtension
+Procedure Ext_M2()
+EndProcedure
+
+&НаСервере
+&Перед("БазовыйМетод3")
+&ПриОшибкеРасширенияМетодаНеПредупреждать
+Процедура Расш_М3()
+КонецПроцедуры
+
+&AtServer
+&After("BaseMethod4")
+&OnMethodExtensionErrorDontWarn
+Procedure Ext_M4()
+EndProcedure"#;
+        let config = DiagnosticsConfig::default();
+        let diags = check_body_diagnostic_with_config(canonical, config.clone(), check_body);
+        assert!(diags.is_empty(), "expected no diagnostics, got: {diags:?}");
+
+        let non_canonical = r#"&приошибкерасширенияметодазапрещатьизменениемодуля
+&onmethodextensionerrorprohibitapplyextension
+&ПРИОШИБКЕРАСШИРЕНИЯМЕТОДАНЕПРЕДУПРЕЖДАТЬ
+Процедура Расш_Неканон()
+КонецПроцедуры"#;
+        let diags = check_body_diagnostic_with_config(non_canonical, config, check_body);
+        assert_eq!(diags.len(), 3, "got: {diags:?}");
     }
 
     #[test]

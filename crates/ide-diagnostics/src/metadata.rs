@@ -142,16 +142,27 @@ pub enum DiagnosticScope {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DiagnosticCompatibilityMode {
-    Undefined,
-    CompatibilityMode8_3_1,
-    CompatibilityMode8_3_3,
-    CompatibilityMode8_3_6,
-    CompatibilityMode8_3_10,
-    CompatibilityMode8_3_12,
-    CompatibilityMode8_3_14,
-    CompatibilityMode8_3_17,
-    Compatibility8320,
+pub struct DiagnosticCompatibilityMode(Option<hir::PlatformVersion>);
+
+#[allow(non_upper_case_globals)]
+impl DiagnosticCompatibilityMode {
+    pub const Undefined: Self = Self(None);
+    pub const CompatibilityMode8_3_1: Self = Self::since(8, 3, 1);
+    pub const CompatibilityMode8_3_3: Self = Self::since(8, 3, 3);
+    pub const CompatibilityMode8_3_6: Self = Self::since(8, 3, 6);
+    pub const CompatibilityMode8_3_10: Self = Self::since(8, 3, 10);
+    pub const CompatibilityMode8_3_12: Self = Self::since(8, 3, 12);
+    pub const CompatibilityMode8_3_14: Self = Self::since(8, 3, 14);
+    pub const CompatibilityMode8_3_17: Self = Self::since(8, 3, 17);
+    pub const Compatibility8320: Self = Self::since(8, 3, 20);
+
+    pub const fn since(major: u32, minor: u32, patch: u32) -> Self {
+        Self(Some(hir::PlatformVersion { major, minor, patch, build: None }))
+    }
+
+    pub const fn version(self) -> Option<hir::PlatformVersion> {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -535,5 +546,18 @@ mod tests {
         let impact = Impact::new(SoftwareQuality::Maintainability, ImpactSeverity::Medium);
         let json = serde_json::to_string(&impact).unwrap();
         assert_eq!(json, r#"{"softwareQuality":"MAINTAINABILITY","severity":"MEDIUM"}"#);
+    }
+
+    #[test]
+    fn compatibility_mode_carries_arbitrary_platform_versions() {
+        assert_eq!(DiagnosticCompatibilityMode::Undefined.version(), None);
+        assert_eq!(
+            DiagnosticCompatibilityMode::Compatibility8320.version(),
+            Some(hir::PlatformVersion { major: 8, minor: 3, patch: 20, build: None })
+        );
+        assert_eq!(
+            DiagnosticCompatibilityMode::since(8, 5, 4).version(),
+            Some(hir::PlatformVersion { major: 8, minor: 5, patch: 4, build: None })
+        );
     }
 }

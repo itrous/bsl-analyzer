@@ -327,9 +327,13 @@ mod tests {
 
     #[test]
     fn unknown_environment_keeps_every_manager_collection_unassignable() {
+        let catalog = bsl_platform::PlatformGlobalCatalog::instance();
         for mdo in bsl_metadata::MdoType::all().iter().filter(|m| m.manager_type_prefix().is_some())
         {
             let Some(prop) = mdo.hbk_global_property() else { continue };
+            if !catalog.contains(prop.name.as_str()) {
+                continue;
+            }
             for name in [prop.name.as_str(), prop.english_name.as_str()] {
                 assert!(
                     unassignable_global_property(&Name::new(name), EnvFlags::EMPTY).is_some(),

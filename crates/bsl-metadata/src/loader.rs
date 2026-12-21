@@ -212,6 +212,8 @@ struct LoadedMetadata {
     integration_services: Vec<crate::integration_service::IntegrationService>,
     data_processors: Vec<MetadataObject>,
     reports: Vec<MetadataObject>,
+    queues: Vec<MetadataObject>,
+    palette_colors: Vec<MetadataObject>,
     subsystems: Vec<crate::subsystem::Subsystem>,
     common_attributes: crate::common_attribute::CommonAttributeSet,
     document_journals: Vec<String>,
@@ -249,6 +251,8 @@ fn load_all_metadata_parallel(
     let integration_services = Mutex::new(Vec::new());
     let data_processors = Mutex::new(Vec::new());
     let reports = Mutex::new(Vec::new());
+    let queues = Mutex::new(Vec::new());
+    let palette_colors = Mutex::new(Vec::new());
     let subsystems = Mutex::new(Vec::new());
     let common_attributes = Mutex::new(crate::common_attribute::CommonAttributeSet::default());
     let document_journals = Mutex::new(Vec::new());
@@ -440,6 +444,24 @@ fn load_all_metadata_parallel(
             )
         });
         s.spawn(|_| {
+            *queues.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "Queues"),
+                MdoType::Queue,
+                source_origin,
+                include_inspection,
+            )
+        });
+        s.spawn(|_| {
+            *palette_colors.lock().unwrap() = load_metadata_objects_by_type_parallel(
+                scope,
+                &collection_dir(scope, path, "PaletteColors"),
+                MdoType::PaletteColor,
+                source_origin,
+                include_inspection,
+            )
+        });
+        s.spawn(|_| {
             *subsystems.lock().unwrap() =
                 load_subsystems(scope, &collection_dir(scope, path, "Subsystems"))
         });
@@ -478,6 +500,8 @@ fn load_all_metadata_parallel(
         integration_services: integration_services.into_inner().unwrap(),
         data_processors: data_processors.into_inner().unwrap(),
         reports: reports.into_inner().unwrap(),
+        queues: queues.into_inner().unwrap(),
+        palette_colors: palette_colors.into_inner().unwrap(),
         subsystems: subsystems.into_inner().unwrap(),
         common_attributes: common_attributes.into_inner().unwrap(),
         document_journals: document_journals.into_inner().unwrap(),
@@ -513,6 +537,8 @@ fn build_configuration(loaded: LoadedMetadata, journals_complete: bool) -> Confi
         loaded.external_data_sources.len(),
         loaded.data_processors.len(),
         loaded.reports.len(),
+        loaded.queues.len(),
+        loaded.palette_colors.len(),
     ]
     .into_iter()
     .sum();
@@ -586,6 +612,12 @@ fn build_configuration(loaded: LoadedMetadata, journals_complete: bool) -> Confi
         config.add_metadata_object(obj);
     }
     for obj in loaded.reports {
+        config.add_metadata_object(obj);
+    }
+    for obj in loaded.queues {
+        config.add_metadata_object(obj);
+    }
+    for obj in loaded.palette_colors {
         config.add_metadata_object(obj);
     }
     for svc in loaded.http_services {
@@ -893,6 +925,8 @@ fn metadata_object_parser(mdo_type: MdoType) -> Option<fn(&str) -> Result<Metada
         MdoType::ChartOfAccounts => parse_chart_of_accounts_xml,
         MdoType::DataProcessor => parse_data_processor_xml,
         MdoType::Report => parse_report_xml,
+        MdoType::Queue => parse_queue_xml,
+        MdoType::PaletteColor => parse_palette_color_xml,
         MdoType::ExternalDataProcessor => parse_external_data_processor_xml,
         MdoType::ExternalReport => parse_external_report_xml,
         MdoType::Enum => parse_enum_xml,
@@ -935,6 +969,8 @@ pub fn parse_metadata_object_from_texts_semantic(
         | MdoType::ChartOfAccounts
         | MdoType::DataProcessor
         | MdoType::Report
+        | MdoType::Queue
+        | MdoType::PaletteColor
         | MdoType::ExternalDataProcessor
         | MdoType::ExternalReport => build_metadata_object(
             main_xml,
@@ -984,12 +1020,16 @@ const METADATA_OBJECT_DIRS: &[(&str, MdoType)] = &[
     ("ChartsOfAccounts", MdoType::ChartOfAccounts),
     ("DataProcessors", MdoType::DataProcessor),
     ("Reports", MdoType::Report),
+    ("Queues", MdoType::Queue),
 ];
 
 /// Designer folder names for the content-parsed kinds stored as a loose
 /// `<name>.xml` per object (no dir, no predefined sidecar).
-const SIMPLE_XML_DIRS: &[(&str, MdoType)] =
-    &[("Enums", MdoType::Enum), ("Constants", MdoType::Constant)];
+const SIMPLE_XML_DIRS: &[(&str, MdoType)] = &[
+    ("Enums", MdoType::Enum),
+    ("Constants", MdoType::Constant),
+    ("PaletteColors", MdoType::PaletteColor),
+];
 
 /// Walk one config root and list its content-parsed MetadataObject-family MDOs by
 /// structure only (kind + composing-file paths), reusing the same per-kind layout
@@ -4580,6 +4620,70 @@ mod tree_source_tests {
             .read_properties
             .members
             .is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_platform_8_5_queues_and_palette_colors() {
+        let queue_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.22">
+  <Queue uuid="27600d4f-f9e3-4d4c-8658-3d594b7b2693">
+    <Properties>
+      <Name>ТестОчередь</Name>
+    </Properties>
+    <ChildObjects>
+      <Dimension uuid="b73fd54f-9557-42c4-9ca5-807e09d52799">
+        <Properties>
+          <Name>КлючРаздела</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Dimension>
+      <Attribute uuid="9cb88086-1528-4213-82eb-64dfb6d1fb26">
+        <Properties>
+          <Name>ДанныеСообщения</Name>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Queue>
+</MetaDataObject>"#;
+        let palette_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.22">
+  <PaletteColor uuid="1695da20-3a84-41c3-b1c0-a4045d39fc6f">
+    <Properties>
+      <Name>ТестЦвет</Name>
+      <Color>#FF0000</Color>
+    </Properties>
+  </PaletteColor>
+</MetaDataObject>"#;
+
+        let root = temp_root("platform_8_5_queue_palette");
+        write(
+            &root.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><Properties><Name>Test85</Name></Properties></Configuration></MetaDataObject>",
+        );
+        write(&root.join("Queues/ТестОчередь.xml"), queue_xml);
+        write(
+            &root.join("Queues/ТестОчередь/Ext/ManagerModule.bsl"),
+            "Процедура МойМетод() Экспорт\nКонецПроцедуры\n",
+        );
+        write(&root.join("PaletteColors/ТестЦвет.xml"), palette_xml);
+
+        let cfg = load_from_directory(&root).unwrap();
+        let queue = cfg.find_metadata_object(MdoType::Queue, "ТестОчередь").expect("Queue loaded");
+        assert!(queue.find_attribute("КлючРаздела").is_some(), "Queue Dimension loaded");
+        assert!(queue.find_attribute("ДанныеСообщения").is_some(), "Queue Attribute loaded");
+        assert!(queue.find_attribute("Позиция").is_some(), "Queue standard Position loaded");
+        assert!(
+            queue.find_attribute("КоличествоПопыток").is_some(),
+            "Queue standard AttemptCount loaded"
+        );
+
+        let palette = cfg
+            .find_metadata_object(MdoType::PaletteColor, "ТестЦвет")
+            .expect("PaletteColor loaded");
+        assert_eq!(palette.mdo_type, MdoType::PaletteColor);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

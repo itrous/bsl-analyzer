@@ -841,6 +841,7 @@ mod tests {
             }],
             variants: Vec::new(),
             min_version: None,
+            removed_in: None,
             context: None,
         }
     }
