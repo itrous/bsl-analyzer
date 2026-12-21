@@ -34663,7 +34663,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -35428,7 +35428,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -36196,7 +36196,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -36232,7 +36232,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -37060,7 +37060,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -44896,7 +44896,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -44952,7 +44952,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -44988,7 +44988,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -45024,7 +45024,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -45310,7 +45310,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -45728,7 +45728,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -46255,7 +46255,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -46291,7 +46291,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -46685,7 +46685,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -47910,7 +47910,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -47946,7 +47946,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -47982,7 +47982,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -48018,7 +48018,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -48054,7 +48054,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -48090,7 +48090,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -48572,7 +48572,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -49029,7 +49029,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -50385,7 +50385,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -50421,7 +50421,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -50457,7 +50457,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -50493,7 +50493,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -50945,7 +50945,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -51356,7 +51356,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -51726,7 +51726,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -51762,7 +51762,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -51798,7 +51798,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -51834,7 +51834,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52173,7 +52173,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52507,7 +52507,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52872,7 +52872,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52908,7 +52908,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52944,7 +52944,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -52980,7 +52980,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -53016,7 +53016,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -53052,7 +53052,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -53504,7 +53504,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -53915,7 +53915,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -63179,7 +63179,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -64783,7 +64783,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -64839,7 +64839,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -88480,7 +88480,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -88562,7 +88562,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93132,7 +93132,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93423,7 +93423,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93459,7 +93459,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93495,7 +93495,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93531,7 +93531,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -93777,7 +93777,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -94205,7 +94205,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -105266,7 +105266,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -105302,7 +105302,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -105338,7 +105338,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -106607,7 +106607,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -106643,7 +106643,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -106679,7 +106679,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -106715,7 +106715,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -106971,7 +106971,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -107331,7 +107331,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -108084,7 +108084,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -108275,7 +108275,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -110800,7 +110800,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -110836,7 +110836,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -111027,7 +111027,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -115465,7 +115465,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -149126,7 +149126,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -149193,7 +149193,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -149229,7 +149229,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -149644,7 +149644,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -149950,7 +149950,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -184837,7 +184837,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -184950,7 +184950,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -184986,7 +184986,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -185119,7 +185119,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -185155,7 +185155,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -187541,7 +187541,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -187577,7 +187577,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -187613,7 +187613,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -194455,7 +194455,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -194491,7 +194491,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -194527,7 +194527,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -194563,7 +194563,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -194889,7 +194889,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -195281,7 +195281,7 @@
     },
     {
      "name": "Владелец",
-     "param_type": "Форма",
+     "param_type": "Форма, Неопределено",
      "is_optional": true
     },
     {
@@ -210707,7 +210707,7 @@
    "type_name": "XDTOFactory",
    "name": "ПрочитатьXML",
    "english_name": "ReadXML",
-   "return_type": "Произвольный",
+   "return_type": "ОбъектXDTO",
    "parameters": [
     {
      "name": "ЧтениеXML",
@@ -237641,12 +237641,12 @@
     {
      "name": "ИмяПроцедуры",
      "param_type": "Строка, Неопределено",
-     "is_optional": false
+     "is_optional": true
     },
     {
      "name": "Модуль",
      "param_type": "ФормаКлиентскогоПриложения, КомандаКомандногоИнтерфейса, ОбщийМодуль, Строка, Неопределено",
-     "is_optional": false
+     "is_optional": true
     },
     {
      "name": "ДополнительныеПараметры",
@@ -410973,7 +410973,7 @@
    "property_types": [
     "Произвольный"
    ],
-   "is_readonly": false,
+   "is_readonly": true,
    "context": {
     "thick_client": true,
     "thin_client": true,
@@ -505209,7 +505209,7 @@
    "property_types": [
     "Произвольный"
    ],
-   "is_readonly": false,
+   "is_readonly": true,
    "context": {
     "thick_client": true,
     "thin_client": true,

@@ -398,11 +398,14 @@ def load_jar_version(
                 english_prefix=template_placeholder,
             )
             # Match HBK semantics: `Map.Get` leaves `return_type` unset so
-            # map-key refinement is not blocked by sticky `Any`, and manager
+            # map-key refinement is not blocked by sticky `Any`,
+            # `XDTOFactory.ReadXML` returns `ОбъектXDTO`, and manager
             # `FindByCode`/`FindByDescription` return the ref type without
             # trailing `, Неопределено` (which only applies when code/desc len = 0).
             if en == "Map" and men == "Get":
                 parsed["return_type"] = None
+            elif en == "XDTOFactory" and men == "ReadXML":
+                parsed["return_type"] = "ОбъектXDTO"
             elif (
                 men in ("FindByCode", "FindByDescription")
                 and parsed.get("return_type")
@@ -410,6 +413,16 @@ def load_jar_version(
                 and en.split(".", 1)[0].endswith("Manager")
             ):
                 parsed["return_type"] = parsed["return_type"].removesuffix(", Неопределено")
+            # Ordinary-form `Get*Form` methods accept `Неопределено` for `Владелец`
+            # at runtime (and in HBK / `GlobalContext.GetForm`), whereas EDT lists only `Форма`.
+            if men.startswith("Get") and men.endswith("Form"):
+                for param in parsed["parameters"]:
+                    if param.get("name") == "Владелец" and param.get("param_type") == "Форма":
+                        param["param_type"] = "Форма, Неопределено"
+                for var in parsed.get("variants", ()):
+                    for param in var["parameters"]:
+                        if param.get("name") == "Владелец" and param.get("param_type") == "Форма":
+                            param["param_type"] = "Форма, Неопределено"
             key = (en, men.lower())
             if key not in methods_out:
                 methods_out[key] = {"type_name": en, **parsed}
@@ -435,6 +448,10 @@ def load_jar_version(
             if en == "FileDialog" and pen == "CheckFileExist":
                 continue
             parsed = parse_property(p, stem_to_ru)
+            # EDT marks `KeyAndValue.Value` and `XDTODataValue.Value` writable="true",
+            # whereas 1C:Enterprise runtime and HBK make both read-only.
+            if pen == "Value" and en in ("KeyAndValue", "XDTODataValue"):
+                parsed["is_readonly"] = True
             key = (en, pen.lower())
             if key not in props_out:
                 props_out[key] = {"type_name": en, **parsed}
@@ -444,6 +461,12 @@ def load_jar_version(
             c_params = parse_param_list(c, stem_to_ru, mark_variadic=False)
             if not c_params and (c.get("code") is None or en == "CallbackDescription"):
                 continue
+            # EDT splits `CallbackDescription` into `<ctors code="0"/>` plus a
+            # `minParams="2"` overload, whereas 1C runtime and HBK allow omitting
+            # every parameter (including `Новый ОписаниеОповещения("Имя")`).
+            if en == "CallbackDescription":
+                for p in c_params:
+                    p["is_optional"] = True
             sig_key = tuple(p["name"].lower() for p in c_params)
             ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
             syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
