@@ -44,6 +44,7 @@ pub(crate) const MANAGER_NAMES: &[(MdoType, &str, &str)] = &[
     (MdoType::BusinessProcess, "БизнесПроцессМенеджер", "BusinessProcessManager"),
     (MdoType::DataProcessor, "ОбработкаМенеджер", "DataProcessorManager"),
     (MdoType::Report, "ОтчетМенеджер", "ReportManager"),
+    (MdoType::Queue, "ОчередьМенеджер", "QueueManager"),
 ];
 
 /// Generic object type name per metadata kind. SSoT behind both

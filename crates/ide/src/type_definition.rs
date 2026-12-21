@@ -101,6 +101,7 @@ fn mdo_type_of_kind(kind: MetadataKind) -> Option<MdoType> {
         MetadataKind::DataProcessorObject => MdoType::DataProcessor,
         MetadataKind::ReportObject => MdoType::Report,
         MetadataKind::ConstantValueManager => MdoType::Constant,
+        MetadataKind::QueueMessage => MdoType::Queue,
         MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecord => MdoType::InformationRegister,

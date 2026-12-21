@@ -203,6 +203,8 @@ fn is_configuration_kind(mdo: MdoType) -> bool {
             | MdoType::Constant
             | MdoType::DataProcessor
             | MdoType::Report
+            | MdoType::Queue
+            | MdoType::PaletteColor
     )
 }
 

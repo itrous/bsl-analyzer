@@ -1306,6 +1306,7 @@ pub enum ManagerType {
     ExchangePlans,
     ExternalDataSources,
     Constants,
+    Queues,
 }
 
 impl ManagerType {
@@ -1343,6 +1344,7 @@ impl ManagerType {
                 Some(Self::ExternalDataSources)
             }
             "константы" | "constants" => Some(Self::Constants),
+            "очереди" | "queues" => Some(Self::Queues),
             _ => None,
         }
     }
@@ -1381,9 +1383,11 @@ impl ManagerType {
             MdoType::ExchangePlan => Some(Self::ExchangePlans),
             MdoType::ExternalDataSource => Some(Self::ExternalDataSources),
             MdoType::Constant => Some(Self::Constants),
+            MdoType::Queue => Some(Self::Queues),
             // External objects have no collection: `ВнешниеОбработки` is the
             // platform's manager, not a directory of the dump.
-            MdoType::ExternalDataProcessor
+            MdoType::PaletteColor
+            | MdoType::ExternalDataProcessor
             | MdoType::ExternalReport
             | MdoType::CommonModule
             | MdoType::EventSubscription
@@ -1412,6 +1416,7 @@ impl ManagerType {
             Self::ExchangePlans => MdoType::ExchangePlan,
             Self::ExternalDataSources => MdoType::ExternalDataSource,
             Self::Constants => MdoType::Constant,
+            Self::Queues => MdoType::Queue,
         }
     }
 }
