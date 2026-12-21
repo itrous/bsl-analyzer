@@ -772,3 +772,77 @@ fn swap_loop_with_variadic_by_val_call_converges() {
     assert!(db.narrow(file, DefWithBodyId::Method(key)).is_some());
     assert_eq!(type_mismatch_findings(code), Vec::<(usize, String)>::new());
 }
+
+#[test]
+fn loop_with_exhausted_first_iter_guard_does_not_report_possibly_undefined_value() {
+    let code = "\
+Процедура Тест()
+    Позиция = Неопределено;
+    Для Счетчик = 1 По 3 Цикл
+        Если Позиция <> Неопределено Тогда
+            Результат = Лев(\"abc\", Позиция);
+        КонецЕсли;
+        Позиция = 1;
+    КонецЦикла;
+КонецПроцедуры
+";
+    let (db, file) = setup(code);
+    let diags = ide_diagnostics::file_diagnostics(&db, file, &DiagnosticsConfig::all_enabled());
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::PossiblyUndefinedValue),
+        "guarded loop branch must not keep first-iteration Неопределено: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "guarded loop branch must not report TypeMismatch: {diags:?}"
+    );
+}
+
+#[test]
+fn a_call_mutating_an_unmentioned_module_var_aliased_by_ref_param_keeps_the_report() {
+    assert_reported(
+        "\
+Перем Буфер;
+
+Процедура Сбросить()
+    Буфер = Неопределено;
+КонецПроцедуры
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Сбросить();
+        Результат = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура Запуск() Экспорт
+    Проверить(Буфер, \"ключ\");
+КонецПроцедуры
+",
+    );
+
+    // Same aliasing mutation occurring in a sibling expression root of the reading statement.
+    assert_reported(
+        "\
+Перем Буфер;
+
+Функция Сбросить()
+    Буфер = Неопределено;
+    Возврат 0;
+КонецФункции
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Таб = Новый Массив(1);
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Таб[Сбросить()] = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+}

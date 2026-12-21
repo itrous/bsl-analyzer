@@ -285,6 +285,24 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
         );
 
         let rpo = self.cfg.reverse_postorder();
+        let widening_nodes: FxHashSet<NodeIndex> = if self.inflationary_join {
+            let rpo_pos: FxHashMap<NodeIndex, usize> =
+                rpo.iter().enumerate().map(|(pos, &node)| (node, pos)).collect();
+            let mut set = FxHashSet::default();
+            for &node in &rpo {
+                let Some(&node_pos) = rpo_pos.get(&node) else { continue };
+                let has_retreating = self.cfg.incoming_edges(node).any(|(pred, edge_kind)| {
+                    self.crosses(pred, *edge_kind)
+                        && rpo_pos.get(&pred).is_some_and(|&pred_pos| node_pos <= pred_pos)
+                });
+                if has_retreating {
+                    set.insert(node);
+                }
+            }
+            set
+        } else {
+            FxHashSet::default()
+        };
         let mut worklist: VecDeque<NodeIndex> = rpo.into_iter().collect();
 
         let mut worklist_set: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
@@ -368,7 +386,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 }
             };
 
-            if self.inflationary_join {
+            if self.inflationary_join && widening_nodes.contains(&block_idx) {
                 if let Some(old_in) = self.block_in.get(&block_idx) {
                     if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
                         converged = false;

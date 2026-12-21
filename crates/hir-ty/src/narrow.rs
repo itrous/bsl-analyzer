@@ -971,6 +971,13 @@ impl<'db> NarrowingTransfer<'db> {
                 );
             }
         }
+        if !self.by_ref_params.is_empty() && self.module_mutating_stmts.contains(&stmt_idx) {
+            for param in &self.by_ref_params {
+                if state.not_undefined.remove(param) {
+                    on_kill_not_undefined(param);
+                }
+            }
+        }
         if track_exceptional
             && self.exception_stmts.contains(&stmt_idx)
             && !dataflow::is_non_raising_assignment(body, stmt_idx)
@@ -1121,6 +1128,13 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         {
             for name in &self.call_mutable_module_vars {
                 self.forget_folded(&mut new_state, name.clone());
+            }
+        }
+        if !self.by_ref_params.is_empty()
+            && self.module_mutating_headers.contains(&expr_id.to_idx())
+        {
+            for param in &self.by_ref_params {
+                new_state.not_undefined.remove(param);
             }
         }
         if self.exception_headers.contains(&expr_id.to_idx()) {
@@ -1457,6 +1471,9 @@ pub struct NarrowSolution {
     /// killed by an earlier root of the same loop entry.
     header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
     rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Calls that may mutate caller-owned state aliased by a by-reference parameter (even when
+    /// the aliased module/application variable is never named in this body).
+    by_ref_mutating_calls: FxHashSet<ExprIdx>,
     shadowed_guards: FxHashSet<Name>,
     by_ref_params: FxHashSet<Name>,
     own_module_vars: FxHashSet<Name>,
@@ -1477,6 +1494,7 @@ impl NarrowSolution {
         let mut block_not_undefined_kills = FxHashMap::default();
         let mut header_not_undefined_kills = FxHashMap::default();
         let mut rebound_call_sets: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
+        let mut by_ref_mutating_calls: FxHashSet<ExprIdx> = FxHashSet::default();
         for (node, vertex) in result.cfg().vertices() {
             let Some(block_in) = result.block_in(node) else {
                 continue;
@@ -1492,6 +1510,11 @@ impl NarrowSolution {
                             .or_default()
                             .extend(transfer.call_mutable_module_vars.iter().cloned());
                     }
+                }
+            }
+            if !transfer.by_ref_params.is_empty() {
+                if let Some(calls) = module_mutating_calls.get(&node) {
+                    by_ref_mutating_calls.extend(calls.iter().copied());
                 }
             }
             match vertex {
@@ -1572,6 +1595,7 @@ impl NarrowSolution {
             block_not_undefined_kills,
             header_not_undefined_kills,
             rebound_calls,
+            by_ref_mutating_calls,
             shadowed_guards: transfer.shadowed_guard_callees.clone(),
             by_ref_params: transfer.by_ref_params.clone(),
             own_module_vars: transfer
@@ -1777,6 +1801,7 @@ impl NarrowSolution {
                 }
             }
         }
+        self.by_ref_mutating_calls.extend(other.by_ref_mutating_calls);
         self.by_ref_params.extend(other.by_ref_params);
         self.own_module_vars.extend(other.own_module_vars);
         self.result.join_with(&other.result);
@@ -2307,9 +2332,11 @@ fn call_rebound_names(
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
 
+    let track_mutating_calls =
+        !module_vars.is_empty() || body.params().any(|p| !body.binding(p).is_val);
     let mut stmt_to_node: FxHashMap<StmtIdx, cfg::NodeIndex> = FxHashMap::default();
     let mut header_to_node: FxHashMap<ExprIdx, cfg::NodeIndex> = FxHashMap::default();
-    if !module_vars.is_empty() {
+    if track_mutating_calls {
         for (node, vertex) in cfg.vertices() {
             match vertex {
                 cfg::CfgVertex::BasicBlock(bb) => {
@@ -2355,7 +2382,7 @@ fn call_rebound_names(
             }
         }
         let mut has_mutating_call = false;
-        if !module_vars.is_empty() {
+        if track_mutating_calls {
             has_mutating_call = exec;
             let owner_node = match point {
                 EvalPoint::Stmt(s) => stmt_to_node.get(&s.to_idx()).copied(),
@@ -2563,6 +2590,52 @@ fn expression_holds_rebound_call(
     found
 }
 
+fn expression_holds_call_in_set(body: &Body, expr: ExprIdx, calls: &FxHashSet<ExprIdx>) -> bool {
+    if calls.contains(&expr) {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = expression_holds_call_in_set(body, child, calls);
+        }
+    });
+    found
+}
+
+fn expr_hazard_before_read(
+    body: &Body,
+    stmt: Option<StmtIdx>,
+    root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    shadowed_guards: &FxHashSet<Name>,
+    node_matches: &impl Fn(ExprIdx) -> bool,
+) -> bool {
+    if let Some(stmt_idx) = stmt {
+        let mut sibling_matches = false;
+        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
+            if !sibling_matches && other_root != root && node_matches(other_root) {
+                sibling_matches = true;
+            }
+        });
+        if sibling_matches {
+            return true;
+        }
+    }
+    let mut path = Vec::new();
+    if !path_to(body, root, expr_idx, &mut path) {
+        return false;
+    }
+    let mut events = Vec::new();
+    let mut guard_shadowed = |callee: &Name| is_guard_callee_shadowed(shadowed_guards, callee);
+    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
+    events.into_iter().any(|event| match event {
+        ExprEvent::Hazard(node) => node_matches(node),
+        ExprEvent::Fact(..) => false,
+    })
+}
+
 /// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
 /// may run before `expr_idx` inside the expression tree `root` or in a sibling expression root
 /// of the same statement (whose evaluation order relative to `root` is unspecified).
@@ -2580,29 +2653,15 @@ fn expr_rebound_before_read(
             || (!result.rebound_calls.is_empty()
                 && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
     };
-    if let Some(stmt_idx) = stmt {
-        let mut sibling_rebinds = false;
-        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
-            if !sibling_rebinds && other_root != root && node_rebinds(other_root) {
-                sibling_rebinds = true;
-            }
-        });
-        if sibling_rebinds {
-            return true;
-        }
-    }
-    let mut path = Vec::new();
-    if !path_to(body, root, expr_idx, &mut path) {
-        return false;
-    }
-    let mut events = Vec::new();
-    let mut guard_shadowed =
-        |callee: &Name| is_guard_callee_shadowed(&result.shadowed_guards, callee);
-    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
-    events.into_iter().any(|event| match event {
-        ExprEvent::Hazard(node) => node_rebinds(node),
-        ExprEvent::Fact(..) => false,
-    })
+    expr_hazard_before_read(
+        body,
+        stmt,
+        root,
+        expr_idx,
+        name,
+        &result.shadowed_guards,
+        &node_rebinds,
+    )
 }
 
 /// Applies guards from enclosing `?(Усл, А, Б)` and lazy `И`/`ИЛИ` expressions to `expr_idx`,
@@ -3730,6 +3789,20 @@ impl NarrowExprIndex {
         let is_by_ref = result.by_ref_params.contains(&folded);
         let is_own_module = result.own_module_vars.contains(&folded);
         if is_by_ref || is_own_module {
+            if is_by_ref
+                && !result.by_ref_mutating_calls.is_empty()
+                && expr_hazard_before_read(
+                    body,
+                    stmt,
+                    root,
+                    expr_idx,
+                    name,
+                    &result.shadowed_guards,
+                    &|node| expression_holds_call_in_set(body, node, &result.by_ref_mutating_calls),
+                )
+            {
+                return false;
+            }
             if result.by_ref_params.iter().any(|alias| {
                 alias != &folded
                     && expr_rebound_before_read(body, stmt, root, expr_idx, alias, result)
