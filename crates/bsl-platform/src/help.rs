@@ -128,11 +128,12 @@ pub fn is_url_like(value: &str) -> bool {
 }
 
 /// The interface facts compiled into the analyzer, in the help corpus JSON
-/// shape. Regenerated from a full corpus by `scripts/strip-help-corpus-texts.py`.
+/// shape. Regenerated from 1C:EDT platform jars by
+/// `scripts/extract-edt-platform-facts.py`.
 const BUNDLED_FACTS: &[u8] = include_bytes!("../data/platform_facts.json");
 
 /// Platform release the built-in facts describe (`data/PROVENANCE.md`).
-pub const BUNDLED_PLATFORM_VERSION: &str = "8.5.4.2072";
+pub const BUNDLED_PLATFORM_VERSION: &str = "8.5.1";
 
 /// A configured help source, as the application resolved it from the project
 /// configuration. Paths are already absolute where the configuration allows it.
