@@ -496,6 +496,13 @@ pub(crate) struct NarrowingTransfer<'db> {
     /// Header expressions containing a non-constructor, non-guard call that can mutate module
     /// state.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Statements containing `Выполнить` or a call that may mutate caller state aliased by a
+    /// by-reference parameter (excludes constructors, unshadowed guard built-ins, and pure
+    /// state-free platform global functions).
+    by_ref_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may mutate caller state aliased by a
+    /// by-reference parameter.
+    by_ref_mutating_headers: FxHashSet<ExprIdx>,
     /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
     preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
@@ -526,6 +533,8 @@ impl<'db> NarrowingTransfer<'db> {
             call_mutable_module_vars: Vec::new(),
             module_mutating_stmts: FxHashSet::default(),
             module_mutating_headers: FxHashSet::default(),
+            by_ref_mutating_stmts: FxHashSet::default(),
+            by_ref_mutating_headers: FxHashSet::default(),
             preproc_decisions: FxHashMap::default(),
             syntactic_property_outputs: true,
         }
@@ -613,6 +622,8 @@ impl<'db> NarrowingTransfer<'db> {
         self.header_rebound = call_rebound.headers;
         self.module_mutating_stmts = call_rebound.module_mutating_stmts;
         self.module_mutating_headers = call_rebound.module_mutating_headers;
+        self.by_ref_mutating_stmts = call_rebound.by_ref_mutating_stmts;
+        self.by_ref_mutating_headers = call_rebound.by_ref_mutating_headers;
         self.syntactic_property_outputs = false;
         self
     }
@@ -971,7 +982,7 @@ impl<'db> NarrowingTransfer<'db> {
                 );
             }
         }
-        if !self.by_ref_params.is_empty() && self.module_mutating_stmts.contains(&stmt_idx) {
+        if !self.by_ref_params.is_empty() && self.by_ref_mutating_stmts.contains(&stmt_idx) {
             for param in &self.by_ref_params {
                 if state.not_undefined.remove(param) {
                     on_kill_not_undefined(param);
@@ -1131,7 +1142,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             }
         }
         if !self.by_ref_params.is_empty()
-            && self.module_mutating_headers.contains(&expr_id.to_idx())
+            && self.by_ref_mutating_headers.contains(&expr_id.to_idx())
         {
             for param in &self.by_ref_params {
                 new_state.not_undefined.remove(param);
@@ -1487,6 +1498,7 @@ impl NarrowSolution {
         result: dataflow::DataflowResult<NarrowState>,
         arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
         module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+        by_ref_mutating_calls_by_node: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     ) -> Self {
         let mut stmt_pos = FxHashMap::default();
         let mut block_deltas = FxHashMap::default();
@@ -1513,7 +1525,7 @@ impl NarrowSolution {
                 }
             }
             if !transfer.by_ref_params.is_empty() {
-                if let Some(calls) = module_mutating_calls.get(&node) {
+                if let Some(calls) = by_ref_mutating_calls_by_node.get(&node) {
                     by_ref_mutating_calls.extend(calls.iter().copied());
                 }
             }
@@ -2015,6 +2027,7 @@ fn preproc_decision_classes(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_narrow_solution(
     cfg: Arc<cfg::ControlFlowGraph>,
     body: &Body,
@@ -2026,6 +2039,7 @@ fn solve_narrow_solution(
     ),
     arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
     module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    by_ref_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     body_clone_ns: &mut u128,
 ) -> Option<NarrowSolution> {
     let (possible_env, server_true, server_false) = env_modes;
@@ -2051,6 +2065,7 @@ fn solve_narrow_solution(
             result,
             arg_rebound_calls,
             module_mutating_calls,
+            by_ref_mutating_calls,
         ));
     }
     let mut merged: Option<NarrowSolution> = None;
@@ -2077,6 +2092,7 @@ fn solve_narrow_solution(
             part_result,
             arg_rebound_calls,
             module_mutating_calls,
+            by_ref_mutating_calls,
         );
         match &mut merged {
             Some(acc) => acc.join_with(part),
@@ -2102,6 +2118,7 @@ pub fn narrow_body(
         body,
         transfer,
         (None, st, sf),
+        &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
         &mut body_clone_ns,
@@ -2167,6 +2184,11 @@ pub fn narrow_query(
     let dead_stmts: FxHashSet<StmtIdx> =
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
+    let shadowed_pure_globals = if body.params().any(|p| !body.binding(p).is_val) {
+        shadowed_pure_global_callees(db, file_id, owner, body)
+    } else {
+        FxHashSet::default()
+    };
     let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
     let flow = match owner {
         DefWithBodyId::ModuleCode => {
@@ -2184,10 +2206,12 @@ pub fn narrow_query(
         &infer_routed,
         &shared_vars.call_mutable,
         &shadowed_guard_callees,
+        &shadowed_pure_globals,
         &dead_stmts,
     )?;
     let arg_rebound_calls = call_rebound.arg_calls.clone();
     let module_mutating_calls = call_rebound.module_mutating_calls.clone();
+    let by_ref_mutating_calls = call_rebound.by_ref_mutating_calls.clone();
     let transfer = NarrowingTransfer::new(db, base_types)
         .with_cfg_metadata(&cfg, body)
         .with_expr_types(infer_routed.expr_types())
@@ -2205,6 +2229,7 @@ pub fn narrow_query(
         env_modes,
         &arg_rebound_calls,
         &module_mutating_calls,
+        &by_ref_mutating_calls,
         &mut body_clone_ns,
     );
     let solve_ns = solve_start.elapsed().as_nanos().saturating_sub(body_clone_ns);
@@ -2290,6 +2315,173 @@ pub(crate) fn is_unshadowed_guard_call(
     is_guard_builtin_name(name) && !is_guard_callee_shadowed(shadowed_guards, name)
 }
 
+/// Pure state-free platform global functions (canonical Russian names in `bsl-platform`) that
+/// cannot execute arbitrary BSL callbacks or mutate caller-owned module variables.
+fn is_pure_state_free_platform_global(canonical_name: &str) -> bool {
+    matches!(
+        canonical_name,
+        // String operations
+        "СтрДлина"
+            | "СокрЛ"
+            | "СокрП"
+            | "СокрЛП"
+            | "Лев"
+            | "Прав"
+            | "Сред"
+            | "ВРег"
+            | "НРег"
+            | "ТРег"
+            | "Символ"
+            | "КодСимвола"
+            | "ПустаяСтрока"
+            | "Найти"
+            | "СтрНайти"
+            | "СтрЗаменить"
+            | "СтрЧислоВхождений"
+            | "СтрЧислоСтрок"
+            | "СтрПолучитьСтроку"
+            | "СтрНачинаетсяС"
+            | "СтрЗаканчиваетсяНа"
+            | "СтрСравнить"
+            | "СтрРазделить"
+            | "СтрСоединить"
+            | "СтрШаблон"
+            | "СтрНайтиПоРегулярномуВыражению"
+            | "СтрЗаменитьПоРегулярномуВыражению"
+            | "СтрНайтиВсеПоРегулярномуВыражению"
+            | "СтрПодобнаПоРегулярномуВыражению"
+            // Math
+            | "Мин"
+            | "Макс"
+            | "Окр"
+            | "Цел"
+            | "Pow"
+            | "Sqrt"
+            | "Sin"
+            | "Cos"
+            | "Tan"
+            | "ASin"
+            | "ACos"
+            | "ATan"
+            | "Exp"
+            | "Log"
+            | "Log10"
+            // Date & time
+            | "Год"
+            | "Месяц"
+            | "День"
+            | "Час"
+            | "Минута"
+            | "Секунда"
+            | "НачалоГода"
+            | "НачалоКвартала"
+            | "НачалоМесяца"
+            | "НачалоНедели"
+            | "НачалоДня"
+            | "НачалоЧаса"
+            | "НачалоМинуты"
+            | "КонецГода"
+            | "КонецКвартала"
+            | "КонецМесяца"
+            | "КонецНедели"
+            | "КонецДня"
+            | "КонецЧаса"
+            | "КонецМинуты"
+            | "ДеньНедели"
+            | "ДеньГода"
+            | "НеделяГода"
+            | "ДобавитьМесяц"
+            | "ТекущаяДата"
+            | "ТекущаяДатаСеанса"
+            | "ТекущаяУниверсальнаяДата"
+            | "ТекущаяУниверсальнаяДатаВМиллисекундах"
+            | "МестноеВремя"
+            | "УниверсальноеВремя"
+            // Type, conversion & formatting
+            | "Число"
+            | "Булево"
+            | "Дата"
+            | "Строка"
+            | "Тип"
+            | "ТипЗнч"
+            | "ЗначениеЗаполнено"
+            | "Формат"
+            | "НСтр"
+            | "ЧислоПрописью"
+            | "ПредставлениеПериода"
+            | "ЧислоИзДвоичнойСтроки"
+            | "ЧислоИзШестнадцатеричнойСтроки"
+            | "XMLСтрока"
+            | "XMLЗначение"
+            | "XMLТип"
+            | "XMLТипЗнч"
+            | "КодироватьСтроку"
+            | "РаскодироватьСтроку"
+            | "Base64Строка"
+            | "Base64Значение"
+    )
+}
+
+fn shadowed_pure_global_callees(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    body: &Body,
+) -> FxHashSet<Name> {
+    let platform = bsl_platform::PlatformData::instance();
+    let mut seen: FxHashSet<Name> = FxHashSet::default();
+    let mut used: Vec<Name> = Vec::new();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else { continue };
+        let Expr::Path(name) = body.expr_idx(*callee) else { continue };
+        let Some(func) = platform.get_global_function(name.as_str()) else { continue };
+        if is_pure_state_free_platform_global(&func.name) && seen.insert(fold_name(name)) {
+            used.push(name.clone());
+        }
+    }
+    if used.is_empty() {
+        return FxHashSet::default();
+    }
+    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
+}
+
+fn is_pure_platform_global_call(
+    body: &Body,
+    call: ExprId,
+    call_bindings: &FxHashMap<ExprId, Option<&crate::infer::CallArgBinding>>,
+    shadowed_pure_globals: &FxHashSet<Name>,
+) -> bool {
+    let Expr::Call { callee, .. } = body.expr(call) else {
+        return false;
+    };
+    let Expr::Path(name) = body.expr_idx(*callee) else {
+        return false;
+    };
+    if shadowed_pure_globals.contains(&fold_name(name)) {
+        return false;
+    }
+    let Some(Some(binding)) = call_bindings.get(&ExprId::from_idx(*callee)) else {
+        return false;
+    };
+    let sigs = binding.candidate.candidates.as_slice();
+    if sigs.is_empty() {
+        return false;
+    }
+    let platform = bsl_platform::PlatformData::instance();
+    sigs.iter().all(|sig| {
+        let crate::call_resolution::CandidateId::Builtin {
+            callable: crate::call_resolution::BuiltinCallableId::PlatformGlobal(fn_id),
+            ..
+        } = sig.id
+        else {
+            return false;
+        };
+        platform
+            .global_function_by_id(fn_id)
+            .is_some_and(|func| is_pure_state_free_platform_global(&func.name))
+    })
+}
+
 /// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
 #[derive(Default, Clone)]
 struct CallRebound {
@@ -2307,6 +2499,13 @@ struct CallRebound {
     module_mutating_stmts: FxHashSet<StmtIdx>,
     /// Header expressions containing a non-constructor, non-guard call.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Per CFG vertex, calls that may mutate caller state aliased by a by-reference parameter
+    /// (excludes constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    by_ref_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    /// Statements containing `Выполнить` or a call that may mutate by-ref-aliased state.
+    by_ref_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may mutate by-ref-aliased state.
+    by_ref_mutating_headers: FxHashSet<ExprIdx>,
 }
 
 /// The names a call in each evaluation point, or `Выполнить`, may write back.
@@ -2315,6 +2514,7 @@ struct CallRebound {
 /// ask: a `Знач` parameter and a constructor argument are not writes. For module-level `Перем`
 /// variables, any non-constructor, non-guard call can also overwrite module state without naming
 /// the variable as an argument.
+#[allow(clippy::too_many_arguments)]
 fn call_rebound_names(
     db: &dyn HirDatabase,
     flow: &crate::body_flow::BodyFlow,
@@ -2322,6 +2522,7 @@ fn call_rebound_names(
     inferred: &crate::infer::InferOwnerResult,
     module_vars: &FxHashSet<Name>,
     shadowed_guards: &FxHashSet<Name>,
+    shadowed_pure_globals: &FxHashSet<Name>,
     dead_stmts: &FxHashSet<StmtIdx>,
 ) -> Option<CallRebound> {
     use crate::possible_writes::{rebinding, Rebinding};
@@ -2332,11 +2533,21 @@ fn call_rebound_names(
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
 
-    let track_mutating_calls =
-        !module_vars.is_empty() || body.params().any(|p| !body.binding(p).is_val);
+    let has_module_vars = !module_vars.is_empty();
+    let has_by_ref_params = body.params().any(|p| !body.binding(p).is_val);
+    let mut call_bindings: FxHashMap<ExprId, Option<&crate::infer::CallArgBinding>> =
+        FxHashMap::default();
+    if has_by_ref_params {
+        for binding in bindings {
+            call_bindings
+                .entry(binding.call_expr)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(binding));
+        }
+    }
     let mut stmt_to_node: FxHashMap<StmtIdx, cfg::NodeIndex> = FxHashMap::default();
     let mut header_to_node: FxHashMap<ExprIdx, cfg::NodeIndex> = FxHashMap::default();
-    if track_mutating_calls {
+    if has_module_vars || has_by_ref_params {
         for (node, vertex) in cfg.vertices() {
             match vertex {
                 cfg::CfgVertex::BasicBlock(bb) => {
@@ -2362,10 +2573,11 @@ fn call_rebound_names(
 
     let mut arg_call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
     let mut module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> = FxHashMap::default();
+    let mut by_ref_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> = FxHashMap::default();
     let mut names_at = |point: EvalPoint,
                         roots: &[&hir_def::body::events::EvalRoot],
                         exec: bool|
-     -> (Box<[Name]>, bool) {
+     -> (Box<[Name]>, bool, bool) {
         let mut names: FxHashSet<Name> = FxHashSet::default();
         for def in defs.writes_at_point(point) {
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
@@ -2381,27 +2593,53 @@ fn call_rebound_names(
                 }
             }
         }
-        let mut has_mutating_call = false;
-        if track_mutating_calls {
-            has_mutating_call = exec;
+        let mut has_module_mutating = false;
+        let mut has_by_ref_mutating = false;
+        if has_module_vars || has_by_ref_params {
+            if has_module_vars {
+                has_module_mutating = exec;
+            }
+            if has_by_ref_params {
+                has_by_ref_mutating = exec;
+            }
             let owner_node = match point {
                 EvalPoint::Stmt(s) => stmt_to_node.get(&s.to_idx()).copied(),
                 EvalPoint::Header(h) => header_to_node.get(&h.to_idx()).copied(),
             };
             for root in roots {
                 for c in root.calls.iter() {
-                    if !matches!(body.expr(c.call), Expr::New { .. })
-                        && !is_unshadowed_guard_call(body, c.call, shadowed_guards)
+                    if matches!(body.expr(c.call), Expr::New { .. })
+                        || is_unshadowed_guard_call(body, c.call, shadowed_guards)
                     {
-                        has_mutating_call = true;
+                        continue;
+                    }
+                    if has_module_vars {
+                        has_module_mutating = true;
                         if let Some(node) = owner_node {
                             module_mutating_calls.entry(node).or_default().push(c.call.to_idx());
+                        }
+                    }
+                    if has_by_ref_params
+                        && !is_pure_platform_global_call(
+                            body,
+                            c.call,
+                            &call_bindings,
+                            shadowed_pure_globals,
+                        )
+                    {
+                        has_by_ref_mutating = true;
+                        if let Some(node) = owner_node {
+                            by_ref_mutating_calls.entry(node).or_default().push(c.call.to_idx());
                         }
                     }
                 }
             }
         }
-        (names.into_iter().collect::<Vec<_>>().into_boxed_slice(), has_mutating_call)
+        (
+            names.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+            has_module_mutating,
+            has_by_ref_mutating,
+        )
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
@@ -2410,7 +2648,7 @@ fn call_rebound_names(
         }
         let stmt_roots: Vec<_> =
             events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
-        let (names, mutates_module) =
+        let (names, mutates_module, mutates_by_ref) =
             names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
         if !names.is_empty() {
             rebound.stmts.insert(events.stmt.to_idx(), names);
@@ -2418,22 +2656,29 @@ fn call_rebound_names(
         if mutates_module {
             rebound.module_mutating_stmts.insert(events.stmt.to_idx());
         }
+        if mutates_by_ref {
+            rebound.by_ref_mutating_stmts.insert(events.stmt.to_idx());
+        }
         for root in events.roots.iter() {
             if !matches!(root.point, EvalPoint::Header(_)) {
                 continue;
             }
-            let (names, mutates_module) = names_at(root.point, &[root], false);
+            let (names, mutates_module, mutates_by_ref) = names_at(root.point, &[root], false);
             if !names.is_empty() {
                 rebound.headers.insert(root.root.to_idx(), names);
             }
             if mutates_module {
                 rebound.module_mutating_headers.insert(root.root.to_idx());
             }
+            if mutates_by_ref {
+                rebound.by_ref_mutating_headers.insert(root.root.to_idx());
+            }
         }
     }
     rebound.arg_calls =
         arg_call_map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     rebound.module_mutating_calls = module_mutating_calls;
+    rebound.by_ref_mutating_calls = by_ref_mutating_calls;
     Some(rebound)
 }
 
@@ -6422,7 +6667,14 @@ mod branch_guard_tests {
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
         solver.set_initial_state(initial);
         let df = solver.solve().filter(|r| r.converged()).expect("converged");
-        NarrowSolution::new(&fold_transfer, body, df, &FxHashMap::default(), &FxHashMap::default())
+        NarrowSolution::new(
+            &fold_transfer,
+            body,
+            df,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
     }
 
     #[test]

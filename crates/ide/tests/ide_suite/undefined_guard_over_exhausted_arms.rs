@@ -846,3 +846,139 @@ fn a_call_mutating_an_unmentioned_module_var_aliased_by_ref_param_keeps_the_repo
 ",
     );
 }
+
+#[test]
+fn nested_loop_inside_guarded_branch_does_not_keep_first_iteration_undefined() {
+    let code = "\
+Процедура Тест()
+    Позиция = Неопределено;
+    Для Счетчик = 1 По 3 Цикл
+        Если Позиция <> Неопределено Тогда
+            Для Шаг = 1 По 2 Цикл
+                Результат = Лев(\"abc\", Позиция);
+                Позиция = 2;
+            КонецЦикла;
+        КонецЕсли;
+        Позиция = 1;
+    КонецЦикла;
+КонецПроцедуры
+";
+    let (db, file) = setup(code);
+    let diags = ide_diagnostics::file_diagnostics(&db, file, &DiagnosticsConfig::all_enabled());
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::PossiblyUndefinedValue),
+        "nested loop header inside guarded branch must not retain first-iteration Неопределено: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "nested loop header inside guarded branch must not report TypeMismatch: {diags:?}"
+    );
+}
+
+#[test]
+fn pure_platform_global_calls_do_not_invalidate_guarded_by_ref_param() {
+    // Prior statement calling a pure platform global (`СтрДлина`).
+    assert_silent(
+        "\
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Длина = СтрДлина(\"abc\");
+        Результат = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+
+    // Pure platform global evaluated in an earlier argument of the same call (`СокрЛП`).
+    assert_silent(
+        "\
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Результат = Лев(СокрЛП(\"abcdef\"), Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+
+    // Multiple sequential pure platform calls reading the same guarded by-ref parameter.
+    assert_silent(
+        "\
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если Позиция <> Неопределено Тогда
+        А = Лев(\"abcdef\", Позиция);
+        Б = Прав(\"abcdef\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+}
+
+#[test]
+fn shadowed_pure_global_or_eval_still_invalidates_guarded_by_ref_param() {
+    // A same-module declaration shadows `СтрДлина`, so it may mutate aliased module state.
+    assert_reported(
+        "\
+Перем Буфер;
+
+Функция СтрДлина(С)
+    Буфер = Неопределено;
+    Возврат 0;
+КонецФункции
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Длина = СтрДлина(\"abc\");
+        Результат = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+
+    // `Вычислить` can execute arbitrary code and is NOT in the pure allowlist.
+    assert_reported(
+        "\
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        ЗначВыр = Вычислить(\"1 + 1\");
+        Результат = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+
+    // A mutating call nested inside an earlier argument of an otherwise pure call still invalidates.
+    assert_reported(
+        "\
+Перем Буфер;
+
+Функция Сбросить()
+    Буфер = Неопределено;
+    Возврат \"abc\";
+КонецФункции
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Результат = Лев(Сбросить(), Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+}
