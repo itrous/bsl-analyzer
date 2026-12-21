@@ -289,7 +289,18 @@ impl View {
         let path = path.as_path();
         let canonical = crate::change_hub::resolve_as_far_as_it_goes(path);
         if let Some(file) = snapshot.files.iter().find(|f| f.path == canonical) {
-            let current = base_db::read_disk_revision_with(|| opener.open(path));
+            let mut paused = false;
+            let current =
+                base_db::read_disk_revision_with(|| match opener.open_unless_paused(path)? {
+                    Some(file) => Ok(file),
+                    None => {
+                        paused = true;
+                        Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "source paused"))
+                    }
+                });
+            if paused {
+                return WorkspaceRead::Busy;
+            }
             let unchanged = match (&current, file.state) {
                 (Ok((actual, _)), ide_host_core::DiskFileState::Readable { revision }) => {
                     *actual == revision
@@ -323,7 +334,18 @@ impl View {
         if file.state != ide_host_core::DiskFileState::Unreadable {
             return false;
         }
-        match base_db::read_disk_revision_with(|| opener.open(&path)) {
+        let mut paused = false;
+        let read = base_db::read_disk_revision_with(|| match opener.open_unless_paused(&path)? {
+            Some(file) => Ok(file),
+            None => {
+                paused = true;
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "source paused"))
+            }
+        });
+        if paused {
+            return false;
+        }
+        match read {
             Ok(_) => self.notify(&path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.notify(&path),
             Err(_) => false,

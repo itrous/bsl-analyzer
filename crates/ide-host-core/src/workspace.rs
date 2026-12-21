@@ -607,6 +607,16 @@ impl base_db::DiskFileOpener for ChargedEditorReader {
     fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
         self.source.open(path)
     }
+    fn open_unless_paused(&self, path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        self.source.open_unless_paused(path)
+    }
+    fn open_until(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<std::fs::File>> {
+        self.source.open_until(path, cancelled)
+    }
     fn validate_binding(&self) -> std::io::Result<()> {
         self.source.validate_binding()
     }

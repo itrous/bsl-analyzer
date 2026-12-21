@@ -285,6 +285,9 @@ pub(crate) fn worktree_code(
     query: &str,
     limit: usize,
 ) -> Result<CallToolResult, SearchFailure> {
+    let cancel_gate_token = cancel.clone();
+    let _cancel_gate =
+        stdx::read_gate::with_thread_cancel(move || cancel_gate_token.is_cancelled());
     check_generation(state, index, cancel)?;
     let limit = limit.min(50);
     let cap = direct_search_max_window(limit);

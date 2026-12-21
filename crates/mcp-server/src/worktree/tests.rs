@@ -607,11 +607,25 @@ fn worktree_read_syntax_and_opener_respect_source_pause() {
             None,
             "worktree syntax read must defer while source_pause is active"
         );
+        let started = std::time::Instant::now();
+        assert!(
+            matches!(view.refresh(path), WorkspaceRead::Busy),
+            "worktree refresh on the LSP loop must defer immediately while source_pause is active"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "refresh blocked during pause");
         let opener = view.control.opener().unwrap();
         assert!(
             opener.open_unless_paused(path).unwrap().is_none(),
             "worktree DiskFileOpener must defer while source_pause is active"
         );
+        {
+            let _outer = stdx::read_gate::with_thread_cancel(|| true);
+            let _inner = stdx::read_gate::with_thread_cancel(|| false);
+            assert!(
+                opener.open_until(path, &|| false).unwrap().is_none(),
+                "nested with_thread_cancel must preserve outer cancellation"
+            );
+        }
 
         stdx::read_gate::resume(root).unwrap();
         assert!(view.read_syntax(path).unwrap().is_some());
@@ -670,4 +684,7 @@ fn worktree_close_cancels_read_gate_wait_and_releases_pool() {
     drop(handle);
     // Closing the handle must cancel the pause wait and release pool memory before resume.
     wait(|| pool.used() == 0);
+    drop(_guard);
+    drop(base);
+    state.shutdown();
 }

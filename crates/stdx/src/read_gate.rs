@@ -276,43 +276,46 @@ static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
 type ThreadCancelHook = Box<dyn Fn() -> bool>;
 
 thread_local! {
-    static THREAD_CANCEL: std::cell::RefCell<Option<ThreadCancelHook>> =
-        const { std::cell::RefCell::new(None) };
+    static THREAD_CANCEL: std::cell::RefCell<Vec<ThreadCancelHook>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub struct ThreadCancelGuard {
-    previous: Option<ThreadCancelHook>,
+    _private: (),
 }
 
 impl Drop for ThreadCancelGuard {
     fn drop(&mut self) {
         THREAD_CANCEL.with(|slot| {
-            *slot.borrow_mut() = self.previous.take();
+            slot.borrow_mut().pop();
         });
     }
 }
 
 /// Install a cancellation predicate consulted by blocking pause waits on this thread.
-/// The hook is thread-local so one caller's Salsa cancellation can never disturb
-/// unrelated readers or workers; the previous hook is restored on drop.
+/// Nested guards compose with logical OR so an inner Salsa cancellation hook never masks
+/// an outer worker or request cancellation hook; each guard pops itself on drop.
 pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuard {
-    let previous = THREAD_CANCEL.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
-    ThreadCancelGuard { previous }
+    THREAD_CANCEL.with(|slot| slot.borrow_mut().push(Box::new(hook)));
+    ThreadCancelGuard { _private: () }
 }
 
 fn cancel_requested() -> bool {
-    let hook = THREAD_CANCEL.with(|slot| {
-        // Invoke outside the TLS borrow so the hook may itself inspect gate state.
-        slot.borrow_mut().take()
+    let hooks = THREAD_CANCEL.with(|slot| {
+        // Invoke outside the TLS borrow so a hook may itself inspect gate state.
+        std::mem::take(&mut *slot.borrow_mut())
     });
-    match hook {
-        Some(hook) => {
-            let result = hook();
-            THREAD_CANCEL.with(|slot| *slot.borrow_mut() = Some(hook));
-            result
-        }
-        None => false,
+    if hooks.is_empty() {
+        return false;
     }
+    let result = hooks.iter().any(|hook| hook());
+    THREAD_CANCEL.with(|slot| {
+        let mut current = slot.borrow_mut();
+        let mut restored = hooks;
+        restored.append(&mut current);
+        *current = restored;
+    });
+    result
 }
 thread_local! {
     static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =

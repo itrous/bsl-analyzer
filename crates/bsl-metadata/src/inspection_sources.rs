@@ -264,6 +264,10 @@ fn fingerprint(
     let mut digest = Sha256::new();
     std::io::copy(&mut source, &mut digest)?;
     let sha256 = format!("{:x}", digest.finalize());
+    let binary_modified = source.metadata().ok().and_then(|meta| meta.modified().ok());
+    // Release the binary handle before probing or waiting on the sidecar so a pause
+    // starting between the two opens never leaves Form.bin held open.
+    drop(source);
     let mut stale = None;
     if path.file_name().is_some_and(|name| {
         name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
@@ -274,10 +278,7 @@ fn fingerprint(
                 parent,
                 &[ConventionalName::Form.canonical(), ConventionalName::FormJson.canonical()],
             );
-            stale = sidecar.and_then(|path| {
-                let binary = source.metadata().ok()?.modified().ok()?;
-                Some(binary > modified(&path).ok()?)
-            });
+            stale = sidecar.and_then(|path| Some(binary_modified? > modified(&path).ok()?));
         }
     }
     Ok(BinaryFingerprint { sha256, legacy_sidecar_stale: stale })
