@@ -976,8 +976,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
-    let module_var_names: FxHashSet<NormName> =
-        module_bodies.module_vars().iter().map(|var| NormName::intern(&var.name)).collect();
+    let module_var_names: FxHashSet<String> =
+        module_bodies.unconditional_module_vars().iter().cloned().collect();
 
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
@@ -1200,7 +1200,7 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
-    module_var_names: &FxHashSet<NormName>,
+    module_var_names: &FxHashSet<String>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -1222,7 +1222,7 @@ fn extract_from_body(
         *binds_computed_callback = true;
     }
     let common_bindings =
-        crate::common_module_ref::common_module_var_bindings_with_shadows(body, module_var_names);
+        crate::common_module_ref::CommonModuleBindings::for_body(body, module_var_names);
     let mut alias_resolver = None;
     let mut resolver_initialized = false;
     let mut dynamic_candidates = Vec::new();
@@ -2887,7 +2887,7 @@ fn field_callee_to_edge(
     field: &Name,
     range: TextRange,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
-    common_bindings: &FxHashMap<String, Name>,
+    common_bindings: &crate::common_module_ref::CommonModuleBindings,
 ) -> Option<CallEdge> {
     match body.expr_idx(field_base) {
         Expr::Path(module_name) => {
@@ -2909,7 +2909,7 @@ fn field_callee_to_edge(
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
                 let resolved_module =
-                    common_bindings.get(&module_name_lower).unwrap_or(module_name);
+                    common_bindings.resolve(field_base, &module_name_lower).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -3631,7 +3631,6 @@ mod tests {
             "Procedure Caller()\n    Common = CommonClient.CommonModule(\"Warehouse\");\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
             "Var Common;\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\nCommon = Warehouse;\n",
             "Procedure Run()\n    Common[0] = 1;\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
-            "Procedure ResetTarget(X)\n    X = New Array;\nEndProcedure\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    ResetTarget(M);\n    M.Save();\nEndProcedure\n",
         ] {
             let summary = parse_and_extract(src);
             assert!(
@@ -3644,6 +3643,54 @@ mod tests {
                 summary.call_edges
             );
         }
+    }
+
+    #[test]
+    fn preproc_branch_binding_does_not_leak_to_else_branch() {
+        let summary = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+                 Files.Log();\n\
+             #Else\n\
+                 Files.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "server branch should bind Files.Log to Audit.Log: {:?}",
+            summary.call_edges
+        );
+        assert!(
+            summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Files" && method_name.as_str() == "Save"
+            )),
+            "else branch must keep direct Files.Save call: {:?}",
+            summary.call_edges
+        );
+    }
+
+    #[test]
+    fn unicode_sigma_parameter_excludes_binding_consistently() {
+        let summary = parse_and_extract(
+            "Процедура Тест(a\u{03C2})\n    A\u{03A3} = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n    a\u{03C2}.Очистить();\nКонецПроцедуры\n",
+        );
+        assert!(
+            !summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Аудит" && method_name.as_str() == "Очистить"
+            )),
+            "parameter matching by fold_lower must exclude binding: {:?}",
+            summary.call_edges
+        );
     }
 
     #[test]

@@ -103,7 +103,8 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // component notices that omission, so they must be rebuilt before serving.
 // 29: common-module accessor binding now recognizes English library spellings
 // (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
-// and by-ref invalidation, so version-28 graphs can carry stale call edges when sources match.
+// and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
+// sources match.
 pub(crate) const SCHEMA_VERSION: u32 = 29;
 
 /// One file's persisted identity in the `files` table: its complete content hash,

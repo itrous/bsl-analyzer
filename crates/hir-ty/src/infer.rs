@@ -10249,7 +10249,7 @@ impl<'db> InferenceContext<'db> {
                 // without overriding a method that declares a genuinely useful return type.
                 let mut return_ty =
                     self.documented_return(resolution.method_id, resolution.return_type);
-                if (self.is_unknown(return_ty) || self.is_undefined(resolution.return_type))
+                if (self.is_unknown(return_ty) || self.is_undefined(return_ty))
                     && hir_def::common_module_ref::is_common_module_accessor_call(
                         module_name,
                         method_name,

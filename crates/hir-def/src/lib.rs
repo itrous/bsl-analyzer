@@ -560,6 +560,8 @@ pub struct ModuleBodies {
     all_diagnostics: Vec<(DefWithBodyId, BodyDiagnostic)>,
     diagnostic_spans: rustc_hash::FxHashMap<DefWithBodyId, (usize, usize)>,
     module_vars: Vec<ModuleVarDecl>,
+    /// Lowercased (`fold_lower`) names of module-level `Перем` declarations outside any `#Если`.
+    unconditional_module_vars: Vec<String>,
     module_code: Option<Arc<body::LowerResult>>,
 }
 
@@ -570,6 +572,7 @@ impl ModuleBodies {
             all_diagnostics: Vec::new(),
             diagnostic_spans: rustc_hash::FxHashMap::default(),
             module_vars: Vec::new(),
+            unconditional_module_vars: Vec::new(),
             module_code: None,
         }
     }
@@ -603,7 +606,7 @@ impl ModuleBodies {
     ) -> Self {
         use syntax::SyntaxKind;
 
-        let module_vars = collect_module_vars_of_root(root);
+        let (module_vars, unconditional_module_vars) = collect_module_vars_of_root(root);
         let method_nodes = root
             .descendants()
             .filter(|node| {
@@ -625,13 +628,14 @@ impl ModuleBodies {
             (item.key(), Arc::new(lower), base)
         });
         let module_code = Arc::new(body::lower_module_code(root, line_index));
-        Self::assemble(methods, module_vars, Some(module_code))
+        Self::assemble(methods, module_vars, unconditional_module_vars, Some(module_code))
     }
 
     /// Fold the per-body lowerings into the file view, lifting diagnostics once.
     fn assemble(
         methods: impl Iterator<Item = (MethodKey, Arc<body::LowerResult>, MethodOffset)>,
         module_vars: Vec<ModuleVarDecl>,
+        unconditional_module_vars: Vec<String>,
         module_code: Option<Arc<body::LowerResult>>,
     ) -> Self {
         let mut result = ModuleBodies::new();
@@ -652,6 +656,10 @@ impl ModuleBodies {
                 let key = var.name.fold_lower();
                 seen_names.insert(key)
             });
+            let mut seen_unconditional: rustc_hash::FxHashSet<String> =
+                rustc_hash::FxHashSet::default();
+            result.unconditional_module_vars = unconditional_module_vars;
+            result.unconditional_module_vars.retain(|name| seen_unconditional.insert(name.clone()));
         }
 
         if let Some(module_code) = module_code {
@@ -742,6 +750,10 @@ impl ModuleBodies {
         &self.module_vars
     }
 
+    pub(crate) fn unconditional_module_vars(&self) -> &[String] {
+        &self.unconditional_module_vars
+    }
+
     /// Approximate live heap bytes for Salsa's `memory_usage` report. The
     /// per-body lowerings are shared with their own memos and counted here
     /// again, so the file view reports what it keeps alive, not what it owns.
@@ -759,6 +771,10 @@ impl ModuleBodies {
         bytes += vec_bytes::<ModuleVarDecl>(self.module_vars.len());
         for var in &self.module_vars {
             bytes += var.name.capacity();
+        }
+        bytes += vec_bytes::<String>(self.unconditional_module_vars.len());
+        for name in &self.unconditional_module_vars {
+            bytes += name.capacity();
         }
         if let Some(module_code) = &self.module_code {
             bytes += crate::body::lower_result_heap(&Some(Arc::clone(module_code)));
@@ -846,11 +862,17 @@ pub fn lower_module_bodies(db: &dyn DefDatabase, module_id: ModuleId) -> ModuleB
     });
 
     let parse = db.parse_ref(file_id);
-    let module_vars = collect_module_vars_of_root(&parse.syntax_node());
+    let (module_vars, unconditional_module_vars) =
+        collect_module_vars_of_root(&parse.syntax_node());
     let module_code =
         crate::queries::module_code_lower_query(db, base_db::FileIdInput::new(db, file_id));
 
-    ModuleBodies::assemble(methods, module_vars, Some(Arc::clone(module_code)))
+    ModuleBodies::assemble(
+        methods,
+        module_vars,
+        unconditional_module_vars,
+        Some(Arc::clone(module_code)),
+    )
 }
 
 fn is_inside_method(node: &syntax::SyntaxNode) -> bool {
@@ -859,18 +881,28 @@ fn is_inside_method(node: &syntax::SyntaxNode) -> bool {
         .any(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
 }
 
-/// Every module-level `Перем` of the file, in source order. A declaration
-/// under a module-level `#Если` is a descendant of the directive node, not a
-/// child of the root, so the walk is over descendants — the same walk the item
-/// tree lowers by. Both builders of `ModuleBodies` use this one.
-fn collect_module_vars_of_root(root: &syntax::SyntaxNode) -> Vec<ModuleVarDecl> {
+fn is_inside_preproc(node: &syntax::SyntaxNode) -> bool {
+    node.ancestors().any(|n| n.kind() == syntax::SyntaxKind::PRE_IF_DIR)
+}
+
+/// Every module-level `Перем` of the file, in source order, plus the lowercased names of
+/// those declared unconditionally (outside any module-level `#Если`). A declaration under
+/// a module-level `#Если` is a descendant of the directive node, not a child of the root,
+/// so the walk is over descendants — the same walk the item tree lowers by. Both builders
+/// of `ModuleBodies` use this one.
+fn collect_module_vars_of_root(root: &syntax::SyntaxNode) -> (Vec<ModuleVarDecl>, Vec<String>) {
     let mut vars = Vec::new();
+    let mut unconditional = Vec::new();
     for node in root.descendants().filter(|n| n.kind() == syntax::SyntaxKind::VAR_DEF) {
         if !is_inside_method(&node) {
+            let start = vars.len();
             collect_module_vars(&node, &mut vars);
+            if !is_inside_preproc(&node) {
+                unconditional.extend(vars[start..].iter().map(|v| v.name.fold_lower()));
+            }
         }
     }
-    vars
+    (vars, unconditional)
 }
 
 fn collect_module_vars(var_def: &syntax::SyntaxNode, vars: &mut Vec<ModuleVarDecl>) {

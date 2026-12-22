@@ -7,7 +7,7 @@
 //! no type information, so it lives here once and is consumed by both — avoiding the
 //! parallel resolvers that drift apart.
 
-use intern::NormName;
+use cfg_types::{ExprId, IdConversion};
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::CaseExt;
 
@@ -103,6 +103,13 @@ impl PreprocScope {
             }
         }
     }
+
+    /// Whether every compilation where `use_scope` is active is guaranteed to also compile
+    /// `self` (an assignment inside a `#Если` branch covers uses inside that same branch,
+    /// not uses outside it or in a sibling branch).
+    fn covers(&self, use_scope: &Self) -> bool {
+        self.branches.iter().all(|b| use_scope.branches.contains(b))
+    }
 }
 
 fn narrow_mobile(cond: &PreprocCondition, remaining: &mut u8) -> u8 {
@@ -143,25 +150,36 @@ fn assignment_target_base(body: &Body, mut target: ExprIdx) -> Option<(bool, &Na
 /// `<Common|CommonClient|CommonUse|CommonUseClient>.CommonModule("Name")` with a single
 /// plain (non-dotted, non-empty) string-literal argument, return that common-module name.
 /// The dotted form `ОбщийМодуль("Справочники.Имя")` (a manager module) is intentionally
-/// rejected.
+/// rejected, as are expressions split across `#Если` directives (`is_torn_expression`).
 ///
 /// This matches the call syntax alone; local/module shadowing of the owner name is enforced
-/// by [`common_module_var_bindings`] and [`common_module_var_bindings_with_shadows`].
+/// by [`common_module_var_bindings`] and [`CommonModuleBindings::for_body`].
 pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
     let (_, target) = common_module_call_owner_and_target(body, value)?;
     Some(target)
 }
 
 fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&Name, Name)> {
+    if body.is_torn_expression(ExprId::from_idx(value)) {
+        return None;
+    }
     let Expr::Call { callee, args } = body.expr_idx(value) else {
         return None;
     };
     let [first_arg] = args.as_ref() else {
         return None;
     };
+    if body.is_torn_expression(ExprId::from_idx(*callee))
+        || body.is_torn_expression(ExprId::from_idx(*first_arg))
+    {
+        return None;
+    }
     let Expr::Field { base, field } = body.expr_idx(*callee) else {
         return None;
     };
+    if body.is_torn_expression(ExprId::from_idx(*base)) {
+        return None;
+    }
     let Expr::Path(base_name) = body.expr_idx(*base) else {
         return None;
     };
@@ -178,39 +196,101 @@ fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&
 }
 
 struct BodyScan<'a> {
-    local_shadows: FxHashMap<NormName, Vec<PreprocScope>>,
-    loop_vars: FxHashSet<NormName>,
+    local_shadows: FxHashMap<String, Vec<PreprocScope>>,
+    loop_vars: FxHashSet<String>,
     assigns: Vec<(bool, &'a Name, ExprIdx, PreprocScope)>,
+    expr_scopes: FxHashMap<ExprIdx, PreprocScope>,
+}
+
+fn record_expr_scopes(
+    body: &Body,
+    expr_idx: ExprIdx,
+    scope: &PreprocScope,
+    out: &mut FxHashMap<ExprIdx, PreprocScope>,
+) {
+    out.insert(expr_idx, scope.clone());
+    match body.expr_idx(expr_idx) {
+        Expr::Missing | Expr::Literal(_) | Expr::Path(_) => {}
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            record_expr_scopes(body, *lhs, scope, out);
+            record_expr_scopes(body, *rhs, scope, out);
+        }
+        Expr::UnaryOp { expr, .. } | Expr::Await { expr } => {
+            record_expr_scopes(body, *expr, scope, out);
+        }
+        Expr::Ternary { condition, then_expr, else_expr } => {
+            record_expr_scopes(body, *condition, scope, out);
+            record_expr_scopes(body, *then_expr, scope, out);
+            record_expr_scopes(body, *else_expr, scope, out);
+        }
+        Expr::Call { callee, args } => {
+            record_expr_scopes(body, *callee, scope, out);
+            for &arg in args.iter() {
+                record_expr_scopes(body, arg, scope, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            record_expr_scopes(body, *receiver, scope, out);
+            for &arg in args.iter() {
+                record_expr_scopes(body, arg, scope, out);
+            }
+        }
+        Expr::Index { base, index } => {
+            record_expr_scopes(body, *base, scope, out);
+            record_expr_scopes(body, *index, scope, out);
+        }
+        Expr::Field { base, .. } => {
+            record_expr_scopes(body, *base, scope, out);
+        }
+        Expr::New { args, .. } | Expr::Array(args) => {
+            for &arg in args.iter() {
+                record_expr_scopes(body, arg, scope, out);
+            }
+        }
+    }
 }
 
 fn scan_stmts<'a>(
     body: &'a Body,
     stmts: &[StmtIdx],
     scope: &PreprocScope,
+    record_exprs: bool,
     scan: &mut BodyScan<'a>,
 ) {
+    let record = |expr_idx: ExprIdx, out: &mut FxHashMap<ExprIdx, PreprocScope>| {
+        if record_exprs && !scope.branches.is_empty() {
+            record_expr_scopes(body, expr_idx, scope, out);
+        }
+    };
     for &stmt_idx in stmts {
         match body.stmt_idx(stmt_idx) {
+            Stmt::Expr(expr) | Stmt::Execute { expr } => {
+                record(*expr, &mut scan.expr_scopes);
+            }
             Stmt::VarDecl { bindings } => {
                 for &binding in bindings.iter() {
-                    let key = NormName::intern(body.binding_idx(binding).name.as_str());
+                    let key = body.binding_idx(binding).name.as_str().fold_lower();
                     scan.local_shadows.entry(key).or_default().push(scope.clone());
                 }
             }
             Stmt::Assign { target, value } => {
+                record(*target, &mut scan.expr_scopes);
+                record(*value, &mut scan.expr_scopes);
                 if let Some((indexed, name)) = assignment_target_base(body, *target) {
-                    let key = NormName::intern(name.as_str());
+                    let key = name.as_str().fold_lower();
                     scan.local_shadows.entry(key).or_default().push(scope.clone());
                     scan.assigns.push((indexed, name, *value, scope.clone()));
                 }
             }
             Stmt::If(if_stmt) => {
-                scan_stmts(body, &if_stmt.then_branch, scope, scan);
-                for (_, branch) in if_stmt.elsif_branches.iter() {
-                    scan_stmts(body, branch, scope, scan);
+                record(if_stmt.condition, &mut scan.expr_scopes);
+                scan_stmts(body, &if_stmt.then_branch, scope, record_exprs, scan);
+                for (cond, branch) in if_stmt.elsif_branches.iter() {
+                    record(*cond, &mut scan.expr_scopes);
+                    scan_stmts(body, branch, scope, record_exprs, scan);
                 }
                 if let Some(branch) = &if_stmt.else_branch {
-                    scan_stmts(body, branch, scope, scan);
+                    scan_stmts(body, branch, scope, record_exprs, scan);
                 }
             }
             Stmt::PreprocIf(preproc) => {
@@ -222,7 +302,7 @@ fn scan_stmts<'a>(
                 let sf = preproc.condition.possible_branch_in_mode(&mut rem_sf, false);
                 let mob = narrow_mobile(&preproc.condition, &mut rem_mob);
                 let then_scope = scope.with_branch(stmt_idx, 0, st, sf, mob);
-                scan_stmts(body, &preproc.then_branch, &then_scope, scan);
+                scan_stmts(body, &preproc.then_branch, &then_scope, record_exprs, scan);
 
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
                     let (st, sf, mob) = match preproc.elsif_conditions.get(idx) {
@@ -234,30 +314,140 @@ fn scan_stmts<'a>(
                         None => (rem_st, rem_sf, rem_mob),
                     };
                     let elsif_scope = scope.with_branch(stmt_idx, idx + 1, st, sf, mob);
-                    scan_stmts(body, branch, &elsif_scope, scan);
+                    scan_stmts(body, branch, &elsif_scope, record_exprs, scan);
                 }
 
                 if let Some(branch) = &preproc.else_branch {
                     let else_idx = preproc.elsif_branches.len() + 1;
                     let else_scope = scope.with_branch(stmt_idx, else_idx, rem_st, rem_sf, rem_mob);
-                    scan_stmts(body, branch, &else_scope, scan);
+                    scan_stmts(body, branch, &else_scope, record_exprs, scan);
                 }
             }
-            Stmt::While { body: loop_body, .. } => {
-                scan_stmts(body, loop_body, scope, scan);
+            Stmt::While { condition, body: loop_body } => {
+                record(*condition, &mut scan.expr_scopes);
+                scan_stmts(body, loop_body, scope, record_exprs, scan);
             }
-            Stmt::For { var, body: loop_body, .. } | Stmt::ForEach { var, body: loop_body, .. } => {
-                let key = NormName::intern(body.binding_idx(*var).name.as_str());
-                scan.loop_vars.insert(key);
+            Stmt::For { var, from, to, body: loop_body } => {
+                record(*from, &mut scan.expr_scopes);
+                record(*to, &mut scan.expr_scopes);
+                let key = body.binding_idx(*var).name.as_str().fold_lower();
+                scan.loop_vars.insert(key.clone());
                 scan.local_shadows.entry(key).or_default().push(scope.clone());
-                scan_stmts(body, loop_body, scope, scan);
+                scan_stmts(body, loop_body, scope, record_exprs, scan);
+            }
+            Stmt::ForEach { var, collection, body: loop_body } => {
+                record(*collection, &mut scan.expr_scopes);
+                let key = body.binding_idx(*var).name.as_str().fold_lower();
+                scan.loop_vars.insert(key.clone());
+                scan.local_shadows.entry(key).or_default().push(scope.clone());
+                scan_stmts(body, loop_body, scope, record_exprs, scan);
             }
             Stmt::Try { body: try_body, except } => {
-                scan_stmts(body, try_body, scope, scan);
-                scan_stmts(body, except, scope, scan);
+                scan_stmts(body, try_body, scope, record_exprs, scan);
+                scan_stmts(body, except, scope, record_exprs, scan);
             }
-            _ => {}
+            Stmt::Return { value } | Stmt::Raise { value } => {
+                if let Some(expr) = value {
+                    record(*expr, &mut scan.expr_scopes);
+                }
+            }
+            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                record(*event, &mut scan.expr_scopes);
+                record(*handler, &mut scan.expr_scopes);
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Goto(_) | Stmt::Label(_) => {}
         }
+    }
+}
+
+/// Preprocessor-aware common-module variable bindings for one body.
+///
+/// Consumed by `call_graph` so a binding made inside one `#Если` branch applies only to
+/// receivers compiled under that branch, never replacing a direct module call in a sibling
+/// or outer branch.
+pub(crate) struct CommonModuleBindings {
+    /// Per `fold_lower` variable name: each assignment's `(scope, Option<module_name>)`
+    /// where `None` represents a poisoning write. Excluded variables are absent.
+    entries: FxHashMap<String, Vec<(PreprocScope, Option<Name>)>>,
+    /// Expression scopes inside `#Если` branches; empty when the body has no `#Если`.
+    expr_scopes: FxHashMap<ExprIdx, PreprocScope>,
+}
+
+impl CommonModuleBindings {
+    pub(crate) fn for_body(body: &Body, outer_shadows: &FxHashSet<String>) -> Self {
+        Self::build(body, outer_shadows, true)
+    }
+
+    fn build(body: &Body, outer_shadows: &FxHashSet<String>, record_exprs: bool) -> Self {
+        let mut scan = BodyScan {
+            local_shadows: FxHashMap::default(),
+            loop_vars: FxHashSet::default(),
+            assigns: Vec::new(),
+            expr_scopes: FxHashMap::default(),
+        };
+        scan_stmts(body, body.body_stmts_typed(), &PreprocScope::all(), record_exprs, &mut scan);
+
+        let param_shadows: FxHashSet<String> =
+            body.params().map(|param| body.binding(param).name.as_str().fold_lower()).collect();
+
+        let mut excluded: FxHashSet<String> = param_shadows.clone();
+        excluded.extend(outer_shadows.iter().cloned());
+        excluded.extend(scan.loop_vars.iter().cloned());
+
+        let owner_is_shadowed = |owner: &Name, scope: &PreprocScope| -> bool {
+            let key = owner.as_str().fold_lower();
+            if param_shadows.contains(&key) || outer_shadows.contains(&key) {
+                return true;
+            }
+            scan.local_shadows
+                .get(&key)
+                .is_some_and(|scopes| scopes.iter().any(|shadow| shadow.may_overlap(scope)))
+        };
+
+        let mut entries: FxHashMap<String, Vec<(PreprocScope, Option<Name>)>> =
+            FxHashMap::default();
+        for (indexed, var, value, scope) in scan.assigns {
+            let key = var.as_str().fold_lower();
+            if excluded.contains(&key) {
+                continue;
+            }
+            let resolved = if indexed {
+                None
+            } else {
+                common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
+                    (!owner_is_shadowed(owner, &scope)).then_some(target)
+                })
+            };
+            entries.entry(key).or_default().push((scope, resolved));
+        }
+
+        Self { entries, expr_scopes: scan.expr_scopes }
+    }
+
+    /// Resolve `var_lower` at receiver expression `expr`, returning the unambiguously bound
+    /// common module in `expr`'s preprocessor scope, if any.
+    pub(crate) fn resolve(&self, expr: ExprIdx, var_lower: &str) -> Option<&Name> {
+        let assigns = self.entries.get(var_lower)?;
+        let default_scope = PreprocScope::all();
+        let use_scope = self.expr_scopes.get(&expr).unwrap_or(&default_scope);
+
+        let mut bound: Option<&Name> = None;
+        let mut covered = false;
+        for (assign_scope, target) in assigns {
+            if !assign_scope.may_overlap(use_scope) {
+                continue;
+            }
+            let module = target.as_ref()?;
+            match bound {
+                None => bound = Some(module),
+                Some(prev) if prev.as_str().fold_lower() == module.as_str().fold_lower() => {}
+                Some(_) => return None,
+            }
+            if assign_scope.covers(use_scope) {
+                covered = true;
+            }
+        }
+        covered.then_some(bound?)
     }
 }
 
@@ -268,98 +458,30 @@ fn scan_stmts<'a>(
 /// - **every** `Stmt::Assign` to it resolves to the same `M` through an unshadowed library
 ///   owner; any other assignment (including an indexed write, a shadowed owner, or a
 ///   different module) poisons it;
-/// - it is **not a parameter** or **module variable** (carries an incoming value outside
-///   this body);
-/// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it outside `Stmt::Assign`);
-/// - it is **not passed bare as a call argument** (BSL passes parameters by reference unless
-///   declared `Val`, which syntactic single-body analysis cannot prove).
+/// - it is **not a parameter** (a parameter carries an incoming value, so a use before the
+///   reassignment, or on a branch where the reassignment did not run, would be wrong);
+/// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it to an element/counter
+///   outside the `Stmt::Assign` channel).
+///
+/// The rule is flow-insensitive but the excluded categories remove the cases where a
+/// flow-sensitive value would differ from `M`. A pure local that is only ever assigned the
+/// same module is `M` whenever it is usable, so substituting `M` at every use is safe.
 pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
-    common_module_var_bindings_with_shadows(body, &FxHashSet::default())
-}
-
-/// Like [`common_module_var_bindings`], also treating `outer_shadows` (module-level `Var`
-/// declarations) as shadowing both library owners and bound variable names.
-pub fn common_module_var_bindings_with_shadows(
-    body: &Body,
-    outer_shadows: &FxHashSet<NormName>,
-) -> FxHashMap<String, Name> {
-    enum Binding {
-        Module(Name),
-        Poisoned,
-    }
-
-    let mut scan = BodyScan {
-        local_shadows: FxHashMap::default(),
-        loop_vars: FxHashSet::default(),
-        assigns: Vec::new(),
-    };
-    scan_stmts(body, body.body_stmts_typed(), &PreprocScope::all(), &mut scan);
-
-    let param_shadows: FxHashSet<NormName> =
-        body.params().map(|param| NormName::intern(body.binding(param).name.as_str())).collect();
-
-    // Variable names that may receive a value outside direct `Stmt::Assign`: parameters,
-    // module variables, loop variables, and variables passed bare to a call (by-ref in BSL).
-    let mut excluded: FxHashSet<NormName> = param_shadows.clone();
-    excluded.extend(outer_shadows.iter().copied());
-    excluded.extend(scan.loop_vars.iter().copied());
-    for (_, expr) in body.exprs_iter() {
-        let args = match expr {
-            Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::New { args, .. } => {
-                args
-            }
-            _ => continue,
-        };
-        for &arg in args.iter() {
-            if let Expr::Path(name) = body.expr_idx(arg) {
-                excluded.insert(NormName::intern(name.as_str()));
-            }
-        }
-    }
-
-    let owner_is_shadowed = |owner: &Name, scope: &PreprocScope| -> bool {
-        let key = NormName::intern(owner.as_str());
-        if param_shadows.contains(&key) || outer_shadows.contains(&key) {
-            return true;
-        }
-        scan.local_shadows
-            .get(&key)
-            .is_some_and(|scopes| scopes.iter().any(|shadow| shadow.may_overlap(scope)))
-    };
-
-    let mut acc: FxHashMap<String, Binding> = FxHashMap::default();
-    for (indexed, var, value, scope) in scan.assigns {
-        let norm_var = NormName::intern(var.as_str());
-        if excluded.contains(&norm_var) {
-            continue;
-        }
-        let key = var.as_str().fold_lower();
-        let resolved = if indexed {
-            None
-        } else {
-            common_module_call_owner_and_target(body, value)
-                .and_then(|(owner, target)| (!owner_is_shadowed(owner, &scope)).then_some(target))
-        };
-        match (acc.get(&key), resolved) {
-            (Some(Binding::Poisoned), _) => {}
-            (_, None) => {
-                acc.insert(key, Binding::Poisoned);
-            }
-            (None, Some(module)) => {
-                acc.insert(key, Binding::Module(module));
-            }
-            (Some(Binding::Module(prev)), Some(module)) => {
-                if prev.as_str().fold_lower() != module.as_str().fold_lower() {
-                    acc.insert(key, Binding::Poisoned);
+    let bindings = CommonModuleBindings::build(body, &FxHashSet::default(), false);
+    bindings
+        .entries
+        .into_iter()
+        .filter_map(|(key, assigns)| {
+            let mut bound: Option<Name> = None;
+            for (_, target) in assigns {
+                let module = target?;
+                match &bound {
+                    None => bound = Some(module),
+                    Some(prev) if prev.as_str().fold_lower() == module.as_str().fold_lower() => {}
+                    Some(_) => return None,
                 }
             }
-        }
-    }
-
-    acc.into_iter()
-        .filter_map(|(key, binding)| match binding {
-            Binding::Module(module) => Some((key, module)),
-            Binding::Poisoned => None,
+            bound.map(|module| (key, module))
         })
         .collect()
 }
@@ -371,14 +493,27 @@ mod tests {
     fn bindings(src: &str) -> Vec<(String, String)> {
         let parse = parser::parse(src);
         let module_bodies = crate::ModuleBodies::from_parse(&parse);
-        let outer: FxHashSet<NormName> =
-            module_bodies.module_vars().iter().map(|v| NormName::intern(&v.name)).collect();
+        let outer: FxHashSet<String> =
+            module_bodies.unconditional_module_vars().iter().cloned().collect();
         let (_, lower_result) = module_bodies.iter_lower_results().next().expect("one method body");
-        let mut v: Vec<(String, String)> =
-            common_module_var_bindings_with_shadows(lower_result.body(), &outer)
-                .into_iter()
-                .map(|(k, m)| (k, m.as_str().to_string()))
-                .collect();
+        let built = CommonModuleBindings::build(lower_result.body(), &outer, false);
+        let mut v: Vec<(String, String)> = built
+            .entries
+            .into_iter()
+            .filter_map(|(k, assigns)| {
+                let mut bound: Option<Name> = None;
+                for (_, target) in assigns {
+                    let module = target?;
+                    match &bound {
+                        None => bound = Some(module),
+                        Some(prev)
+                            if prev.as_str().fold_lower() == module.as_str().fold_lower() => {}
+                        Some(_) => return None,
+                    }
+                }
+                bound.map(|m| (k, m.as_str().to_string()))
+            })
+            .collect();
         v.sort();
         v
     }
@@ -439,6 +574,22 @@ mod tests {
             let v = bindings(src);
             assert!(v.is_empty(), "a shadowed owner must not bind, got {v:?} for:\n{src}");
         }
+    }
+
+    #[test]
+    fn conditional_module_var_does_not_shadow_other_compilation() {
+        let v = bindings(
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры",
+        );
+        assert_eq!(v, vec![("м".to_string(), "ПривилегМодуль".to_string())]);
     }
 
     #[test]
@@ -512,15 +663,20 @@ mod tests {
     }
 
     #[test]
-    fn variable_passed_by_ref_is_not_bound() {
+    fn torn_preprocessor_argument_is_not_bound() {
         let v = bindings(
-            "Procedure Test()\n\
-                 M = Common.CommonModule(\"Audit\");\n\
-                 ResetTarget(M);\n\
-                 M.Clear();\n\
+            "Procedure Run()\n\
+                 M = Common.CommonModule(\n\
+             #If Server Then\n\
+                     \"Audit\"\n\
+             #Else\n\
+                     \"ClientAudit\"\n\
+             #EndIf\n\
+                 );\n\
+                 M.Save();\n\
              EndProcedure",
         );
-        assert!(v.is_empty(), "a variable passed bare to a call may be overwritten by ref: {v:?}");
+        assert!(v.is_empty(), "torn preprocessor call must not bind to one branch: {v:?}");
     }
 
     #[test]

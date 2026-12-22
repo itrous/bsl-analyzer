@@ -150,6 +150,38 @@ EndProcedure
 }
 
 #[test]
+fn documented_return_type_is_not_overridden_by_accessor_narrowing() {
+    let fixture = r#"
+//- /CommonModules/Настройки/Ext/Module.bsl
+// Возвращаемое значение:
+//   Структура:
+//    * Таймаут - Число - секунды.
+Функция Соединение() Экспорт
+    Возврат Новый Структура;
+КонецФункции
+
+//- /CommonModules/Common/Ext/Module.bsl
+// Возвращаемое значение:
+//   см. Настройки.Соединение
+Функция CommonModule(Имя) Экспорт
+    Возврат Неопределено;
+КонецФункции
+
+//- /test.bsl
+Процедура Тест()
+    M = Common.CommonModule("Настройки");
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    let ty = var_ty(&db, file_id, "m");
+    assert!(
+        matches!(db.lookup_type(ty), TypeKind::Structure(_)),
+        "documented return must not be replaced by CommonModule, got {:?}",
+        db.lookup_type(ty)
+    );
+}
+
+#[test]
 fn literal_case_canonicalises_to_declared_module_name() {
     let fixture = format!(
         "{RECEIVER}\n//- /test.bsl\n\
