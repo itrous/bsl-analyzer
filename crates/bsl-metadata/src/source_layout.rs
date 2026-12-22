@@ -696,6 +696,19 @@ pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) ->
     rel.to_path_buf()
 }
 
+/// Whether `path` belongs to the nearest root in `roots` that is marked colliding
+/// and lies at a canonical EDT body position beneath that root.
+pub fn is_colliding_edt_body_in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
+    let Some((nearest, is_colliding)) = roots
+        .iter()
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+    else {
+        return false;
+    };
+    *is_colliding && is_edt_body_under_root(nearest, path)
+}
+
 /// Whether `path` (under `root`) is an EDT-layout BSL body that should be excluded
 /// when `root` has both Designer and EDT root markers (Designer precedence).
 ///

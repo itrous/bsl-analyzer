@@ -704,22 +704,29 @@ impl SharedState {
         if !graph.validate_workspace_scope() {
             return SearchDriftPlan { preparation_stopping: true, ..SearchDriftPlan::default() };
         }
-        let (source_roots, source_exclusions) = match engine.acquire_for_owner(stop) {
-            Ok(guard) => guard
-                .as_ref()
-                .and_then(|e| e.workspace_roots())
-                .map(|roots| {
-                    (
-                        roots
-                            .entries_with_canonical()
-                            .map(|(_, _, canonical)| canonical.to_path_buf())
-                            .collect(),
-                        roots.user_excluded().clone(),
-                    )
-                })
-                .unwrap_or_default(),
-            Err(_) => (Vec::new(), project_model::ExcludedPaths::default()),
+        let roots = match engine.acquire_for_owner(stop) {
+            Ok(guard) => guard.as_ref().and_then(|e| e.workspace_roots().cloned()),
+            Err(crate::tools::search::OwnerLockRefused::Closing) => {
+                plan.preparation_stopping = true;
+                return plan;
+            }
+            Err(crate::tools::search::OwnerLockRefused::Poisoned) => {
+                plan.preparation_error = Some("search engine lock poisoned".to_owned());
+                return plan;
+            }
         };
+        let (source_roots, source_exclusions): (Vec<PathBuf>, project_model::ExcludedPaths) = roots
+            .as_ref()
+            .map(|roots| {
+                (
+                    roots
+                        .entries_with_canonical()
+                        .map(|(_, _, canonical)| canonical.to_path_buf())
+                        .collect(),
+                    roots.user_excluded().clone(),
+                )
+            })
+            .unwrap_or_default();
         let class = crate::drift_classify::classify_drift(
             entries,
             &std::collections::HashSet::new(),
@@ -764,25 +771,6 @@ impl SharedState {
             || !class.bsl_removed.is_empty()
             || class.structural_rescan;
         if !class.xml_paths.is_empty() {
-            let roots = {
-                // The root table decides which `.xml` is a root descriptor, so a plan made
-                // without it is not a smaller plan but a different one. Refused, the pass has
-                // prepared nothing, and the reason is recorded rather than left as an empty
-                // plan the caller would acknowledge.
-                match engine.acquire_for_owner(stop) {
-                    Ok(guard) => {
-                        guard.as_ref().and_then(|engine| engine.workspace_roots().cloned())
-                    }
-                    Err(crate::tools::search::OwnerLockRefused::Closing) => {
-                        plan.preparation_stopping = true;
-                        return plan;
-                    }
-                    Err(crate::tools::search::OwnerLockRefused::Poisoned) => {
-                        plan.preparation_error = Some("search engine lock poisoned".to_owned());
-                        return plan;
-                    }
-                }
-            };
             let mut mark_whole = false;
             for path in &class.xml_paths {
                 if is_root_descriptor(roots.as_ref(), &path.raw) {

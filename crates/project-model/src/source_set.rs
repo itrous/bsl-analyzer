@@ -188,15 +188,7 @@ impl CollidingEdtFilter {
         if !self.has_colliding || !crate::is_bsl_source_path(path) {
             return false;
         }
-        let Some((nearest, is_colliding)) = self
-            .roots
-            .iter()
-            .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-        else {
-            return false;
-        };
-        *is_colliding && bsl_metadata::source_layout::is_edt_body_under_root(nearest, path)
+        bsl_metadata::source_layout::is_colliding_edt_body_in_roots(&self.roots, path)
     }
 
     /// Check both the walked spelling and the canonical physical spelling so a
