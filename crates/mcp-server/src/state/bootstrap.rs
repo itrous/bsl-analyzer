@@ -4872,7 +4872,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(state.search_engine().lock().unwrap().is_some(), "search startup completed");
-        let before_revision = state.graph().status_report().revision.expect("graph is ready");
+        let before_revision = wait_until_graph_revision(state.graph());
         let inventory = || {
             state
                 .search_engine()
@@ -4923,8 +4923,8 @@ mod tests {
         );
         assert_eq!(inventory(), before_keys, "cache writes do not enter search key inventory");
         assert_eq!(
-            state.graph().status_report().revision,
-            Some(before_revision),
+            wait_until_graph_revision(state.graph()),
+            before_revision,
             "cache writes do not publish a graph rebuild"
         );
 

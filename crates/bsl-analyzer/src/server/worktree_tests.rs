@@ -62,6 +62,24 @@ fn wait_for_seed(state: &mut GlobalState) {
     }
 }
 
+/// Wait until the session may read its disk. A late watcher event closes the disk again after
+/// any publication: an open or a close that meets it is deferred, and the read that succeeds
+/// here replays it. Any refusal but "retry" is a failure.
+fn wait_for_disk(state: &mut GlobalState) {
+    let deadline = Instant::now() + test_utils::wait::hang_guard(Duration::from_secs(30));
+    while let Err(error) = state.prepare_disk_read() {
+        assert!(
+            error.is::<ide_host_core::WorkspaceDiskBusy>()
+                || error.to_string() == mcp_server::worktree::LOADING,
+            "{error:#}"
+        );
+        assert!(Instant::now() < deadline, "the session disk stayed closed: {error:#}");
+        if let Ok(task) = state.task_pool.receiver.recv_timeout(Duration::from_millis(20)) {
+            handle_task(state, task).unwrap();
+        }
+    }
+}
+
 #[test]
 fn worktree_editor_reads_its_saved_disk_and_only_its_own_open_buffers() {
     let dir = stdx::test_temp::tempdir().unwrap();
@@ -147,19 +165,21 @@ extensions = [{ name="Extra", path="original" }]
             handle_task(&mut state, task).unwrap();
         }
     }
-    state.prepare_disk_read().unwrap();
+    wait_for_disk(&mut state);
     assert_eq!(&*state.analysis_host.raw_database().file_text(id), edited);
     assert_eq!(before_edit.get(&uri).unwrap().text(), buffer);
     drop(before_edit);
     let original_uri = Url::from_file_path(&old).unwrap();
     assert!(state.vfs_file_for_url(&original_uri).is_err());
     let detached = open(&mut state, &old, "Procedure Detached()\nEndProcedure");
+    wait_for_disk(&mut state);
     let detached_id = state.open_file_uri_ids[&detached];
     let db = state.analysis_host.raw_database();
     assert!(db.source_root_input(base_db::BSL_SOURCE_ROOT).root(db).is_detached(detached_id));
     close(&mut state, detached);
     assert!(state.vfs_file_for_url(&original_uri).is_err());
     close(&mut state, uri);
+    wait_for_disk(&mut state);
     wait_for_seed(&mut state);
     assert_eq!(&*state.analysis_host.raw_database().file_text(id), updated);
     let request_id = lsp_server::RequestId::from(375);
