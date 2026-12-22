@@ -57,8 +57,8 @@ pub fn from_hir(
 /// The language part, which no member lookup sees: an `Асинх` method declaration
 /// and a `Ждать` operator. Both are syntax, so they are judged here, on the
 /// tokens of the body, and dated [`hir::min_platform::ASYNC_INTRODUCED`]. Silent
-/// where the member checks are: in a module compiled nowhere, and for `Ждать` in
-/// a statement inference walked as an uncompiled `#Если` branch.
+/// where the member checks are: in a module or a method compiled nowhere, and for
+/// `Ждать` in a statement inference walked as an uncompiled `#Если` branch.
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::PlatformMemberNewerThanMinVersion;
     if ctx.is_disabled_with_metadata(code) {
@@ -75,6 +75,9 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
     let infer = ctx.infer();
+    if infer.owner_is_dead() {
+        return;
+    }
     for token in ctx.tokens() {
         let Some(parent) = token.parent() else {
             continue;
@@ -395,6 +398,37 @@ mod tests {
         assert_eq!(server.len(), 2, "`Асинх` and `Ждать` in a server module: {server:?}");
         let nowhere = in_common_module(BODY, true);
         assert!(nowhere.is_empty(), "a module compiled nowhere cannot fail: {nowhere:?}");
+    }
+
+    /// The region is around the whole method, not inside its body: the server drops the
+    /// declaration together with its `Асинх`.
+    #[test]
+    fn a_method_no_environment_compiles_stays_silent() {
+        const METHOD: &str = "Асинх Процедура Тест() Экспорт\n    Ждать Пауза();\n    Палитра = ПолучитьОбщуюПалитруЦветовЗначковТаблицы();\nКонецПроцедуры\n";
+        const EMPTY: &str = "Асинх Процедура Пустая() Экспорт\nКонецПроцедуры\n";
+        for (condition, reported) in [
+            ("Сервер", 3),
+            ("Сервер Или ТолстыйКлиентОбычноеПриложение", 3),
+            ("ТолстыйКлиентОбычноеПриложение", 0),
+            ("Не Сервер", 0),
+            ("Сервер И Не Сервер", 0),
+        ] {
+            let messages =
+                in_common_module(&format!("#Если {condition} Тогда\n{METHOD}#КонецЕсли\n"), false);
+            assert_eq!(messages.len(), reported, "{condition}: {messages:?}");
+        }
+        let empty = in_common_module(
+            &format!("#Если ТолстыйКлиентОбычноеПриложение Тогда\n{EMPTY}#КонецЕсли\n"),
+            false,
+        );
+        assert!(empty.is_empty(), "a body without statements is excluded as well: {empty:?}");
+        let sibling = in_common_module(
+            &format!(
+                "#Если ТолстыйКлиентОбычноеПриложение Тогда\n{EMPTY}#Иначе\n{METHOD}#КонецЕсли\n"
+            ),
+            false,
+        );
+        assert_eq!(sibling.len(), 3, "the server compiles the `#Иначе` method: {sibling:?}");
     }
 
     #[test]
