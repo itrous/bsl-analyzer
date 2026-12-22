@@ -286,7 +286,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::DenyIncompleteValues, "metadata register dimension policy"),
     (DiagnosticCode::ForbiddenMetadataName, "metadata object naming policy"),
     (DiagnosticCode::MetadataObjectNameLength, "metadata object length policy"),
-    (DiagnosticCode::MissingCommonModuleMethod, "known bug: message embeds module/method names"),
+    (DiagnosticCode::MissingCommonModuleMethod, "retired code, never emitted"),
     (
         DiagnosticCode::MissingEventSubscriptionHandler,
         "metadata event subscription handler diagnostic",

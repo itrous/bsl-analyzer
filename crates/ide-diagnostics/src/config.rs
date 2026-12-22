@@ -1066,6 +1066,17 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_code_is_still_accepted() {
+        for value in [json!(false), json!(true)] {
+            let raw = json!({ "parameters": { "MissingCommonModuleMethod": value } });
+            let warnings = warnings_of(|| {
+                DiagnosticsConfig::from_project_file(&raw, Locale::En, None);
+            });
+            assert!(warnings.is_empty(), "{warnings:#?}");
+        }
+    }
+
+    #[test]
     fn known_codes_and_a_missing_section_stay_silent() {
         let raw =
             json!({ "parameters": { "LineLength": false, "MethodSize": { "maxMethodSize": 1 } } });

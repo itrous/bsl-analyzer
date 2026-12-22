@@ -583,6 +583,8 @@ mod tests {
             ("WEAVING_DIAGNOSTICS", WEAVING_DIAGNOSTICS),
             ("SUPPRESSION_DIAGNOSTICS", SUPPRESSION_DIAGNOSTICS),
             ("INFERENCE_FOLD_DIAGNOSTICS", INFERENCE_FOLD_DIAGNOSTICS),
+            // No collector emits a retired code; it is only kept valid in configurations.
+            ("retired", &[DiagnosticCode::MissingCommonModuleMethod]),
         ];
 
         let mut code_to_arrays: HashMap<DiagnosticCode, Vec<&str>> = HashMap::new();

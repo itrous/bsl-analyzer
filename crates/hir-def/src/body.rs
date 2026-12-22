@@ -734,12 +734,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         existing_binding_kind: Option<ExistingBindingKind>,
     },
 
-    MissingCommonModuleMethod {
-        module: String,
-        method: String,
-        range: R,
-    },
-
     RewriteMethodParameter {
         param_id: BindingId,
         stmt_id: StmtId,
@@ -1041,9 +1035,6 @@ impl<R> BodyDiagnostic<R> {
                     range: f(range),
                     existing_binding_kind,
                 }
-            }
-            BodyDiagnostic::MissingCommonModuleMethod { module, method, range } => {
-                BodyDiagnostic::MissingCommonModuleMethod { module, method, range: f(range) }
             }
             BodyDiagnostic::RewriteMethodParameter {
                 param_id,
@@ -1441,7 +1432,6 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::CodeAfterAsyncCall { range, .. } => *range,
             BodyDiagnostic::CommitTransactionOutsideTryCatch { range } => *range,
             BodyDiagnostic::CommonModuleAssign { range, .. } => *range,
-            BodyDiagnostic::MissingCommonModuleMethod { range, .. } => *range,
             BodyDiagnostic::RewriteMethodParameter { ident_range, .. } => *ident_range,
             BodyDiagnostic::DeletingCollectionItem { range, .. } => *range,
             BodyDiagnostic::SelfInsertion { range } => *range,

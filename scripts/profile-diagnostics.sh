@@ -101,7 +101,6 @@ DIAGNOSTICS=(
     MethodSize
     MissedRequiredParameter
     MissingCodeTryCatchEx
-    MissingCommonModuleMethod
     MissingEventSubscriptionHandler
     MissingNotifyHandler
     MissingParameterDescription
