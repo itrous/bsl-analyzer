@@ -308,6 +308,8 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
         let mut worklist_set: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
 
         let mut iterations = 0;
+        let mut widening_active = false;
+        let mut widening_iterations = 0;
         let mut converged = true;
 
         'solve: while let Some(block_idx) = worklist.pop_front() {
@@ -321,12 +323,25 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             }
 
             if iterations > self.max_iterations {
-                tracing::warn!(
-                    "Dataflow analysis exceeded max iterations ({}), returning partial solution",
-                    self.max_iterations
-                );
-                converged = false;
-                break;
+                if self.inflationary_join {
+                    widening_active = true;
+                    widening_iterations += 1;
+                    if widening_iterations > self.max_iterations {
+                        tracing::warn!(
+                            "Dataflow analysis exceeded max widening iterations ({}), returning partial solution",
+                            self.max_iterations
+                        );
+                        converged = false;
+                        break;
+                    }
+                } else {
+                    tracing::warn!(
+                        "Dataflow analysis exceeded max iterations ({}), returning partial solution",
+                        self.max_iterations
+                    );
+                    converged = false;
+                    break;
+                }
             }
 
             let has_predecessors = self.cfg.incoming_edges(block_idx).next().is_some();
@@ -386,7 +401,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 }
             };
 
-            if self.inflationary_join && widening_nodes.contains(&block_idx) {
+            if widening_active && widening_nodes.contains(&block_idx) {
                 if let Some(old_in) = self.block_in.get(&block_idx) {
                     if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
                         converged = false;

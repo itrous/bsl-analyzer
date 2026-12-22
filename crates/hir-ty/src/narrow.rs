@@ -490,12 +490,17 @@ pub(crate) struct NarrowingTransfer<'db> {
     /// Module-level and application-module exported `Перем` variables invalidated by any
     /// mutating call or `Выполнить` (filtered per compilation-environment class).
     call_mutable_module_vars: Vec<Name>,
-    /// Statements containing a non-constructor, non-guard call or `Выполнить` that can mutate
-    /// module state.
+    /// Statements containing a non-constructor, non-guard call or `Выполнить` that invalidates
+    /// narrowed module variables.
     module_mutating_stmts: FxHashSet<StmtIdx>,
-    /// Header expressions containing a call that may mutate module/caller state (excludes
-    /// constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    /// Header expressions containing a non-constructor, non-guard call that invalidates narrowed
+    /// module variables.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Statements containing `Выполнить` or a call that may mutate module/caller state (excludes
+    /// constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    not_undefined_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may mutate module/caller state.
+    not_undefined_mutating_headers: FxHashSet<ExprIdx>,
     /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
     preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
@@ -526,6 +531,8 @@ impl<'db> NarrowingTransfer<'db> {
             call_mutable_module_vars: Vec::new(),
             module_mutating_stmts: FxHashSet::default(),
             module_mutating_headers: FxHashSet::default(),
+            not_undefined_mutating_stmts: FxHashSet::default(),
+            not_undefined_mutating_headers: FxHashSet::default(),
             preproc_decisions: FxHashMap::default(),
             syntactic_property_outputs: true,
         }
@@ -613,6 +620,8 @@ impl<'db> NarrowingTransfer<'db> {
         self.header_rebound = call_rebound.headers;
         self.module_mutating_stmts = call_rebound.module_mutating_stmts;
         self.module_mutating_headers = call_rebound.module_mutating_headers;
+        self.not_undefined_mutating_stmts = call_rebound.not_undefined_mutating_stmts;
+        self.not_undefined_mutating_headers = call_rebound.not_undefined_mutating_headers;
         self.syntactic_property_outputs = false;
         self
     }
@@ -961,17 +970,22 @@ impl<'db> NarrowingTransfer<'db> {
         if !self.call_mutable_module_vars.is_empty()
             && self.module_mutating_stmts.contains(&stmt_idx)
         {
+            let opaque = NarrowValue::Opaque(Box::new([]));
             for name in &self.call_mutable_module_vars {
-                self.set_and_notify(
-                    state,
-                    name.clone(),
-                    NarrowValue::Opaque(Box::new([])),
-                    on_change,
-                    on_kill_not_undefined,
-                );
+                if state.narrowed.get(name) != Some(&opaque) {
+                    on_change(name, &opaque);
+                    state.narrowed.insert(name.clone(), opaque.clone());
+                }
             }
         }
-        if !self.by_ref_params.is_empty() && self.module_mutating_stmts.contains(&stmt_idx) {
+        if (!self.call_mutable_module_vars.is_empty() || !self.by_ref_params.is_empty())
+            && self.not_undefined_mutating_stmts.contains(&stmt_idx)
+        {
+            for name in &self.call_mutable_module_vars {
+                if state.not_undefined.remove(name) {
+                    on_kill_not_undefined(name);
+                }
+            }
             for param in &self.by_ref_params {
                 if state.not_undefined.remove(param) {
                     on_kill_not_undefined(param);
@@ -1127,12 +1141,15 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             && self.module_mutating_headers.contains(&expr_id.to_idx())
         {
             for name in &self.call_mutable_module_vars {
-                self.forget_folded(&mut new_state, name.clone());
+                new_state.narrowed.insert(name.clone(), NarrowValue::Opaque(Box::new([])));
             }
         }
-        if !self.by_ref_params.is_empty()
-            && self.module_mutating_headers.contains(&expr_id.to_idx())
+        if (!self.call_mutable_module_vars.is_empty() || !self.by_ref_params.is_empty())
+            && self.not_undefined_mutating_headers.contains(&expr_id.to_idx())
         {
+            for name in &self.call_mutable_module_vars {
+                new_state.not_undefined.remove(name);
+            }
             for param in &self.by_ref_params {
                 new_state.not_undefined.remove(param);
             }
@@ -1471,12 +1488,16 @@ pub struct NarrowSolution {
     /// killed by an earlier root of the same loop entry.
     header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
     rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
-    /// Calls that may mutate caller-owned state aliased by a by-reference parameter (even when
-    /// the aliased module/application variable is never named in this body).
-    by_ref_mutating_calls: FxHashSet<ExprIdx>,
+    /// Per call expression, direct argument-rebound names (excluding indirect module-mutating
+    /// calls) used when checking `not_undefined` hazards within a single expression tree.
+    arg_rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Calls that may mutate module/caller state (excludes constructors, unshadowed guard
+    /// built-ins, and pure state-free platform globals).
+    not_undefined_mutating_calls: FxHashSet<ExprIdx>,
     shadowed_guards: FxHashSet<Name>,
     by_ref_params: FxHashSet<Name>,
     own_module_vars: FxHashSet<Name>,
+    call_mutable_module_vars: FxHashSet<Name>,
     syntactic_property_outputs: bool,
 }
 
@@ -1485,8 +1506,9 @@ impl NarrowSolution {
         transfer: &NarrowingTransfer<'_>,
         body: &Body,
         result: dataflow::DataflowResult<NarrowState>,
-        arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
+        arg_rebound_calls_by_expr: &FxHashMap<ExprIdx, Vec<Name>>,
         module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+        not_undefined_mutating_calls_by_node: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     ) -> Self {
         let mut stmt_pos = FxHashMap::default();
         let mut block_deltas = FxHashMap::default();
@@ -1494,7 +1516,7 @@ impl NarrowSolution {
         let mut block_not_undefined_kills = FxHashMap::default();
         let mut header_not_undefined_kills = FxHashMap::default();
         let mut rebound_call_sets: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
-        let mut by_ref_mutating_calls: FxHashSet<ExprIdx> = FxHashSet::default();
+        let mut not_undefined_mutating_calls: FxHashSet<ExprIdx> = FxHashSet::default();
         for (node, vertex) in result.cfg().vertices() {
             let Some(block_in) = result.block_in(node) else {
                 continue;
@@ -1512,9 +1534,9 @@ impl NarrowSolution {
                     }
                 }
             }
-            if !transfer.by_ref_params.is_empty() {
-                if let Some(calls) = module_mutating_calls.get(&node) {
-                    by_ref_mutating_calls.extend(calls.iter().copied());
+            if !transfer.by_ref_params.is_empty() || !transfer.call_mutable_module_vars.is_empty() {
+                if let Some(calls) = not_undefined_mutating_calls_by_node.get(&node) {
+                    not_undefined_mutating_calls.extend(calls.iter().copied());
                 }
             }
             match vertex {
@@ -1580,12 +1602,16 @@ impl NarrowSolution {
                 _ => {}
             }
         }
-        for (&call, names) in arg_rebound_calls {
+        for (&call, names) in arg_rebound_calls_by_expr {
             rebound_call_sets.entry(call).or_default().extend(names.iter().cloned());
         }
         let rebound_calls = rebound_call_sets
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect::<Vec<_>>().into_boxed_slice()))
+            .collect();
+        let arg_rebound_calls = arg_rebound_calls_by_expr
+            .iter()
+            .map(|(&k, v)| (k, v.clone().into_boxed_slice()))
             .collect();
         Self {
             result,
@@ -1595,7 +1621,8 @@ impl NarrowSolution {
             block_not_undefined_kills,
             header_not_undefined_kills,
             rebound_calls,
-            by_ref_mutating_calls,
+            arg_rebound_calls,
+            not_undefined_mutating_calls,
             shadowed_guards: transfer.shadowed_guard_callees.clone(),
             by_ref_params: transfer.by_ref_params.clone(),
             own_module_vars: transfer
@@ -1603,6 +1630,7 @@ impl NarrowSolution {
                 .iter()
                 .map(|norm| Name::new(norm.as_str()))
                 .collect(),
+            call_mutable_module_vars: transfer.call_mutable_module_vars.iter().cloned().collect(),
             syntactic_property_outputs: transfer.syntactic_property_outputs,
         }
     }
@@ -1789,21 +1817,29 @@ impl NarrowSolution {
                 }
             }
         }
-        for (call, names) in other.rebound_calls {
-            match self.rebound_calls.entry(call) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(names);
-                }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    let mut set: FxHashSet<Name> = slot.get().iter().cloned().collect();
-                    set.extend(names.iter().cloned());
-                    *slot.get_mut() = set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+        fn merge_call_name_maps(
+            dst: &mut FxHashMap<ExprIdx, Box<[Name]>>,
+            src: FxHashMap<ExprIdx, Box<[Name]>>,
+        ) {
+            for (call, names) in src {
+                match dst.entry(call) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(names);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let mut set: FxHashSet<Name> = slot.get().iter().cloned().collect();
+                        set.extend(names.iter().cloned());
+                        *slot.get_mut() = set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+                    }
                 }
             }
         }
-        self.by_ref_mutating_calls.extend(other.by_ref_mutating_calls);
+        merge_call_name_maps(&mut self.rebound_calls, other.rebound_calls);
+        merge_call_name_maps(&mut self.arg_rebound_calls, other.arg_rebound_calls);
+        self.not_undefined_mutating_calls.extend(other.not_undefined_mutating_calls);
         self.by_ref_params.extend(other.by_ref_params);
         self.own_module_vars.extend(other.own_module_vars);
+        self.call_mutable_module_vars.extend(other.call_mutable_module_vars);
         self.result.join_with(&other.result);
     }
 
@@ -2015,30 +2051,7 @@ fn preproc_decision_classes(
         .collect()
 }
 
-/// Solves `cfg` with exact joins first so every converging graph retains its exact fixed point;
-/// falls back to retreating-edge inflationary widening only if non-monotone guard complements
-/// prevent convergence.
-fn solve_narrow_pass(
-    cfg: &Arc<cfg::ControlFlowGraph>,
-    body: &Body,
-    transfer: NarrowingTransfer<'_>,
-    initial: NarrowState,
-    body_clone_ns: &mut u128,
-) -> Option<dataflow::DataflowResult<NarrowState>> {
-    let run =
-        |inflationary_join: bool, transfer: NarrowingTransfer<'_>, body_clone_ns: &mut u128| {
-            let clone_start = Instant::now();
-            let body_cloned = body.clone();
-            *body_clone_ns += clone_start.elapsed().as_nanos();
-            let mut solver = dataflow::DataflowSolver::new(Arc::clone(cfg), body_cloned, transfer);
-            solver.set_bottom_factory(NarrowState::unreachable_bottom);
-            solver.set_inflationary_join(inflationary_join);
-            solver.set_initial_state(initial.clone());
-            solver.solve().filter(|r| r.converged())
-        };
-    run(false, transfer.clone(), body_clone_ns).or_else(|| run(true, transfer, body_clone_ns))
-}
-
+#[allow(clippy::too_many_arguments)]
 fn solve_narrow_solution(
     cfg: Arc<cfg::ControlFlowGraph>,
     body: &Body,
@@ -2050,6 +2063,7 @@ fn solve_narrow_solution(
     ),
     arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
     module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    not_undefined_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     body_clone_ns: &mut u128,
 ) -> Option<NarrowSolution> {
     let (possible_env, server_true, server_false) = env_modes;
@@ -2061,13 +2075,21 @@ fn solve_narrow_solution(
     let classes = preproc_decision_classes(&cfg, body, possible_env, server_true, server_false);
     if classes.is_empty() {
         let fold_transfer = transfer.clone();
-        let result = solve_narrow_pass(&cfg, body, transfer, initial, body_clone_ns)?;
+        let clone_start = Instant::now();
+        let body_cloned = body.clone();
+        *body_clone_ns += clone_start.elapsed().as_nanos();
+        let mut solver = dataflow::DataflowSolver::new(cfg, body_cloned, transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
+        solver.set_initial_state(initial);
+        let result = solver.solve().filter(|r| r.converged())?;
         return Some(NarrowSolution::new(
             &fold_transfer,
             body,
             result,
             arg_rebound_calls,
             module_mutating_calls,
+            not_undefined_mutating_calls,
         ));
     }
     let mut merged: Option<NarrowSolution> = None;
@@ -2079,14 +2101,22 @@ fn solve_narrow_solution(
         );
         let class_transfer = transfer.clone().with_preproc_decisions(decisions, &class_locals);
         let fold_transfer = class_transfer.clone();
-        let part_result =
-            solve_narrow_pass(&cfg, body, class_transfer, initial.clone(), body_clone_ns)?;
+        let clone_start = Instant::now();
+        let body_cloned = body.clone();
+        *body_clone_ns += clone_start.elapsed().as_nanos();
+        let mut solver =
+            dataflow::DataflowSolver::new(Arc::clone(&cfg), body_cloned, class_transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
+        solver.set_initial_state(initial.clone());
+        let part_result = solver.solve().filter(|r| r.converged())?;
         let part = NarrowSolution::new(
             &fold_transfer,
             body,
             part_result,
             arg_rebound_calls,
             module_mutating_calls,
+            not_undefined_mutating_calls,
         );
         match &mut merged {
             Some(acc) => acc.join_with(part),
@@ -2112,6 +2142,7 @@ pub fn narrow_body(
         body,
         transfer,
         (None, st, sf),
+        &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
         &mut body_clone_ns,
@@ -2205,6 +2236,7 @@ pub fn narrow_query(
     )?;
     let arg_rebound_calls = call_rebound.arg_calls.clone();
     let module_mutating_calls = call_rebound.module_mutating_calls.clone();
+    let not_undefined_mutating_calls = call_rebound.not_undefined_mutating_calls.clone();
     let transfer = NarrowingTransfer::new(db, base_types)
         .with_cfg_metadata(&cfg, body)
         .with_expr_types(infer_routed.expr_types())
@@ -2222,6 +2254,7 @@ pub fn narrow_query(
         env_modes,
         &arg_rebound_calls,
         &module_mutating_calls,
+        &not_undefined_mutating_calls,
         &mut body_clone_ns,
     );
     let solve_ns = solve_start.elapsed().as_nanos().saturating_sub(body_clone_ns);
@@ -2484,21 +2517,31 @@ struct CallRebound {
     headers: FxHashMap<ExprIdx, Box<[Name]>>,
     /// Per call expression, argument-rebound names for intra-expression invalidation.
     arg_calls: FxHashMap<ExprIdx, Vec<Name>>,
-    /// Per CFG vertex, calls that may mutate module/caller state (excludes constructors,
-    /// unshadowed guard built-ins, and pure state-free platform globals).
+    /// Per CFG vertex, non-constructor/non-guard calls that invalidate narrowed module variables
+    /// (resolved per compilation-environment class in `NarrowSolution::new`).
     module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
-    /// Statements containing `Выполнить` or a call that may mutate module/caller state.
+    /// Statements containing a non-constructor, non-guard call or `Выполнить`.
     module_mutating_stmts: FxHashSet<StmtIdx>,
-    /// Header expressions containing a call that may mutate module/caller state.
+    /// Header expressions containing a non-constructor, non-guard call.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Per CFG vertex, calls that may mutate module/caller state for `not_undefined` facts
+    /// (excludes constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    not_undefined_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    /// Statements containing `Выполнить` or a call that may invalidate `not_undefined` on
+    /// module variables / by-ref parameters.
+    not_undefined_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may invalidate `not_undefined` on module
+    /// variables / by-ref parameters.
+    not_undefined_mutating_headers: FxHashSet<ExprIdx>,
 }
 
 /// The names a call in each evaluation point, or `Выполнить`, may write back.
 ///
 /// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
 /// ask: a `Знач` parameter and a constructor argument are not writes. For module-level `Перем`
-/// variables and by-reference parameters, any non-constructor, non-guard, non-pure-platform-global
-/// call can also overwrite module/caller state without naming the variable as an argument.
+/// variables, any non-constructor, non-guard call can overwrite narrowed module state; for
+/// `not_undefined` facts on module variables and by-reference parameters, pure state-free
+/// platform globals are additionally exempted.
 #[allow(clippy::too_many_arguments)]
 fn call_rebound_names(
     db: &dyn HirDatabase,
@@ -2518,8 +2561,8 @@ fn call_rebound_names(
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
 
-    let track_mutating_calls =
-        !module_vars.is_empty() || body.params().any(|p| !body.binding(p).is_val);
+    let has_module_vars = !module_vars.is_empty();
+    let track_mutating_calls = has_module_vars || body.params().any(|p| !body.binding(p).is_val);
     let mut call_bindings: FxHashMap<ExprId, Option<&crate::infer::CallArgBinding>> =
         FxHashMap::default();
     if track_mutating_calls {
@@ -2558,10 +2601,12 @@ fn call_rebound_names(
 
     let mut arg_call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
     let mut module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> = FxHashMap::default();
+    let mut not_undefined_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> =
+        FxHashMap::default();
     let mut names_at = |point: EvalPoint,
                         roots: &[&hir_def::body::events::EvalRoot],
                         exec: bool|
-     -> (Box<[Name]>, bool) {
+     -> (Box<[Name]>, bool, bool) {
         let mut names: FxHashSet<Name> = FxHashSet::default();
         for def in defs.writes_at_point(point) {
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
@@ -2577,9 +2622,13 @@ fn call_rebound_names(
                 }
             }
         }
-        let mut has_mutating = false;
+        let mut has_module_mutating = false;
+        let mut has_not_undefined_mutating = false;
         if track_mutating_calls {
-            has_mutating = exec;
+            if has_module_vars {
+                has_module_mutating = exec;
+            }
+            has_not_undefined_mutating = exec;
             let owner_node = match point {
                 EvalPoint::Stmt(s) => stmt_to_node.get(&s.to_idx()).copied(),
                 EvalPoint::Header(h) => header_to_node.get(&h.to_idx()).copied(),
@@ -2588,23 +2637,37 @@ fn call_rebound_names(
                 for c in root.calls.iter() {
                     if matches!(body.expr(c.call), Expr::New { .. })
                         || is_unshadowed_guard_call(body, c.call, shadowed_guards)
-                        || is_pure_platform_global_call(
-                            body,
-                            c.call,
-                            &call_bindings,
-                            shadowed_pure_globals,
-                        )
                     {
                         continue;
                     }
-                    has_mutating = true;
-                    if let Some(node) = owner_node {
-                        module_mutating_calls.entry(node).or_default().push(c.call.to_idx());
+                    if has_module_vars {
+                        has_module_mutating = true;
+                        if let Some(node) = owner_node {
+                            module_mutating_calls.entry(node).or_default().push(c.call.to_idx());
+                        }
+                    }
+                    if !is_pure_platform_global_call(
+                        body,
+                        c.call,
+                        &call_bindings,
+                        shadowed_pure_globals,
+                    ) {
+                        has_not_undefined_mutating = true;
+                        if let Some(node) = owner_node {
+                            not_undefined_mutating_calls
+                                .entry(node)
+                                .or_default()
+                                .push(c.call.to_idx());
+                        }
                     }
                 }
             }
         }
-        (names.into_iter().collect::<Vec<_>>().into_boxed_slice(), has_mutating)
+        (
+            names.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+            has_module_mutating,
+            has_not_undefined_mutating,
+        )
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
@@ -2613,7 +2676,7 @@ fn call_rebound_names(
         }
         let stmt_roots: Vec<_> =
             events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
-        let (names, mutates_module) =
+        let (names, mutates_module, mutates_not_undefined) =
             names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
         if !names.is_empty() {
             rebound.stmts.insert(events.stmt.to_idx(), names);
@@ -2621,22 +2684,30 @@ fn call_rebound_names(
         if mutates_module {
             rebound.module_mutating_stmts.insert(events.stmt.to_idx());
         }
+        if mutates_not_undefined {
+            rebound.not_undefined_mutating_stmts.insert(events.stmt.to_idx());
+        }
         for root in events.roots.iter() {
             if !matches!(root.point, EvalPoint::Header(_)) {
                 continue;
             }
-            let (names, mutates_module) = names_at(root.point, &[root], false);
+            let (names, mutates_module, mutates_not_undefined) =
+                names_at(root.point, &[root], false);
             if !names.is_empty() {
                 rebound.headers.insert(root.root.to_idx(), names);
             }
             if mutates_module {
                 rebound.module_mutating_headers.insert(root.root.to_idx());
             }
+            if mutates_not_undefined {
+                rebound.not_undefined_mutating_headers.insert(root.root.to_idx());
+            }
         }
     }
     rebound.arg_calls =
         arg_call_map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     rebound.module_mutating_calls = module_mutating_calls;
+    rebound.not_undefined_mutating_calls = not_undefined_mutating_calls;
     Some(rebound)
 }
 
@@ -2850,11 +2921,23 @@ fn expr_rebound_before_read(
     name: &Name,
     result: &NarrowSolution,
 ) -> bool {
+    expr_rebound_before_read_with(body, stmt, root, expr_idx, name, result, &result.rebound_calls)
+}
+
+fn expr_rebound_before_read_with(
+    body: &Body,
+    stmt: Option<StmtIdx>,
+    root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    result: &NarrowSolution,
+    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
+) -> bool {
     let folded = fold_name(name);
     let node_rebinds = |node: ExprIdx| {
         (result.syntactic_property_outputs && expression_writes_property_output(body, node, name))
-            || (!result.rebound_calls.is_empty()
-                && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
+            || (!rebound_calls.is_empty()
+                && expression_holds_rebound_call(body, node, &folded, rebound_calls))
     };
     expr_hazard_before_read(
         body,
@@ -3985,37 +4068,64 @@ impl NarrowExprIndex {
         if !lone_undefined_flow {
             return false;
         }
-        if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
+        if expr_rebound_before_read_with(
+            body,
+            stmt,
+            root,
+            expr_idx,
+            name,
+            result,
+            &result.arg_rebound_calls,
+        ) {
             return false;
         }
         let folded = fold_name(name);
         let is_by_ref = result.by_ref_params.contains(&folded);
         let is_own_module = result.own_module_vars.contains(&folded);
+        let is_call_mutable_module = result.call_mutable_module_vars.contains(&folded);
+        if (is_by_ref || is_call_mutable_module)
+            && !result.not_undefined_mutating_calls.is_empty()
+            && expr_hazard_before_read(
+                body,
+                stmt,
+                root,
+                expr_idx,
+                name,
+                &result.shadowed_guards,
+                &|node| {
+                    expression_holds_call_in_set(body, node, &result.not_undefined_mutating_calls)
+                },
+            )
+        {
+            return false;
+        }
         if is_by_ref || is_own_module {
-            if is_by_ref
-                && !result.by_ref_mutating_calls.is_empty()
-                && expr_hazard_before_read(
-                    body,
-                    stmt,
-                    root,
-                    expr_idx,
-                    name,
-                    &result.shadowed_guards,
-                    &|node| expression_holds_call_in_set(body, node, &result.by_ref_mutating_calls),
-                )
-            {
-                return false;
-            }
             if result.by_ref_params.iter().any(|alias| {
                 alias != &folded
-                    && expr_rebound_before_read(body, stmt, root, expr_idx, alias, result)
+                    && expr_rebound_before_read_with(
+                        body,
+                        stmt,
+                        root,
+                        expr_idx,
+                        alias,
+                        result,
+                        &result.arg_rebound_calls,
+                    )
             }) {
                 return false;
             }
             if is_by_ref
                 && result.own_module_vars.iter().any(|alias| {
                     alias != &folded
-                        && expr_rebound_before_read(body, stmt, root, expr_idx, alias, result)
+                        && expr_rebound_before_read_with(
+                            body,
+                            stmt,
+                            root,
+                            expr_idx,
+                            alias,
+                            result,
+                            &result.arg_rebound_calls,
+                        )
                 })
             {
                 return false;
@@ -6625,7 +6735,14 @@ mod branch_guard_tests {
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
         solver.set_initial_state(initial);
         let df = solver.solve().filter(|r| r.converged()).expect("converged");
-        NarrowSolution::new(&fold_transfer, body, df, &FxHashMap::default(), &FxHashMap::default())
+        NarrowSolution::new(
+            &fold_transfer,
+            body,
+            df,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
     }
 
     #[test]

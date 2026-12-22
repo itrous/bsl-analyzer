@@ -1053,3 +1053,99 @@ fn pure_platform_global_does_not_invalidate_by_ref_param_when_module_var_is_also
 ",
     );
 }
+
+#[test]
+fn oscillating_second_loop_does_not_widen_earlier_or_later_converging_nested_loop() {
+    // Converging nested loop BEFORE an independent oscillating swap loop.
+    let before_code = "\
+Перем Позиция;
+Процедура Тест()
+    Позиция = Неопределено;
+    Для Счетчик = 1 По 3 Цикл
+        Если Позиция <> Неопределено Тогда
+            Для Шаг = 1 По 2 Цикл
+                Результат = Лев(\"abc\", Позиция);
+                Позиция = 2;
+            КонецЦикла;
+        КонецЕсли;
+        Позиция = 1;
+    КонецЦикла;
+    Х = Неопределено;
+    У = 1;
+    Для Номер = 1 По 3 Цикл
+        Если Х = Неопределено Тогда Прервать; КонецЕсли;
+        Если ТипЗнч(У) = Тип(\"Число\") Тогда Прервать; КонецЕсли;
+        Врем = Х;
+        Х = У;
+        У = Врем;
+    КонецЦикла;
+КонецПроцедуры
+";
+    let (db, file) = setup(before_code);
+    let diags = ide_diagnostics::file_diagnostics(&db, file, &DiagnosticsConfig::all_enabled());
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::PossiblyUndefinedValue),
+        "earlier converging nested loop must not widen due to later oscillating loop: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "earlier converging nested loop must not report TypeMismatch: {diags:?}"
+    );
+
+    // Oscillating swap loop BEFORE a converging nested loop.
+    let after_code = "\
+Перем Позиция;
+Процедура Тест()
+    Х = Неопределено;
+    У = 1;
+    Для Номер = 1 По 3 Цикл
+        Если Х = Неопределено Тогда Прервать; КонецЕсли;
+        Если ТипЗнч(У) = Тип(\"Число\") Тогда Прервать; КонецЕсли;
+        Врем = Х;
+        Х = У;
+        У = Врем;
+    КонецЦикла;
+    Позиция = Неопределено;
+    Для Счетчик = 1 По 3 Цикл
+        Если Позиция <> Неопределено Тогда
+            Для Шаг = 1 По 2 Цикл
+                Результат = Лев(\"abc\", Позиция);
+                Позиция = 2;
+            КонецЦикла;
+        КонецЕсли;
+        Позиция = 1;
+    КонецЦикла;
+КонецПроцедуры
+";
+    let (db, file) = setup(after_code);
+    let diags = ide_diagnostics::file_diagnostics(&db, file, &DiagnosticsConfig::all_enabled());
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::PossiblyUndefinedValue),
+        "later converging nested loop must not widen due to earlier oscillating loop: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "later converging nested loop must not report TypeMismatch: {diags:?}"
+    );
+}
+
+#[test]
+fn pure_call_assigned_to_by_ref_alias_keeps_clearing_narrowed_module_var() {
+    assert_silent(
+        "\
+Перем Буфер;
+
+Процедура Проверить(Позиция)
+    Если Буфер = Неопределено Тогда
+        Позиция = СтрДлина(\"abc\");
+        Результат = Лев(\"abc\", Буфер);
+    КонецЕсли;
+КонецПроцедуры
+
+Процедура Запуск() Экспорт
+    Буфер = Неопределено;
+    Проверить(Буфер);
+КонецПроцедуры
+",
+    );
+}
