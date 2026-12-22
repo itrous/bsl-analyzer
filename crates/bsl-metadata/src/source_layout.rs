@@ -537,6 +537,142 @@ pub fn is_vendor_support_path(path: &Path) -> bool {
     )
 }
 
+/// Candidate relative descriptor paths (Designer first, then EDT) and per-segment match
+/// modes for a top-level metadata object in `collection_dir`.
+pub fn metadata_descriptor_relative_paths(
+    collection_dir: &str,
+    name: &str,
+) -> Vec<(PathBuf, Vec<bsl_conventions::SegmentMatch>)> {
+    use bsl_conventions::SegmentMatch as M;
+    vec![
+        (
+            PathBuf::from(collection_dir)
+                .join(format!("{name}.{}", bsl_conventions::XML_EXTENSION)),
+            vec![M::Ci, M::StemExactExtCi],
+        ),
+        (
+            PathBuf::from(collection_dir)
+                .join(name)
+                .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
+            vec![M::Ci, M::Exact, M::StemExactExtCi],
+        ),
+    ]
+}
+
+/// Candidate relative descriptor paths (Designer first, then EDT) for a (possibly nested)
+/// subsystem chain `["Parent", ..., "Leaf"]`.
+pub fn subsystem_descriptor_relative_paths(
+    chain: &[&str],
+) -> Vec<(PathBuf, Vec<bsl_conventions::SegmentMatch>)> {
+    use bsl_conventions::SegmentMatch as M;
+    let Some((&leaf, ancestors)) = chain.split_last() else {
+        return Vec::new();
+    };
+    let mut designer_path = PathBuf::new();
+    let mut designer_modes = Vec::with_capacity(chain.len() * 2);
+    for ancestor in ancestors {
+        designer_path.push("Subsystems");
+        designer_path.push(ancestor);
+        designer_modes.extend([M::Ci, M::Exact]);
+    }
+    designer_path.push("Subsystems");
+    designer_path.push(format!("{leaf}.{}", bsl_conventions::XML_EXTENSION));
+    designer_modes.extend([M::Ci, M::StemExactExtCi]);
+
+    let mut edt_path = PathBuf::new();
+    let mut edt_modes = Vec::with_capacity(chain.len() * 2 + 1);
+    for ancestor in ancestors {
+        edt_path.push("Subsystems");
+        edt_path.push(ancestor);
+        edt_modes.extend([M::Ci, M::Exact]);
+    }
+    edt_path.push("Subsystems");
+    edt_path.push(leaf);
+    edt_path.push(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
+    edt_modes.extend([M::Ci, M::Exact, M::StemExactExtCi]);
+
+    vec![(designer_path, designer_modes), (edt_path, edt_modes)]
+}
+
+/// Byte span of the declared object name inside a Designer `.xml` (`<Properties><Name>…</Name>`)
+/// or EDT `.mdo` (direct child `<name>…</name>` of the root element) descriptor.
+pub fn find_descriptor_name_byte_range(text: &str, name: &str) -> Option<(usize, usize)> {
+    use crate::xml_parser::helpers::{
+        find_child, find_mdo_element, is_edt_mdclass_root, parse_xml,
+    };
+
+    // `parse_xml` strips a leading UTF-8 BOM, so `roxmltree` byte ranges are relative to `xml`.
+    let bom_len = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let xml = &text[bom_len..];
+
+    let span_from_element = |elem: roxmltree::Node<'_, '_>| -> Option<(usize, usize)> {
+        let mut combined = String::new();
+        for child in elem.children().filter(|c| c.is_text()) {
+            combined.push_str(child.text()?);
+        }
+        if !stdx::case::eq_ignore_case(combined.trim(), name) {
+            return None;
+        }
+        // Derive the inner raw slice from the element's own range rather than
+        // `child.range()`, because `roxmltree` merges adjacent text/CDATA tokens
+        // into one text node whose `range()` covers only the first token.
+        let elem_range = elem.range();
+        let elem_slice = xml.get(elem_range.clone())?;
+        let open_end = elem_slice.find('>')? + 1;
+        let close_start = elem_slice.rfind("</")?;
+        if open_end >= close_start {
+            return None;
+        }
+        let mut raw_start = elem_range.start + open_end;
+        let mut raw_end = elem_range.start + close_start;
+        let mut raw_slice = xml.get(raw_start..raw_end)?;
+        let leading = raw_slice.len() - raw_slice.trim_start().len();
+        let trailing = raw_slice.len() - raw_slice.trim_end().len();
+        raw_start += leading;
+        raw_end = raw_end.checked_sub(trailing)?;
+        if raw_start >= raw_end {
+            return None;
+        }
+        raw_slice = xml.get(raw_start..raw_end)?;
+        // Unwrap a single whole-value CDATA section (`<![CDATA[...]]>`) without
+        // disturbing mixed `text<![CDATA[...]]>` or multiple CDATA sections.
+        if let Some(inner) = raw_slice.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>"))
+        {
+            if !inner.contains("]]>") {
+                let inner_lead = inner.len() - inner.trim_start().len();
+                let inner_trail = inner.len() - inner.trim_end().len();
+                let s = raw_start + "<![CDATA[".len() + inner_lead;
+                let e = raw_end - "]]>".len() - inner_trail;
+                if s < e {
+                    raw_start = s;
+                    raw_end = e;
+                }
+            }
+        }
+        Some((bom_len + raw_start, bom_len + raw_end))
+    };
+
+    if let Ok(doc) = parse_xml(text) {
+        let root = doc.root_element();
+        if is_edt_mdclass_root(root) {
+            return find_child(root, "name").and_then(span_from_element);
+        }
+        if let Some(mdo) = find_mdo_element(&doc) {
+            if let Some(props) = find_child(mdo, "Properties") {
+                return find_child(props, "Name").and_then(span_from_element);
+            }
+        }
+    }
+
+    // Fallback for bare Designer XML snippets without a full `<MetaDataObject>` wrapper.
+    text.match_indices(name).find_map(|(idx, matched)| {
+        let end = idx.checked_add(matched.len())?;
+        let before = text.get(..idx)?.trim_end();
+        let after = text.get(end..)?.trim_start();
+        (before.ends_with("<Name>") && after.starts_with("</Name>")).then_some((idx, end))
+    })
+}
+
 /// Whether `ext` is an EDT metadata file extension (excluding `.bsl`).
 pub fn is_edt_metadata_extension(ext: &str) -> bool {
     [
@@ -1278,5 +1414,31 @@ mod tests {
             Path::new("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Ext/ObjectModule.bsl");
         assert_eq!(rebase_module_path_for_format(edt, SourceFormat::Designer), designer);
         assert_eq!(rebase_module_path_for_format(designer, SourceFormat::Edt), edt);
+    }
+
+    #[test]
+    fn descriptor_name_range_handles_bom_char_refs_and_cdata() {
+        let bom_des = "\u{feff}<MetaDataObject><Role><Properties><Name>Admin</Name></Properties></Role></MetaDataObject>";
+        let i = bom_des.find("Admin").unwrap();
+        assert_eq!(find_descriptor_name_byte_range(bom_des, "Admin"), Some((i, i + 5)));
+
+        let bom_edt = "\u{feff}<mdclass:Role xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\"><name>Админ</name></mdclass:Role>";
+        let j = bom_edt.find("Админ").unwrap();
+        assert_eq!(find_descriptor_name_byte_range(bom_edt, "Админ"), Some((j, j + "Админ".len())));
+
+        let char_ref = r#"<m:Role xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>&#x78;</name></m:Role>"#;
+        let k = char_ref.find("&#x78;").unwrap();
+        assert_eq!(find_descriptor_name_byte_range(char_ref, "x"), Some((k, k + 6)));
+
+        let cdata = r#"<m:Role xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name> <![CDATA[Admin]]> </name></m:Role>"#;
+        let c = cdata.find("Admin").unwrap();
+        assert_eq!(find_descriptor_name_byte_range(cdata, "Admin"), Some((c, c + 5)));
+
+        let mixed = r#"<m:Role xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Ad<![CDATA[min]]></name></m:Role>"#;
+        let (ms, me) = find_descriptor_name_byte_range(mixed, "Admin").unwrap();
+        assert_eq!(&mixed[ms..me], "Ad<![CDATA[min]]>");
+
+        // BSL case-insensitivity matches declared Cyrillic casing.
+        assert_eq!(find_descriptor_name_byte_range(bom_edt, "админ"), Some((j, j + "Админ".len())));
     }
 }

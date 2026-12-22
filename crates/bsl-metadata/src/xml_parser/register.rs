@@ -99,7 +99,11 @@ pub(crate) fn parse_register_xml_with_options(
                         .name(dim_name)
                         .deny_incomplete_values(child_bool(child, "denyIncompleteValues"))
                         .master(child_bool(child, "master"))
-                        .indexing(child_text(child, "indexing").unwrap_or("").to_string())
+                        .indexing(match find_child(child, "indexing") {
+                            Some(node) => node.text().map(str::trim).unwrap_or("").to_string(),
+                            None if is_own => "DontIndex".to_string(),
+                            None => String::new(),
+                        })
                         .balance(balance)
                         .build();
                     if let Some(t) = find_child(child, "type") {
@@ -447,11 +451,63 @@ mod tests {
     fn edt_information_register_default_write_mode_matches_in_full_and_semantic_loads() {
         let xml = r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000010">
             <name>КурсыВалют</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000011">
+                <name>Валюта</name>
+                <type><types>CatalogRef.Валюты</types></type>
+            </dimensions>
         </mdclass:InformationRegister>"#;
         let full = parse_information_register_xml(xml).unwrap();
         let semantic =
             parse_register_xml_with_options(xml, MdoType::InformationRegister, false).unwrap();
         assert_eq!(full.recorder_subordination(), Some(false));
         assert_eq!(semantic.recorder_subordination(), Some(false));
+        assert_eq!(full.periodicity(), Some(RegisterPeriodicity::Nonperiodical));
+        assert_eq!(full.dimensions()[0].indexing(), "DontIndex");
+    }
+
+    #[test]
+    fn edt_all_four_register_kinds_match_designer_semantics() {
+        let info_edt = r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000021">
+            <name>Цены</name>
+            <informationRegisterPeriodicity>Day</informationRegisterPeriodicity>
+            <writeMode>RecorderSubordinate</writeMode>
+            <enableTotalsSliceLast>true</enableTotalsSliceLast>
+            <dimensions uuid="00000000-0000-0000-0000-000000000022">
+                <name>Номенклатура</name>
+                <type><types>CatalogRef.Номенклатура</types></type>
+                <indexing>Index</indexing>
+            </dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000023">
+                <name>Цена</name>
+                <type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type>
+            </resources>
+        </mdclass:InformationRegister>"#;
+        let info = parse_information_register_xml(info_edt).unwrap();
+        assert_eq!(info.periodicity(), Some(RegisterPeriodicity::Day));
+        assert!(info.is_recorder_subordinate());
+        assert!(info.enable_totals_slice_last());
+        assert!(!info.enable_totals_slice_first());
+        assert_eq!(info.dimensions()[0].indexing(), "Index");
+        assert!(info.attributes().iter().any(|a| a.name() == "Период"));
+        assert!(info.attributes().iter().any(|a| a.name() == "Регистратор"));
+
+        let accum_edt = r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000024">
+            <name>Остатки</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000025"><name>Склад</name><type><types>CatalogRef.Склады</types></type></dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000026"><name>Количество</name><type><types>Number</types><numberQualifiers><precision>10</precision></numberQualifiers></type></resources>
+        </mdclass:AccumulationRegister>"#;
+        let accum = parse_accumulation_register_xml(accum_edt).unwrap();
+        assert_eq!(accum.register_type(), Some(AccumulationRegisterType::Balance));
+        assert!(accum.attributes().iter().any(|a| a.name() == "Регистратор"));
+
+        let calc_edt = r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000027">
+            <name>Начисления</name>
+            <dimensions uuid="00000000-0000-0000-0000-000000000028"><name>Сотрудник</name><type><types>CatalogRef.Сотрудники</types></type></dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000029"><name>Результат</name><type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type></resources>
+        </mdclass:CalculationRegister>"#;
+        let calc = parse_calculation_register_xml(calc_edt).unwrap();
+        assert_eq!(calc.mdo_type(), MdoType::CalculationRegister);
+        assert_eq!(calc.dimensions().len(), 1);
+        assert_eq!(calc.resources().len(), 1);
     }
 }

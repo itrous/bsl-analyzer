@@ -69,8 +69,6 @@ crates/ide-diagnostics/src/handlers/typo.rs	xml	1	вне-класса: слов�
 crates/ide-diagnostics/src/handlers/unused_local_method.rs	checkObjectModule	1	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/runner.rs	ExecuteExternalCodeInCommonModule	1	вне-класса: код диагностики
 crates/ide-diagnostics/src/runner.rs	ProtectedModule	1	вне-класса: код диагностики
-crates/ide/src/goto_definition.rs	{name}.xml	1	конструкция: кандидат разрешается регистронезависимо
-crates/ide/src/goto_definition.rs	{}.xml	1	конструкция: кандидат разрешается регистронезависимо
 crates/ide/src/declarations.rs	form	2	вне-класса: метка вида карточки symbol_info и код словаря категорий
 crates/ide/src/name_lookup.rs	form	1	вне-класса: код словаря категорий
 crates/ide/src/name_lookup.rs	module	1	вне-класса: код словаря категорий

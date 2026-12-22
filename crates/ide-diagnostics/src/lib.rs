@@ -56,11 +56,25 @@ pub fn load_vendor_support(
     diagnostics: &serde_json::Value,
     configuration_root: Option<&std::path::Path>,
 ) -> Option<std::sync::Arc<bsl_metadata::VendorSupport>> {
+    load_vendor_support_scoped(
+        diagnostics,
+        configuration_root,
+        &stdx::path_exclusion::ExcludedPaths::default(),
+    )
+}
+
+/// Same as [`load_vendor_support`], honouring `source.exclude_globs` via `exclusions`.
+pub fn load_vendor_support_scoped(
+    diagnostics: &serde_json::Value,
+    configuration_root: Option<&std::path::Path>,
+    exclusions: &stdx::path_exclusion::ExcludedPaths,
+) -> Option<std::sync::Arc<bsl_metadata::VendorSupport>> {
     if !handlers::commented_code::vendor_support_requested(diagnostics) {
         return None;
     }
     let root = configuration_root?;
-    match bsl_metadata::VendorSupport::load(root) {
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    match bsl_metadata::VendorSupport::load_in(root, &scoped) {
         Ok(Some(support)) => {
             tracing::info!(root = %root.display(), records = support.len(), "loaded vendor support map");
             Some(std::sync::Arc::new(support))

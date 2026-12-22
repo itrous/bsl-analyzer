@@ -229,4 +229,44 @@ mod tests {
         // У перечисления есть только ref-форма.
         assert_eq!(mdo_type_of_kind(MetadataKind::EnumRef), Some(MdoType::Enum));
     }
+
+    #[test]
+    fn navigate_to_mdo_targets_top_level_name_in_edt_descriptor() {
+        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId, METADATA_SOURCE_ROOT};
+        use ide_db::metadata::{MdoEntry, MetadataListingData};
+        use vfs::{FileSet, VfsPath};
+
+        let root = std::path::PathBuf::from("/edt_proj/src");
+        let cat_path = root.join("Catalogs/Товары/Товары.mdo");
+        // Child attribute shares the same name after the top-level `<name>`:
+        // navigation must land on the catalog's own top-level `<name>`.
+        let cat_xml = r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111111"><attributes><name>Товары</name></attributes><name>Товары</name></mdclass:Catalog>"#;
+        let cat_file = FileId(1);
+        let mut db = RootDatabaseImpl::new();
+        let mut meta_set = FileSet::new();
+        meta_set.insert(cat_file, VfsPath::new(cat_path));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(meta_set));
+        db.set_file_source_root(cat_file, METADATA_SOURCE_ROOT);
+        db.set_file_text(cat_file, cat_xml);
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(FileSet::new()));
+        db.set_all_config_paths(vec![(None, root.clone())], None);
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            MetadataListingData {
+                entries: vec![MdoEntry {
+                    kind: MdoType::Catalog,
+                    name: "Товары".to_string(),
+                    main: cat_file,
+                    predefined: None,
+                }],
+                ..MetadataListingData::default()
+            },
+        );
+
+        let target = navigate_to_mdo(&db, MdoType::Catalog, "Товары").unwrap();
+        assert_eq!(target.file_id, cat_file);
+        let expected_start = cat_xml.rfind("Товары").unwrap();
+        assert_eq!(usize::from(target.range.start()), expected_start);
+        assert_eq!(usize::from(target.range.end()), expected_start + "Товары".len());
+    }
 }
