@@ -485,7 +485,11 @@ pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stm
         ctx.body.lowering_incomplete = true;
         return None;
     };
-    Some(ctx.alloc_stmt(stmt, range))
+    let stmt_id = ctx.alloc_stmt(stmt, range);
+    if node.kind() == SyntaxKind::RAISE_STMT && node.children().nth(1).is_some() {
+        ctx.opaque_raises.push(stmt_id);
+    }
+    Some(stmt_id)
 }
 
 fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {

@@ -31,6 +31,8 @@ pub struct Body {
     pub(crate) torn_exprs: Option<Box<[bool]>>,
     /// Sorted list of lowered expression indices that were wrapped in `Await` (`Ждать`).
     pub(crate) await_exprs: Option<Box<[ExprIdx]>>,
+    /// Sorted list of `Stmt::Raise` indices whose syntax had extra children omitted by lowering.
+    pub(crate) opaque_raises: Option<Box<[StmtIdx]>>,
 }
 
 impl Default for Body {
@@ -52,6 +54,7 @@ impl Body {
             lowering_incomplete: false,
             torn_exprs: None,
             await_exprs: None,
+            opaque_raises: None,
         }
     }
 
@@ -186,6 +189,12 @@ impl Body {
     /// Whether this lowered expression was wrapped in an `Await` (`Ждать`) operator.
     pub fn is_await_expression(&self, id: ExprIdx) -> bool {
         self.await_exprs.as_ref().is_some_and(|exprs| exprs.binary_search(&id).is_ok())
+    }
+
+    /// Whether this `Stmt::Raise` had additional syntax children omitted by lowering
+    /// (such as arguments 2..N of `Raise(msg, category, ...)`).
+    pub(crate) fn has_omitted_raise_args(&self, id: StmtIdx) -> bool {
+        self.opaque_raises.as_ref().is_some_and(|stmts| stmts.binary_search(&id).is_ok())
     }
 
     pub fn params(&self) -> impl Iterator<Item = BindingId> + '_ {
@@ -529,6 +538,7 @@ pub(crate) fn body_heap(body: &Body) -> usize {
     bytes += map_table_bytes::<ExprIdx, ()>(body.recovered_exprs.len());
     bytes += body.torn_exprs.as_ref().map_or(0, |mask| mask.len());
     bytes += body.await_exprs.as_ref().map_or(0, |exprs| vec_bytes::<ExprIdx>(exprs.len()));
+    bytes += body.opaque_raises.as_ref().map_or(0, |stmts| vec_bytes::<StmtIdx>(stmts.len()));
 
     for binding in body.bindings.values() {
         bytes += name_bytes(&binding.name);

@@ -21,6 +21,16 @@ use crate::{
     preproc_condition::{PreprocCondition, PreprocSymbol},
 };
 
+const ALL_ENV_FLAGS: [EnvFlags; 7] = [
+    EnvFlags::THIN_CLIENT,
+    EnvFlags::WEB_CLIENT,
+    EnvFlags::THICK_CLIENT_MANAGED,
+    EnvFlags::THICK_CLIENT_ORDINARY,
+    EnvFlags::SERVER,
+    EnvFlags::MOBILE_CLIENT,
+    EnvFlags::EXTERNAL_CONNECTION,
+];
+
 const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
     (1 << 0, PreprocSymbol::MobileAppClient),
     (1 << 1, PreprocSymbol::MobileAppServer),
@@ -119,6 +129,26 @@ impl EnvScope {
                     || (self.mobile & other.mobile) != 0
             }
         }
+    }
+
+    fn single_bits(self) -> impl Iterator<Item = EnvScope> {
+        let st = ALL_ENV_FLAGS
+            .into_iter()
+            .filter(move |&f| self.server_true.intersects(f))
+            .map(|f| EnvScope { server_true: f, server_false: EnvFlags::EMPTY, mobile: 0 });
+        let sf = ALL_ENV_FLAGS
+            .into_iter()
+            .filter(move |&f| self.server_false.intersects(f))
+            .map(|f| EnvScope { server_true: EnvFlags::EMPTY, server_false: f, mobile: 0 });
+        let mob = MOBILE_RUNTIMES
+            .into_iter()
+            .filter(move |&(bit, _)| (self.mobile & bit) != 0)
+            .map(|(bit, _)| EnvScope {
+                server_true: EnvFlags::EMPTY,
+                server_false: EnvFlags::EMPTY,
+                mobile: bit,
+            });
+        st.chain(sf).chain(mob)
     }
 }
 
@@ -646,44 +676,62 @@ impl FlowState {
 /// Merge non-terminated branch states for `If`, `PreprocIf`, `Try`, or `Ternary`.
 ///
 /// For any environment bit `b`, variable `V` holds module `M` after the join iff at least
-/// one branch covers `b` and every branch covering `b` binds `V` to `M`. Disjoint `#Если`
-/// arms therefore combine seamlessly, while overlapping runtime or unmodelled `#Если` arms
-/// intersect in a single pass without enumerating candidate modules across all branches.
+/// one branch covers `b` and every branch covering `b` binds `V` to `M`. Iterating over
+/// the bounded 17 bits of [`EnvScope`] and seeding each bit from the smallest covering
+/// branch guarantees O(B + Σ|state_i|) worst-case work across arbitrary branch shapes.
 fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
-    let mut seen_env = EnvScope::empty();
+    if branches.is_empty() {
+        return FlowState::default();
+    }
+    if branches.len() == 1 {
+        let (env, state) = &branches[0];
+        let mut out = state.clone();
+        out.narrow(*env);
+        return out;
+    }
+
+    let all_env = branches.iter().fold(EnvScope::empty(), |acc, (env, _)| acc.union(*env));
     let mut merged = FlowState::default();
-    for (env, state) in branches {
-        if env.is_dead() {
+    for bit_env in all_env.single_bits() {
+        let Some((min_idx, (_, min_state))) = branches
+            .iter()
+            .enumerate()
+            .filter(|(_, (env, _))| env.may_overlap(bit_env))
+            .min_by_key(|(_, (_, state))| state.vars.len())
+        else {
+            continue;
+        };
+        if min_state.vars.is_empty() {
             continue;
         }
-        let overlap = seen_env.intersect(*env);
-        let fresh = env.without(seen_env);
-        if !overlap.is_dead() && !merged.vars.is_empty() {
-            merged.vars.retain(|var, binding| {
-                match state.vars.get(var) {
-                    None => binding.kill(overlap),
-                    Some(rhs) => {
-                        binding.modules.retain_mut(|(key, _, e)| {
-                            let kept_overlap = e.intersect(overlap).intersect(rhs.env_for(*key));
-                            *e = e.without(overlap).union(kept_overlap);
-                            !e.is_dead()
-                        });
-                    }
-                }
-                !binding.is_empty()
-            });
+        let mut agreed: Vec<(NormName, NormName, Name)> = min_state
+            .vars
+            .iter()
+            .filter_map(|(&var, binding)| {
+                binding
+                    .modules
+                    .iter()
+                    .find(|(_, _, e)| e.may_overlap(bit_env))
+                    .map(|(key, name, _)| (var, *key, name.clone()))
+            })
+            .collect();
+        if agreed.is_empty() {
+            continue;
         }
-        if !fresh.is_dead() {
-            for (&var, rhs) in &state.vars {
-                for (_, name, e) in &rhs.modules {
-                    let slice = e.intersect(fresh);
-                    if !slice.is_dead() {
-                        merged.set_var(var, slice, name.clone());
-                    }
-                }
+        for (idx, (env, state)) in branches.iter().enumerate() {
+            if idx == min_idx || !env.may_overlap(bit_env) {
+                continue;
+            }
+            agreed.retain(|(var, key, _)| {
+                state.vars.get(var).is_some_and(|b| b.env_for(*key).may_overlap(bit_env))
+            });
+            if agreed.is_empty() {
+                break;
             }
         }
-        seen_env = seen_env.union(*env);
+        for (var, _, name) in agreed {
+            merged.set_var(var, bit_env, name);
+        }
     }
     merged
 }
@@ -937,10 +985,15 @@ impl<'a> FlowContext<'a> {
                         self.collect_expr_effects(*expr, env, effects);
                     }
                 }
-                Stmt::Raise { .. } => {
-                    // `lower_raise_stmt` keeps only the first argument of multi-arg
-                    // `Raise(...)`; omitted arguments may mutate module or by-ref locals.
-                    effects.kills_all = effects.kills_all.union(env);
+                Stmt::Raise { value } => {
+                    if let Some(expr) = value {
+                        self.collect_expr_effects(*expr, env, effects);
+                    }
+                    if self.body.has_omitted_raise_args(stmt_idx) {
+                        // `lower_raise_stmt` keeps only the first argument of multi-arg
+                        // `Raise(...)`; omitted arguments may mutate module or by-ref locals.
+                        effects.kills_all = effects.kills_all.union(env);
+                    }
                 }
                 Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
                     self.collect_expr_effects(*event, env, effects);
@@ -2006,6 +2059,19 @@ mod tests {
             "Raise inside Try must invalidate bindings entering Except: {raise_in_try:?}"
         );
 
+        // Single-argument literal `Raise` inside `Try` preserves local bindings in `Except`.
+        let literal_raise = resolved_call_receivers(
+            "Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 Попытка\n\
+                     ВызватьИсключение \"Сбой\";\n\
+                 Исключение\n\
+                     М.Метод();\n\
+                 КонецПопытки;\n\
+             КонецПроцедуры\n",
+        );
+        assert_eq!(literal_raise, vec![("ПривилегМодуль".to_string(), "Метод".to_string())]);
+
         // Wide `If/ElsIf` dispatcher with distinct modules merges in linear time.
         let mut wide = String::from("Procedure Run(K)\n");
         for i in 0..1000 {
@@ -2016,5 +2082,24 @@ mod tests {
         }
         wide.push_str("EndIf;\nM.Save();\nEndProcedure\n");
         assert!(resolved_call_receivers(&wide).is_empty());
+
+        // Wide `If/ElsIf` where branch 0 binds 1000 vars and branches 1..=1000 return on Server
+        // merges in linear time while preserving the Server bindings.
+        let mut partial_wide = String::from("Procedure Run(K)\nIf K = 0 Then\n");
+        for i in 0..1000 {
+            partial_wide.push_str(&format!("    M{i} = Common.CommonModule(\"Audit\");\n"));
+        }
+        for i in 1..=1000 {
+            partial_wide.push_str(&format!(
+                "ElsIf K = {i} Then\n#If Server Then\n    Return;\n#EndIf\n    X = {i};\n"
+            ));
+        }
+        partial_wide.push_str(
+            "Else\n    Return;\nEndIf;\n#If Server Then\n    M0.Save();\n#EndIf\nEndProcedure\n",
+        );
+        assert_eq!(
+            resolved_call_receivers(&partial_wide),
+            vec![("Audit".to_string(), "Save".to_string())]
+        );
     }
 }

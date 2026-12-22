@@ -71,6 +71,8 @@ pub(crate) struct LoweringCtx {
     pub(crate) except_has_raise: bool,
 
     pub(crate) await_exprs: Vec<ExprIdx>,
+
+    pub(crate) opaque_raises: Vec<StmtIdx>,
 }
 
 impl LoweringCtx {
@@ -102,6 +104,7 @@ impl LoweringCtx {
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
+            opaque_raises: Vec::new(),
         }
     }
 
@@ -613,6 +616,11 @@ fn finalize_await_exprs(ctx: &mut LoweringCtx) {
         ctx.await_exprs.sort_unstable();
         ctx.await_exprs.dedup();
         ctx.body.await_exprs = Some(std::mem::take(&mut ctx.await_exprs).into_boxed_slice());
+    }
+    if !ctx.opaque_raises.is_empty() {
+        ctx.opaque_raises.sort_unstable();
+        ctx.opaque_raises.dedup();
+        ctx.body.opaque_raises = Some(std::mem::take(&mut ctx.opaque_raises).into_boxed_slice());
     }
 }
 
