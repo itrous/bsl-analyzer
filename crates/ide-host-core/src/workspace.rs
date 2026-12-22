@@ -54,6 +54,7 @@ pub struct WorkspaceSnapshot {
     pub catalog: Vec<CatalogFile>,
     pub metadata: Vec<(PathBuf, MetadataListingSnapshot)>,
     pub ordinary_form_fingerprints: Arc<Vec<ide_db::metadata::inspection::OrdinaryFormFingerprint>>,
+    pub metadata_symlink_aliases: Arc<Vec<ide_db::metadata::inspection::MetadataSymlinkAlias>>,
     /// Walked spellings of canonical disk paths, carried so an editor view gates reads
     /// reached through a symlink under a paused root too.
     pub disk_aliases: Vec<(PathBuf, PathBuf)>,
@@ -589,6 +590,7 @@ impl WorkspaceSnapshot {
             catalog,
             metadata,
             ordinary_form_fingerprints: db.ordinary_form_fingerprints(),
+            metadata_symlink_aliases: db.metadata_symlink_aliases(),
             disk_aliases: db.disk_aliases(),
         }
     }
@@ -905,6 +907,7 @@ impl EditorView {
             self.db.set_metadata_listing_snapshot(&root.to_string_lossy(), listing.clone());
         }
         self.db.set_ordinary_form_fingerprints(snapshot.ordinary_form_fingerprints.clone());
+        self.db.set_metadata_symlink_aliases(snapshot.metadata_symlink_aliases.clone());
         // The whole-configuration loader reads the flag: rewriting the same value with
         // every publication would send each configuration back to be parsed.
         if self.db.workspace_load_complete() != snapshot.metadata_ready {
@@ -1015,6 +1018,7 @@ impl EditorView {
             self.db.set_metadata_listing_snapshot(&root.to_string_lossy(), listing.clone());
         }
         self.db.set_ordinary_form_fingerprints(snapshot.ordinary_form_fingerprints.clone());
+        self.db.set_metadata_symlink_aliases(snapshot.metadata_symlink_aliases.clone());
         if cancelled() {
             return false;
         }

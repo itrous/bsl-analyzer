@@ -210,6 +210,12 @@ impl ReferenceSnapshot<'_> {
             source.vendor_support(),
             source.workspace_load_complete(),
         );
+        let ordinary_form_fingerprints =
+            crate::metadata::inspection::OrdinaryFormFingerprintsInput::try_get(source)
+                .map(|input| input.values(source));
+        let metadata_symlink_aliases =
+            crate::metadata::inspection::MetadataSymlinkAliasesInput::try_get(source)
+                .map(|input| input.values(source));
         let mut db =
             RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
         db.disk_file_opener.clone_from(&source.disk_file_opener);
@@ -221,6 +227,12 @@ impl ReferenceSnapshot<'_> {
         let files = db.files.clone();
         files.set_frozen_root_mappings(&mut db, &self.roots);
         db.set_workspace_configs_snapshot((*configs).clone());
+        if let Some(fingerprints) = ordinary_form_fingerprints {
+            db.set_ordinary_form_fingerprints(fingerprints);
+        }
+        if let Some(aliases) = metadata_symlink_aliases {
+            db.set_metadata_symlink_aliases(aliases);
+        }
         for (root, listing) in listings {
             db.set_metadata_listing_snapshot(&root, listing);
         }
@@ -4696,6 +4708,13 @@ impl RootDatabase for RootDatabaseImpl {
 
     fn visible_roots_for_file(&self, file_id: FileId) -> Option<VisibleRoots> {
         RootDatabaseImpl::visible_roots_for_file(self, file_id)
+    }
+
+    fn metadata_snapshot_only(&self) -> bool {
+        self.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
+            && (self.disk_file_opener().is_some()
+                || self.frozen_file_content_snapshot().is_some()
+                || self.prepared_metadata_inputs)
     }
 
     fn config_root_revision_for_path(&self, path: &Path) -> u32 {

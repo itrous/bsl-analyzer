@@ -284,17 +284,24 @@ pub fn module_metadata_query<'db>(
 
         let _walked_alias =
             base_db::with_thread_path_aliases(walked_prefix_alias_for_file(db, &file_path));
-        let mut metadata = crate::metadata::build_module_metadata(&file_path, None);
+        let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
+            .map(|input| input.snapshot(db).source_exclusions.clone())
+            .unwrap_or_default();
+        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+        let fast_type = crate::metadata::get_module_type_from_uri(&file_path.to_string_lossy())
+            .unwrap_or(bsl_metadata::ModuleType::Unknown);
 
-        match metadata.module_type {
+        match fast_type {
             bsl_metadata::ModuleType::HTTPServiceModule => {
                 if let Some(http_service) = db.http_service_for_file_id(file_id) {
+                    let mut metadata = hir::ModuleMetadata::unknown(fast_type);
                     metadata.http_service = Some(http_service);
                     return Arc::new(metadata);
                 }
             }
             bsl_metadata::ModuleType::WebServiceModule => {
                 if let Some(web_service) = db.web_service_for_file_id(file_id) {
+                    let mut metadata = hir::ModuleMetadata::unknown(fast_type);
                     metadata.web_service = Some(web_service);
                     return Arc::new(metadata);
                 }
@@ -306,13 +313,18 @@ pub fn module_metadata_query<'db>(
         // than the free `load_configuration` query, so the build-scoped config cache is
         // consulted and the configuration is not reloaded per batch database. The LSP
         // database has no cache attached and falls through to the salsa query.
-        let configuration = if let Some(source) = db.source_module_metadata(file_id) {
-            metadata = source;
-            None
+        let (mut metadata, configuration) = if let Some(source) = db.source_module_metadata(file_id)
+        {
+            (source, None)
         } else {
             let configuration = db.get_configuration(file_id);
-            metadata = crate::metadata::build_module_metadata(&file_path, configuration.as_deref());
-            configuration
+            let metadata = crate::metadata::build_module_metadata_for_db(
+                db,
+                &file_path,
+                configuration.as_deref(),
+                &scoped,
+            );
+            (metadata, configuration)
         };
 
         // `get_configuration` selects the raw config root that owns this path. For a
@@ -408,8 +420,8 @@ fn borrowed_form_with_base_attributes(
     let base_file_path = crate::vfs_helpers::get_file_path(db, base_file)?;
     let base_form = base_metadata.form.as_deref()?;
     if base_form.form_type() != overlay.form_type()
-        || !form_dialog_exists(file_path, overlay)
-        || !form_dialog_exists(&base_file_path, base_form)
+        || !form_dialog_exists(db, file_path, overlay)
+        || !form_dialog_exists(db, &base_file_path, base_form)
     {
         return None;
     }
@@ -495,15 +507,17 @@ fn pair_base_module_path_for_db(
     hir::pair_base_module_path_for_format(roots, ext_path, base_format)
 }
 
-/// Whether the parsed form has a readable dialog under its own source format.
-fn form_dialog_exists(module_path: &std::path::Path, form: &bsl_metadata::Form) -> bool {
+/// Whether the parsed form has a readable dialog under its own source format,
+/// respecting `[source].exclude`.
+fn form_dialog_exists(
+    db: &dyn RootDatabase,
+    module_path: &std::path::Path,
+    form: &bsl_metadata::Form,
+) -> bool {
     if form.is_ordinary() {
         return form.ordinary_dialog_known();
     }
-    module_path.parent().and_then(std::path::Path::parent).is_some_and(|ext| {
-        bsl_conventions::find_child_ci(ext, bsl_conventions::ConventionalName::FormXml.canonical())
-            .is_some()
-    })
+    crate::metadata::managed_form_dialog_exists(db, module_path)
 }
 
 #[salsa::tracked(lru = 512, returns(clone))]

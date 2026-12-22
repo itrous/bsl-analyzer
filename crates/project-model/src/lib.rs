@@ -2317,8 +2317,12 @@ fn search_configuration_recursive(
     }
 
     let scoped = bsl_metadata::ScopedFs::new(exclusions);
-    if configuration_xml_in_tree(dir, &scoped).is_some() {
-        if configuration_kind_in(dir, &scoped) != ConfigurationKind::Extension {
+    if let Some(settings) = bsl_metadata::source_layout::inspect_configuration_root_in(
+        dir,
+        &scoped,
+        CONFIGURATION_KIND_SCAN_CAP,
+    ) {
+        if !settings.is_some_and(|s| s.is_extension) {
             return Some(dir.to_path_buf());
         }
         if extension.is_none() {

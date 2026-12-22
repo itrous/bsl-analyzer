@@ -161,7 +161,7 @@ impl ObjectReadProperties {
             write_mode,
             characteristic_value_type
         );
-        if overlay.synonym.is_some() {
+        if overlay.synonym.is_some() || overlay.synonym_complete == Some(false) {
             self.synonym_complete = overlay.synonym_complete;
         }
         if let Some(items) = &overlay.exchange_plan_content {
@@ -223,6 +223,8 @@ impl ObjectReadProperties {
                 if member.synonym.is_some() {
                     base.synonym.clone_from(&member.synonym);
                     base.synonym_complete = member.synonym_complete;
+                } else if member.synonym_complete == Some(false) {
+                    base.synonym_complete = Some(false);
                 }
                 if member.use_mode.is_some() {
                     base.use_mode.clone_from(&member.use_mode);

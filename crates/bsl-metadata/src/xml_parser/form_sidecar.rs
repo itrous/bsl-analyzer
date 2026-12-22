@@ -53,7 +53,7 @@ impl std::fmt::Display for SidecarRejection {
             SidecarRejection::InvalidSchema(v) => {
                 write!(f, "schema {v} is not a version (an integer from 1)")
             }
-            SidecarRejection::Stale => write!(f, "Form.bin is newer than the sidecar"),
+            SidecarRejection::Stale => write!(f, "binary form dialog is newer than the sidecar"),
             SidecarRejection::Fingerprint(reason) => write!(f, "source fingerprint: {reason}"),
         }
     }
@@ -133,46 +133,198 @@ struct SidecarColumn {
     handlers: Option<BTreeMap<String, String>>,
 }
 
+fn is_designer_sidecar_layout(sidecar_path: &Path) -> bool {
+    use bsl_conventions::{conventional_of, ConventionalName};
+    let Some(form_dir) = sidecar_path.parent() else {
+        return false;
+    };
+    let form_name = form_dir.file_name().and_then(|n| n.to_str());
+    let ext_name = form_dir.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str());
+    form_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Form))
+        && ext_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Ext))
+}
+
 /// Reads the sidecar at `sidecar_path` for the ordinary form `form_name`, unless
-/// `Ext/Form.bin` (the parent of the sidecar's directory) is newer than it.
+/// its paired binary dialog (`Ext/Form.bin` in Designer or `Form.oform` in EDT)
+/// is newer than it or fails fingerprint verification.
 pub fn read_ordinary_form_sidecar(
     sidecar_path: &Path,
     form_name: &str,
 ) -> std::result::Result<Form, SidecarRejection> {
-    let json = stdx::read_gate::read_to_string(sidecar_path)
-        .map_err(|e| SidecarRejection::Unreadable(e.to_string()))?;
+    let is_edt = !is_designer_sidecar_layout(sidecar_path);
+    read_ordinary_form_sidecar_in(
+        sidecar_path,
+        form_name,
+        is_edt,
+        &bsl_conventions::RealFs,
+        &mut |p| stdx::read_gate::read_to_string(p),
+        None,
+    )
+}
+
+/// Whether the binary dialog paired with `sidecar_path` (`Ext/Form.bin` in Designer
+/// or sibling `Form.oform` in EDT) has a modification time strictly newer than
+/// `sidecar_mtime_ns`. Used by workspace drift fingerprinting.
+pub fn ordinary_sidecar_is_stale_at(sidecar_path: &Path, sidecar_mtime_ns: u128) -> bool {
+    let is_edt = !is_designer_sidecar_layout(sidecar_path);
+    let Some(binary) = find_ordinary_form_binary_in(sidecar_path, is_edt, &bsl_conventions::RealFs)
+    else {
+        return false;
+    };
+    std::fs::metadata(binary)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|age| age.as_nanos() > sidecar_mtime_ns)
+}
+
+/// Return the companion `Form.json` sidecar path for a binary ordinary form dialog
+/// (`Ext/Form.bin` -> `Ext/Form/Form.json` in Designer, `Form.oform` -> sibling `Form.json`
+/// in EDT), or `None` if `path` is not an ordinary form binary.
+pub fn ordinary_binary_companion_sidecar(path: &Path) -> Option<std::path::PathBuf> {
+    use bsl_conventions::{conventional_of, ConventionalName};
+    let file = path.file_name().and_then(|n| n.to_str())?;
+    let parent = path.parent()?;
+    match conventional_of(file)? {
+        ConventionalName::FormBin => {
+            let ext = parent.file_name().and_then(|n| n.to_str())?;
+            (conventional_of(ext) == Some(ConventionalName::Ext)).then(|| {
+                parent
+                    .join(ConventionalName::Form.canonical())
+                    .join(ConventionalName::FormJson.canonical())
+            })
+        }
+        ConventionalName::FormOform => Some(parent.join(ConventionalName::FormJson.canonical())),
+        _ => None,
+    }
+}
+
+/// Locate the actual on-disk companion `Form.json` sidecar for a binary ordinary form
+/// dialog (`Ext/Form.bin` -> `Ext/Form/Form.json`, `Form.oform` -> sibling `Form.json`),
+/// preserving the stored filename spelling on disk (e.g. `FORM.JSON` on Linux).
+pub fn find_ordinary_binary_companion_sidecar(path: &Path) -> Option<std::path::PathBuf> {
+    find_ordinary_binary_companion_sidecar_in(path, &bsl_conventions::RealFs)
+}
+
+pub fn find_ordinary_binary_companion_sidecar_in(
+    path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<std::path::PathBuf> {
+    use bsl_conventions::{conventional_of, ConventionalName};
+    let file = path.file_name().and_then(|n| n.to_str())?;
+    let parent = path.parent()?;
+    match conventional_of(file)? {
+        ConventionalName::FormBin => {
+            let ext = parent.file_name().and_then(|n| n.to_str())?;
+            (conventional_of(ext) == Some(ConventionalName::Ext)).then(|| {
+                bsl_conventions::resolve_stored_chain_ci_in(
+                    tree,
+                    parent,
+                    &[ConventionalName::Form.canonical(), ConventionalName::FormJson.canonical()],
+                )
+            })?
+        }
+        ConventionalName::FormOform => bsl_conventions::find_stored_child_ci_in(
+            tree,
+            parent,
+            ConventionalName::FormJson.canonical(),
+        ),
+        _ => None,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn read_ordinary_form_sidecar_in(
+    sidecar_path: &Path,
+    form_name: &str,
+    is_edt: bool,
+    tree: &dyn bsl_conventions::DirTree,
+    read_text: &mut dyn FnMut(&Path) -> std::io::Result<String>,
+    binary_fp: Option<
+        &dyn Fn(&Path) -> Option<Option<crate::inspection_sources::BinaryFingerprint>>,
+    >,
+) -> std::result::Result<Form, SidecarRejection> {
+    let json = read_text(sidecar_path).map_err(|e| SidecarRejection::Unreadable(e.to_string()))?;
     let source: serde_json::Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))
         .map_err(|e| SidecarRejection::Malformed(e.to_string()))?;
     if source.pointer("/source/sha256").is_some() {
-        let binary = sidecar_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(|ext| {
-                bsl_conventions::find_child_ci(
-                    ext,
-                    bsl_conventions::ConventionalName::FormBin.canonical(),
-                )
+        let binary_label = if is_edt {
+            bsl_conventions::ConventionalName::FormOform.canonical()
+        } else {
+            bsl_conventions::ConventionalName::FormBin.canonical()
+        };
+        let binary = find_ordinary_form_binary_in(sidecar_path, is_edt, tree)
+            .ok_or_else(|| SidecarRejection::Fingerprint(format!("{binary_label} unavailable")))?;
+        let snapshot_fp = binary_fp.and_then(|lookup| lookup(&binary));
+        let sha256 = match snapshot_fp {
+            Some(Some(fp)) if !fp.sha256.is_empty() => fp.sha256,
+            Some(_) => {
+                return Err(SidecarRejection::Fingerprint(format!("{binary_label} unavailable")))
+            }
+            None => {
+                let fp = crate::inspection_sources::binary_fingerprint(&binary)
+                    .map_err(|e| SidecarRejection::Fingerprint(e.to_string()))?;
+                if fp.sha256.is_empty() {
+                    return Err(SidecarRejection::Fingerprint(format!(
+                        "{binary_label} unavailable"
+                    )));
+                }
+                fp.sha256
+            }
+        };
+        super::form_inspection::validate_sidecar_fingerprint(&source, Some(&sha256))
+            .map_err(|e| SidecarRejection::Fingerprint(e.to_string()))?;
+    } else {
+        let stale = if let Some(lookup) = binary_fp {
+            find_ordinary_form_binary_in(sidecar_path, is_edt, tree).is_some_and(|binary| {
+                match lookup(&binary) {
+                    Some(Some(fp)) => fp.legacy_sidecar_stale.unwrap_or(false),
+                    Some(None) => false,
+                    None => is_stale_in(sidecar_path, is_edt, tree),
+                }
             })
-            .ok_or_else(|| SidecarRejection::Fingerprint("Form.bin unavailable".into()))?;
-        let fingerprint = crate::inspection_sources::binary_fingerprint(&binary)
-            .map_err(|e| SidecarRejection::Fingerprint(e.to_string()))?;
-        super::form_inspection::validate_sidecar_fingerprint(&source, Some(&fingerprint.sha256))
-            .map_err(|e| SidecarRejection::Fingerprint(e.to_string()))?;
-    } else if is_stale(sidecar_path) {
-        return Err(SidecarRejection::Stale);
+        } else {
+            is_stale_in(sidecar_path, is_edt, tree)
+        };
+        if stale {
+            return Err(SidecarRejection::Stale);
+        }
     }
-    parse_sidecar(&json, form_name)
+    let mut form = parse_sidecar(&json, form_name)?;
+    form.edt_layout = is_edt;
+    Ok(form)
+}
+
+/// Locate the binary ordinary form dialog paired with `sidecar_path` for its exact format:
+/// EDT places `Form.oform` beside `Form.json`; Designer places `Form.bin` in the parent `Ext/`.
+fn find_ordinary_form_binary_in(
+    sidecar_path: &Path,
+    is_edt: bool,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<std::path::PathBuf> {
+    let dir = sidecar_path.parent()?;
+    if is_edt {
+        bsl_conventions::find_child_ci_in(
+            tree,
+            dir,
+            bsl_conventions::ConventionalName::FormOform.canonical(),
+        )
+    } else {
+        dir.parent().and_then(|ext| {
+            bsl_conventions::find_child_ci_in(
+                tree,
+                ext,
+                bsl_conventions::ConventionalName::FormBin.canonical(),
+            )
+        })
+    }
 }
 
 /// Whether the dialog the sidecar describes changed after the sidecar was written.
-/// A missing `Form.bin` or an unavailable modification time proves nothing, and
+/// A missing `Form.bin`/`Form.oform` or an unavailable modification time proves nothing, and
 /// equal times count as fresh: a producer writes both files in one pass.
-fn is_stale(sidecar_path: &Path) -> bool {
-    let Some(ext_dir) = sidecar_path.parent().and_then(Path::parent) else { return false };
-    let Some(form_bin) = bsl_conventions::find_child_ci(
-        ext_dir,
-        bsl_conventions::ConventionalName::FormBin.canonical(),
-    ) else {
+fn is_stale_in(sidecar_path: &Path, is_edt: bool, tree: &dyn bsl_conventions::DirTree) -> bool {
+    let Some(form_bin) = find_ordinary_form_binary_in(sidecar_path, is_edt, tree) else {
         return false;
     };
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -858,5 +1010,34 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!unread.ordinary_main_attribute_known());
+    }
+
+    #[test]
+    fn public_edt_sidecar_reader_and_staleness_check_sibling_oform() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let form_dir = dir.path().join("CommonForms/F");
+        std::fs::create_dir_all(&form_dir).unwrap();
+        let json = form_dir.join("Form.json");
+        let oform = form_dir.join("Form.oform");
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":["Old"]}}"#).unwrap();
+        std::fs::write(&oform, b"binary").unwrap();
+
+        let t100 = UNIX_EPOCH + Duration::from_secs(100);
+        let t200 = UNIX_EPOCH + Duration::from_secs(200);
+        let t300 = UNIX_EPOCH + Duration::from_secs(300);
+        std::fs::File::options().write(true).open(&json).unwrap().set_modified(t100).unwrap();
+        std::fs::File::options().write(true).open(&oform).unwrap().set_modified(t200).unwrap();
+
+        assert!(matches!(read_ordinary_form_sidecar(&json, "F"), Err(SidecarRejection::Stale)));
+        assert!(ordinary_sidecar_is_stale_at(&json, Duration::from_secs(100).as_nanos()));
+
+        std::fs::File::options().write(true).open(&json).unwrap().set_modified(t300).unwrap();
+        let form = read_ordinary_form_sidecar(&json, "F").unwrap();
+        assert!(form.is_handler("Old"));
+        assert_eq!(form.ordinary_sidecar_display_path(), "Form.json");
+        assert!(!ordinary_sidecar_is_stale_at(&json, Duration::from_secs(300).as_nanos()));
+        assert_eq!(ordinary_binary_companion_sidecar(&oform), Some(json));
     }
 }

@@ -124,6 +124,8 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let mut diagnostics = Vec::new();
 
+    let binding_hint = form.event_binding_hint_ru();
+
     for (name, _lower, name_range) in candidates {
         if literals.iter().any(|text| super::unused_local_method::mentions_identifier(text, name)) {
             continue;
@@ -132,7 +134,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         diagnostics.push(Diagnostic {
             code,
             message: format!(
-                "Обработчик «{name}» не привязан ни к одному событию формы: платформа его не вызывает. Добавьте <Event> в Ext/Form.xml или удалите процедуру"
+                "Обработчик «{name}» не привязан ни к одному событию формы: платформа его не вызывает. {binding_hint}"
             ),
             severity: ctx.severity(code),
             range: name_range,
@@ -342,5 +344,37 @@ mod tests {
         let diagnostics = both(form_metadata(&[]), code);
         let codes: Vec<_> = diagnostics.iter().map(|d| d.code).collect();
         assert_eq!(codes, [DiagnosticCode::UnusedLocalMethod], "{diagnostics:?}");
+    }
+
+    #[test]
+    fn edt_form_reports_edt_binding_hint_instead_of_designer_ext_form_xml() {
+        let form = bsl_metadata::xml_parser::parse_form_xml(
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form"/>"#,
+        )
+        .unwrap();
+        let metadata = hir::ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::FormModule,
+            execution_context: None,
+            common_module: None,
+            mdo: None,
+            register: None,
+            form: Some(Arc::new(form)),
+            http_service: None,
+            web_service: None,
+            integration_service: None,
+            command: None,
+        };
+        let diagnostics = run(metadata, UNBOUND);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0].message.contains("Form.form"),
+            "expected EDT hint mentioning Form.form, got: {}",
+            diagnostics[0].message
+        );
+        assert!(
+            !diagnostics[0].message.contains("Ext/Form.xml"),
+            "EDT hint must not point to Ext/Form.xml: {}",
+            diagnostics[0].message
+        );
     }
 }

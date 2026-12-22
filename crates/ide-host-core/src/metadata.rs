@@ -146,17 +146,27 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
             let mut mdos = bsl_metadata::discover_metadata_structure(root_path, &tree);
             mdos.extend(bsl_metadata::discover_register_structure(root_path, &tree));
+            let mut read_metadata =
+                bsl_metadata::loader::discover_read_metadata_files(root_path, &tree);
             // An export root lists nothing by collection: its one object is
-            // discovered by the kind the project established for the root.
+            // discovered by the kind the project established for the root, and
+            // its Forms/Templates/Commands live directly under that object dir.
             if let ide_db::metadata::RootKind::External(external) = kind {
-                mdos.extend(bsl_metadata::discover_external_object_structure(
-                    root_path, &tree, *external,
-                ));
+                let external_mdos =
+                    bsl_metadata::discover_external_object_structure(root_path, &tree, *external);
+                if let Some(obj) = &external_mdos {
+                    if let Some(dir) = external_object_dir(&obj.main) {
+                        read_metadata.extend(
+                            bsl_metadata::inspection_sources::discover_object_dir(&dir, &tree),
+                        );
+                    }
+                }
+                mdos.extend(external_mdos);
             }
             RootDiscovery {
                 root_string: root_path.to_string_lossy().to_string(),
                 header,
-                read_metadata: bsl_metadata::loader::discover_read_metadata_files(root_path, &tree),
+                read_metadata,
                 mdos,
                 defined_types: bsl_metadata::discover_defined_type_structure(root_path, &tree),
                 common_modules: bsl_metadata::discover_common_module_structure(root_path, &tree),
@@ -223,7 +233,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let revision_start = Instant::now();
     to_read.retain(|path| !inspection_inputs::is_binary(path));
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
-    let revisions_by_path: HashMap<PathBuf, u64> = {
+    let (revisions_by_path, unreadable_paths): (HashMap<PathBuf, u64>, HashSet<PathBuf>) = {
         use rayon::prelude::*;
         let reads: Vec<(PathBuf, PathBuf)> = to_read
             .into_iter()
@@ -232,20 +242,38 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 (path, walked)
             })
             .collect();
-        reads
+        let mut readable = HashMap::new();
+        let mut unreadable = HashSet::new();
+        let outcomes: Vec<(PathBuf, std::io::Result<u64>)> = reads
             .into_par_iter()
-            .filter_map(|(path, walked)| {
-                let (revision, bytes) = base_db::read_disk_revision_aliased(&path, &walked).ok()?;
-                bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
-                Some((path, revision))
+            .map(|(path, walked)| {
+                let res =
+                    base_db::read_disk_revision_aliased(&path, &walked).map(|(rev, bytes)| {
+                        bytes_read.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                        rev
+                    });
+                (path, res)
             })
-            .collect()
+            .collect();
+        for (path, res) in outcomes {
+            match res {
+                Ok(rev) => {
+                    readable.insert(path, rev);
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    unreadable.insert(path);
+                }
+                Err(_) => {}
+            }
+        }
+        (readable, unreadable)
     };
 
     let revision_elapsed = revision_start.elapsed();
 
     let mut metadata_file_set = FileSet::new();
     let mut revisions: Vec<(FileId, u64)> = Vec::new();
+    let mut unreadable_file_ids: Vec<FileId> = Vec::new();
     let mut listings: Vec<RootStructureListing> = Vec::new();
 
     // Intern under a single short vfs write: allocate FileIds and grow the
@@ -493,6 +521,12 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 },
             });
         }
+        for path in unreadable_paths {
+            let vfs_path = VfsPath::new(path);
+            let file_id = vfs.alloc_file_id(vfs_path);
+            metadata_file_set.insert(file_id, vfs.file_path(file_id).clone());
+            unreadable_file_ids.push(file_id);
+        }
     });
 
     let unique_files_read = revisions_by_path.len();
@@ -500,12 +534,19 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let mdo_count: usize = listings.iter().map(|listing| listing.data.entries.len()).sum();
     let file_count = revisions.len();
 
+    let symlink_aliases =
+        collect_metadata_symlink_aliases(&metadata_file_set, &db.ordinary_form_fingerprints());
+    db.set_metadata_symlink_aliases(std::sync::Arc::new(symlink_aliases));
     db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(metadata_file_set));
     for (fid, _) in &revisions {
         db.set_file_source_root(*fid, METADATA_SOURCE_ROOT);
     }
     for (fid, revision) in &revisions {
         db.set_file_revision_from_disk(*fid, *revision);
+    }
+    for fid in &unreadable_file_ids {
+        db.set_file_source_root(*fid, METADATA_SOURCE_ROOT);
+        db.set_file_unreadable(*fid);
     }
     for listing in listings {
         db.set_metadata_listing(&listing.root, listing.data);
@@ -558,11 +599,15 @@ pub fn refresh_metadata_substrate(
     // Discovery reads through the user's exclusions, so nothing inside them is listed,
     // probed or registered.
     let tree = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+    let existing_symlink_aliases = db.metadata_symlink_aliases();
+    let expanded_changed =
+        expand_changed_via_symlink_aliases(changed_paths, &existing_symlink_aliases);
+    let effective_changed = expanded_changed.as_deref().unwrap_or(changed_paths);
     let prepared_roots = snapshot.prepared_roots();
     let mut affected: Vec<(PathBuf, ide_db::metadata::RootKind)> = Vec::new();
     for (kind, root, _) in &prepared_roots {
         if !affected.iter().any(|(r, _)| r == root)
-            && changed_paths.iter().any(|p| p.starts_with(root))
+            && effective_changed.iter().any(|p| p.starts_with(root))
         {
             affected.push((root.clone(), *kind));
         }
@@ -571,7 +616,8 @@ pub fn refresh_metadata_substrate(
         return owner_sources_changed;
     }
 
-    refresh_metadata_roots(db, vfs, changed_paths, &affected, &tree, None) || owner_sources_changed
+    refresh_metadata_roots(db, vfs, effective_changed, &affected, &tree, None, None)
+        || owner_sources_changed
 }
 
 pub(crate) fn refresh_metadata_roots(
@@ -581,13 +627,19 @@ pub(crate) fn refresh_metadata_roots(
     affected: &[(PathBuf, ide_db::metadata::RootKind)],
     tree: &dyn DirTree,
     body_aliases: Option<&HashMap<PathBuf, PathBuf>>,
+    prepared_binaries: Option<&HashSet<PathBuf>>,
 ) -> bool {
+    let existing_symlink_aliases = db.metadata_symlink_aliases();
+    let expanded_changed =
+        expand_changed_via_symlink_aliases(changed_paths, &existing_symlink_aliases);
+    let changed_paths = expanded_changed.as_deref().unwrap_or(changed_paths);
     let changed_set: HashSet<&Path> = changed_paths.iter().map(|p| p.as_path()).collect();
-    let fingerprints_changed = inspection_inputs::refresh_fingerprints(
+    let fingerprints_changed = inspection_inputs::refresh_fingerprints_for_roots(
         db,
-        affected.iter().map(|(root, _)| root.clone()),
+        affected,
         tree,
         changed_paths,
+        prepared_binaries,
     );
 
     let mut metadata_file_set = {
@@ -605,7 +657,8 @@ pub(crate) fn refresh_metadata_roots(
     // A worktree installed every composing revision through its own pinned
     // directory handles before discovery. Reopening here could observe a
     // second generation and would hash every changed XML twice.
-    let prepared = db.disk_file_opener().is_some().then_some(&*db);
+    let is_prepared = db.disk_file_opener().is_some();
+    let prepared: &RootDatabaseImpl = &*db;
     let all_roots: Vec<PathBuf> = db
         .workspace_configs_snapshot()
         .prepared_roots()
@@ -693,7 +746,7 @@ pub(crate) fn refresh_metadata_roots(
             },
         )
     };
-    let format_switched_roots: HashSet<&Path> = if prepared.is_some() {
+    let format_switched_roots: HashSet<&Path> = if is_prepared {
         HashSet::new()
     } else {
         affected
@@ -748,7 +801,19 @@ pub(crate) fn refresh_metadata_roots(
 
     vfs.with_write(|vfs| {
         for (root, kind) in affected {
-            for path in bsl_metadata::loader::discover_read_metadata_files(root, tree) {
+            let mut read_files = bsl_metadata::loader::discover_read_metadata_files(root, tree);
+            if let ide_db::metadata::RootKind::External(external) = kind {
+                if let Some(obj) =
+                    bsl_metadata::discover_external_object_structure(root, tree, *external)
+                {
+                    if let Some(dir) = external_object_dir(&obj.main) {
+                        read_files.extend(bsl_metadata::inspection_sources::discover_object_dir(
+                            &dir, tree,
+                        ));
+                    }
+                }
+            }
+            for path in read_files {
                 if inspection_inputs::is_binary(&path)
                     || bsl_metadata::source_layout::is_binary_metadata_path(&path)
                 {
@@ -762,6 +827,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 );
             }
             let header = bsl_metadata::source_layout::configuration_descriptor_in(root, tree)
@@ -782,8 +848,10 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 )
                 .is_none()
+                    && is_prepared
                 {
                     if let Some(id) = vfs.file_id(&VfsPath::new(header)) {
                         unread_headers.push(id);
@@ -807,6 +875,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -819,6 +888,7 @@ pub(crate) fn refresh_metadata_roots(
                         &mut metadata_file_set,
                         &mut new_file_ids,
                         &mut revisions,
+                        &mut unread_headers,
                     )
                 });
                 entries.push(MdoEntry { kind: d.mdo_type, name: d.name, main, predefined });
@@ -833,6 +903,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -848,6 +919,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -883,6 +955,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -898,6 +971,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -913,6 +987,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -925,6 +1000,7 @@ pub(crate) fn refresh_metadata_roots(
                         &mut metadata_file_set,
                         &mut new_file_ids,
                         &mut revisions,
+                        &mut unread_headers,
                     )
                 });
                 roles.push(RoleEntry { name: d.name, main, rights });
@@ -939,6 +1015,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -958,6 +1035,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -977,6 +1055,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -1000,6 +1079,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -1015,6 +1095,7 @@ pub(crate) fn refresh_metadata_roots(
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
+                    &mut unread_headers,
                 ) else {
                     continue;
                 };
@@ -1059,7 +1140,16 @@ pub(crate) fn refresh_metadata_roots(
         db.set_file_unreadable(id);
         changed = true;
     }
-    if metadata_file_set.len() != files_before || read_structure_changed {
+    let file_set_changed = metadata_file_set.len() != files_before || read_structure_changed;
+    if !is_prepared || file_set_changed || fingerprints_changed {
+        let new_aliases =
+            collect_metadata_symlink_aliases(&metadata_file_set, &db.ordinary_form_fingerprints());
+        if *db.metadata_symlink_aliases() != new_aliases {
+            db.set_metadata_symlink_aliases(std::sync::Arc::new(new_aliases));
+            changed = true;
+        }
+    }
+    if file_set_changed {
         db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(metadata_file_set));
         changed = true;
     }
@@ -1239,32 +1329,128 @@ fn is_changed(changed: &HashSet<&Path>, path: &Path) -> bool {
 /// not read. A newly added file is recorded in `new_file_ids` so the caller maps
 /// its source root. Returns `None` only when a changed/new file cannot be read
 /// (vanished), so the caller drops that MDO.
+#[allow(clippy::too_many_arguments)]
 fn enroll_refresh(
-    prepared: Option<&RootDatabaseImpl>,
+    db: &RootDatabaseImpl,
     vfs: &mut Vfs,
     path: &Path,
     changed: &HashSet<&Path>,
     file_set: &mut FileSet,
     new_file_ids: &mut Vec<FileId>,
     revisions: &mut Vec<(FileId, u64)>,
+    unread_files: &mut Vec<FileId>,
 ) -> Option<FileId> {
     let vfs_path = VfsPath::new(path.to_path_buf());
-    if let Some(db) = prepared {
+    if db.disk_file_opener().is_some() {
         return file_set.file_for_path(&vfs_path).copied().filter(|id| !db.file_is_unread(*id));
     }
-    let is_new = file_set.file_for_path(&vfs_path).is_none();
+    let existing = file_set.file_for_path(&vfs_path).copied();
+    let is_new = existing.is_none();
 
     if is_changed(changed, path) || is_new {
-        let (revision, _) = base_db::read_disk_revision(path).ok()?;
-        let file_id = vfs.alloc_file_id(vfs_path);
-        file_set.insert(file_id, vfs.file_path(file_id).clone());
-        if is_new {
-            new_file_ids.push(file_id);
+        match base_db::read_disk_revision(path) {
+            Ok((revision, _)) => {
+                let file_id = vfs.alloc_file_id(vfs_path);
+                file_set.insert(file_id, vfs.file_path(file_id).clone());
+                if is_new {
+                    new_file_ids.push(file_id);
+                }
+                revisions.push((file_id, revision));
+                Some(file_id)
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                // Keep/enroll the unreadable file in `METADATA_SOURCE_ROOT` marked unread
+                // so snapshot-only queries distinguish an unreadable file from an absent one.
+                let file_id = vfs.alloc_file_id(vfs_path);
+                file_set.insert(file_id, vfs.file_path(file_id).clone());
+                if is_new {
+                    new_file_ids.push(file_id);
+                }
+                unread_files.push(file_id);
+                None
+            }
+            Err(_) => {
+                if let Some(id) = existing.or_else(|| vfs.file_id(&vfs_path)) {
+                    unread_files.push(id);
+                }
+                None
+            }
         }
-        revisions.push((file_id, revision));
-        Some(file_id)
     } else {
-        file_set.file_for_path(&vfs_path).copied()
+        existing.filter(|id| !db.file_is_unread(*id))
+    }
+}
+
+/// Capture `(canonical_dir, logical_symlink_dir)` pairs at snapshot build/refresh time so
+/// frozen snapshots never consult live symlinks on disk and physical-path deletions still
+/// locate the enrolled logical path even after the target disappears.
+fn collect_metadata_symlink_aliases(
+    file_set: &FileSet,
+    binaries: &[ide_db::metadata::inspection::OrdinaryFormFingerprint],
+) -> Vec<ide_db::metadata::inspection::MetadataSymlinkAlias> {
+    let mut dirs = HashSet::new();
+    let mut collect_parents = |path: &Path| {
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if !dirs.insert(dir.to_path_buf()) {
+                break;
+            }
+            cur = dir.parent();
+        }
+    };
+    for id in file_set.iter() {
+        if let Some(p) = file_set.path_for_file(&id).map(VfsPath::as_path) {
+            collect_parents(p);
+        }
+    }
+    for (p, _) in binaries {
+        collect_parents(p);
+    }
+    let mut aliases = Vec::new();
+    for dir in dirs {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            if let Ok(canon) = dir.canonicalize() {
+                if canon != dir {
+                    aliases.push((canon, dir));
+                }
+            }
+        }
+    }
+    aliases.sort_by(|a, b| {
+        b.0.components().count().cmp(&a.0.components().count()).then(a.0.cmp(&b.0))
+    });
+    aliases.dedup();
+    aliases
+}
+
+/// Expand `changed_paths` with their logical symlinked spellings using previously
+/// captured `aliases`, so deleting or touching a file via its physical canonical path
+/// evicts/refreshes the logical entry in `METADATA_SOURCE_ROOT`.
+fn expand_changed_via_symlink_aliases(
+    changed_paths: &[PathBuf],
+    aliases: &[ide_db::metadata::inspection::MetadataSymlinkAlias],
+) -> Option<Vec<PathBuf>> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let mut expanded: Option<Vec<PathBuf>> = None;
+    for path in changed_paths {
+        for (canon, logical) in aliases {
+            if let Ok(rel) = path.strip_prefix(canon) {
+                let mapped =
+                    if rel.as_os_str().is_empty() { logical.clone() } else { logical.join(rel) };
+                expanded.get_or_insert_with(|| changed_paths.to_vec()).push(mapped);
+            }
+        }
+    }
+    expanded
+}
+
+pub(super) fn external_object_dir(main: &Path) -> Option<PathBuf> {
+    if bsl_conventions::has_extension(main, bsl_conventions::MDO_EXTENSION) {
+        main.parent().map(Path::to_path_buf)
+    } else {
+        Some(main.with_extension(""))
     }
 }
 
@@ -1720,7 +1906,7 @@ mod tests {
 
     #[test]
     fn refresh_role_rights_is_incremental_and_tracks_structure_on_bare_host() {
-        use base_db::{SourceDatabase, SourceRoot, BSL_SOURCE_ROOT};
+        use base_db::{SourceDatabase, SourceRoot};
         use ide_db::metadata::{resolve_role, RoleEntry};
 
         fn role_xml(name: &str) -> String {
@@ -1786,8 +1972,8 @@ mod tests {
         let mut file_set = FileSet::new();
         file_set.insert(consumer_file, consumer_vfs_path);
         let db = host.raw_database_mut();
-        db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(file_set));
-        db.set_file_source_root(consumer_file, BSL_SOURCE_ROOT);
+        db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(file_set));
+        db.set_file_source_root(consumer_file, base_db::BSL_SOURCE_ROOT);
         db.set_file_text(consumer_file, "Процедура Т() КонецПроцедуры");
 
         let db = host.raw_database();
@@ -2037,5 +2223,570 @@ mod tests {
             host.raw_database().file_is_unread(cat_file_id),
             "evicted EDT metadata FileId must be marked unread"
         );
+    }
+
+    #[test]
+    fn edt_form_json_becoming_unreadable_reports_unreadable_without_panicking() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("Configuration")).unwrap();
+        std::fs::write(
+            root.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let form_dir = root.join("CommonForms/F");
+        std::fs::create_dir_all(&form_dir).unwrap();
+        let oform = form_dir.join("Form.oform");
+        let json = form_dir.join("Form.json");
+        let module = form_dir.join("Module.bsl");
+        std::fs::write(&oform, b"bin").unwrap();
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        std::fs::write(&module, "Процедура H() КонецПроцедуры").unwrap();
+
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        host.bootstrap_metadata_substrate(&vfs);
+
+        let vfs_path = VfsPath::new(module.to_string_lossy().as_ref());
+        let consumer_file = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+        let mut file_set = FileSet::new();
+        file_set.insert(consumer_file, vfs_path);
+        let db = host.raw_database_mut();
+        db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(file_set));
+        db.set_file_source_root(consumer_file, base_db::BSL_SOURCE_ROOT);
+        db.set_file_text(consumer_file, "Процедура H() КонецПроцедуры");
+        db.set_workspace_load_complete(true);
+
+        // ReferenceSnapshot batch must not mix in a Form.form written to disk after capture.
+        let snap = db.reference_snapshot();
+        let batch = snap.open_batch();
+        let late_form = form_dir.join("Form.form");
+        std::fs::write(
+            &late_form,
+            r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><handlers><name>Later</name></handlers></f:Form>"#,
+        )
+        .unwrap();
+        let batch_meta =
+            ide_db::module_metadata_query(&batch, base_db::FileIdInput::new(&batch, consumer_file));
+        let batch_form = batch_meta.form.as_ref().expect("ordinary form from snapshot");
+        assert!(
+            batch_form.is_ordinary()
+                && batch_form.is_handler("H")
+                && !batch_form.is_handler("Later")
+        );
+        std::fs::remove_file(&late_form).unwrap();
+
+        // Overwrite Form.json with invalid UTF-8 bytes BEFORE refresh: reading must degrade
+        // cleanly to Unreadable without panicking in base-db.
+        std::fs::write(&json, [0xff]).unwrap();
+        let pre_refresh = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        );
+        assert_eq!(
+            pre_refresh.form.as_ref().unwrap().ordinary_dialog_rejection(),
+            Some(bsl_metadata::OrdinaryDialogRejection::Unreadable)
+        );
+
+        // After refresh, it must also stay Unreadable without panicking.
+        host.refresh_metadata_substrate(&vfs, std::slice::from_ref(&json));
+        host.raw_database_mut().bump_config_for_path(&json);
+        let meta = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        );
+        let form = meta.form.as_ref().expect("ordinary form fallback must still load");
+        assert_eq!(
+            form.ordinary_dialog_rejection(),
+            Some(bsl_metadata::OrdinaryDialogRejection::Unreadable)
+        );
+
+        // Restoring valid UTF-8 must clear the unreadable mark and reload the sidecar.
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        host.refresh_metadata_substrate(&vfs, std::slice::from_ref(&json));
+        host.raw_database_mut().bump_config_for_path(&json);
+        let recovered = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        );
+        let recovered_form = recovered.form.as_ref().expect("recovered ordinary form");
+        assert_eq!(recovered_form.ordinary_dialog_rejection(), None);
+        assert!(recovered_form.event_handlers().iter().any(|h| h.handler_name == "H"));
+
+        // Replacing the whole form directory with a fresher Form.oform must refresh fingerprints
+        // even when only the directory path is reported as changed.
+        use std::time::{Duration, UNIX_EPOCH};
+        let set_mtime = |p: &Path, secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        set_mtime(&oform, 100);
+        set_mtime(&json, 200);
+        host.refresh_metadata_substrate(&vfs, &[oform.clone(), json.clone()]);
+        host.raw_database_mut().bump_config_for_path(&oform);
+        let fresh = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        );
+        assert_eq!(fresh.form.as_ref().unwrap().ordinary_dialog_rejection(), None);
+
+        let old_dir = root.join("old");
+        std::fs::rename(&form_dir, &old_dir).unwrap();
+        std::fs::create_dir_all(&form_dir).unwrap();
+        std::fs::write(&oform, b"bin").unwrap();
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        std::fs::write(&module, "Процедура H() КонецПроцедуры").unwrap();
+        set_mtime(&oform, 300);
+        set_mtime(&json, 200);
+        host.refresh_metadata_substrate(&vfs, std::slice::from_ref(&form_dir));
+        host.raw_database_mut().bump_config_for_path(&form_dir);
+        let replaced = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        );
+        assert_eq!(
+            replaced.form.as_ref().unwrap().ordinary_dialog_rejection(),
+            Some(bsl_metadata::OrdinaryDialogRejection::Stale)
+        );
+
+        // An owner `.mdo` becoming invalid UTF-8 on refresh must be marked unread so
+        // object form loading degrades cleanly instead of panicking in `file_text_ref`.
+        let owner_dir = root.join("Catalogs/C");
+        let obj_form_dir = owner_dir.join("Forms/F");
+        std::fs::create_dir_all(&obj_form_dir).unwrap();
+        let owner_mdo = owner_dir.join("C.mdo");
+        let obj_form = obj_form_dir.join("Form.form");
+        let obj_module = obj_form_dir.join("Module.bsl");
+        std::fs::write(
+            &owner_mdo,
+            r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><forms><name>F</name></forms></m:Catalog>"#,
+        )
+        .unwrap();
+        std::fs::write(&obj_form, r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#).unwrap();
+        std::fs::write(&obj_module, "").unwrap();
+        host.refresh_metadata_substrate(&vfs, &[owner_mdo.clone(), obj_form.clone()]);
+        host.raw_database_mut().bump_config_for_path(&owner_mdo);
+        let obj_vfs_path = VfsPath::new(obj_module.to_string_lossy().as_ref());
+        let obj_file = vfs.with_write(|vfs| vfs.alloc_file_id(obj_vfs_path.clone()));
+        let mut obj_file_set = host
+            .raw_database()
+            .source_root_input(base_db::BSL_SOURCE_ROOT)
+            .root(host.raw_database())
+            .file_set()
+            .clone();
+        obj_file_set.insert(obj_file, obj_vfs_path);
+        let db = host.raw_database_mut();
+        db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(obj_file_set));
+        db.set_file_source_root(obj_file, base_db::BSL_SOURCE_ROOT);
+        db.set_file_text(obj_file, "");
+
+        std::fs::write(&owner_mdo, [0xff]).unwrap();
+        host.refresh_metadata_substrate(&vfs, std::slice::from_ref(&owner_mdo));
+        host.raw_database_mut().bump_config_for_path(&owner_mdo);
+        let obj_meta = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), obj_file),
+        );
+        assert!(obj_meta.form.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edt_unreadable_oform_legacy_sidecar_still_reports_stale_via_stat() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let temp = stdx::test_temp::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("Configuration")).unwrap();
+        std::fs::write(
+            root.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>App</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let form_dir = root.join("CommonForms/F");
+        std::fs::create_dir_all(&form_dir).unwrap();
+        let oform = form_dir.join("Form.oform");
+        let json = form_dir.join("Form.json");
+        let module = form_dir.join("Module.bsl");
+        std::fs::write(&oform, b"bin").unwrap();
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        std::fs::write(&module, "Процедура H() КонецПроцедуры").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&json)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&oform)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(200))
+            .unwrap();
+        std::fs::set_permissions(&oform, std::fs::Permissions::from_mode(0o0)).unwrap();
+
+        let direct = bsl_metadata::xml_parser::parse_form_from_bsl_path(&module)
+            .unwrap()
+            .ordinary_dialog_rejection();
+
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        host.bootstrap_metadata_substrate(&vfs);
+        let vfs_path = VfsPath::new(module.to_string_lossy().as_ref());
+        let consumer_file = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+        let mut file_set = FileSet::new();
+        file_set.insert(consumer_file, vfs_path);
+        let db = host.raw_database_mut();
+        db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(file_set));
+        db.set_file_source_root(consumer_file, base_db::BSL_SOURCE_ROOT);
+        db.set_file_text(consumer_file, "Процедура H() КонецПроцедуры");
+        db.set_workspace_load_complete(true);
+
+        let via_host = ide_db::module_metadata_query(
+            host.raw_database(),
+            base_db::FileIdInput::new(host.raw_database(), consumer_file),
+        )
+        .form
+        .as_ref()
+        .unwrap()
+        .ordinary_dialog_rejection();
+
+        // Restore permissions so tempdir cleanup succeeds cleanly.
+        let _ = std::fs::set_permissions(&oform, std::fs::Permissions::from_mode(0o644));
+        assert_eq!(direct, Some(bsl_metadata::OrdinaryDialogRejection::Stale));
+        assert_eq!(via_host, direct);
+    }
+
+    #[test]
+    fn edt_cold_boot_unreadable_descriptor_editor_view_drift_and_nested_config() {
+        // 1. Cold-boot unreadable CommonForms/F/F.mdo must not degrade to Ordinary in snapshot.
+        let dir1 = stdx::test_temp::tempdir().unwrap();
+        let root1 = dir1.path().to_path_buf();
+        std::fs::create_dir_all(root1.join("Configuration")).unwrap();
+        std::fs::write(
+            root1.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let fdir1 = root1.join("CommonForms/F");
+        std::fs::create_dir_all(&fdir1).unwrap();
+        std::fs::write(fdir1.join("F.mdo"), [0xff]).unwrap();
+        std::fs::write(fdir1.join("Form.oform"), b"bin").unwrap();
+        std::fs::write(fdir1.join("Form.json"), r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#)
+            .unwrap();
+        let mod1 = fdir1.join("Module.bsl");
+        std::fs::write(&mod1, "").unwrap();
+        let mut host1 = AnalysisHost::default();
+        host1.raw_database_mut().set_all_config_paths(vec![(None, root1.clone())], None);
+        let vfs1 = TestVfs(RefCell::new(Vfs::default()));
+        host1.bootstrap_metadata_substrate(&vfs1);
+        let p1 = VfsPath::new(mod1.to_string_lossy().as_ref());
+        let fid1 = vfs1.with_write(|v| v.alloc_file_id(p1.clone()));
+        let mut fs1 = FileSet::new();
+        fs1.insert(fid1, p1);
+        let db1 = host1.raw_database_mut();
+        db1.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs1));
+        db1.set_file_source_root(fid1, base_db::BSL_SOURCE_ROOT);
+        db1.set_file_text(fid1, "");
+        db1.set_workspace_load_complete(true);
+        let snap1 = db1.reference_snapshot();
+        let batch1 = snap1.open_batch();
+        assert!(bsl_metadata::xml_parser::parse_form_from_bsl_path(&mod1).is_err());
+        assert!(ide_db::module_metadata_query(&batch1, base_db::FileIdInput::new(&batch1, fid1))
+            .form
+            .is_none());
+
+        // 2. EditorView must not panic when Form.json becomes invalid UTF-8 on disk before first query.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path().to_path_buf();
+        std::fs::create_dir_all(root2.join("Configuration")).unwrap();
+        std::fs::write(
+            root2.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let fdir2 = root2.join("CommonForms/F");
+        std::fs::create_dir_all(&fdir2).unwrap();
+        let json2 = fdir2.join("Form.json");
+        std::fs::write(fdir2.join("Form.oform"), b"bin").unwrap();
+        std::fs::write(&json2, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        let mod2 = fdir2.join("Module.bsl");
+        std::fs::write(&mod2, "").unwrap();
+        let mut host2 = AnalysisHost::default();
+        host2.raw_database_mut().set_all_config_paths(vec![(None, root2.clone())], None);
+        let vfs2 = TestVfs(RefCell::new(Vfs::default()));
+        host2.bootstrap_metadata_substrate(&vfs2);
+        let p2 = VfsPath::new(mod2.to_string_lossy().as_ref());
+        let fid2 = vfs2.with_write(|v| v.alloc_file_id(p2.clone()));
+        let mut fs2 = FileSet::new();
+        fs2.insert(fid2, p2);
+        let db2 = host2.raw_database_mut();
+        db2.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs2));
+        db2.set_file_source_root(fid2, base_db::BSL_SOURCE_ROOT);
+        db2.set_file_text(fid2, "");
+        db2.set_workspace_load_complete(true);
+        let view2 =
+            crate::workspace::EditorView::new(crate::workspace::WorkspaceSnapshot::capture(db2, 0));
+        std::fs::write(&json2, [0xff]).unwrap();
+        let v2 = view2.database();
+        let m2 = ide_db::module_metadata_query(v2, base_db::FileIdInput::new(v2, fid2));
+        assert_eq!(
+            m2.form.as_ref().unwrap().ordinary_dialog_rejection(),
+            Some(bsl_metadata::OrdinaryDialogRejection::Unreadable)
+        );
+
+        // 3. Nested configuration with its own Configuration.mdo must keep its own register UUID.
+        let dir3 = stdx::test_temp::tempdir().unwrap();
+        let root3 = dir3.path().to_path_buf();
+        for (sub, tail) in [("", "1"), ("archive", "2")] {
+            let base = if sub.is_empty() { root3.clone() } else { root3.join(sub) };
+            std::fs::create_dir_all(base.join("Configuration")).unwrap();
+            std::fs::write(
+                base.join("Configuration/Configuration.mdo"),
+                r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+            )
+            .unwrap();
+            std::fs::create_dir_all(base.join("InformationRegisters/R")).unwrap();
+            std::fs::write(
+                base.join("InformationRegisters/R/R.mdo"),
+                format!(
+                    r#"<m:InformationRegister xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-00000000000{tail}"><name>R</name></m:InformationRegister>"#
+                ),
+            )
+            .unwrap();
+        }
+        let mod3 = root3.join("archive/InformationRegisters/R/RecordSetModule.bsl");
+        std::fs::write(&mod3, "").unwrap();
+        let mut host3 = AnalysisHost::default();
+        host3.raw_database_mut().set_all_config_paths(vec![(None, root3.clone())], None);
+        let vfs3 = TestVfs(RefCell::new(Vfs::default()));
+        host3.bootstrap_metadata_substrate(&vfs3);
+        let p3 = VfsPath::new(mod3.to_string_lossy().as_ref());
+        let fid3 = vfs3.with_write(|v| v.alloc_file_id(p3.clone()));
+        let mut fs3 = FileSet::new();
+        fs3.insert(fid3, p3);
+        let db3 = host3.raw_database_mut();
+        db3.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs3));
+        db3.set_file_source_root(fid3, base_db::BSL_SOURCE_ROOT);
+        db3.set_file_text(fid3, "");
+        db3.set_workspace_load_complete(true);
+        let reg3 = ide_db::module_metadata_query(
+            host3.raw_database(),
+            base_db::FileIdInput::new(host3.raw_database(), fid3),
+        )
+        .register
+        .clone()
+        .expect("nested register");
+        assert_eq!(reg3.uuid().as_u128(), 2);
+
+        // 4. Symlinked collection dir: canonical physical BSL path finds logical snapshot Form.form.
+        #[cfg(unix)]
+        {
+            let dir4 = stdx::test_temp::tempdir().unwrap();
+            let root4 = dir4.path().to_path_buf();
+            std::fs::create_dir_all(root4.join("Configuration")).unwrap();
+            std::fs::write(
+                root4.join("Configuration/Configuration.mdo"),
+                r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+            )
+            .unwrap();
+            let phys = root4.join("storage/CommonForms/F");
+            std::fs::create_dir_all(&phys).unwrap();
+            std::os::unix::fs::symlink("storage/CommonForms", root4.join("CommonForms")).unwrap();
+            std::fs::write(
+                phys.join("Form.form"),
+                r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><handlers><name>H</name></handlers></f:Form>"#,
+            )
+            .unwrap();
+            let mod4 = phys.join("Module.bsl");
+            std::fs::write(&mod4, "").unwrap();
+            let mut host4 = AnalysisHost::default();
+            host4.raw_database_mut().set_all_config_paths(vec![(None, root4.clone())], None);
+            let vfs4 = TestVfs(RefCell::new(Vfs::default()));
+            host4.bootstrap_metadata_substrate(&vfs4);
+            let p4 = VfsPath::new(mod4.to_string_lossy().as_ref());
+            let fid4 = vfs4.with_write(|v| v.alloc_file_id(p4.clone()));
+            let mut fs4 = FileSet::new();
+            fs4.insert(fid4, p4);
+            let db4 = host4.raw_database_mut();
+            db4.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs4));
+            db4.set_file_source_root(fid4, base_db::BSL_SOURCE_ROOT);
+            db4.set_file_text(fid4, "");
+            db4.set_workspace_load_complete(true);
+            let snap4 = db4.reference_snapshot();
+            let batch4 = snap4.open_batch();
+            assert!(ide_db::module_metadata_query(
+                &batch4,
+                base_db::FileIdInput::new(&batch4, fid4)
+            )
+            .form
+            .as_ref()
+            .is_some_and(|f| f.is_handler("H")));
+
+            // Deleting Form.form by its physical path must evict the logical snapshot entry.
+            let gone = phys.join("Form.form");
+            std::fs::remove_file(&gone).unwrap();
+            host4.refresh_metadata_substrate(&vfs4, &[gone]);
+            let db4 = host4.raw_database();
+            let meta_fs = db4.source_root_input(METADATA_SOURCE_ROOT).root(db4).file_set();
+            assert!(meta_fs
+                .file_for_path(&VfsPath::new(root4.join("CommonForms/F/Form.form")))
+                .is_none());
+            let snap4_after = db4.reference_snapshot();
+            let batch4_after = snap4_after.open_batch();
+            assert!(ide_db::module_metadata_query(
+                &batch4_after,
+                base_db::FileIdInput::new(&batch4_after, fid4),
+            )
+            .form
+            .is_none());
+
+            // Repointing the symlink after snapshot capture must NOT rebind an existing batch.
+            std::fs::write(phys.join("Form.oform"), b"bin").unwrap();
+            let other_phys = root4.join("other/CommonForms/F");
+            std::fs::create_dir_all(&other_phys).unwrap();
+            let other_mod = other_phys.join("Module.bsl");
+            std::fs::write(&other_mod, "").unwrap();
+            let p_other = VfsPath::new(other_mod.to_string_lossy().as_ref());
+            let fid_other = vfs4.with_write(|v| v.alloc_file_id(p_other.clone()));
+            let mut fs4_2 = host4
+                .raw_database()
+                .source_root_input(base_db::BSL_SOURCE_ROOT)
+                .root(host4.raw_database())
+                .file_set()
+                .clone();
+            fs4_2.insert(fid_other, p_other);
+            host4
+                .raw_database_mut()
+                .set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs4_2));
+            host4.raw_database_mut().set_file_source_root(fid_other, base_db::BSL_SOURCE_ROOT);
+            host4.raw_database_mut().set_file_text(fid_other, "");
+            host4.refresh_metadata_substrate(&vfs4, &[phys.join("Form.oform")]);
+            let snap_sym = host4.raw_database().reference_snapshot();
+            let batch_sym = snap_sym.open_batch();
+            std::fs::remove_file(root4.join("CommonForms")).unwrap();
+            std::os::unix::fs::symlink("other/CommonForms", root4.join("CommonForms")).unwrap();
+            let is_ord = |fid| {
+                ide_db::module_metadata_query(
+                    &batch_sym,
+                    base_db::FileIdInput::new(&batch_sym, fid),
+                )
+                .form
+                .as_ref()
+                .is_some_and(|f| f.is_ordinary())
+            };
+            assert_eq!([is_ord(fid4), is_ord(fid_other)], [true, false]);
+
+            // Refreshing the repointed symlink directory with identical Form.oform bytes
+            // must update metadata_symlink_aliases so subsequent snapshots bind to `other`.
+            std::fs::write(other_phys.join("Form.oform"), b"bin").unwrap();
+            host4.refresh_metadata_substrate(&vfs4, &[root4.join("CommonForms")]);
+            let snap_rebound = host4.raw_database().reference_snapshot();
+            let batch_rebound = snap_rebound.open_batch();
+            let ord_rebound = |fid| {
+                ide_db::module_metadata_query(
+                    &batch_rebound,
+                    base_db::FileIdInput::new(&batch_rebound, fid),
+                )
+                .form
+                .as_ref()
+                .is_some_and(|f| f.is_ordinary())
+            };
+            assert_eq!([ord_rebound(fid4), ord_rebound(fid_other)], [false, true]);
+        }
+
+        // 5. Undeclared nested Designer config form stays readable in EditorView, and an
+        //    initially unreadable CommonModule stays out of common_module_index on unrelated edits.
+        let dir5 = stdx::test_temp::tempdir().unwrap();
+        let root5 = dir5.path().to_path_buf();
+        let cfg_xml = r#"<MetaDataObject><Configuration><Properties><Name>C</Name></Properties></Configuration></MetaDataObject>"#;
+        std::fs::write(root5.join("Configuration.xml"), cfg_xml).unwrap();
+        std::fs::create_dir_all(root5.join("CommonModules")).unwrap();
+        std::fs::write(root5.join("CommonModules/Bad.xml"), [0xff]).unwrap();
+        std::fs::create_dir_all(root5.join("archive/CommonForms/F/Ext/Form")).unwrap();
+        std::fs::write(root5.join("archive/Configuration.xml"), cfg_xml).unwrap();
+        std::fs::write(
+            root5.join("archive/CommonForms/F/Ext/Form.xml"),
+            r#"<Form><Events><Event name="OnOpen">H</Event></Events></Form>"#,
+        )
+        .unwrap();
+        let mod5 = root5.join("archive/CommonForms/F/Ext/Form/Module.bsl");
+        std::fs::write(&mod5, "").unwrap();
+        let mut host5 = AnalysisHost::default();
+        host5.raw_database_mut().set_all_config_paths(vec![(None, root5.clone())], None);
+        let vfs5 = TestVfs(RefCell::new(Vfs::default()));
+        host5.bootstrap_metadata_substrate(&vfs5);
+        let p5 = VfsPath::new(mod5.to_string_lossy().as_ref());
+        let fid5 = vfs5.with_write(|v| v.alloc_file_id(p5.clone()));
+        let mut fs5 = FileSet::new();
+        fs5.insert(fid5, p5);
+        let db5 = host5.raw_database_mut();
+        db5.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs5));
+        db5.set_file_source_root(fid5, base_db::BSL_SOURCE_ROOT);
+        db5.set_file_text(fid5, "");
+        db5.set_workspace_load_complete(true);
+        let view5 =
+            crate::workspace::EditorView::new(crate::workspace::WorkspaceSnapshot::capture(db5, 0));
+        assert!(ide_db::module_metadata_query(db5, base_db::FileIdInput::new(db5, fid5))
+            .form
+            .as_ref()
+            .is_some_and(|f| f.is_handler("H")));
+        assert!(ide_db::module_metadata_query(
+            view5.database(),
+            base_db::FileIdInput::new(view5.database(), fid5),
+        )
+        .form
+        .as_ref()
+        .is_some_and(|f| f.is_handler("H")));
+        // Unrelated edit to Configuration.xml must NOT re-admit unreadable CommonModules/Bad.xml.
+        let cfg_path = root5.join("Configuration.xml");
+        host5.refresh_metadata_substrate(&vfs5, std::slice::from_ref(&cfg_path));
+        let db5 = host5.raw_database();
+        let listing5 = db5.metadata_listing(&root5.to_string_lossy()).unwrap();
+        assert!(ide_db::metadata::common_module_index(db5, listing5).lookup("Bad").is_none());
+
+        // 6. Nested Designer ExternalDataSources/Db/Tables/T/Forms/F stays readable in EditorView.
+        let dir6 = stdx::test_temp::tempdir().unwrap();
+        let root6 = dir6.path().to_path_buf();
+        std::fs::write(root6.join("Configuration.xml"), cfg_xml).unwrap();
+        std::fs::create_dir_all(root6.join("ExternalDataSources/Db/Tables/T/Forms/F/Ext/Form"))
+            .unwrap();
+        std::fs::write(
+            root6.join("ExternalDataSources/Db/Tables/T/Forms/F/Ext/Form.xml"),
+            r#"<Form><Events><Event name="OnOpen">H</Event></Events></Form>"#,
+        )
+        .unwrap();
+        let mod6 = root6.join("ExternalDataSources/Db/Tables/T/Forms/F/Ext/Form/Module.bsl");
+        std::fs::write(&mod6, "").unwrap();
+        let mut host6 = AnalysisHost::default();
+        host6.raw_database_mut().set_all_config_paths(vec![(None, root6.clone())], None);
+        let vfs6 = TestVfs(RefCell::new(Vfs::default()));
+        host6.bootstrap_metadata_substrate(&vfs6);
+        let p6 = VfsPath::new(mod6.to_string_lossy().as_ref());
+        let fid6 = vfs6.with_write(|v| v.alloc_file_id(p6.clone()));
+        let mut fs6 = FileSet::new();
+        fs6.insert(fid6, p6);
+        let db6 = host6.raw_database_mut();
+        db6.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs6));
+        db6.set_file_source_root(fid6, base_db::BSL_SOURCE_ROOT);
+        db6.set_file_text(fid6, "");
+        db6.set_workspace_load_complete(true);
+        let view6 =
+            crate::workspace::EditorView::new(crate::workspace::WorkspaceSnapshot::capture(db6, 0));
+        assert!(ide_db::module_metadata_query(
+            view6.database(),
+            base_db::FileIdInput::new(view6.database(), fid6),
+        )
+        .form
+        .as_ref()
+        .is_some_and(|f| f.is_handler("H")));
     }
 }

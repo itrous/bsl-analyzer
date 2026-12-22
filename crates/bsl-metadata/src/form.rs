@@ -232,14 +232,28 @@ pub enum OrdinaryDialogRejection {
 }
 
 impl OrdinaryDialogRejection {
-    /// The Russian wording the diagnostic puts in parentheses.
+    /// The Russian wording the diagnostic puts in parentheses (Designer layout).
     pub fn reason_ru(self) -> &'static str {
-        match self {
-            Self::Stale => "сайдкар Ext/Form/Form.json старше Ext/Form.bin",
-            Self::Unreadable => "сайдкар Ext/Form/Form.json не читается",
-            Self::Malformed => "сайдкар Ext/Form/Form.json не разбирается",
-            Self::InvalidSchema => "версия схемы сайдкара Ext/Form/Form.json не поддерживается",
-            Self::Fingerprint => "SHA-256 сайдкара не подтверждён содержимым Ext/Form.bin",
+        self.reason_ru_for_layout(false)
+    }
+
+    pub(crate) fn reason_ru_for_layout(self, edt_layout: bool) -> &'static str {
+        if edt_layout {
+            match self {
+                Self::Stale => "сайдкар Form.json старше Form.oform",
+                Self::Unreadable => "сайдкар Form.json не читается",
+                Self::Malformed => "сайдкар Form.json не разбирается",
+                Self::InvalidSchema => "версия схемы сайдкара Form.json не поддерживается",
+                Self::Fingerprint => "SHA-256 сайдкара не подтверждён содержимым Form.oform",
+            }
+        } else {
+            match self {
+                Self::Stale => "сайдкар Ext/Form/Form.json старше Ext/Form.bin",
+                Self::Unreadable => "сайдкар Ext/Form/Form.json не читается",
+                Self::Malformed => "сайдкар Ext/Form/Form.json не разбирается",
+                Self::InvalidSchema => "версия схемы сайдкара Ext/Form/Form.json не поддерживается",
+                Self::Fingerprint => "SHA-256 сайдкара не подтверждён содержимым Ext/Form.bin",
+            }
         }
     }
 }
@@ -271,6 +285,7 @@ pub struct Form {
     /// when there is no sidecar at all: the sidecar is optional, so its absence is a
     /// normal state and is not reported.
     pub ordinary_dialog_rejection: Option<OrdinaryDialogRejection>,
+    pub(crate) edt_layout: bool,
 }
 
 impl Form {
@@ -288,6 +303,7 @@ impl Form {
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
+            edt_layout: false,
         }
     }
 
@@ -310,6 +326,7 @@ impl Form {
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
+            edt_layout: false,
         }
     }
 
@@ -334,6 +351,7 @@ impl Form {
             ordinary_bindings_known: false,
             ordinary_main_attribute_known: false,
             ordinary_dialog_rejection: None,
+            edt_layout: false,
         }
     }
 
@@ -420,6 +438,31 @@ impl Form {
 
     pub fn ordinary_dialog_rejection(&self) -> Option<OrdinaryDialogRejection> {
         self.ordinary_dialog_rejection
+    }
+
+    /// Russian explanation of why this form's ordinary sidecar was rejected,
+    /// naming the sidecar/binary paths of the form's actual source layout.
+    pub fn ordinary_dialog_rejection_reason_ru(&self) -> Option<&'static str> {
+        self.ordinary_dialog_rejection.map(|r| r.reason_ru_for_layout(self.edt_layout))
+    }
+
+    /// Relative display path of the ordinary form's JSON sidecar for diagnostics.
+    pub fn ordinary_sidecar_display_path(&self) -> &'static str {
+        if self.edt_layout {
+            "Form.json"
+        } else {
+            "Ext/Form/Form.json"
+        }
+    }
+
+    /// Hint for `UnboundFormEventHandler` naming the dialog file and binding markup
+    /// of this form's source layout.
+    pub fn event_binding_hint_ru(&self) -> &'static str {
+        if self.edt_layout {
+            "Добавьте обработчик в Form.form или удалите процедуру"
+        } else {
+            "Добавьте <Event> в Ext/Form.xml или удалите процедуру"
+        }
     }
 
     pub fn event_handlers(&self) -> &[FormEventHandler] {

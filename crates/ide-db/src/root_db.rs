@@ -187,4 +187,10 @@ pub trait RootDatabase:
     /// dependency-ordered extension chain (own extension last). `None` when no
     /// roots are registered or the file's path is unknown.
     fn visible_roots_for_file(&self, file_id: FileId) -> Option<crate::VisibleRoots>;
+
+    /// Whether metadata queries must stay strictly inside the prepared/frozen
+    /// `METADATA_SOURCE_ROOT` snapshot and never probe live disk for absent files.
+    fn metadata_snapshot_only(&self) -> bool {
+        false
+    }
 }

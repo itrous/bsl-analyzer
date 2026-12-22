@@ -27,6 +27,22 @@ pub struct OrdinaryFormFingerprintsInput {
     pub values: Arc<Vec<OrdinaryFormFingerprint>>,
 }
 
+/// Canonical target -> logical symlinked directory aliases captured when
+/// `METADATA_SOURCE_ROOT` was populated, so snapshot lookups never probe live
+/// symlinks after capture.
+pub type MetadataSymlinkAlias = (PathBuf, PathBuf);
+
+fn symlink_aliases_heap((values,): &(Arc<Vec<MetadataSymlinkAlias>>,)) -> usize {
+    stdx::heap::vec_bytes::<MetadataSymlinkAlias>(values.len())
+        + values.iter().map(|(c, l)| c.capacity() + l.capacity()).sum::<usize>()
+}
+
+#[salsa::input(singleton,debug,heap_size=symlink_aliases_heap)]
+pub struct MetadataSymlinkAliasesInput {
+    #[returns(clone)]
+    pub values: Arc<Vec<MetadataSymlinkAlias>>,
+}
+
 /// The exact selected root and its visible base/dependencies, in composition order.
 impl RootDatabaseImpl {
     pub fn ordinary_form_fingerprints(&self) -> Arc<Vec<OrdinaryFormFingerprint>> {
@@ -43,6 +59,23 @@ impl RootDatabaseImpl {
             }
         } else {
             OrdinaryFormFingerprintsInput::new(self, values);
+        }
+    }
+
+    pub fn metadata_symlink_aliases(&self) -> Arc<Vec<MetadataSymlinkAlias>> {
+        MetadataSymlinkAliasesInput::try_get(self)
+            .map(|input| input.values(self))
+            .unwrap_or_default()
+    }
+
+    pub fn set_metadata_symlink_aliases(&mut self, values: Arc<Vec<MetadataSymlinkAlias>>) {
+        use salsa::Setter;
+        if let Some(input) = MetadataSymlinkAliasesInput::try_get(self) {
+            if input.values(self) != values {
+                input.set_values(self).to(values);
+            }
+        } else {
+            MetadataSymlinkAliasesInput::new(self, values);
         }
     }
 

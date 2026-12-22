@@ -455,3 +455,492 @@ fn worktree_editor_charge_follows_the_last_analysis_clone() {
     drop(snapshot);
     assert!(observer.upgrade().is_none());
 }
+
+#[test]
+fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapshot_owner_consistent(
+) {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // 1. Touching Form.oform (mtime only) under Russian `ОбщиеФормы` does NOT invalidate the
+    //    existing snapshot BEFORE refresh, and DOES trigger refresh + Stale AFTER refresh.
+    let s = fixture();
+    let r = s.dir.path().join("new");
+    fs::remove_file(r.join("Configuration.xml")).unwrap();
+    write(
+        &r.join("Configuration/Configuration.mdo"),
+        r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Extra</name></m:Configuration>"#,
+    );
+    let d = r.join("ОбщиеФормы/F");
+    let bin = d.join("Form.oform");
+    let json = d.join("Form.json");
+    let bsl = d.join("Module.bsl");
+    write(&bsl, "");
+    write(&bin, "one");
+    write(&json, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#);
+    let set = |p: &Path, n: u64| {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(n))
+            .unwrap();
+    };
+    set(&bin, 100);
+    set(&json, 200);
+    let mut w = prepare(&s);
+    let id = w.file_id(&bsl).unwrap();
+    let form = |db: &ide_db::RootDatabaseImpl| {
+        ide_db::module_metadata_query(db, base_db::FileIdInput::new(db, id)).form.clone().unwrap()
+    };
+    // Touching Form.oform on disk BEFORE the first query (without refresh) must still read
+    // the snapshot's captured BinaryFingerprint (fresh -> H bound).
+    set(&bin, 300);
+    assert!(form(w.database()).is_handler("H"));
+    let change =
+        WorktreeBackend::refresh(&mut w, &s.project, &[bin], |_| Ok(()), || false).unwrap();
+    assert!(change.is_some_and(|c| c.metadata_changed));
+    assert!(!form(w.database()).ordinary_dialog_known());
+    // ReferenceSnapshot batches must preserve ordinary form fingerprints from the parent DB.
+    let ref_snapshot = w.database().reference_snapshot();
+    let batch = ref_snapshot.open_batch();
+    assert_eq!(form(&batch), form(w.database()));
+
+    // 2. Single Salsa snapshot must never mix generations of EDT owner `.mdo` and `Form.form`
+    //    (even when Form.form did not exist at prepare time and appears later on disk),
+    //    and must never hijack an archived duplicate under `archive/Catalogs/C`.
+    let s2 = fixture();
+    let root = s2.dir.path().join("new");
+    fs::remove_file(root.join("Configuration.xml")).unwrap();
+    write(
+        &root.join("Configuration/Configuration.mdo"),
+        r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Extra</name></m:Configuration>"#,
+    );
+    let cat = root.join("Catalogs/C");
+    let write_owner = |a: u8, b: u8| {
+        write(
+            &cat.join("C.mdo"),
+            format!(
+                r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><forms uuid="00000000-0000-0000-0000-00000000000{a}"><name>A</name></forms><forms uuid="00000000-0000-0000-0000-00000000000{b}"><name>B</name></forms></m:Catalog>"#
+            ),
+        );
+    };
+    write_owner(1, 2);
+    for f in ["A", "B"] {
+        let p = cat.join("Forms").join(f);
+        write(&p.join("Module.bsl"), "");
+        if f == "A" {
+            write(&p.join("Form.form"), r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#);
+        }
+    }
+    let archive_cat = root.join("archive/Catalogs/C");
+    write(
+        &archive_cat.join("C.mdo"),
+        r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><forms uuid="00000000-0000-0000-0000-000000000009"><name>A</name></forms></m:Catalog>"#,
+    );
+    let archive_bsl = archive_cat.join("Forms/A/Module.bsl");
+    write(&archive_bsl, "");
+    write(
+        &archive_cat.join("Forms/A/Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#,
+    );
+
+    let w2 = prepare(&s2);
+    let db = w2.database();
+    let get_opt = |f: &str| {
+        let fid = w2.file_id(&cat.join("Forms").join(f).join("Module.bsl")).unwrap();
+        ide_db::module_metadata_query(db, base_db::FileIdInput::new(db, fid)).form.clone()
+    };
+    assert_eq!(get_opt("A").unwrap().uuid().as_u128(), 1);
+    let archive_id = w2.file_id(&archive_bsl).unwrap();
+    assert_eq!(
+        ide_db::module_metadata_query(db, base_db::FileIdInput::new(db, archive_id))
+            .form
+            .as_ref()
+            .unwrap()
+            .uuid()
+            .as_u128(),
+        9
+    );
+
+    // Mutate owner C.mdo AND create B/Form.form on disk without refresh: B must stay None
+    // in the frozen snapshot (never mix old owner UUID 2 with newly-created dialog H).
+    write_owner(3, 4);
+    write(
+        &cat.join("Forms/B/Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><handlers><event>OnOpen</event><name>H</name></handlers></f:Form>"#,
+    );
+    assert!(get_opt("B").is_none());
+
+    // 3. Shared-base Designer object commands stay readable in a prepared worktree.
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root3 = dir.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root3.join(config).join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name></Properties></Configuration></MetaDataObject>"#,
+        );
+    }
+    write(
+        &root3.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"base\"\nextensions = [{name=\"Extra\",path=\"old\"}]\n",
+    );
+    let cmd_bsl = root3.join("base/Catalogs/Shared/Commands/Print/Ext/CommandModule.bsl");
+    write(&cmd_bsl, "");
+    write(
+        &root3.join("base/Catalogs/Shared/Commands/Print.xml"),
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Command uuid="11111111-1111-1111-1111-111111111111"><Properties><Name>Print</Name></Properties></Command></MetaDataObject>"#,
+    );
+    let base3 = project_model::Project::new(root3).unwrap();
+    let view3 = base3.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut owner3 = WorkspaceBackend::new(AnalysisHost::default());
+    owner3.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base3).canonicalized(),
+    );
+    let cmd_id = owner3.catalog().intern_path(cmd_bsl.clone());
+    let cat3 = owner3.catalog();
+    owner3.apply_source_batch(
+        vec![upsert(
+            cmd_id,
+            &cmd_bsl,
+            DiskFileState::Readable { revision: base_db::content_revision("") },
+        )],
+        |db, _| {
+            crate::bootstrap_metadata_substrate(db, &cat3);
+            true
+        },
+    );
+    owner3.database_mut().set_workspace_load_complete(true);
+    let stand3 = Stand { dir, owner: owner3, project: view3 };
+    let wt3 = prepare(&stand3);
+    for backend in [&stand3.owner, &wt3] {
+        let db = backend.database();
+        let fid = backend.file_id(&cmd_bsl).unwrap();
+        let cmd =
+            ide_db::module_metadata_query(db, base_db::FileIdInput::new(db, fid)).command.clone();
+        assert_eq!(
+            cmd.as_ref().map(|c| c.uuid().to_string()).as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+    }
+
+    // 4. Adopted EDT form keeps base form attributes in a frozen worktree even after
+    //    the base Form.form is deleted on disk without a refresh.
+    let dir4 = stdx::test_temp::tempdir().unwrap();
+    let root4 = dir4.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root4.join(config).join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Sample</name></m:Configuration>"#,
+        );
+    }
+    write(
+        &root4.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"base\"\nextensions = [{name=\"Extra\",path=\"old\"}]\n",
+    );
+    write(
+        &root4.join("base/Catalogs/C/C.mdo"),
+        r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><forms><name>F</name></forms></m:Catalog>"#,
+    );
+    write(
+        &root4.join("new/Catalogs/C/C.mdo"),
+        r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name><objectBelonging>Adopted</objectBelonging><forms><name>F</name></forms></m:Catalog>"#,
+    );
+    let b4_bsl = root4.join("base/Catalogs/C/Forms/F/Module.bsl");
+    let b4_form = root4.join("base/Catalogs/C/Forms/F/Form.form");
+    let e4_bsl = root4.join("new/Catalogs/C/Forms/F/Module.bsl");
+    write(&b4_bsl, "");
+    write(
+        &b4_form,
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><attributes><name>A</name></attributes></f:Form>"#,
+    );
+    write(&e4_bsl, "");
+    write(
+        &root4.join("new/Catalogs/C/Forms/F/Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#,
+    );
+    let base4 = project_model::Project::new(root4).unwrap();
+    let view4 = base4.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut owner4 = WorkspaceBackend::new(AnalysisHost::default());
+    owner4.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base4).canonicalized(),
+    );
+    let b4_id = owner4.catalog().intern_path(b4_bsl.clone());
+    let cat4 = owner4.catalog();
+    owner4.apply_source_batch(
+        vec![upsert(
+            b4_id,
+            &b4_bsl,
+            DiskFileState::Readable { revision: base_db::content_revision("") },
+        )],
+        |db, _| {
+            crate::bootstrap_metadata_substrate(db, &cat4);
+            true
+        },
+    );
+    owner4.database_mut().set_workspace_load_complete(true);
+    let stand4 = Stand { dir: dir4, owner: owner4, project: view4 };
+    let wt4 = prepare(&stand4);
+    let db4 = wt4.database();
+    let b4_wt_id = wt4.file_id(&b4_bsl).unwrap();
+    let e4_wt_id = wt4.file_id(&e4_bsl).unwrap();
+    let _ = ide_db::module_metadata_query(db4, base_db::FileIdInput::new(db4, b4_wt_id));
+    fs::remove_file(&b4_form).unwrap();
+    let ext_form = ide_db::module_metadata_query(db4, base_db::FileIdInput::new(db4, e4_wt_id))
+        .form
+        .clone()
+        .unwrap();
+    let attr_names: Vec<&str> = ext_form.attributes().iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(attr_names, vec!["A"]);
+
+    // 5. Catalog literally named `CommonModules` must not bypass worktree snapshot boundaries,
+    //    and shared-base DocumentJournal EDT owner `.mdo` must preserve form UUIDs.
+    let dir5 = stdx::test_temp::tempdir().unwrap();
+    let root5 = dir5.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root5.join(config).join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Sample</name></m:Configuration>"#,
+        );
+    }
+    write(
+        &root5.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"base\"\nextensions = [{name=\"Extra\",path=\"old\"}]\n",
+    );
+    write(
+        &root5.join("base/DocumentJournals/J/J.mdo"),
+        r#"<m:DocumentJournal xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>J</name><forms uuid="11111111-1111-1111-1111-111111111111"><name>F</name></forms></m:DocumentJournal>"#,
+    );
+    let j_bsl = root5.join("base/DocumentJournals/J/Forms/F/Module.bsl");
+    write(&j_bsl, "");
+    write(
+        &root5.join("base/DocumentJournals/J/Forms/F/Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#,
+    );
+    let cm_dir = root5.join("new/Catalogs/CommonModules/Forms/A");
+    let cm_bsl = cm_dir.join("Module.bsl");
+    write(&cm_bsl, "");
+    let base5 = project_model::Project::new(root5).unwrap();
+    let view5 = base5.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut owner5 = WorkspaceBackend::new(AnalysisHost::default());
+    owner5.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base5).canonicalized(),
+    );
+    let j_id = owner5.catalog().intern_path(j_bsl.clone());
+    let cat5 = owner5.catalog();
+    owner5.apply_source_batch(
+        vec![upsert(
+            j_id,
+            &j_bsl,
+            DiskFileState::Readable { revision: base_db::content_revision("") },
+        )],
+        |db, _| {
+            crate::bootstrap_metadata_substrate(db, &cat5);
+            true
+        },
+    );
+    owner5.database_mut().set_workspace_load_complete(true);
+    let stand5 = Stand { dir: dir5, owner: owner5, project: view5 };
+    let wt5 = prepare(&stand5);
+    let db5 = wt5.database();
+    let j_wt_id = wt5.file_id(&j_bsl).unwrap();
+    assert_eq!(
+        ide_db::module_metadata_query(db5, base_db::FileIdInput::new(db5, j_wt_id))
+            .form
+            .as_ref()
+            .unwrap()
+            .uuid()
+            .to_string(),
+        "11111111-1111-1111-1111-111111111111"
+    );
+    let cm_wt_id = wt5.file_id(&cm_bsl).unwrap();
+    write(
+        &cm_dir.join("Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><handlers><name>Later</name></handlers></f:Form>"#,
+    );
+    assert!(ide_db::module_metadata_query(db5, base_db::FileIdInput::new(db5, cm_wt_id))
+        .form
+        .is_none());
+
+    // 6. Mode-000 Form.oform with older mtime than Form.json must stay fresh in a worktree.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let s6 = fixture();
+        let r6 = s6.dir.path().join("new");
+        fs::remove_file(r6.join("Configuration.xml")).unwrap();
+        write(
+            &r6.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Extra</name></m:Configuration>"#,
+        );
+        let d6 = r6.join("CommonForms/F");
+        let bin6 = d6.join("Form.oform");
+        let json6 = d6.join("Form.json");
+        let bsl6 = d6.join("Module.bsl");
+        write(&bsl6, "");
+        write(&bin6, "one");
+        write(&json6, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#);
+        set(&bin6, 100);
+        set(&json6, 200);
+        fs::set_permissions(&bin6, fs::Permissions::from_mode(0o000)).unwrap();
+        let w6 = prepare(&s6);
+        let id6 = w6.file_id(&bsl6).unwrap();
+        let f6 = ide_db::module_metadata_query(
+            w6.database(),
+            base_db::FileIdInput::new(w6.database(), id6),
+        )
+        .form
+        .clone()
+        .unwrap();
+        let _ = fs::set_permissions(&bin6, fs::Permissions::from_mode(0o644));
+        assert!(f6.is_handler("H"), "fresh mode-000 binary must not be rejected as stale");
+    }
+
+    // 7. Localized Russian EDT owner dir (`Справочники/J/J.mdo`) preserves form UUID in
+    //    shared-base worktree, and nested `archive/ОбщиеФормы/F/Form.oform` refreshes properly.
+    let s7 = fixture();
+    let r7 = s7.dir.path().join("new");
+    fs::remove_file(r7.join("Configuration.xml")).unwrap();
+    write(
+        &r7.join("Configuration/Configuration.mdo"),
+        r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Extra</name></m:Configuration>"#,
+    );
+    let d7 = r7.join("archive/ОбщиеФормы/F");
+    let bin7 = d7.join("Form.oform");
+    let json7 = d7.join("Form.json");
+    let bsl7 = d7.join("Module.bsl");
+    write(&bsl7, "");
+    write(&bin7, "one");
+    write(&json7, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#);
+    set(&bin7, 100);
+    set(&json7, 200);
+    let mut w7 = prepare(&s7);
+    let id7 = w7.file_id(&bsl7).unwrap();
+    assert!(ide_db::module_metadata_query(
+        w7.database(),
+        base_db::FileIdInput::new(w7.database(), id7),
+    )
+    .form
+    .as_ref()
+    .unwrap()
+    .is_handler("H"));
+    set(&bin7, 300);
+    let ch7 =
+        WorktreeBackend::refresh(&mut w7, &s7.project, &[bin7], |_| Ok(()), || false).unwrap();
+    assert!(ch7.is_some_and(|c| c.metadata_changed));
+    assert!(!ide_db::module_metadata_query(
+        w7.database(),
+        base_db::FileIdInput::new(w7.database(), id7),
+    )
+    .form
+    .as_ref()
+    .unwrap()
+    .ordinary_dialog_known());
+
+    let dir8 = stdx::test_temp::tempdir().unwrap();
+    let root8 = dir8.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root8.join(config).join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Sample</name></m:Configuration>"#,
+        );
+    }
+    write(
+        &root8.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"base\"\nextensions = [{name=\"Extra\",path=\"old\"}]\n",
+    );
+    write(
+        &root8.join("base/Справочники/J/J.mdo"),
+        r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>J</name><forms uuid="11111111-1111-1111-1111-111111111111"><name>F</name></forms></m:Catalog>"#,
+    );
+    let ru_bsl = root8.join("base/Справочники/J/Формы/F/Module.bsl");
+    write(&ru_bsl, "");
+    write(
+        &root8.join("base/Справочники/J/Формы/F/Form.form"),
+        r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"/>"#,
+    );
+    let base8 = project_model::Project::new(root8).unwrap();
+    let view8 = base8.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut owner8 = WorkspaceBackend::new(AnalysisHost::default());
+    owner8.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base8).canonicalized(),
+    );
+    let ru_id = owner8.catalog().intern_path(ru_bsl.clone());
+    let cat8 = owner8.catalog();
+    owner8.apply_source_batch(
+        vec![upsert(
+            ru_id,
+            &ru_bsl,
+            DiskFileState::Readable { revision: base_db::content_revision("") },
+        )],
+        |db, _| {
+            crate::bootstrap_metadata_substrate(db, &cat8);
+            true
+        },
+    );
+    owner8.database_mut().set_workspace_load_complete(true);
+    let stand8 = Stand { dir: dir8, owner: owner8, project: view8 };
+    let wt8 = prepare(&stand8);
+    let db8 = wt8.database();
+    let ru_wt_id = wt8.file_id(&ru_bsl).unwrap();
+    assert_eq!(
+        ide_db::module_metadata_query(db8, base_db::FileIdInput::new(db8, ru_wt_id))
+            .form
+            .as_ref()
+            .unwrap()
+            .uuid()
+            .to_string(),
+        "11111111-1111-1111-1111-111111111111"
+    );
+
+    // 8. Localized Russian `ОбщиеКоманды` stays readable in shared-base worktree.
+    let dir9 = stdx::test_temp::tempdir().unwrap();
+    let root9 = dir9.path();
+    for config in ["base", "old", "new"] {
+        write(
+            &root9.join(config).join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name></Properties></Configuration></MetaDataObject>"#,
+        );
+    }
+    write(
+        &root9.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"base\"\nextensions = [{name=\"Extra\",path=\"old\"}]\n",
+    );
+    let ru_cmd_bsl = root9.join("base/ОбщиеКоманды/Print/Ext/CommandModule.bsl");
+    write(&ru_cmd_bsl, "");
+    write(
+        &root9.join("base/ОбщиеКоманды/Print.xml"),
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><CommonCommand uuid="11111111-1111-1111-1111-111111111111"><Properties><Name>Print</Name></Properties></CommonCommand></MetaDataObject>"#,
+    );
+    let base9 = project_model::Project::new(root9).unwrap();
+    let view9 = base9.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
+    let mut owner9 = WorkspaceBackend::new(AnalysisHost::default());
+    owner9.database_mut().set_workspace_configs_snapshot(
+        WorkspaceConfigsSnapshot::from_project(&base9).canonicalized(),
+    );
+    let ru_cmd_id = owner9.catalog().intern_path(ru_cmd_bsl.clone());
+    let cat9 = owner9.catalog();
+    owner9.apply_source_batch(
+        vec![upsert(
+            ru_cmd_id,
+            &ru_cmd_bsl,
+            DiskFileState::Readable { revision: base_db::content_revision("") },
+        )],
+        |db, _| {
+            crate::bootstrap_metadata_substrate(db, &cat9);
+            true
+        },
+    );
+    owner9.database_mut().set_workspace_load_complete(true);
+    let stand9 = Stand { dir: dir9, owner: owner9, project: view9 };
+    let wt9 = prepare(&stand9);
+    for backend in [&stand9.owner, &wt9] {
+        let db = backend.database();
+        let fid = backend.file_id(&ru_cmd_bsl).unwrap();
+        let cmd =
+            ide_db::module_metadata_query(db, base_db::FileIdInput::new(db, fid)).command.clone();
+        assert_eq!(
+            cmd.as_ref().map(|c| c.uuid().to_string()).as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+    }
+}

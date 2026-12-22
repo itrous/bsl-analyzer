@@ -1,6 +1,5 @@
 //! Discovery of form/template declarations and readable content within a source root.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use bsl_conventions::{ConventionalName, DirTree, EntryKind, XML_EXTENSION};
@@ -8,6 +7,9 @@ use bsl_conventions::{ConventionalName, DirTree, EntryKind, XML_EXTENSION};
 const COLLECTIONS: &[&str] = &[
     "Catalogs",
     "Documents",
+    "DocumentJournals",
+    "Constants",
+    "Enums",
     "BusinessProcesses",
     "Tasks",
     "ExchangePlans",
@@ -16,11 +18,15 @@ const COLLECTIONS: &[&str] = &[
     "ChartsOfCalculationTypes",
     "DataProcessors",
     "Reports",
+    "ExternalDataProcessors",
+    "ExternalReports",
     "InformationRegisters",
     "AccumulationRegisters",
     "CalculationRegisters",
     "AccountingRegisters",
     "ExternalDataSources",
+    "FilterCriteria",
+    "SettingsStorages",
 ];
 
 /// Descriptor identity is separate from its content and from a same-named base object.
@@ -91,55 +97,169 @@ impl InspectionIdentity {
     }
 }
 
+fn is_common_forms_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("CommonForms") || stdx::case::eq_ignore_case(name, "ОбщиеФормы")
+}
+
+fn is_common_templates_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("CommonTemplates") || stdx::case::eq_ignore_case(name, "ОбщиеМакеты")
+}
+
+fn is_forms_container_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(ConventionalName::Forms.canonical())
+        || stdx::case::eq_ignore_case(name, "Формы")
+}
+
+fn is_templates_container_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Templates") || stdx::case::eq_ignore_case(name, "Макеты")
+}
+
+pub(crate) fn is_owner_collection_dir(name: &str) -> bool {
+    COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(name))
+        || crate::module_path::is_known_collection_dir(name)
+}
+
 /// Only declared form/template containers are traversed; arbitrary subtrees are not.
 pub fn discover(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
     let mut result = Vec::new();
-    let root_names = tree.child_names(root);
-    for collection in COLLECTIONS {
-        let Some(directory) =
-            bsl_conventions::find_stored_child_ci_with_names(tree, root, collection, &root_names)
-        else {
+    for dir_os in tree.child_names(root) {
+        let Some(dir_name) = dir_os.to_str() else {
             continue;
         };
-        for object in tree.entries(&directory).into_iter().filter(|e| e.kind == EntryKind::Dir) {
-            let names = tree.child_names(&object.path);
-            collect_container(
-                &object.path,
-                &names,
-                ConventionalName::Forms.canonical(),
-                true,
-                tree,
-                &mut result,
-            );
-            collect_container(&object.path, &names, "Templates", false, tree, &mut result);
+        let dir_path = root.join(&dir_os);
+        if is_common_forms_dir(dir_name) {
+            if tree.kind_of(&dir_path) == Some(EntryKind::Dir) {
+                collect_container_dir(&dir_path, true, true, tree, &mut result);
+            }
+        } else if is_common_templates_dir(dir_name) {
+            if tree.kind_of(&dir_path) == Some(EntryKind::Dir) {
+                collect_container_dir(&dir_path, false, true, tree, &mut result);
+            }
+        } else if is_owner_collection_dir(dir_name)
+            && tree.kind_of(&dir_path) == Some(EntryKind::Dir)
+        {
+            for object in tree.entries(&dir_path).into_iter().filter(|e| e.kind == EntryKind::Dir) {
+                collect_object_dir(&object.path, tree, &mut result);
+            }
         }
     }
-    collect_container(root, &root_names, "CommonForms", true, tree, &mut result);
-    collect_container(root, &root_names, "CommonTemplates", false, tree, &mut result);
     result.sort();
     result.dedup();
     result
 }
 
-fn collect_container(
-    parent: &Path,
-    names: &[OsString],
-    name: &str,
+/// Discover form/template/command inspection files under a single metadata object
+/// directory (used for root-level external data processors and external reports
+/// whose object folder sits directly under the source root without a collection dir).
+pub fn discover_object_dir(object_dir: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    collect_object_dir(object_dir, tree, &mut result);
+    for child_os in tree.child_names(object_dir) {
+        let Some(child_name) = child_os.to_str() else {
+            continue;
+        };
+        if !child_name.eq_ignore_ascii_case(ConventionalName::Commands.canonical())
+            && !stdx::case::eq_ignore_case(child_name, "Команды")
+        {
+            continue;
+        }
+        let commands_dir = object_dir.join(&child_os);
+        if tree.kind_of(&commands_dir) != Some(EntryKind::Dir) {
+            continue;
+        }
+        for entry in tree.entries(&commands_dir) {
+            if entry.kind == EntryKind::File
+                && bsl_conventions::has_extension(&entry.path, XML_EXTENSION)
+            {
+                result.push(entry.path);
+            }
+        }
+    }
+    result.sort();
+    result.dedup();
+    result
+}
+
+fn is_nested_object_collection_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Tables")
+        || stdx::case::eq_ignore_case(name, "Таблицы")
+        || name.eq_ignore_ascii_case("Cubes")
+        || stdx::case::eq_ignore_case(name, "Кубы")
+        || name.eq_ignore_ascii_case("DimensionTables")
+        || stdx::case::eq_ignore_case(name, "ТаблицыИзмерений")
+}
+
+fn collect_object_dir(object_dir: &Path, tree: &dyn DirTree, result: &mut Vec<PathBuf>) {
+    for child_os in tree.child_names(object_dir) {
+        let Some(child_name) = child_os.to_str() else {
+            continue;
+        };
+        let child_path = object_dir.join(&child_os);
+        if is_forms_container_dir(child_name) {
+            if tree.kind_of(&child_path) == Some(EntryKind::Dir) {
+                collect_container_dir(&child_path, true, false, tree, result);
+            }
+        } else if is_templates_container_dir(child_name) {
+            if tree.kind_of(&child_path) == Some(EntryKind::Dir) {
+                collect_container_dir(&child_path, false, false, tree, result);
+            }
+        } else if is_nested_object_collection_dir(child_name)
+            && tree.kind_of(&child_path) == Some(EntryKind::Dir)
+        {
+            for nested in tree.entries(&child_path).into_iter().filter(|e| e.kind == EntryKind::Dir)
+            {
+                collect_object_dir(&nested.path, tree, result);
+            }
+        }
+    }
+}
+
+fn collect_container_dir(
+    container: &Path,
     form: bool,
+    is_common: bool,
     tree: &dyn DirTree,
     result: &mut Vec<PathBuf>,
 ) {
-    let Some(container) =
-        bsl_conventions::find_stored_child_ci_with_names(tree, parent, name, names)
-    else {
-        return;
-    };
-    for entry in tree.entries(&container) {
+    for entry in tree.entries(container) {
         if entry.kind == EntryKind::File
             && bsl_conventions::has_extension(&entry.path, XML_EXTENSION)
         {
             result.push(entry.path);
         } else if entry.kind == EntryKind::Dir {
+            if form {
+                let form_names = tree.child_names(&entry.path);
+                if is_common {
+                    if let Some(stem) = entry.path.file_name().and_then(|n| n.to_str()) {
+                        if let Some(mdo) = form_names.iter().find_map(|name| {
+                            let s = name.to_str()?;
+                            let (st, ext) = s.rsplit_once('.')?;
+                            (st == stem && ext.eq_ignore_ascii_case(bsl_conventions::MDO_EXTENSION))
+                                .then(|| entry.path.join(name))
+                        }) {
+                            if tree.kind_of(&mdo) == Some(EntryKind::File) {
+                                result.push(mdo);
+                            }
+                        }
+                    }
+                }
+                for file in [
+                    ConventionalName::FormForm,
+                    ConventionalName::FormOform,
+                    ConventionalName::FormJson,
+                ] {
+                    if let Some(path) = bsl_conventions::find_stored_child_ci_with_names(
+                        tree,
+                        &entry.path,
+                        file.canonical(),
+                        &form_names,
+                    ) {
+                        if tree.kind_of(&path) == Some(EntryKind::File) {
+                            result.push(path);
+                        }
+                    }
+                }
+            }
             let Some(ext) = bsl_conventions::find_stored_child_ci_in(
                 tree,
                 &entry.path,
@@ -160,7 +280,9 @@ fn collect_container(
                     file.canonical(),
                     &ext_names,
                 ) {
-                    result.push(path);
+                    if tree.kind_of(&path) == Some(EntryKind::File) {
+                        result.push(path);
+                    }
                 }
             }
             if form {
@@ -175,7 +297,9 @@ fn collect_container(
                         &form_directory,
                         ConventionalName::FormJson.canonical(),
                     ) {
-                        result.push(path);
+                        if tree.kind_of(&path) == Some(EntryKind::File) {
+                            result.push(path);
+                        }
                     }
                 }
             }
@@ -187,19 +311,21 @@ fn collect_container(
 pub fn is_input(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else { return false };
     let parts: Vec<_> = relative.iter().filter_map(|p| p.to_str()).collect();
-    let tail = match parts.as_slice() {
-        [collection, tail @ ..]
-            if collection.eq_ignore_ascii_case("CommonForms")
-                || collection.eq_ignore_ascii_case("CommonTemplates") =>
-        {
-            tail
-        }
+    let (is_common_forms, tail) = match parts.as_slice() {
+        [collection, tail @ ..] if is_common_forms_dir(collection) => (true, tail),
+        [collection, tail @ ..] if is_common_templates_dir(collection) => (false, tail),
         [collection, _, container, tail @ ..]
-            if COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection))
-                && (container.eq_ignore_ascii_case(ConventionalName::Forms.canonical())
-                    || container.eq_ignore_ascii_case("Templates")) =>
+            if is_owner_collection_dir(collection)
+                && (is_forms_container_dir(container) || is_templates_container_dir(container)) =>
         {
-            tail
+            (false, tail)
+        }
+        [collection, _, nested_col, _, container, tail @ ..]
+            if is_owner_collection_dir(collection)
+                && is_nested_object_collection_dir(nested_col)
+                && (is_forms_container_dir(container) || is_templates_container_dir(container)) =>
+        {
+            (false, tail)
         }
         _ => return false,
     };
@@ -207,6 +333,21 @@ pub fn is_input(root: &Path, path: &Path) -> bool {
         [descriptor] => Path::new(descriptor)
             .extension()
             .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(XML_EXTENSION)),
+        [name, file] => {
+            if is_common_forms
+                && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
+                && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
+            {
+                return true;
+            }
+            [
+                ConventionalName::FormForm.canonical(),
+                ConventionalName::FormOform.canonical(),
+                ConventionalName::FormJson.canonical(),
+            ]
+            .iter()
+            .any(|name| file.eq_ignore_ascii_case(name))
+        }
         [_, ext, file] => {
             ext.eq_ignore_ascii_case(ConventionalName::Ext.canonical())
                 && [
@@ -231,6 +372,7 @@ pub fn is_input(root: &Path, path: &Path) -> bool {
 pub fn is_binary_fingerprint(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
+            || name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormOform.canonical())
             || name
                 .to_string_lossy()
                 .eq_ignore_ascii_case(ConventionalName::TemplateBin.canonical())
@@ -239,9 +381,25 @@ pub fn is_binary_fingerprint(path: &Path) -> bool {
 
 /// Capture content identity and legacy sidecar freshness once in the input owner.
 pub fn binary_fingerprint(path: &Path) -> std::io::Result<BinaryFingerprint> {
-    fingerprint(path, stdx::read_gate::open(path)?, &bsl_conventions::RealFs, |sidecar| {
-        std::fs::metadata(sidecar)?.modified()
-    })
+    match stdx::read_gate::open(path) {
+        Ok(file) => fingerprint(path, file, &bsl_conventions::RealFs, |sidecar| {
+            std::fs::metadata(sidecar)?.modified()
+        }),
+        Err(err) => {
+            // Even when opening the binary is denied (e.g. chmod 000), stat still provides
+            // mtime so legacy sidecar freshness agrees with direct `parse_form_from_bsl_path`.
+            let binary_modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            let stale =
+                legacy_sidecar_stale(path, binary_modified, &bsl_conventions::RealFs, |sidecar| {
+                    std::fs::metadata(sidecar)?.modified()
+                });
+            if stale.is_some() {
+                Ok(BinaryFingerprint { sha256: String::new(), legacy_sidecar_stale: stale })
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Fingerprint a form using the same directory view and file-opening authority
@@ -251,14 +409,54 @@ pub fn binary_fingerprint_with(
     tree: &dyn bsl_conventions::DirTree,
     mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
 ) -> std::io::Result<BinaryFingerprint> {
-    fingerprint(path, open(path)?, tree, |sidecar| open(sidecar)?.metadata()?.modified())
+    match open(path) {
+        Ok(file) => fingerprint(path, file, tree, |sidecar| open(sidecar)?.metadata()?.modified()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Mode 000 blocks opening the binary for SHA-256, but stat still yields its
+            // mtime so legacy sidecar freshness agrees with `binary_fingerprint` and `is_stale_in`.
+            let binary_modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            let stale = legacy_sidecar_stale(path, binary_modified, tree, |sidecar| {
+                open(sidecar)?.metadata()?.modified()
+            });
+            if stale.is_some() {
+                Ok(BinaryFingerprint { sha256: String::new(), legacy_sidecar_stale: stale })
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn legacy_sidecar_stale(
+    path: &Path,
+    binary_modified: Option<std::time::SystemTime>,
+    tree: &dyn bsl_conventions::DirTree,
+    mut modified: impl FnMut(&Path) -> std::io::Result<std::time::SystemTime>,
+) -> Option<bool> {
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let parent = path.parent()?;
+    let sidecar = match bsl_conventions::conventional_of(file_name) {
+        Some(ConventionalName::FormBin) => bsl_conventions::resolve_stored_chain_ci_in(
+            tree,
+            parent,
+            &[ConventionalName::Form.canonical(), ConventionalName::FormJson.canonical()],
+        ),
+        Some(ConventionalName::FormOform) => bsl_conventions::find_stored_child_ci_in(
+            tree,
+            parent,
+            ConventionalName::FormJson.canonical(),
+        ),
+        _ => None,
+    };
+    sidecar.and_then(|path| Some(binary_modified? > modified(&path).ok()?))
 }
 
 fn fingerprint(
     path: &Path,
     mut source: std::fs::File,
     tree: &dyn bsl_conventions::DirTree,
-    mut modified: impl FnMut(&Path) -> std::io::Result<std::time::SystemTime>,
+    modified: impl FnMut(&Path) -> std::io::Result<std::time::SystemTime>,
 ) -> std::io::Result<BinaryFingerprint> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -268,19 +466,7 @@ fn fingerprint(
     // Release the binary handle before probing or waiting on the sidecar so a pause
     // starting between the two opens never leaves Form.bin held open.
     drop(source);
-    let mut stale = None;
-    if path.file_name().is_some_and(|name| {
-        name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
-    }) {
-        if let Some(parent) = path.parent() {
-            let sidecar = bsl_conventions::resolve_stored_chain_ci_in(
-                tree,
-                parent,
-                &[ConventionalName::Form.canonical(), ConventionalName::FormJson.canonical()],
-            );
-            stale = sidecar.and_then(|path| Some(binary_modified? > modified(&path).ok()?));
-        }
-    }
+    let stale = legacy_sidecar_stale(path, binary_modified, tree, modified);
     Ok(BinaryFingerprint { sha256, legacy_sidecar_stale: stale })
 }
 
@@ -299,6 +485,7 @@ impl BinaryFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     #[test]
     fn inspection_discovery_is_scoped_and_retains_stored_spelling() {
