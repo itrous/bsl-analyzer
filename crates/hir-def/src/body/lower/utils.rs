@@ -5,11 +5,15 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
         return false;
     }
 
-    let first_word = first_significant_word(s);
+    let (first_word, rest) = split_first_significant_word(s);
     let upper_first = first_word.to_uppercase();
 
     match upper_first.as_str() {
-        "DROP" | "УНИЧТОЖИТЬ" => true,
+        // Code that edits query texts searches for the bare keyword; alone it is a search
+        // string or a piece of a query, not a query.
+        "DROP" | "УНИЧТОЖИТЬ" => {
+            rest.split(';').any(|part| !split_first_significant_word(part).0.is_empty())
+        }
         "SELECT" | "ВЫБРАТЬ" => has_sdbl_keyword(s),
         _ => false,
     }
@@ -39,32 +43,31 @@ fn has_sdbl_keyword(s: &str) -> bool {
         "ПОМЕСТИТЬ",
     ];
 
-    for kw in KEYWORDS {
-        if let Some(pos) = upper.find(kw) {
-            let before_ok = pos == 0 || is_word_boundary(upper.as_bytes()[pos - 1]);
+    // A name may hold a keyword (`ИЗ` in `Организация`), so one match inside a word
+    // does not settle the question for the matches after it.
+    KEYWORDS.iter().any(|kw| {
+        upper.match_indices(kw).any(|(pos, _)| {
+            let bytes = upper.as_bytes();
             let after_pos = pos + kw.len();
-            let after_ok =
-                after_pos >= upper.len() || is_word_boundary(upper.as_bytes()[after_pos]);
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-    }
-    false
+            (pos == 0 || is_word_boundary(bytes[pos - 1]))
+                && (after_pos == bytes.len() || is_word_boundary(bytes[after_pos]))
+        })
+    })
 }
 
 fn is_word_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'.')
 }
 
-fn first_significant_word(s: &str) -> &str {
+/// The first word outside comments and the text after it.
+fn split_first_significant_word(s: &str) -> (&str, &str) {
     let mut remaining = s;
 
     loop {
         remaining = remaining.trim_start();
 
         if remaining.is_empty() {
-            return "";
+            return ("", "");
         }
 
         if remaining.starts_with("//") {
@@ -73,7 +76,7 @@ fn first_significant_word(s: &str) -> &str {
                     remaining = &remaining[pos + 1..];
                     continue;
                 }
-                None => return "",
+                None => return ("", ""),
             }
         }
 
@@ -81,7 +84,7 @@ fn first_significant_word(s: &str) -> &str {
             .find(|c: char| c.is_whitespace() || c == '(' || c == ',' || c == ';')
             .unwrap_or(remaining.len());
 
-        return &remaining[..word_end];
+        return remaining.split_at(word_end);
     }
 }
 
