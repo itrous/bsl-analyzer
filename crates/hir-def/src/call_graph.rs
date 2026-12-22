@@ -3601,6 +3601,22 @@ mod tests {
     }
 
     #[test]
+    fn common_module_via_english_accessor_resolves_to_named_module() {
+        let summary = parse_and_extract(
+            "Procedure Caller()\n    Files = Common.CommonModule(\"FileOperations\");\n    Files.Save();\nEndProcedure\n",
+        );
+        assert!(
+            summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "FileOperations" && method_name.as_str() == "Save"
+            )),
+            "the receiver must be the named module, not the variable: {:?}",
+            summary.call_edges
+        );
+    }
+
+    #[test]
     fn test_this_object_call_normalized_to_direct_local() {
         let code = r#"
 Процедура A()

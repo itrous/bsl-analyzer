@@ -10239,8 +10239,8 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
 
-                // `ОбщегоНазначения.ОбщийМодуль("Имя")` returns the named common module as a
-                // value. Its own inferred return is uninformative — `Unknown` from `Вычислить`,
+                // `ОбщегоНазначения.ОбщийМодуль("Имя")` (in English `Common.CommonModule("Name")`)
+                // returns the named common module as a value. Its own inferred return is uninformative — `Unknown` from `Вычислить`,
                 // or `Undefined` because the real БСП body has an `Иначе Модуль = Неопределено`
                 // arm that wins under flow-insensitive typing. Narrowing on either gives the
                 // receiver a `CommonModule` type for member resolution / hover / completion,
@@ -10248,7 +10248,7 @@ impl<'db> InferenceContext<'db> {
                 let mut return_ty =
                     self.documented_return(resolution.method_id, resolution.return_type);
                 if (self.is_unknown(return_ty) || self.is_undefined(resolution.return_type))
-                    && method_name.as_str().fold_lower() == "общиймодуль"
+                    && hir_def::common_module_ref::is_common_module_accessor(method_name)
                 {
                     if let Some(ty) = self.common_module_type_from_args(args) {
                         return_ty = ty;
