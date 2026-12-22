@@ -117,20 +117,7 @@ impl FileStat {
 
 /// The fingerprint [`FileStat::fingerprint`] gives a readable file holding `bytes`.
 pub(crate) fn ordinary_sidecar_is_stale(path: &Path, sidecar_mtime_ns: u128) -> bool {
-    let Some(ext_dir) = path.parent().and_then(Path::parent) else {
-        return false;
-    };
-    let Some(form_bin) = bsl_conventions::find_child_ci(
-        ext_dir,
-        bsl_conventions::ConventionalName::FormBin.canonical(),
-    ) else {
-        return false;
-    };
-    std::fs::metadata(form_bin)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .is_some_and(|age| age.as_nanos() > sidecar_mtime_ns)
+    bsl_metadata::xml_parser::ordinary_sidecar_is_stale_at(path, sidecar_mtime_ns)
 }
 
 pub(crate) fn fingerprint_of_bytes(bytes: &[u8]) -> u64 {
@@ -809,5 +796,29 @@ mod diff_tests {
             xml_semantic_hash("<A xmlns='urn:one'/>"),
             xml_semantic_hash("<A xmlns='urn:two'/>")
         );
+    }
+
+    #[test]
+    fn edt_ordinary_sidecar_fingerprint_tracks_oform_staleness() {
+        use std::time::Duration;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let form_dir = dir.path().join("CommonForms/F");
+        std::fs::create_dir_all(&form_dir).unwrap();
+        let json = form_dir.join("Form.json");
+        let oform = form_dir.join("Form.oform");
+        std::fs::write(&json, r#"{"schema":2,"form":{"boundHandlers":[]}}"#).unwrap();
+        std::fs::write(&oform, b"bin").unwrap();
+
+        let t100 = UNIX_EPOCH + Duration::from_secs(100);
+        let t200 = UNIX_EPOCH + Duration::from_secs(200);
+        let t300 = UNIX_EPOCH + Duration::from_secs(300);
+        std::fs::File::options().write(true).open(&json).unwrap().set_modified(t100).unwrap();
+        std::fs::File::options().write(true).open(&oform).unwrap().set_modified(t200).unwrap();
+        let stale_fp = file_fingerprint(&json).unwrap();
+
+        std::fs::File::options().write(true).open(&json).unwrap().set_modified(t300).unwrap();
+        let fresh_fp = file_fingerprint(&json).unwrap();
+        assert_ne!(stale_fp, fresh_fp);
     }
 }

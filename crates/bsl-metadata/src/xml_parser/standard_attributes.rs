@@ -129,16 +129,25 @@ impl MdoProperties {
         let code_length_explicitly_supplied = find_child(root, "codeLength").is_some();
         let code_length = child_u32(root, "codeLength")
             .or_else(|| (is_own && !code_length_explicitly_supplied).then_some(0));
-        let code_type = child_text(root, "codeType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Number".to_string()));
+        // In EDT `MdClass.xcore`, `CatalogCodeType` / `ChartOfCalculationTypesCodeType` have
+        // enum literal 0 = `Number`, so EDT omits `<codeType>` for numeric codes and spells
+        // `String` explicitly. `ChartOfAccounts`, `ChartOfCharacteristicTypes`, and
+        // `ExchangePlan` have no `codeType` property and always use string codes.
+        let code_type = child_text(root, "codeType").map(str::to_owned).or_else(|| {
+            (is_own && matches!(mdo_type, MdoType::Catalog | MdoType::ChartOfCalculationTypes))
+                .then(|| "Number".to_string())
+        });
 
         let number_length_explicitly_supplied = find_child(root, "numberLength").is_some();
         let number_length = child_u32(root, "numberLength")
             .or_else(|| (is_own && !number_length_explicitly_supplied).then_some(0));
-        let number_type = child_text(root, "numberType")
-            .map(str::to_owned)
-            .or_else(|| is_own.then(|| "Number".to_string()));
+        // In EDT `MdClass.xcore`, `DocumentNumberType` / `BusinessProcessNumberType` /
+        // `TaskNumberType` have enum literal 0 = `Number`, so omitted `<numberType>` is numeric.
+        let number_type = child_text(root, "numberType").map(str::to_owned).or_else(|| {
+            (is_own
+                && matches!(mdo_type, MdoType::Document | MdoType::BusinessProcess | MdoType::Task))
+            .then(|| "Number".to_string())
+        });
 
         let description_length_explicitly_supplied =
             find_child(root, "descriptionLength").is_some();

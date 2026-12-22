@@ -162,17 +162,20 @@ pub(crate) fn parse_edt_type_description(
         })
         .unwrap_or((None, None));
 
-    // In `core:DateQualifiers`, `dateFractions` defaults to `DateTime` when omitted.
+    // In `core:DateQualifiers` (`Mcore.xcore`), `dateFractions` enum literal 0 is
+    // `DateTime`, so EDT emits `<dateQualifiers/>` for DateTime and spells
+    // `<dateFractions>Date</dateFractions>` for pure Date. When `<dateQualifiers>`
+    // itself is absent, match Designer's `xs:dateTime`-without-qualifiers default (`Date`).
     let date_fractions = type_node
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "dateQualifiers")
-        .and_then(|dq| {
+        .map(|dq| {
             dq.children()
                 .find(|n| n.is_element() && n.tag_name().name() == "dateFractions")
                 .and_then(|n| n.text())
                 .map(|s| s.trim().to_string())
-        })
-        .or_else(|| Some("DateTime".to_string()));
+                .unwrap_or_else(|| "DateTime".to_string())
+        });
 
     let qualifiers =
         TypeQualifiers { string_length, number_digits, number_fraction_digits, date_fractions };

@@ -9,23 +9,32 @@ use crate::read_properties::{
 use super::helpers::{child_text, child_u32, find_child};
 use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
-pub(crate) fn parse_edt_localized(node: roxmltree::Node<'_, '_>) -> Option<LocalizedString> {
+pub(crate) fn parse_edt_localized_with_completeness(
+    node: roxmltree::Node<'_, '_>,
+) -> (Option<LocalizedString>, Option<bool>) {
     let mut result = LocalizedString::new();
-    let mut saw_any = false;
+    let mut saw_any_tag = false;
+    let mut skipped_malformed = false;
     for syn in node.children().filter(|n| n.is_element() && n.tag_name().name() == "synonym") {
-        saw_any = true;
-        let lang = child_text(syn, "key")?.trim();
+        saw_any_tag = true;
+        let Some(lang) = child_text(syn, "key").map(str::trim).filter(|s| !s.is_empty()) else {
+            skipped_malformed = true;
+            continue;
+        };
         let value = child_text(syn, "value").unwrap_or_default().to_string();
         if result.insert(lang.to_string(), value).is_some() {
-            return None;
+            return (None, Some(false));
         }
     }
-    saw_any.then_some(result)
+    if !saw_any_tag {
+        return (None, None);
+    }
+    let synonym = (!result.is_empty()).then_some(result);
+    (synonym, Some(!skipped_malformed))
 }
 
 pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> ObjectReadProperties {
-    let synonym = parse_edt_localized(root);
-    let synonym_complete = synonym.as_ref().map(|_| true);
+    let (synonym, synonym_complete) = parse_edt_localized_with_completeness(root);
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
@@ -83,8 +92,7 @@ fn collect_edt_members(
         };
         let mut path = parent.to_vec();
         path.extend([kind_name.to_string(), name.to_string()]);
-        let synonym = parse_edt_localized(child);
-        let synonym_complete = synonym.as_ref().map(|_| true);
+        let (synonym, synonym_complete) = parse_edt_localized_with_completeness(child);
         members.push(MemberReadProperties {
             path: path.clone(),
             synonym,

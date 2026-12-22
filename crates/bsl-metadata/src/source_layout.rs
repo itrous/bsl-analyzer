@@ -310,32 +310,184 @@ pub fn detect_root_format_in(root: &Path, tree: &dyn DirTree) -> SourceFormat {
     configuration_descriptor_in(root, tree).map_or(SourceFormat::Designer, |d| d.format)
 }
 
-/// Whether `dir` is a genuine configuration root directory on disk, rejecting
+/// Whether `dir` is a genuine configuration root directory within `tree`, rejecting
 /// metadata collection directories (e.g. `Catalogs/`) that happen to contain an
 /// object literally named `Configuration` (`Catalogs/Configuration/Configuration.mdo`
 /// or `Catalogs/Configuration.xml`).
-pub fn is_configuration_root_dir(dir: &Path) -> bool {
-    let Some(desc) = configuration_descriptor(dir) else {
+/// Validate that `dir` is a genuine configuration root (not a collection folder
+/// containing an object named `Configuration`) and return its bounded header
+/// settings in a single bounded read of at most `cap + 1` bytes.
+///
+/// Returns `None` if `dir` is not a configuration root; `Some(None)` if `dir` is
+/// a configuration root whose descriptor is empty, unreadable, or exceeds `cap`;
+/// `Some(Some(settings))` when header settings were parsed.
+fn is_collection_dir_under_config_root(dir: &Path, tree: &dyn DirTree) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(crate::module_path::is_known_collection_dir)
-        && dir.parent().is_some_and(|parent| configuration_descriptor(parent).is_some())
-    {
-        return false;
+    let is_collection = crate::module_path::is_known_collection_dir(name)
+        || crate::read_object::ReadObjectKind::parse(name).is_some()
+        || matches!(
+            name.to_lowercase().as_str(),
+            "commonforms"
+                | "общиеформы"
+                | "commontemplates"
+                | "общиемакеты"
+                | "commonmodules"
+                | "общиемодули"
+                | "commonattributes"
+                | "общиереквизиты"
+                | "definedtypes"
+                | "определяемыетипы"
+                | "eventsubscriptions"
+                | "подпискинасобытия"
+                | "scheduledjobs"
+                | "регламентныезадания"
+                | "roles"
+                | "роли"
+                | "subsystems"
+                | "подсистемы"
+                | "httpservices"
+                | "httpсервисы"
+                | "webservices"
+                | "webсервисы"
+                | "integrationservices"
+                | "сервисыинтеграции"
+                | "functionaloptionsparameters"
+                | "параметрыфункциональныхопций"
+                | "sessionparameters"
+                | "параметрысеанса"
+                | "styles"
+                | "стили"
+                | "styleitems"
+                | "элементыстиля"
+                | "xdtopackages"
+                | "пакетыxdto"
+                | "wsreferences"
+                | "wsссылки"
+                | "commandgroups"
+                | "группыкоманд"
+                | "interfaces"
+                | "интерфейсы"
+                | "languages"
+                | "языки"
+                | "bots"
+                | "боты"
+        );
+    is_collection
+        && dir.parent().is_some_and(|parent| configuration_descriptor_in(parent, tree).is_some())
+}
+
+pub fn inspect_configuration_root_in(
+    dir: &Path,
+    tree: &dyn DirTree,
+    cap: u64,
+) -> Option<Option<DescriptorSettings>> {
+    use std::io::Read as _;
+
+    let desc = configuration_descriptor_in(dir, tree)?;
+    if is_collection_dir_under_config_root(dir, tree) {
+        return None;
     }
     if desc.format == SourceFormat::Edt {
-        // Verify an on-disk EDT descriptor actually opens `<...Configuration`,
-        // not `<mdclass:Catalog>` for an object named `Configuration`.
-        if let Ok(text) = stdx::read_gate::read_to_string(&desc.path) {
-            if !text.trim().is_empty() {
-                return crate::Configuration::from_xml_str(&text).is_ok();
-            }
+        let Ok(file) = stdx::read_gate::open(&desc.path) else {
+            return Some(None);
+        };
+        let mut buf = Vec::new();
+        if file.take(cap.saturating_add(1)).read_to_end(&mut buf).is_err() {
+            return Some(None);
         }
+        if buf.len() as u64 > cap {
+            return Some(None);
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            return Some(None);
+        };
+        if text.trim().is_empty() {
+            return Some(None);
+        }
+        let header = match crate::Configuration::from_xml_str(text) {
+            Ok(header) => header,
+            Err(_) => {
+                // Only reject as "not a configuration root" when the XML parses cleanly
+                // and its root element is a different metadata kind (e.g. a Catalog named
+                // `Configuration`). A damaged/truncated `Configuration.mdo` is still a root.
+                if roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+                    .ok()
+                    .is_some_and(|doc| doc.root_element().tag_name().name() != "Configuration")
+                {
+                    return None;
+                }
+                return Some(None);
+            }
+        };
+        let is_extension = header.is_extension();
+        return Some(Some(DescriptorSettings {
+            is_extension,
+            compatibility_mode: (!is_extension)
+                .then(|| header.compatibility_mode().map(str::to_owned))
+                .flatten(),
+            default_run_mode: (!is_extension)
+                .then(|| header.default_run_mode().map(str::to_owned))
+                .flatten(),
+            ordinary_forms_in_managed_app: (!is_extension)
+                .then(|| header.ordinary_forms_in_managed_application_declared())
+                .flatten(),
+        }));
     }
-    true
+    Some(read_descriptor_settings_in(dir, tree, cap))
+}
+
+pub fn is_configuration_root_dir_in(dir: &Path, tree: &dyn DirTree) -> bool {
+    let Some(desc) = configuration_descriptor_in(dir, tree) else {
+        return false;
+    };
+    if is_collection_dir_under_config_root(dir, tree) {
+        return false;
+    }
+    if desc.format == SourceFormat::Designer {
+        // Designer marker presence is sufficient without opening `Configuration.xml`
+        // (avoids blocking on `read_gate::open` during source pauses).
+        return true;
+    }
+    const ROOT_PROBE_CAP: u64 = 8 * 1024 * 1024;
+    inspect_configuration_root_in(dir, tree, ROOT_PROBE_CAP).is_some()
+}
+
+/// Convenience wrapper around [`is_configuration_root_dir_in`] over [`RealFs`].
+pub fn is_configuration_root_dir(dir: &Path) -> bool {
+    is_configuration_root_dir_in(dir, &RealFs)
+}
+
+/// Whether the managed form dialog (`Ext/Form.xml` in Designer or `Form.form` in EDT)
+/// exists and is visible in `tree` for a form module path.
+pub fn managed_form_dialog_exists_in(module_path: &Path, tree: &dyn DirTree) -> bool {
+    let normalized = module_path.to_string_lossy().replace('\\', "/");
+    if matches!(
+        crate::module_path::parse_form_module_path(&normalized),
+        Some(
+            crate::module_path::FormModulePath::Common { is_edt: true, .. }
+                | crate::module_path::FormModulePath::Object { is_edt: true, .. }
+        )
+    ) {
+        return module_path.parent().is_some_and(|form_dir| {
+            bsl_conventions::find_child_ci_in(
+                tree,
+                form_dir,
+                ConventionalName::FormForm.canonical(),
+            )
+            .is_some_and(|p| tree.kind_of(&p) == Some(EntryKind::File))
+        });
+    }
+    module_path.parent().and_then(Path::parent).is_some_and(|ext| {
+        bsl_conventions::find_child_ci_in(tree, ext, ConventionalName::FormXml.canonical())
+            .is_some_and(|p| tree.kind_of(&p) == Some(EntryKind::File))
+    })
+}
+
+/// Convenience wrapper around [`managed_form_dialog_exists_in`] over [`RealFs`].
+pub fn managed_form_dialog_exists(module_path: &Path) -> bool {
+    managed_form_dialog_exists_in(module_path, &RealFs)
 }
 
 /// Whether `root` carries both a Designer and an EDT root descriptor.
@@ -651,6 +803,52 @@ pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) ->
         }
         out.push(last);
         return out;
+    }
+
+    // Nested ExternalDataSources tables/cubes/dimension tables:
+    // .../ExternalDataSources/<Src>/{Tables,Cubes}/<Name>(/DimensionTables/<Dim>)?/(Ext/)?<Module>.bsl
+    if matches!(
+        last_conv,
+        ConventionalName::ObjectModule
+            | ConventionalName::ManagerModule
+            | ConventionalName::RecordSetModule
+    ) {
+        let is_eds = |seg: &str| {
+            seg.eq_ignore_ascii_case("ExternalDataSources")
+                || stdx::case::eq_ignore_case(seg, "ВнешниеИсточникиДанных")
+        };
+        let is_nested = |seg: &str| {
+            seg.eq_ignore_ascii_case("Tables")
+                || seg.eq_ignore_ascii_case("Cubes")
+                || seg.eq_ignore_ascii_case("DimensionTables")
+                || stdx::case::eq_ignore_case(seg, "Таблицы")
+                || stdx::case::eq_ignore_case(seg, "Кубы")
+                || stdx::case::eq_ignore_case(seg, "ТаблицыИзмерений")
+        };
+        let matches_eds_chain = |mut obj_idx: usize| -> bool {
+            let mut depth = 0usize;
+            while obj_idx >= 2 && is_nested(parts[obj_idx - 1]) {
+                obj_idx -= 2;
+                depth += 1;
+            }
+            depth > 0 && obj_idx >= 1 && is_eds(parts[obj_idx - 1])
+        };
+        let has_ext = n >= 6
+            && conventional_of(parts[n - 2]) == Some(ConventionalName::Ext)
+            && matches_eds_chain(n - 3);
+        let is_edt_nested = !has_ext && n >= 5 && matches_eds_chain(n - 2);
+        if has_ext || is_edt_nested {
+            let stem_parts = if has_ext { &parts[..n - 2] } else { &parts[..n - 1] };
+            let mut out = PathBuf::new();
+            for seg in stem_parts {
+                out.push(seg);
+            }
+            if target_format == SourceFormat::Designer {
+                out.push(ConventionalName::Ext.canonical());
+            }
+            out.push(last);
+            return out;
+        }
     }
 
     // Standard object/manager/recordset/common/service modules:
@@ -985,6 +1183,20 @@ mod tests {
             ),
             PathBuf::from("archive/Catalogs/C/Commands/Cmd/Ext/CommandModule.bsl")
         );
+        assert_eq!(
+            rebase_module_path_for_format(
+                Path::new("ExternalDataSources/Db/Tables/Tbl/RecordSetModule.bsl"),
+                SourceFormat::Designer
+            ),
+            PathBuf::from("ExternalDataSources/Db/Tables/Tbl/Ext/RecordSetModule.bsl")
+        );
+        assert_eq!(
+            rebase_module_path_for_format(
+                Path::new("ExternalDataSources/Db/Cubes/C1/Ext/ObjectModule.bsl"),
+                SourceFormat::Edt
+            ),
+            PathBuf::from("ExternalDataSources/Db/Cubes/C1/ObjectModule.bsl")
+        );
     }
 
     #[test]
@@ -1007,6 +1219,44 @@ mod tests {
         )
         .unwrap();
         assert!(is_configuration_root_dir(dir.path()));
+
+        // A truncated/damaged Configuration.mdo still identifies an EDT root (Some(None)),
+        // so root discovery does not skip past it into a nested extension.
+        let damaged = dir.path().join("damaged");
+        std::fs::create_dir_all(damaged.join("Configuration")).unwrap();
+        std::fs::write(
+            damaged.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_configuration_root_in(&damaged, &RealFs, 8 * 1024 * 1024),
+            Some(None)
+        ));
+
+        // CommonForms/Configuration.xml inside a configuration root is a form named
+        // `Configuration`, NOT a nested configuration root.
+        let root_cf = dir.path().join("cf_with_form");
+        std::fs::create_dir_all(root_cf.join("CommonForms")).unwrap();
+        std::fs::write(
+            root_cf.join("Configuration.xml"),
+            "<MetaDataObject><Configuration/></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            root_cf.join("CommonForms/Configuration.xml"),
+            "<MetaDataObject><CommonForm/></MetaDataObject>",
+        )
+        .unwrap();
+        assert!(!is_configuration_root_dir(&root_cf.join("CommonForms")));
+
+        // A directory named Form.xml / Form.form is NOT a managed form dialog file.
+        let fake_dlg = dir.path().join("Catalogs/C/Forms/F/Ext/Form.xml");
+        std::fs::create_dir_all(&fake_dlg).unwrap();
+        let fake_bsl = dir.path().join("Catalogs/C/Forms/F/Ext/Form/Module.bsl");
+        std::fs::create_dir_all(fake_bsl.parent().unwrap()).unwrap();
+        std::fs::write(&fake_bsl, "").unwrap();
+        assert!(!managed_form_dialog_exists(&fake_bsl));
     }
 
     #[cfg(unix)]
@@ -1019,5 +1269,14 @@ mod tests {
         let non_utf8 = OsStr::from_bytes(b"\xffbad");
         let p = root.join(non_utf8).join("CommonModules").join("Tools").join("Module.bsl");
         assert!(!is_edt_body_under_root(root, &p));
+    }
+
+    #[test]
+    fn rebase_supports_nested_dimension_tables_in_both_directions() {
+        let edt = Path::new("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/ObjectModule.bsl");
+        let designer =
+            Path::new("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Ext/ObjectModule.bsl");
+        assert_eq!(rebase_module_path_for_format(edt, SourceFormat::Designer), designer);
+        assert_eq!(rebase_module_path_for_format(designer, SourceFormat::Edt), edt);
     }
 }

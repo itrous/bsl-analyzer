@@ -34,13 +34,16 @@ crates/bsl-metadata/src/enums.rs	ValueManagerModule	1	вне-класса: им�
 crates/bsl-metadata/src/enums.rs	WEBServiceModule	1	вне-класса: имя вида модуля в значениях XML
 crates/bsl-metadata/src/event_subscription.rs	CommonModule	1	вне-класса: значение в XML метаданных
 crates/bsl-metadata/src/form.rs	сайдкар Ext/Form/Form.json старше Ext/Form.bin	1	вне-класса: текст сообщения об ошибке
+crates/bsl-metadata/src/form.rs	сайдкар Form.json старше Form.oform	1	вне-класса: текст сообщения об ошибке для EDT
 crates/bsl-metadata/src/loader.rs	cannot read Predefined.xml	1	вне-класса: текст лога
 crates/bsl-metadata/src/metadata_object.rs	CommonModule	1	вне-класса: имя XML-тега
 crates/bsl-metadata/src/scheduled_job.rs	CommonModule	1	вне-класса: значение в XML метаданных
-crates/bsl-metadata/src/xml_parser/command.rs	{name}.xml	2	конструкция: кандидат разрешается регистронезависимо, fallback канонического написания
 crates/bsl-metadata/src/xml_parser/form.rs	Commands	1	вне-класса: имя XML-элемента, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/form.rs	Form	4	вне-класса: имя XML-элемента, XML регистрозависим
-crates/bsl-metadata/src/xml_parser/form.rs	{}.xml	1	конструкция: fallback канонического написания
+crates/bsl-metadata/src/xml_parser/form.rs	baseForm	2	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	Form	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	commands	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/helpers.rs	forms	1	вне-класса: имя XML-элемента EDT, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Ext/Module.bsl	1	конструкция: канонический URI по умолчанию, загрузчик переписывает найденным
 crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Module.bsl	1	конструкция: канонический URI по умолчанию для EDT, загрузчик переписывает найденным
 crates/bsl-metadata/src/xml_parser/predefined_parser.rs	Failed to parse Predefined.xml	1	вне-класса: текст сообщения об ошибке
@@ -119,6 +122,7 @@ crates/mcp-server/src/tools/metadata/inspection_cards.rs	form	2	вне-клас�
 crates/mcp-server/src/tools/metadata/inspection_cards.rs	forms	1	вне-класса: поле JSON результата списка source-форм
 crates/onec-client/src/epf_module.rs	ObjectModule	1	вне-класса: английский сегмент штатного кадра ошибки 1С, не имя файла
 crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтверждён содержимым Ext/Form.bin	1	вне-класса: текст диагностической причины несовпадения fingerprint, не построение пути
+crates/bsl-metadata/src/form.rs	SHA-256 сайдкара не подтверждён содержимым Form.oform	1	вне-класса: текст диагностической причины несовпадения fingerprint для EDT, не построение пути
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Commands	2	вне-класса: XML QName секции команд управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Form	1	вне-класса: XML QName корня управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	3	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings

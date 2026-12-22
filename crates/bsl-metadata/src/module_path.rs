@@ -95,6 +95,11 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
         segment.fold_lower().as_str(),
         "documentjournals"
             | "журналыдокументов"
+            | "externaldataprocessors"
+            | "внешниеобработки"
+            | "externalreports"
+            | "внешниеотчеты"
+            | "внешниеотчёты"
             | "filtercriteria"
             | "критерииотбора"
             | "settingsstorages"
@@ -355,26 +360,109 @@ pub fn split_module_path<'a>(
     })
 }
 
+fn is_external_data_sources_dir(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("ExternalDataSources")
+        || segment.fold_lower() == "внешниеисточникиданных"
+}
+
+fn is_cubes_dir(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("Cubes") || segment.fold_lower() == "кубы"
+}
+
+/// Whether a Designer collection directory at `parts[idx]` can legitimately own a
+/// `.../Ext/<module_file>` body (e.g. `HTTPServices` owns `Ext/Module.bsl`, while
+/// `Catalogs` or `DocumentJournals` never own `Ext/Module.bsl`, and nested
+/// collections like `Tables`/`Cubes`/`DimensionTables`/`Recalculations` only count
+/// when preceded by their parent collection).
+fn designer_collection_owns_module_file_at(parts: &[&str], idx: usize, module_file: &str) -> bool {
+    let collection = parts[idx];
+    let lower = collection.fold_lower();
+    let is_nested_eds = matches!(lower.as_str(), "tables" | "таблицы" | "cubes" | "кубы");
+    if is_nested_eds {
+        let has_eds_parent = idx >= 2 && is_external_data_sources_dir(parts[idx - 2]);
+        return has_eds_parent
+            && matches!(
+                conventional_of(module_file),
+                Some(Conv::RecordSetModule | Conv::ObjectModule | Conv::ManagerModule)
+            );
+    }
+    if matches!(lower.as_str(), "dimensiontables" | "таблицыизмерений") {
+        let has_cube_parent = idx >= 4
+            && is_cubes_dir(parts[idx - 2])
+            && is_external_data_sources_dir(parts[idx - 4]);
+        return has_cube_parent
+            && matches!(
+                conventional_of(module_file),
+                Some(Conv::RecordSetModule | Conv::ObjectModule | Conv::ManagerModule)
+            );
+    }
+    if matches!(lower.as_str(), "recalculations" | "перерасчеты" | "перерасчёты")
+    {
+        let has_calc_parent =
+            idx >= 2 && collection_directory(parts[idx - 2]) == Some(MdoType::CalculationRegister);
+        return has_calc_parent
+            && matches!(
+                conventional_of(module_file),
+                Some(Conv::RecordSetModule | Conv::ManagerModule)
+            );
+    }
+    match conventional_of(module_file) {
+        Some(Conv::Module) => is_substrate_listed_dir(collection),
+        Some(Conv::ValueManagerModule) => {
+            collection_directory(collection) == Some(MdoType::Constant)
+        }
+        Some(Conv::RecordSetModule) => {
+            collection_directory(collection).is_some_and(|t| t.is_register())
+                || matches!(lower.as_str(), "sequences" | "последовательности")
+        }
+        Some(Conv::ObjectModule) => {
+            collection_directory(collection).is_some_and(|t| t.object_type_prefix_ru().is_some())
+        }
+        Some(Conv::ManagerModule) => match collection_directory(collection) {
+            Some(t) => t.manager_type_prefix().is_some(),
+            None => is_known_collection_dir(collection),
+        },
+        _ => false,
+    }
+}
+
 /// Like [`split_module_path`], also recognizing EDT module paths whose object
 /// name is literally `Ext` (e.g. `src/CommonModules/Ext/Module.bsl`) when the
-/// service-level reading did not find a collection at `n - 4`.
+/// service-level reading did not find a Designer collection at `n - 4` capable
+/// of owning that module file.
 pub fn split_module_path_with_edt_ext<'a>(
     normalized_path: &'a str,
     is_collection: impl Fn(&str) -> bool,
 ) -> Option<ModulePathParts<'a>> {
-    if let Some(split) = split_module_path(normalized_path, &is_collection) {
-        return Some(split);
-    }
     let parts: Vec<&str> = normalized_path.split('/').collect();
     let n = parts.len();
-    if n >= 3 && conventional_of(parts[n - 2]) == Some(Conv::Ext) && is_collection(parts[n - 3]) {
+    let designer_split = split_module_path(normalized_path, &is_collection);
+    let designer_owns = designer_split.is_some_and(|split| {
+        let used_ext = n >= 4
+            && conventional_of(parts[n - 2]) == Some(Conv::Ext)
+            && parts[n - 4] == split.collection;
+        !used_ext || designer_collection_owns_module_file_at(&parts, n - 4, split.module_file)
+    });
+    if designer_owns {
+        return designer_split;
+    }
+    // Do not misinterpret a Designer service path like `HTTPServices/CommonModules/Ext/Module.bsl`
+    // as an EDT common module named `Ext`, while still allowing an EDT root folder named like an
+    // unrelated collection (e.g. `/project/Catalogs/CommonModules/Ext/Module.bsl`).
+    let designer_collection_at_n4 =
+        n >= 4 && designer_collection_owns_module_file_at(&parts, n - 4, parts[n - 1]);
+    if !designer_collection_at_n4
+        && n >= 3
+        && conventional_of(parts[n - 2]) == Some(Conv::Ext)
+        && is_collection(parts[n - 3])
+    {
         return Some(ModulePathParts {
             collection: parts[n - 3],
             object_name: parts[n - 2],
             module_file: parts[n - 1],
         });
     }
-    None
+    designer_split
 }
 
 #[cfg(test)]
@@ -666,6 +754,92 @@ mod tests {
                 object_name: "CommonModules",
                 form_name: "Ext",
                 is_edt: true,
+            })
+        );
+        // Designer HTTPService named `CommonModules` must NOT be misread as an EDT CommonModule named `Ext`.
+        assert_eq!(
+            split_module_path_with_edt_ext("/cf/HTTPServices/CommonModules/Ext/Module.bsl", |s| {
+                s == "CommonModules"
+            }),
+            None
+        );
+        // Unrelated collection-named parent folders (Catalogs, DocumentJournals) do NOT block EDT `CommonModules/Ext/Module.bsl`.
+        assert_eq!(
+            split_module_path_with_edt_ext("/project/Catalogs/CommonModules/Ext/Module.bsl", |s| s
+                == "CommonModules"),
+            Some(ModulePathParts {
+                collection: "CommonModules",
+                object_name: "Ext",
+                module_file: "Module.bsl",
+            })
+        );
+        assert_eq!(
+            split_module_path_with_edt_ext(
+                "/ws/DocumentJournals/CommonModules/Ext/Module.bsl",
+                |s| s == "CommonModules"
+            ),
+            Some(ModulePathParts {
+                collection: "CommonModules",
+                object_name: "Ext",
+                module_file: "Module.bsl",
+            })
+        );
+        // Non-module collection ancestor (PaletteColors) must NOT block EDT `Catalogs/Ext/ObjectModule.bsl`.
+        assert_eq!(
+            split_module_path_with_edt_ext(
+                "/ws/PaletteColors/Catalogs/Ext/ObjectModule.bsl",
+                |s| s == "Catalogs"
+            ),
+            Some(ModulePathParts {
+                collection: "Catalogs",
+                object_name: "Ext",
+                module_file: "ObjectModule.bsl",
+            })
+        );
+        // `Sequences` with a collection-named object must stay Designer across rebase.
+        assert_eq!(
+            crate::source_layout::rebase_module_path_for_format(
+                std::path::Path::new("Sequences/Документы/Ext/RecordSetModule.bsl"),
+                crate::source_layout::SourceFormat::Edt,
+            ),
+            std::path::PathBuf::from("Sequences/Документы/RecordSetModule.bsl")
+        );
+        assert_eq!(
+            crate::source_layout::rebase_module_path_for_format(
+                std::path::Path::new("Sequences/Документы/Ext/RecordSetModule.bsl"),
+                crate::source_layout::SourceFormat::Designer,
+            ),
+            std::path::PathBuf::from("Sequences/Документы/Ext/RecordSetModule.bsl")
+        );
+        // ExternalDataProcessors / ExternalReports are recognized as known collections for EDT forms.
+        assert_eq!(
+            parse_form_module_path("ExternalDataProcessors/EPF/Forms/Форма/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "ExternalDataProcessors",
+                object_name: "EPF",
+                form_name: "Форма",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            parse_form_module_path("ExternalReports/RPT/Forms/Форма/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "ExternalReports",
+                object_name: "RPT",
+                form_name: "Форма",
+                is_edt: true,
+            })
+        );
+        // Root dir named `Tables`/`Cubes` without ExternalDataSources must not block EDT Ext register.
+        assert_eq!(
+            split_module_path_with_edt_ext(
+                "/ws/Tables/InformationRegisters/Ext/RecordSetModule.bsl",
+                |s| s == "InformationRegisters",
+            ),
+            Some(ModulePathParts {
+                collection: "InformationRegisters",
+                object_name: "Ext",
+                module_file: "RecordSetModule.bsl",
             })
         );
     }

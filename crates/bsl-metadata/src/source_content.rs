@@ -10,6 +10,7 @@ pub struct ExchangePlanItem {
 
 /// Read the exchange composition sidecar; an empty list is a confirmed empty plan.
 pub fn parse_exchange_plan_content(xml: &str) -> Option<Vec<ExchangePlanItem>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = roxmltree::Document::parse(xml).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "ExchangePlanContent" {
@@ -23,6 +24,25 @@ pub fn parse_exchange_plan_content(xml: &str) -> Option<Vec<ExchangePlanItem>> {
                 metadata: child_text(node, "Metadata")?.to_string(),
                 auto_record: child_text(node, "AutoRecord").map(str::to_owned),
             })
+        })
+        .collect()
+}
+
+/// Extract inline EDT `<content><mdObject>...</mdObject><autoRecord>...</autoRecord></content>`
+/// items from an `<mdclass:ExchangePlan>` root element. Returns `None` if any `<content>`
+/// element is malformed (missing or empty `<mdObject>`), matching Designer's completeness rule.
+pub(crate) fn parse_edt_exchange_plan_content(
+    root: roxmltree::Node<'_, '_>,
+) -> Option<Vec<ExchangePlanItem>> {
+    root.children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "content")
+        .map(|node| {
+            let metadata = child_text(node, "mdObject")?.trim();
+            if metadata.is_empty() {
+                return None;
+            }
+            let auto_record = child_text(node, "autoRecord").map(|s| s.trim().to_string());
+            Some(ExchangePlanItem { metadata: metadata.to_string(), auto_record })
         })
         .collect()
 }
@@ -79,6 +99,7 @@ fn flags(node: roxmltree::Node<'_, '_>) -> Option<Vec<AccountingFlag>> {
 }
 
 pub fn parse_predefined_accounts(xml: &str) -> Option<Vec<PredefinedAccount>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = roxmltree::Document::parse(xml).ok()?;
     let root = doc.root_element();
     if root.tag_name().name() != "PredefinedData" {
@@ -87,6 +108,55 @@ pub fn parse_predefined_accounts(xml: &str) -> Option<Vec<PredefinedAccount>> {
     let mut values = Vec::new();
     collect_accounts(root, None, &mut values)?;
     Some(values)
+}
+
+/// Extract predefined accounts from an inline EDT `<predefined>` node on
+/// `<mdclass:ChartOfAccounts>`. Returns `None` if any account item is missing `id` or `<name>`.
+pub(crate) fn parse_edt_predefined_accounts(
+    predefined: roxmltree::Node<'_, '_>,
+) -> Option<Vec<PredefinedAccount>> {
+    let mut values = Vec::new();
+    collect_edt_accounts(predefined, None, &mut values)?;
+    Some(values)
+}
+
+fn collect_edt_accounts(
+    node: roxmltree::Node<'_, '_>,
+    parent: Option<&str>,
+    values: &mut Vec<PredefinedAccount>,
+) -> Option<()> {
+    for item in node
+        .children()
+        .filter(|n| n.is_element() && matches!(n.tag_name().name(), "items" | "childItems"))
+    {
+        let uuid = item.attribute("id")?.to_string();
+        let name = child_text(item, "name")?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let text =
+            |field| find_child(item, field).map(|n| n.text().unwrap_or_default().to_string());
+        let extension_state = child_text(item, "extensionState")
+            .or_else(|| find_child(item, "extension").and_then(|ext| child_text(ext, "state")))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        values.push(PredefinedAccount {
+            name,
+            uuid: uuid.clone(),
+            parent: parent.map(str::to_owned),
+            code: text("code"),
+            description: text("description"),
+            account_type: text("accountType"),
+            off_balance: optional_bool(child_text(item, "offBalance")),
+            order: text("order"),
+            extension_state,
+            accounting_flags: None,
+            ext_dimension_types: None,
+            source_origins: Vec::new(),
+        });
+        collect_edt_accounts(item, Some(&uuid), values)?;
+    }
+    Some(())
 }
 
 fn collect_accounts(

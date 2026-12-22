@@ -631,6 +631,14 @@ fn ordinary_external_form_checks_own_object_method_guards() {
         .checked_environments
         .contains(EnvFlags::THICK_CLIENT_ORDINARY));
     use hir::DefDatabase;
+    let view = ide_host_core::EditorView::new(ide_host_core::WorkspaceSnapshot::capture(
+        host.raw_database(),
+        0,
+    ));
+    assert!(
+        view.database().module_metadata(hir::ModuleId::new(ids[1])).is_ordinary_form_module(),
+        "external ordinary form must stay readable inside prepared EditorView"
+    );
     let db = host.raw_database();
     let module = hir::ModuleId::new(ids[0]);
     let method =

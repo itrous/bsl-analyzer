@@ -23,47 +23,135 @@ pub(super) fn bootstrap_fingerprints(
 
 pub(super) fn is_binary(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        [ConventionalName::FormBin.canonical(), ConventionalName::TemplateBin.canonical()]
-            .iter()
-            .any(|candidate| name.to_string_lossy().eq_ignore_ascii_case(candidate))
+        [
+            ConventionalName::FormBin.canonical(),
+            ConventionalName::FormOform.canonical(),
+            ConventionalName::TemplateBin.canonical(),
+        ]
+        .iter()
+        .any(|candidate| name.to_string_lossy().eq_ignore_ascii_case(candidate))
     })
 }
 
 pub(crate) fn is_ordinary_binary(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
+        [ConventionalName::FormBin.canonical(), ConventionalName::FormOform.canonical()]
+            .iter()
+            .any(|candidate| name.to_string_lossy().eq_ignore_ascii_case(candidate))
     })
 }
 
 /// Re-read only a changed/new container or one whose companion sidecar changed.
+#[cfg(test)]
 pub(super) fn refresh_fingerprints(
     db: &mut RootDatabaseImpl,
     roots: impl Iterator<Item = PathBuf>,
     tree: &dyn DirTree,
     changed: &[PathBuf],
 ) -> bool {
+    let affected: Vec<(PathBuf, ide_db::metadata::RootKind)> =
+        roots.map(|root| (root, ide_db::metadata::RootKind::Base)).collect();
+    refresh_fingerprints_for_roots(db, &affected, tree, changed, None)
+}
+
+pub(super) fn refresh_fingerprints_for_roots(
+    db: &mut RootDatabaseImpl,
+    affected: &[(PathBuf, ide_db::metadata::RootKind)],
+    tree: &dyn DirTree,
+    changed: &[PathBuf],
+    prepared_binaries: Option<&std::collections::HashSet<PathBuf>>,
+) -> bool {
+    use std::collections::{HashMap, HashSet};
+
     let previous = db.ordinary_form_fingerprints();
     let mut values = previous.as_ref().clone();
-    for root in roots {
-        let discovered = bsl_metadata::inspection_sources::discover(&root, tree)
-            .into_iter()
-            .filter(|path| is_ordinary_binary(path))
-            .collect::<Vec<_>>();
-        values.retain(|(path, _)| !path.starts_with(&root) || discovered.contains(path));
+    // Lazily build an O(1) lookup set for `changed` only when an existing binary needs
+    // a touched check — avoiding O(N * M) path comparisons and canonicalize calls on initial load.
+    let mut changed_keys: Option<HashSet<String>> = None;
+    let is_changed = |candidate: &Path, cache: &mut Option<HashSet<String>>| -> bool {
+        if changed.is_empty() {
+            return false;
+        }
+        let keys = cache.get_or_insert_with(|| {
+            let mut set = HashSet::with_capacity(changed.len() * 2);
+            for path in changed {
+                set.insert(path.to_string_lossy().to_lowercase());
+                if let Ok(canon) = path.canonicalize() {
+                    set.insert(canon.to_string_lossy().to_lowercase());
+                }
+            }
+            set
+        });
+        let matches_self_or_ancestor = |p: &Path| {
+            p.ancestors().any(|anc| keys.contains(&anc.to_string_lossy().to_lowercase()))
+        };
+        if matches_self_or_ancestor(candidate) {
+            return true;
+        }
+        candidate.canonicalize().ok().is_some_and(|canon| matches_self_or_ancestor(&canon))
+    };
+
+    let all_roots: Vec<PathBuf> = db
+        .workspace_configs_snapshot()
+        .prepared_roots()
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .collect();
+    let owned_by_root =
+        |root: &Path, kind: ide_db::metadata::RootKind, path: &Path, recursive: bool| -> bool {
+            let in_root = if recursive || matches!(kind, ide_db::metadata::RootKind::External(_)) {
+                path.starts_with(root)
+            } else {
+                bsl_metadata::inspection_sources::is_input(root, path)
+            };
+            if !in_root {
+                return false;
+            }
+            all_roots
+                .iter()
+                .filter(|candidate| path.starts_with(candidate))
+                .max_by_key(|candidate| candidate.components().count())
+                .is_none_or(|owner| owner.as_path() == root)
+        };
+
+    for (root, kind) in affected {
+        let mut discovered: Vec<PathBuf> = if let Some(binaries) = prepared_binaries {
+            binaries.iter().filter(|p| p.starts_with(root)).cloned().collect()
+        } else {
+            let mut files = bsl_metadata::inspection_sources::discover(root, tree);
+            if let ide_db::metadata::RootKind::External(external) = kind {
+                if let Some(obj) =
+                    bsl_metadata::discover_external_object_structure(root, tree, *external)
+                {
+                    if let Some(dir) = super::external_object_dir(&obj.main) {
+                        files.extend(bsl_metadata::inspection_sources::discover_object_dir(
+                            &dir, tree,
+                        ));
+                    }
+                }
+            }
+            files.into_iter().filter(|path| is_ordinary_binary(path)).collect()
+        };
+        discovered.sort();
+        discovered.dedup();
+        let discovered_set: HashSet<&Path> = discovered.iter().map(PathBuf::as_path).collect();
+        let recursive = prepared_binaries.is_some();
+        values.retain(|(path, _)| {
+            !owned_by_root(root, *kind, path, recursive) || discovered_set.contains(path.as_path())
+        });
+        let mut existing_index: HashMap<PathBuf, usize> = HashMap::with_capacity(values.len());
+        for (idx, (path, _)) in values.iter().enumerate() {
+            existing_index.insert(path.clone(), idx);
+        }
         for path in discovered {
-            let existing = values.iter().position(|(existing, _)| existing == &path);
-            let companion = path.parent().map(|parent| {
-                parent
-                    .join(ConventionalName::Form.canonical())
-                    .join(ConventionalName::FormJson.canonical())
-            });
-            let touched = changed.iter().any(|changed| {
-                stdx_path_eq(changed, &path)
-                    || companion
-                        .as_deref()
-                        .is_some_and(|companion| stdx_path_eq(changed, companion))
-            });
-            if touched || existing.is_none() {
+            let existing = existing_index.get(&path).copied();
+            let needs_read = existing.is_none()
+                || is_changed(&path, &mut changed_keys)
+                || bsl_metadata::xml_parser::find_ordinary_binary_companion_sidecar_in(&path, tree)
+                    .or_else(|| bsl_metadata::xml_parser::ordinary_binary_companion_sidecar(&path))
+                    .as_deref()
+                    .is_some_and(|companion| is_changed(companion, &mut changed_keys));
+            if needs_read {
                 let value = match base_db::SourceDatabase::disk_file_opener(db) {
                     Some(opener) => bsl_metadata::inspection_sources::binary_fingerprint_with(
                         &path,
@@ -76,6 +164,8 @@ pub(super) fn refresh_fingerprints(
                 if let Some(index) = existing {
                     values[index].1 = value;
                 } else {
+                    let index = values.len();
+                    existing_index.insert(path.clone(), index);
                     values.push((path, value));
                 }
             }
@@ -87,11 +177,6 @@ pub(super) fn refresh_fingerprints(
     }
     db.set_ordinary_form_fingerprints(Arc::new(values));
     true
-}
-
-fn stdx_path_eq(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-        || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b)
 }
 
 #[cfg(test)]
@@ -178,5 +263,24 @@ mod tests {
         let next =
             crate::workspace::EditorView::new(crate::workspace::WorkspaceSnapshot::capture(&db, 2));
         assert_eq!(next.database().ordinary_form_fingerprints(), db.ordinary_form_fingerprints());
+    }
+
+    #[test]
+    fn refreshing_parent_root_does_not_evict_nested_root_fingerprints() {
+        let temp = stdx::test_temp::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let nested = root.join("extensions/E/CommonForms/F/Form.oform");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"bin").unwrap();
+        let mut db = RootDatabaseImpl::new();
+        bootstrap_fingerprints(&mut db, std::iter::once(nested.clone()));
+        let before = db.ordinary_form_fingerprints();
+        refresh_fingerprints(
+            &mut db,
+            std::iter::once(root.clone()),
+            &bsl_conventions::RealFs,
+            &[root.join("Configuration.xml")],
+        );
+        assert_eq!(db.ordinary_form_fingerprints(), before);
     }
 }

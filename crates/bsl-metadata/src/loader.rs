@@ -1599,15 +1599,72 @@ pub fn discover_read_object_structure(
 ) -> Vec<DiscoveredReadObject> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut objects = Vec::new();
-    for kind in crate::read_object::ReadObjectKind::ALL {
+    for dir_os in tree.child_names(root) {
+        let Some(dir_name) = dir_os.to_str() else {
+            continue;
+        };
+        let Some(kind) = crate::read_object::ReadObjectKind::parse(dir_name) else {
+            continue;
+        };
+        let dir_path = root.join(&dir_os);
+        if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+            continue;
+        }
         objects.extend(
-            collection_items(format, tree, &collection_dir(tree, root, kind.collection()))
+            collection_items(format, tree, &dir_path)
                 .into_iter()
                 .map(|(name, main)| DiscoveredReadObject { kind, name, main }),
         );
     }
     objects.sort_by(|a, b| a.main.cmp(&b.main));
+    objects.dedup_by(|a, b| a.main == b.main);
     objects
+}
+
+fn is_nested_designer_collection_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Tables")
+        || stdx::case::eq_ignore_case(name, "Таблицы")
+        || name.eq_ignore_ascii_case("Cubes")
+        || stdx::case::eq_ignore_case(name, "Кубы")
+        || name.eq_ignore_ascii_case("DimensionTables")
+        || stdx::case::eq_ignore_case(name, "ТаблицыИзмерений")
+}
+
+fn collect_designer_object_commands(
+    object_dir: &Path,
+    tree: &dyn DirTree,
+    files: &mut Vec<PathBuf>,
+) {
+    for child_os in tree.child_names(object_dir) {
+        let Some(child_name) = child_os.to_str() else {
+            continue;
+        };
+        let child_path = object_dir.join(&child_os);
+        if child_name.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
+            || stdx::case::eq_ignore_case(child_name, "Команды")
+        {
+            if tree.kind_of(&child_path) != Some(bsl_conventions::EntryKind::Dir) {
+                continue;
+            }
+            for entry in tree.entries(&child_path) {
+                if entry.kind == bsl_conventions::EntryKind::File
+                    && bsl_conventions::has_extension(&entry.path, bsl_conventions::XML_EXTENSION)
+                {
+                    files.push(entry.path);
+                }
+            }
+        } else if is_nested_designer_collection_dir(child_name)
+            && tree.kind_of(&child_path) == Some(bsl_conventions::EntryKind::Dir)
+        {
+            for nested in tree
+                .entries(&child_path)
+                .into_iter()
+                .filter(|e| e.kind == bsl_conventions::EntryKind::Dir)
+            {
+                collect_designer_object_commands(&nested.path, tree, files);
+            }
+        }
+    }
 }
 
 /// Additional read-only metadata inputs stored in the same versioned source root.
@@ -1633,6 +1690,25 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
     files.extend(crate::inspection_sources::discover(root, tree));
     match format {
         crate::source_layout::SourceFormat::Designer => {
+            for dir_os in tree.child_names(root) {
+                let Some(dir_name) = dir_os.to_str() else {
+                    continue;
+                };
+                if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
+                    continue;
+                }
+                let dir_path = root.join(&dir_os);
+                if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+                    continue;
+                }
+                for object in tree
+                    .entries(&dir_path)
+                    .into_iter()
+                    .filter(|e| e.kind == bsl_conventions::EntryKind::Dir)
+                {
+                    collect_designer_object_commands(&object.path, tree, &mut files);
+                }
+            }
             let mut command_owners = vec![root.to_path_buf()];
             command_owners.extend(
                 discover_subsystem_structure(root, tree)
@@ -1653,6 +1729,40 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
             }
         }
         crate::source_layout::SourceFormat::Edt => {
+            // Enroll EDT owner `<Object>/<Object>.mdo` for collections that can hold inline
+            // `<forms>`/`<commands>` but are not already enrolled by `discover_metadata_structure`
+            // or `discover_register_structure` (e.g. `DocumentJournals`, `ExternalDataSources`,
+            // `FilterCriteria`, `SettingsStorages`).
+            for dir_os in tree.child_names(root) {
+                let Some(dir_name) = dir_os.to_str() else {
+                    continue;
+                };
+                if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
+                    continue;
+                }
+                // Main discovery (`discover_metadata_structure` / `discover_register_structure`)
+                // only walks English collection directory names; Russian-named directories
+                // (e.g. `Справочники`) and non-MdoType collections must be enrolled here.
+                let already_enrolled = dir_name.is_ascii()
+                    && crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
+                        !matches!(
+                            mdo,
+                            MdoType::ExternalDataSource
+                                | MdoType::ExternalDataProcessor
+                                | MdoType::ExternalReport
+                        )
+                    });
+                if already_enrolled {
+                    continue;
+                }
+                let dir_path = root.join(&dir_os);
+                if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+                    continue;
+                }
+                for (_, mdo_path) in edt_mdo_children(tree, &dir_path) {
+                    files.push(mdo_path);
+                }
+            }
             if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
                 tree,
                 root,
@@ -1733,15 +1843,42 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
-            crate::read_object::ReadObjectKind::parse(collection).is_some()
+            (crate::read_object::ReadObjectKind::parse(collection).is_some()
+                || crate::inspection_sources::is_owner_collection_dir(collection))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
                 && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
         }
-        [collection, _, ext, file] => {
-            collection.eq_ignore_ascii_case("ExchangePlans")
+        [collection, _, ext, file]
+            if collection.eq_ignore_ascii_case("ExchangePlans")
                 && ext.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Ext.canonical())
-                && file
-                    .eq_ignore_ascii_case(bsl_conventions::ConventionalName::ContentXml.canonical())
+                && file.eq_ignore_ascii_case(
+                    bsl_conventions::ConventionalName::ContentXml.canonical(),
+                ) =>
+        {
+            true
+        }
+        [collection, _, rest @ ..]
+            if crate::inspection_sources::is_owner_collection_dir(collection) =>
+        {
+            let mut cur = rest;
+            while let [nested_col, _, after @ ..] = cur {
+                if is_nested_designer_collection_dir(nested_col) {
+                    cur = after;
+                } else {
+                    break;
+                }
+            }
+            matches!(
+                cur,
+                [commands, file]
+                    if (commands
+                        .eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
+                        || stdx::case::eq_ignore_case(commands, "Команды"))
+                        && bsl_conventions::has_extension(
+                            Path::new(file),
+                            bsl_conventions::XML_EXTENSION,
+                        )
+            )
         }
         _ => false,
     }
@@ -5229,5 +5366,14 @@ mod tree_source_tests {
         );
         assert_eq!(sub.address(), "Operations.Subsystem.Rules");
         assert_eq!(sub.parent.as_deref(), Some("Operations"));
+
+        let designer_root = dir.path().join("designer_eds");
+        let dim_cmd = designer_root
+            .join("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Commands/Cmd.xml");
+        fs::create_dir_all(dim_cmd.parent().unwrap()).unwrap();
+        fs::write(&dim_cmd, "<MetaDataObject/>").unwrap();
+        assert!(discover_read_metadata_files(&designer_root, &bsl_conventions::RealFs)
+            .contains(&dim_cmd));
+        assert!(is_read_metadata_file(&designer_root, &dim_cmd));
     }
 }

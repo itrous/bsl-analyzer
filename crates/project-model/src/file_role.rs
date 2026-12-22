@@ -24,8 +24,9 @@ pub const METADATA_WATCHED_EXTENSIONS: &[&str] = &[
 ];
 
 /// Whether `path` is an ordinary form's dialog sidecar - `.../Ext/Form/Form.json`
-/// next to the module. The analyzer reads the form's controls, attributes and
-/// bindings from it, so a change is a metadata change of that form module.
+/// in Designer or `.../CommonForms/<F>/Form.json` / `.../<Coll>/<Obj>/Forms/<F>/Form.json`
+/// in EDT. The analyzer reads the form's controls, attributes and bindings from it,
+/// so a change is a metadata change of that form module.
 pub fn is_form_sidecar_path(path: &Path) -> bool {
     use bsl_conventions::{conventional_of, ConventionalName};
     let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
@@ -37,8 +38,16 @@ pub fn is_form_sidecar_path(path: &Path) -> bool {
     let Some(form_dir) = path.parent() else { return false };
     let form_name = form_dir.file_name().and_then(|n| n.to_str());
     let ext_name = form_dir.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str());
-    form_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Form))
+    if form_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Form))
         && ext_name.is_some_and(|n| conventional_of(n) == Some(ConventionalName::Ext))
+    {
+        return true;
+    }
+    let sibling_module = path
+        .with_file_name(ConventionalName::Module.canonical())
+        .to_string_lossy()
+        .replace('\\', "/");
+    bsl_metadata::module_path::parse_form_module_path(&sibling_module).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +295,8 @@ mod tests {
             "/ws/src/Configuration/Configuration.mdo",
             "/ws/src/Catalogs/Items/Forms/ItemForm/Form.form",
             "/ws/src/Catalogs/Items/Forms/OldForm/Form.oform",
+            "/ws/src/Catalogs/Items/Forms/OldForm/Form.json",
+            "/ws/src/CommonForms/Main/Form.json",
             "/ws/src/Roles/Admin/Rights.rights",
             "/ws/src/Configuration/Configuration.distr",
             "/ws/src/Configuration/CommandInterface.cmi",

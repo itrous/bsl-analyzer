@@ -388,8 +388,13 @@ pub fn parse_prepared_ordinary_form_inspection(
     }
     let form = super::form_sidecar::parse_ordinary_form_sidecar(json, name)
         .map_err(|error| error.to_string())?;
-    inspect_ordinary_form(form, &source, fingerprint.map(|value| value.sha256.as_str()), origin)
-        .map_err(|error| error.to_string())
+    inspect_ordinary_form(
+        form,
+        &source,
+        fingerprint.and_then(|value| (!value.sha256.is_empty()).then_some(value.sha256.as_str())),
+        origin,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn inspect_ordinary_form(

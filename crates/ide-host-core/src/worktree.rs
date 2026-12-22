@@ -495,6 +495,20 @@ fn apply_shared(
         forms.extend(base.ordinary_form_fingerprints.iter().filter(|(p, _)| shared(p)).cloned());
         forms.sort_by(|a, b| a.0.cmp(&b.0));
         db.set_ordinary_form_fingerprints(Arc::new(forms));
+        let mut symlink_aliases = db
+            .metadata_symlink_aliases()
+            .iter()
+            .filter(|(_, logical)| !shared(logical))
+            .cloned()
+            .collect::<Vec<_>>();
+        symlink_aliases.extend(
+            base.metadata_symlink_aliases.iter().filter(|(_, logical)| shared(logical)).cloned(),
+        );
+        symlink_aliases.sort_by(|a, b| {
+            b.0.components().count().cmp(&a.0.components().count()).then(a.0.cmp(&b.0))
+        });
+        symlink_aliases.dedup();
+        db.set_metadata_symlink_aliases(Arc::new(symlink_aliases));
         let paths: Vec<_> = journal
             .iter()
             .flat_map(|changes| changes.iter())

@@ -3,6 +3,7 @@ use crate::metadata_object::PredefinedItem;
 /// `None` when the text is not well-formed XML, so a broken file is told apart from
 /// a readable one that lists no items.
 pub fn parse_predefined_xml(xml: &str) -> Option<Vec<PredefinedItem>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = match roxmltree::Document::parse(xml) {
         Ok(doc) => doc,
         Err(e) => {
@@ -18,6 +19,57 @@ pub fn parse_predefined_xml(xml: &str) -> Option<Vec<PredefinedItem>> {
 
     tracing::debug!(count = items.len(), "Parsed predefined items");
     Some(items)
+}
+
+/// Extract predefined items from an inline EDT `<predefined>` element.
+///
+/// Top-level items live in `<items>`, while nested items live in `<content>`
+/// (`Catalog` / `ChartOfCharacteristicTypes`) or `<childItems>` (`ChartOfAccounts`).
+/// Returns `None` if any non-`AdoptedCheck` item is missing a non-empty `<name>`
+/// so callers never treat an incomplete predefined set as closed.
+pub(crate) fn parse_edt_predefined_node(
+    predefined: roxmltree::Node<'_, '_>,
+) -> Option<Vec<PredefinedItem>> {
+    let mut items = Vec::new();
+    collect_edt_items(predefined, &mut items)?;
+    Some(items)
+}
+
+fn is_edt_adopted_check(node: roxmltree::Node<'_, '_>) -> bool {
+    let direct = node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "extensionState")
+        .and_then(|n| n.text())
+        .map(str::trim);
+    let nested = node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "extension")
+        .and_then(|ext| ext.children().find(|n| n.is_element() && n.tag_name().name() == "state"))
+        .and_then(|n| n.text())
+        .map(str::trim);
+    matches!(direct.or(nested), Some("AdoptedCheck"))
+}
+
+fn collect_edt_items(node: roxmltree::Node<'_, '_>, items: &mut Vec<PredefinedItem>) -> Option<()> {
+    for child in node.children().filter(|n| {
+        n.is_element() && matches!(n.tag_name().name(), "items" | "content" | "childItems")
+    }) {
+        // `AdoptedCheck` items in an extension are anchors for added children,
+        // not replacements of the base object's own predefined identity.
+        if !is_edt_adopted_check(child) {
+            let uuid = child.attribute("id").unwrap_or("").to_string();
+            let name = child
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "name")
+                .and_then(|n| n.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            items.push(PredefinedItem { name, name_en: None, uuid });
+        }
+        collect_edt_items(child, items)?;
+    }
+    Some(())
 }
 
 fn collect_items(node: &roxmltree::Node<'_, '_>, items: &mut Vec<PredefinedItem>) {

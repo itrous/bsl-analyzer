@@ -103,6 +103,16 @@ pub(crate) mod heap_estimate {
         v.as_ref().map_or(0, |object| object.estimated_heap_size())
     }
 
+    pub(crate) fn edt_owner_children_heap(
+        v: &Option<Arc<bsl_metadata::xml_parser::EdtOwnerChildren>>,
+    ) -> usize {
+        v.as_ref().map_or(0, |children| children.estimated_heap_size())
+    }
+
+    pub(crate) fn snapshot_dir_index_heap(v: &Arc<super::SnapshotDirIndex>) -> usize {
+        v.estimated_heap_size()
+    }
+
     pub(crate) fn configuration_heap(v: &Arc<bsl_metadata::Configuration>) -> usize {
         v.estimated_heap_size()
     }
@@ -3129,12 +3139,325 @@ pub(crate) fn find_common_module_by_path(
     configuration.find_common_module(split.object_name).cloned()
 }
 
-pub(crate) fn load_form_from_path(file_path: &Path) -> Option<Arc<bsl_metadata::Form>> {
-    use bsl_metadata::xml_parser::parse_form_from_bsl_path;
+#[salsa::tracked(heap_size = heap_estimate::edt_owner_children_heap, returns(clone))]
+fn parse_edt_owner_children_query<'db>(
+    db: &'db dyn base_db::SourceDatabase,
+    owner_file: base_db::FileIdInput<'db>,
+) -> Option<Arc<bsl_metadata::xml_parser::EdtOwnerChildren>> {
+    let fid = owner_file.file_id(db);
+    let path = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).and_then(|root| {
+        root.root(db).file_set().path_for_file(&fid).map(|p| p.as_path().to_path_buf())
+    });
+    let text = match path.as_deref() {
+        Some(path) => read_tracked_metadata_file(db, fid, path, true).ok()?,
+        None => {
+            if db.file_is_unread(fid) {
+                return None;
+            }
+            db.file_text_ref(fid).to_string()
+        }
+    };
+    bsl_metadata::xml_parser::parse_edt_owner_children_xml(&text).ok().map(Arc::new)
+}
+
+fn resolve_edt_owner_children(
+    db: &dyn crate::RootDatabase,
+    listing: MetadataListingInput,
+    file_path: &Path,
+    collection: &str,
+    object_name: &str,
+) -> Option<Arc<bsl_metadata::xml_parser::EdtOwnerChildren>> {
+    let expected_owner_dir = file_path.parent()?.parent()?.parent()?;
+    let mdo_type = bsl_metadata::module_path::collection_directory(collection)?;
+    let owner_file = config_index(db, listing).lookup(mdo_type, object_name)?.main;
+    let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+    let owner_path = meta_root.root(db).file_set().path_for_file(&owner_file)?.as_path();
+    let owner_dir = owner_path.parent()?;
+    // Only reuse the indexed owner when its descriptor sits in this module's actual
+    // owner directory (never hijack a nested/archived duplicate like `archive/Catalogs/C`).
+    // In snapshot-only mode, compare strictly through the captured snapshot symlink aliases
+    // so live symlink retargeting after capture cannot rebind an existing snapshot.
+    let same_dir = if owner_dir == expected_owner_dir {
+        true
+    } else if db.metadata_snapshot_only() {
+        let index = metadata_snapshot_dir_index_query(db, meta_root);
+        index.map_to_snapshot(expected_owner_dir).as_ref() == owner_dir
+    } else {
+        owner_dir
+            .canonicalize()
+            .ok()
+            .zip(expected_owner_dir.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+    };
+    if !same_dir {
+        return None;
+    }
+    parse_edt_owner_children_query(db, base_db::FileIdInput::new(db, owner_file))
+}
+
+/// Pre-indexed directory tree over `METADATA_SOURCE_ROOT` + ordinary form binary
+/// fingerprints, memoised in Salsa once per snapshot revision so every form/command
+/// probe is O(1) instead of scanning the entire `FileSet`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotDirIndex {
+    children: rustc_hash::FxHashMap<PathBuf, Vec<std::ffi::OsString>>,
+    dirs: rustc_hash::FxHashSet<PathBuf>,
+    binaries: rustc_hash::FxHashSet<PathBuf>,
+    /// Canonical target -> logical symlinked directory pairs (longest prefix first)
+    /// so modules registered under a physical canonical path still match metadata
+    /// files enrolled through a symlinked collection/root directory.
+    symlink_aliases: Vec<(PathBuf, PathBuf)>,
+}
+
+impl SnapshotDirIndex {
+    fn build(
+        file_set: &vfs::file_set::FileSet,
+        binaries: &[inspection::OrdinaryFormFingerprint],
+        symlink_aliases: &[inspection::MetadataSymlinkAlias],
+    ) -> Self {
+        let mut index = Self::default();
+        let mut register_file = |path: &Path| {
+            let mut child = path;
+            while let Some(parent) = child.parent() {
+                if let Some(name) = child.file_name() {
+                    index
+                        .children
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .push(name.to_os_string());
+                }
+                if !index.dirs.insert(parent.to_path_buf()) {
+                    break;
+                }
+                child = parent;
+            }
+        };
+        for id in file_set.iter() {
+            if let Some(p) = file_set.path_for_file(&id).map(vfs::VfsPath::as_path) {
+                register_file(p);
+            }
+        }
+        for (p, _) in binaries {
+            index.binaries.insert(p.clone());
+            register_file(p);
+        }
+        for names in index.children.values_mut() {
+            names.sort();
+            names.dedup();
+        }
+        index.symlink_aliases = symlink_aliases.to_vec();
+        index
+    }
+
+    fn map_to_snapshot<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.dirs.contains(path) || self.binaries.contains(path) {
+            return std::borrow::Cow::Borrowed(path);
+        }
+        for (canon, logical) in &self.symlink_aliases {
+            if let Ok(rel) = path.strip_prefix(canon) {
+                return std::borrow::Cow::Owned(if rel.as_os_str().is_empty() {
+                    logical.clone()
+                } else {
+                    logical.join(rel)
+                });
+            }
+        }
+        std::borrow::Cow::Borrowed(path)
+    }
+
+    fn estimated_heap_size(&self) -> usize {
+        self.children
+            .iter()
+            .map(|(dir, names)| dir.capacity() + names.iter().map(|n| n.capacity()).sum::<usize>())
+            .sum::<usize>()
+            + self.dirs.iter().map(|p| p.capacity()).sum::<usize>()
+            + self.binaries.iter().map(|p| p.capacity()).sum::<usize>()
+            + self.symlink_aliases.iter().map(|(c, l)| c.capacity() + l.capacity()).sum::<usize>()
+    }
+}
+
+#[salsa::tracked(lru = 8, heap_size = heap_estimate::snapshot_dir_index_heap, returns(clone))]
+fn metadata_snapshot_dir_index_query(
+    db: &dyn crate::RootDatabase,
+    meta_root: base_db::SourceRootInput,
+) -> Arc<SnapshotDirIndex> {
+    let file_set = meta_root.root(db).file_set();
+    let fingerprints =
+        inspection::OrdinaryFormFingerprintsInput::try_get(db).map(|input| input.values(db));
+    let aliases =
+        inspection::MetadataSymlinkAliasesInput::try_get(db).map(|input| input.values(db));
+    Arc::new(SnapshotDirIndex::build(
+        file_set,
+        fingerprints.as_deref().map_or(&[], Vec::as_slice),
+        aliases.as_deref().map_or(&[], Vec::as_slice),
+    ))
+}
+
+struct SnapshotDirTree<'a> {
+    file_set: &'a vfs::file_set::FileSet,
+    index: &'a SnapshotDirIndex,
+}
+
+impl SnapshotDirTree<'_> {
+    fn map_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        if self.file_set.file_for_path(&vfs::VfsPath::new(path.to_path_buf())).is_some() {
+            return std::borrow::Cow::Borrowed(path);
+        }
+        self.index.map_to_snapshot(path)
+    }
+}
+
+impl bsl_conventions::DirTree for SnapshotDirTree<'_> {
+    fn kind_of(&self, path: &Path) -> Option<bsl_conventions::EntryKind> {
+        let mapped = self.map_path(path);
+        if self.file_set.file_for_path(&vfs::VfsPath::new(mapped.to_path_buf())).is_some()
+            || self.index.binaries.contains(mapped.as_ref())
+        {
+            return Some(bsl_conventions::EntryKind::File);
+        }
+        if self.index.dirs.contains(mapped.as_ref()) {
+            return Some(bsl_conventions::EntryKind::Dir);
+        }
+        None
+    }
+
+    fn child_names(&self, dir: &Path) -> Vec<std::ffi::OsString> {
+        let mapped = self.index.map_to_snapshot(dir);
+        self.index.children.get(mapped.as_ref()).cloned().unwrap_or_default()
+    }
+
+    fn entries(&self, dir: &Path) -> Vec<bsl_conventions::TreeEntry> {
+        self.child_names(dir)
+            .into_iter()
+            .filter_map(|name| {
+                let path = dir.join(name);
+                let kind = self.kind_of(&path)?;
+                Some(bsl_conventions::TreeEntry { path, kind })
+            })
+            .collect()
+    }
+}
+
+/// Check whether a managed form's dialog file exists, using the frozen metadata
+/// snapshot in prepared worktrees/snapshots and `ScopedFs` otherwise.
+pub(crate) fn managed_form_dialog_exists(db: &dyn crate::RootDatabase, module_path: &Path) -> bool {
+    if db.metadata_snapshot_only() {
+        if let Some(meta_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
+            let index = metadata_snapshot_dir_index_query(db, meta_root);
+            let tree = SnapshotDirTree { file_set: meta_root.root(db).file_set(), index: &index };
+            return bsl_metadata::source_layout::managed_form_dialog_exists_in(module_path, &tree);
+        }
+    }
+    let exclusions = WorkspaceConfigsInput::try_get(db)
+        .map(|input| input.snapshot(db).source_exclusions.clone())
+        .unwrap_or_default();
+    let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+    bsl_metadata::source_layout::managed_form_dialog_exists_in(module_path, &scoped)
+}
+
+/// Read a metadata file enrolled in `METADATA_SOURCE_ROOT` without panicking if the
+/// live file on disk became unreadable (e.g. invalid UTF-8) before the watcher refreshed.
+///
+/// When `verify_disk_revision` is `true` (used by Salsa queries keyed only on `FileIdInput`,
+/// like `parse_edt_owner_children_query`), a live disk mismatch against the recorded
+/// `file_revision` unwinds `PendingWrite` just like `file_text_ref`. When `false` (used by
+/// form/command dialog reads under `module_metadata_query`, which is invalidated via
+/// `config_root_revision_for_path` on `EditorView::catch_up_deltas` even without a
+/// `METADATA_SOURCE_ROOT` revision refresh), pinned snapshots/worktrees/overlays still go
+/// through `file_text_ref` while live unpinned reads register the revision dependency and
+/// return the current disk text.
+fn read_tracked_metadata_file(
+    db: &dyn base_db::SourceDatabase,
+    fid: vfs::FileId,
+    path: &Path,
+    verify_disk_revision: bool,
+) -> std::io::Result<String> {
+    if db.file_is_unread(fid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("metadata file unreadable: {}", path.display()),
+        ));
+    }
+    // Delegate to `file_text_ref` only when `base-db` is guaranteed not to panic on a
+    // disk read error (in-memory overlay, frozen entry for this fid, or pinned opener).
+    // `EditorView` installs a `FrozenFileContentSnapshot` with an empty revision table
+    // solely for path aliases, so check `revision(fid)` / `open_text(fid)` explicitly.
+    let safe_file_text = db.try_file_text_input(fid).is_some()
+        || db.disk_file_opener().is_some()
+        || db.frozen_file_content_snapshot().is_some_and(|snap| snap.revision(fid).is_some());
+    if safe_file_text {
+        return Ok(db.file_text_ref(fid).to_string());
+    }
+    let want = db.try_file_revision_input(fid).map(|rev| rev.revision(db));
+    let text = stdx::read_gate::read_to_string(path)?;
+    if verify_disk_revision {
+        if let Some(want) = want {
+            if base_db::content_revision(&text) != want {
+                db.note_disk_drift();
+                std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn read_metadata_text_from_db(
+    db: &dyn crate::RootDatabase,
+    path: &Path,
+    snapshot_only: bool,
+    snapshot_index: Option<&SnapshotDirIndex>,
+) -> std::io::Result<String> {
+    if let Some(meta_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
+        let file_set = meta_root.root(db).file_set();
+        let fid =
+            file_set.file_for_path(&vfs::VfsPath::new(path.to_path_buf())).copied().or_else(|| {
+                if let Some(index) = snapshot_index {
+                    let mapped = index.map_to_snapshot(path);
+                    if mapped.as_ref() != path {
+                        if let Some(id) = file_set
+                            .file_for_path(&vfs::VfsPath::new(mapped.to_path_buf()))
+                            .copied()
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+                if snapshot_only {
+                    None
+                } else {
+                    path.canonicalize()
+                        .ok()
+                        .and_then(|c| file_set.file_for_path(&vfs::VfsPath::new(c)).copied())
+                }
+            });
+        if let Some(fid) = fid {
+            return read_tracked_metadata_file(db, fid, path, false);
+        }
+        if snapshot_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("not in metadata snapshot: {}", path.display()),
+            ));
+        }
+    }
+    stdx::read_gate::read_to_string(path)
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn load_form_from_path_with_reader_in(
+    file_path: &Path,
+    owner: Option<&bsl_metadata::xml_parser::EdtOwnerChildren>,
+    tree: &dyn bsl_conventions::DirTree,
+    read_text: &mut dyn FnMut(&Path) -> std::io::Result<String>,
+    binary_fp: Option<
+        &dyn Fn(&Path) -> Option<Option<bsl_metadata::inspection_sources::BinaryFingerprint>>,
+    >,
+) -> Option<Arc<bsl_metadata::Form>> {
+    use bsl_metadata::xml_parser::parse_form_from_bsl_path_with_reader_in;
 
     tracing::debug!(path = %file_path.display(), "Attempting to load form metadata");
 
-    match parse_form_from_bsl_path(file_path) {
+    match parse_form_from_bsl_path_with_reader_in(file_path, owner, tree, read_text, binary_fp) {
         Ok(form) => {
             tracing::debug!(
                 form_name = %form.name(),
@@ -3152,6 +3475,118 @@ pub(crate) fn load_form_from_path(file_path: &Path) -> Option<Arc<bsl_metadata::
     }
 }
 
+pub(crate) fn load_form_from_path_in(
+    file_path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<Arc<bsl_metadata::Form>> {
+    load_form_from_path_with_reader_in(
+        file_path,
+        None,
+        tree,
+        &mut |p| stdx::read_gate::read_to_string(p),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn load_form_from_path(file_path: &Path) -> Option<Arc<bsl_metadata::Form>> {
+    load_form_from_path_in(file_path, &bsl_conventions::RealFs)
+}
+
+fn load_form_for_db(
+    db: &dyn crate::RootDatabase,
+    file_path: &Path,
+    owner: Option<&bsl_metadata::xml_parser::EdtOwnerChildren>,
+    scoped: &dyn bsl_conventions::DirTree,
+) -> Option<Arc<bsl_metadata::Form>> {
+    let snapshot_only = db.metadata_snapshot_only();
+    let fingerprints =
+        inspection::OrdinaryFormFingerprintsInput::try_get(db).map(|input| input.values(db));
+    let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT);
+    let snapshot_index = snapshot_only
+        .then_some(meta_root)
+        .flatten()
+        .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
+    let snapshot_tree = snapshot_index
+        .as_ref()
+        .map(|(mr, index)| SnapshotDirTree { file_set: mr.root(db).file_set(), index });
+    let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
+        Some(tree) => tree,
+        None => scoped,
+    };
+    let index_ref = snapshot_index.as_ref().map(|(_, idx)| idx.as_ref());
+    let lookup_fp = |binary_path: &Path| {
+        let fps = fingerprints.as_deref()?;
+        let find_exact = |target: &Path| {
+            fps.binary_search_by(|(p, _)| p.as_path().cmp(target))
+                .ok()
+                .map(|idx| fps[idx].1.clone())
+        };
+        if let Some(found) = find_exact(binary_path) {
+            return Some(found);
+        }
+        if let Some(index) = index_ref {
+            let mapped = index.map_to_snapshot(binary_path);
+            if mapped.as_ref() != binary_path {
+                if let Some(found) = find_exact(mapped.as_ref()) {
+                    return Some(found);
+                }
+            }
+        }
+        if snapshot_only {
+            return Some(None);
+        }
+        fps.iter()
+            .find(|(p, _)| {
+                stdx::case::eq_ignore_case(&p.to_string_lossy(), &binary_path.to_string_lossy())
+            })
+            .map(|(_, fp)| fp.clone())
+    };
+    load_form_from_path_with_reader_in(
+        file_path,
+        owner,
+        active_tree,
+        &mut |p| read_metadata_text_from_db(db, p, snapshot_only, index_ref),
+        fingerprints.is_some().then_some(
+            &lookup_fp
+                as &dyn Fn(
+                    &Path,
+                )
+                    -> Option<Option<bsl_metadata::inspection_sources::BinaryFingerprint>>,
+        ),
+    )
+}
+
+fn load_command_for_db(
+    db: &dyn crate::RootDatabase,
+    file_path: &Path,
+    owner: Option<&bsl_metadata::xml_parser::EdtOwnerChildren>,
+    scoped: &dyn bsl_conventions::DirTree,
+) -> Option<Arc<bsl_metadata::Command>> {
+    let snapshot_only = db.metadata_snapshot_only();
+    let meta_root = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT);
+    let snapshot_index = snapshot_only
+        .then_some(meta_root)
+        .flatten()
+        .map(|mr| (mr, metadata_snapshot_dir_index_query(db, mr)));
+    let snapshot_tree = snapshot_index
+        .as_ref()
+        .map(|(mr, index)| SnapshotDirTree { file_set: mr.root(db).file_set(), index });
+    let active_tree: &dyn bsl_conventions::DirTree = match &snapshot_tree {
+        Some(tree) => tree,
+        None => scoped,
+    };
+    let index_ref = snapshot_index.as_ref().map(|(_, idx)| idx.as_ref());
+    bsl_metadata::xml_parser::parse_command_from_bsl_path_with_reader_in(
+        file_path,
+        owner,
+        active_tree,
+        &mut |p| read_metadata_text_from_db(db, p, snapshot_only, index_ref),
+    )
+    .ok()
+    .map(Arc::new)
+}
+
 pub(crate) fn source_module_metadata(
     db: &dyn crate::RootDatabase,
     file_id: vfs::FileId,
@@ -3159,13 +3594,31 @@ pub(crate) fn source_module_metadata(
     listing: MetadataListingInput,
 ) -> hir::ModuleMetadata {
     use bsl_metadata::ModuleType;
-    let mut metadata = build_module_metadata(file_path, None);
-    let path_info = parse_module_path(&file_path.to_string_lossy());
+    let exclusions = WorkspaceConfigsInput::try_get(db)
+        .map(|input| input.snapshot(db).source_exclusions.clone())
+        .unwrap_or_default();
+    let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+    let uri = file_path.to_string_lossy();
+    let module_type = get_module_type_from_uri(&uri).unwrap_or(ModuleType::Unknown);
+    let mut metadata = hir::ModuleMetadata::unknown(module_type);
+    let path_info = parse_module_path(&uri);
     match metadata.module_type {
         ModuleType::CommonModule => {
             metadata.common_module = db.common_module_for_file_id(file_id);
             metadata.execution_context =
                 metadata.common_module.as_deref().map(hir::compute_execution_context);
+        }
+        ModuleType::FormModule => {
+            let normalized = uri.replace('\\', "/");
+            let owner = match bsl_metadata::module_path::parse_form_module_path(&normalized) {
+                Some(bsl_metadata::module_path::FormModulePath::Object {
+                    collection,
+                    object_name,
+                    ..
+                }) => resolve_edt_owner_children(db, listing, file_path, collection, object_name),
+                _ => None,
+            };
+            metadata.form = load_form_for_db(db, file_path, owner.as_deref(), &scoped);
         }
         ModuleType::ManagerModule
         | ModuleType::ObjectModule
@@ -3185,7 +3638,7 @@ pub(crate) fn source_module_metadata(
         ModuleType::HTTPServiceModule
         | ModuleType::WebServiceModule
         | ModuleType::IntegrationServiceModule => {
-            let path = file_path.to_string_lossy().replace('\\', "/");
+            let path = uri.replace('\\', "/");
             let collection = match metadata.module_type {
                 ModuleType::HTTPServiceModule => ModuleCollection::HttpServices,
                 ModuleType::WebServiceModule => ModuleCollection::WebServices,
@@ -3206,7 +3659,18 @@ pub(crate) fn source_module_metadata(
                 }
             }
         }
-        ModuleType::CommandModule => metadata.command = load_command_from_path(file_path),
+        ModuleType::CommandModule => {
+            let normalized = uri.replace('\\', "/");
+            let owner = match bsl_metadata::module_path::parse_command_module_path(&normalized) {
+                Some(bsl_metadata::module_path::CommandModulePath::Object {
+                    collection,
+                    object_name,
+                    ..
+                }) => resolve_edt_owner_children(db, listing, file_path, collection, object_name),
+                _ => None,
+            };
+            metadata.command = load_command_for_db(db, file_path, owner.as_deref(), &scoped);
+        }
         _ => {}
     }
     if metadata.module_type == ModuleType::ObjectModule {
@@ -3220,9 +3684,86 @@ pub(crate) fn source_module_metadata(
     metadata
 }
 
+/// Whether `file_path` sits inside an undeclared nested configuration root strictly
+/// under its registered workspace root (carrying its own descriptor marker and therefore
+/// never enrolled in the parent root's `METADATA_SOURCE_ROOT` listing).
+fn file_in_undeclared_nested_config(
+    db: &dyn crate::RootDatabase,
+    file_path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> bool {
+    let Some(configs) = WorkspaceConfigsInput::try_get(db).map(|input| input.snapshot(db)) else {
+        return false;
+    };
+    let Some(idx) = configs.owner_of_path(file_path) else {
+        return false;
+    };
+    let configured = &configs.paths[idx].1;
+    let canonical = &configs.canonical_paths[idx];
+    let mut current = file_path.parent();
+    while let Some(dir) = current {
+        if dir == configured || dir == canonical {
+            break;
+        }
+        if (dir.starts_with(configured) || dir.starts_with(canonical))
+            && bsl_metadata::source_layout::is_configuration_root_dir_in(dir, tree)
+        {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+/// Build module metadata from a loaded `Configuration`, keeping form/command reads
+/// inside the database's snapshot boundary when `db.metadata_snapshot_only()` is set.
+pub(crate) fn build_module_metadata_for_db(
+    db: &dyn crate::RootDatabase,
+    file_path: &Path,
+    configuration: Option<&bsl_metadata::Configuration>,
+    scoped: &dyn bsl_conventions::DirTree,
+) -> hir::ModuleMetadata {
+    if !db.metadata_snapshot_only() {
+        return build_module_metadata_in(file_path, configuration, scoped);
+    }
+    let uri = file_path.to_string_lossy().to_string();
+    let module_type = get_module_type_from_uri(&uri).unwrap_or(bsl_metadata::ModuleType::Unknown);
+    if matches!(
+        module_type,
+        bsl_metadata::ModuleType::FormModule | bsl_metadata::ModuleType::CommandModule
+    ) {
+        if !db.is_frozen_snapshot()
+            && configuration.is_some()
+            && file_in_undeclared_nested_config(db, file_path, scoped)
+        {
+            return build_module_metadata_in(file_path, configuration, scoped);
+        }
+        let mut metadata = hir::ModuleMetadata::unknown(module_type);
+        match module_type {
+            bsl_metadata::ModuleType::FormModule => {
+                metadata.form = load_form_for_db(db, file_path, None, scoped);
+            }
+            bsl_metadata::ModuleType::CommandModule => {
+                metadata.command = load_command_for_db(db, file_path, None, scoped);
+            }
+            _ => {}
+        }
+        return metadata;
+    }
+    build_module_metadata_in(file_path, configuration, scoped)
+}
+
 pub fn build_module_metadata(
     file_path: &Path,
     configuration: Option<&bsl_metadata::Configuration>,
+) -> hir::ModuleMetadata {
+    build_module_metadata_in(file_path, configuration, &bsl_conventions::RealFs)
+}
+
+pub fn build_module_metadata_in(
+    file_path: &Path,
+    configuration: Option<&bsl_metadata::Configuration>,
+    tree: &dyn bsl_conventions::DirTree,
 ) -> hir::ModuleMetadata {
     let uri = file_path.to_string_lossy().to_string();
 
@@ -3273,7 +3814,7 @@ pub fn build_module_metadata(
                 }
             }
             bsl_metadata::ModuleType::FormModule => {
-                form = load_form_from_path(file_path);
+                form = load_form_from_path_in(file_path, tree);
             }
             bsl_metadata::ModuleType::HTTPServiceModule => {
                 http_service = find_http_service_by_path(config, file_path);
@@ -3287,14 +3828,14 @@ pub fn build_module_metadata(
             // The command itself, never the object it hangs off: a command owns
             // its support record the way a form does.
             bsl_metadata::ModuleType::CommandModule => {
-                command = load_command_from_path(file_path);
+                command = load_command_from_path_in(file_path, tree);
             }
             _ => {}
         }
     }
 
     if module_type == bsl_metadata::ModuleType::FormModule && form.is_none() {
-        form = load_form_from_path(file_path);
+        form = load_form_from_path_in(file_path, tree);
     }
 
     hir::ModuleMetadata {
@@ -3391,10 +3932,13 @@ pub(crate) fn find_integration_service_by_path(
     configuration.find_integration_service(name).map(|svc| Arc::new(svc.clone()))
 }
 
-pub(crate) fn load_command_from_path(file_path: &Path) -> Option<Arc<bsl_metadata::Command>> {
-    use bsl_metadata::xml_parser::parse_command_from_bsl_path;
+pub(crate) fn load_command_from_path_in(
+    file_path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<Arc<bsl_metadata::Command>> {
+    use bsl_metadata::xml_parser::parse_command_from_bsl_path_in;
 
-    match parse_command_from_bsl_path(file_path) {
+    match parse_command_from_bsl_path_in(file_path, tree) {
         Ok(command) => {
             tracing::debug!(
                 command_name = %command.name(),
@@ -4351,6 +4895,31 @@ mod tests {
         let parsed = parse_module_path("/project/src/CommonModules/Ext/Module.bsl").unwrap();
         assert_eq!(parsed.name.as_deref(), Some("Ext"));
         assert_eq!(parsed.module_type, bsl_metadata::ModuleType::CommonModule);
+
+        // An unrelated collection ancestor (`Catalogs`) must NOT swallow EDT `CommonModules/Ext/Module.bsl`.
+        let under_catalogs = "/project/Catalogs/CommonModules/Ext/Module.bsl";
+        assert_eq!(
+            get_module_type_from_uri(under_catalogs),
+            Some(bsl_metadata::ModuleType::CommonModule)
+        );
+        let parsed_under_catalogs = parse_module_path(under_catalogs).unwrap();
+        assert_eq!(parsed_under_catalogs.name.as_deref(), Some("Ext"));
+        assert_eq!(parsed_under_catalogs.module_type, bsl_metadata::ModuleType::CommonModule);
+
+        // Non-module collection ancestor (`PaletteColors`) must NOT block EDT `Catalogs/Ext/ObjectModule.bsl`.
+        let under_palette = "/ws/PaletteColors/Catalogs/Ext/ObjectModule.bsl";
+        let parsed_palette = parse_module_path(under_palette).unwrap();
+        assert_eq!(parsed_palette.mdo_type, Some(bsl_metadata::MdoType::Catalog));
+        assert_eq!(parsed_palette.name.as_deref(), Some("Ext"));
+        assert_eq!(parsed_palette.module_type, bsl_metadata::ModuleType::ObjectModule);
+
+        // Designer `ё` spelling (`РегистрыРасчёта`) stays Designer.
+        let calc_yo = "/cf/РегистрыРасчёта/Справочники/Ext/RecordSetModule.bsl";
+        assert_eq!(
+            get_module_type_from_uri(calc_yo),
+            Some(bsl_metadata::ModuleType::RecordSetModule)
+        );
+        assert_eq!(parse_module_path(calc_yo).unwrap().name.as_deref(), Some("Справочники"));
 
         // An EDT form module must never pick up a neighboring Designer `Forms/Form.xml`.
         let dir = stdx::test_temp::tempdir().unwrap();

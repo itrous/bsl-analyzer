@@ -187,6 +187,39 @@ pub(crate) fn classify_drift(
                 }
             },
         }
+
+        // Touching, modifying, or removing an ordinary form binary (`Form.bin` / `Form.oform`)
+        // can flip its companion `Form.json` sidecar between fresh and stale even when the
+        // binary's own content fingerprint did not change. Only recheck companions that are
+        // actually present on disk, tracked in `baseline`, not excluded, and whose fingerprint
+        // changed — never insert an absent/unchanged companion into `seen` lest it swallow a
+        // later real removal event in the same batch.
+        if let Some(base) = baseline {
+            if let Some(comp_raw) =
+                bsl_metadata::xml_parser::find_ordinary_binary_companion_sidecar(&entry.raw)
+                    .or_else(|| {
+                        bsl_metadata::xml_parser::find_ordinary_binary_companion_sidecar(
+                            &entry.canonical,
+                        )
+                    })
+            {
+                let comp_canon = comp_raw.canonicalize().unwrap_or_else(|_| comp_raw.clone());
+                let comp_key = comp_canon.to_string_lossy().into_owned();
+                if !seen.contains(&comp_key)
+                    && base.contains_key(&comp_key)
+                    && !exclusions.is_excluded(&comp_canon)
+                    && !exclusions.is_excluded(&comp_raw)
+                {
+                    if let Some(comp_fp) = file_fingerprint_aliased(&comp_canon, &comp_raw) {
+                        if base.get(&comp_key).copied() != Some(comp_fp) {
+                            seen.insert(comp_key.clone());
+                            out.xml_paths.push(DriftPath { key: comp_key.clone(), raw: comp_raw });
+                            out.new_fp.insert(comp_key, comp_fp);
+                        }
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -438,5 +471,100 @@ mod tests {
             &project_model::ExcludedPaths::default(),
         );
         assert!(rescan.structural_rescan);
+    }
+
+    #[test]
+    fn touching_edt_form_oform_alone_rechecks_companion_form_json_staleness() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let tmp = stdx::test_temp::tempdir().unwrap();
+        let d = tmp.path().join("CommonForms/F");
+        std::fs::create_dir_all(&d).unwrap();
+        let b = d.join("Form.oform");
+        let j = d.join("FORM.JSON");
+        std::fs::write(&b, "bin").unwrap();
+        std::fs::write(&j, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+        let set = |p: &Path, n: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(n))
+                .unwrap();
+        };
+        set(&b, 100);
+        set(&j, 200);
+        let base = HashMap::from(
+            [&b, &j].map(|p| (p.to_string_lossy().into_owned(), file_fingerprint(p).unwrap())),
+        );
+        set(&b, 300);
+        assert_ne!(base[j.to_str().unwrap()], file_fingerprint(&j).unwrap());
+        let c = classify_drift(
+            &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
+            &HashSet::new(),
+            Some(&base),
+            &[tmp.path().to_owned()],
+            &Default::default(),
+        );
+        assert!(c.structural_rescan || !c.xml_paths.is_empty());
+        assert_eq!(c.xml_paths[0].key, j.to_string_lossy());
+
+        // Excluded untracked companion must NOT be synthesized into drift.
+        let base_only_bin =
+            HashMap::from([(b.to_string_lossy().into_owned(), file_fingerprint(&b).unwrap())]);
+        let ex = project_model::ExcludedPaths::new([j.clone()]);
+        let c_ex = classify_drift(
+            &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
+            &HashSet::new(),
+            Some(&base_only_bin),
+            &[tmp.path().to_owned()],
+            &ex,
+        );
+        assert!(c_ex.xml_paths.is_empty() && c_ex.new_fp.is_empty());
+
+        // Deleting companion in the same batch after a binary event must NOT be swallowed.
+        std::fs::remove_file(&j).unwrap();
+        let c_del = classify_drift(
+            &[
+                entry(b.to_str().unwrap(), ChangeKind::MaybeChanged),
+                entry(j.to_str().unwrap(), ChangeKind::MaybeRemoved),
+            ],
+            &HashSet::new(),
+            Some(&base),
+            &[tmp.path().to_owned()],
+            &Default::default(),
+        );
+        assert_eq!(c_del.removed_keys, vec![j.to_string_lossy().into_owned()]);
+        assert_eq!(c_del.xml_paths.len(), 1);
+
+        // Symlinked Form.json companion must match its canonical key in `base`.
+        #[cfg(unix)]
+        {
+            let target_dir = tmp.path().join("z/CommonForms/F");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let target = target_dir.join("Form.json");
+            std::fs::write(&target, r#"{"schema":2,"form":{"boundHandlers":["H"]}}"#).unwrap();
+            std::os::unix::fs::symlink(&target, &j).unwrap();
+            set(&b, 100);
+            set(&target, 200);
+            let sym_base = HashMap::from([
+                (b.to_string_lossy().into_owned(), file_fingerprint(&b).unwrap()),
+                (
+                    target.to_string_lossy().into_owned(),
+                    file_fingerprint_aliased(&target, &j).unwrap(),
+                ),
+            ]);
+            set(&b, 300);
+            let c_sym = classify_drift(
+                &[entry(b.to_str().unwrap(), ChangeKind::MaybeChanged)],
+                &HashSet::new(),
+                Some(&sym_base),
+                &[tmp.path().to_owned()],
+                &Default::default(),
+            );
+            assert_eq!(c_sym.xml_paths.len(), 1);
+            assert_eq!(c_sym.xml_paths[0].key, target.to_string_lossy());
+            assert_eq!(c_sym.xml_paths[0].raw, j);
+        }
     }
 }

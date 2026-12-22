@@ -662,6 +662,16 @@ pub fn module_path_segment_modes(rel: &str) -> Option<Vec<bsl_conventions::Segme
     let at = |i: usize, name: Conv| conventional_of(parts[i]) == Some(name);
     let is_forms = |i: usize| at(i, Conv::Forms) || parts[i].fold_lower() == "формы";
     let is_commands = |i: usize| at(i, Conv::Commands) || parts[i].fold_lower() == "команды";
+    let is_eds = |i: usize| {
+        parts[i].eq_ignore_ascii_case("ExternalDataSources")
+            || parts[i].fold_lower() == "внешниеисточникиданных"
+    };
+    let is_eds_nested = |i: usize| {
+        parts[i].eq_ignore_ascii_case("Tables")
+            || parts[i].eq_ignore_ascii_case("Cubes")
+            || parts[i].fold_lower() == "таблицы"
+            || parts[i].fold_lower() == "кубы"
+    };
     match parts.len() {
         2 if at(0, Conv::Ext) || at(0, Conv::Configuration) => Some(vec![M::Ci, M::Ci]),
         3 if bsl_metadata::module_path::is_known_collection_dir(parts[0])
@@ -682,8 +692,10 @@ pub fn module_path_segment_modes(rel: &str) -> Option<Vec<bsl_conventions::Segme
         5 if at(2, Conv::Ext) && at(3, Conv::Form) => {
             Some(vec![M::Ci, M::Exact, M::Ci, M::Ci, M::Ci])
         }
-        5 if is_forms(2) || is_commands(2) => Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci]),
-        6 if is_commands(2) && at(4, Conv::Ext) => {
+        5 if is_forms(2) || is_commands(2) || (is_eds(0) && is_eds_nested(2)) => {
+            Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci])
+        }
+        6 if (is_commands(2) || (is_eds(0) && is_eds_nested(2))) && at(4, Conv::Ext) => {
             Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci, M::Ci])
         }
         7 if is_forms(2) && at(4, Conv::Ext) && at(5, Conv::Form) => {
@@ -709,6 +721,21 @@ mod tests {
             .expect("нижнерегистровые сервисные сегменты с именами в любом регистре");
         assert_eq!(key.form_name, "ФОРМА");
         assert_eq!(key.owner.as_ref().map(|(_, o)| o.as_str()), Some("ТОВАРЫ"));
+    }
+
+    #[test]
+    fn external_data_source_nested_tables_and_cubes_have_segment_modes() {
+        use bsl_conventions::SegmentMatch as M;
+        assert_eq!(
+            super::module_path_segment_modes("ExternalDataSources/Db/Tables/T/RecordSetModule.bsl"),
+            Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci])
+        );
+        assert_eq!(
+            super::module_path_segment_modes(
+                "ExternalDataSources/Db/Cubes/C/Ext/ManagerModule.bsl"
+            ),
+            Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci, M::Ci])
+        );
     }
 
     /// Имя объекта может совпадать с именем коллекции. Тип берётся по позиции в

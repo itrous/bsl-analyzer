@@ -259,7 +259,7 @@ pub(super) fn refresh(
                     }
                 }
             }
-            paths.extend(binaries.into_iter().filter(|p| p.starts_with(&root.canonical)));
+            paths.extend(binaries.iter().filter(|p| p.starts_with(&root.canonical)).cloned());
             let tree = PathSetTree::from_files(paths);
             let structure_changed = crate::metadata::refresh_metadata_roots(
                 db,
@@ -268,6 +268,7 @@ pub(super) fn refresh(
                 &[(root.canonical.clone(), RootKind::Extension)],
                 &tree,
                 Some(&logical_bodies),
+                Some(&binaries),
             );
             if xml_changed || structure_changed {
                 effects.metadata = true;
