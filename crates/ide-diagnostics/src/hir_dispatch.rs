@@ -30,7 +30,6 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MagicNumber,
     DiagnosticCode::MisplacedLoopControl,
     DiagnosticCode::MissedRequiredParameter,
-    DiagnosticCode::MissingCommonModuleMethod,
     DiagnosticCode::OneStatementPerLine,
     DiagnosticCode::OSUsersMethod,
     DiagnosticCode::ProcedureReturnsValue,
@@ -260,9 +259,6 @@ pub fn dispatch_hir_diagnostic(
         }
         BodyDiagnostic::IncorrectUseOfStrTemplate { range } => {
             handlers::incorrect_use_of_str_template::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::MissingCommonModuleMethod { module, method, range } => {
-            handlers::missing_common_module_method::from_hir(module, method, *range, ctx)
         }
         BodyDiagnostic::OneStatementPerLine { range } => {
             handlers::one_statement_per_line::from_hir(*range, ctx)
