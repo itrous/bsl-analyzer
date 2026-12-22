@@ -1002,6 +1002,13 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        collect_bare_manager_refs(
+            lower_result.body(),
+            lower_result.source_map(),
+            CallerId::Method(local_id),
+            module_bodies.module_vars(),
+            &mut call_edges,
+        );
     }
 
     if let Some(module_code) = module_bodies.module_code_result() {
@@ -1026,6 +1033,13 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut notify_projection_incomplete,
             &mut binds_computed_callback,
             cancel,
+        );
+        collect_bare_manager_refs(
+            module_code.body(),
+            module_code.source_map(),
+            CallerId::ModuleCode,
+            module_bodies.module_vars(),
+            &mut call_edges,
         );
     }
 
@@ -2883,6 +2897,64 @@ fn extract_set_action_reg(
 ) -> Option<SetActionReg> {
     let handler_name = extract_string_literal(body, *args.get(1)?)?;
     Some(SetActionReg { caller, handler_name: Name::new(&handler_name), range })
+}
+
+/// References to a metadata object through its manager that call no manager method:
+/// `Менеджер = Справочники.X`, `Перечисления.X.Значение`.
+///
+/// A called chain is skipped: `Справочники.X.Метод()` already has its edge from
+/// [`field_callee_to_edge`], and in `Справочники.ТипВсеСсылки()` the segment after the
+/// collection is a method, not an object. So is a collection name the module or the body
+/// binds itself: `Документы.Основание` on a parameter reads that value's own property.
+fn collect_bare_manager_refs(
+    body: &Body,
+    source_map: crate::body::SourceMapAt<'_>,
+    caller: CallerId,
+    module_vars: &[crate::ModuleVarDecl],
+    call_edges: &mut Vec<CallEdge>,
+) {
+    let mut refs = Vec::new();
+    for (expr_id, expr) in body.exprs_iter() {
+        let Expr::Field { base, field } = expr else { continue };
+        let Expr::Path(collection) = body.expr_idx(*base) else { continue };
+        if let Some(manager_type) = ManagerType::from_name(collection.as_str()) {
+            refs.push((expr_id, collection, manager_type, field));
+        }
+    }
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut called = FxHashSet::default();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else { continue };
+        called.insert(*callee);
+        if let Expr::Field { base, .. } = body.expr_idx(*callee) {
+            called.insert(*base);
+        }
+    }
+    let shadowed: FxHashSet<NormName> = body_local_names(body)
+        .map(|name| NormName::intern(name.as_str()))
+        .chain(module_vars.iter().map(|var| NormName::intern(&var.name)))
+        .collect();
+
+    for (expr_id, collection, manager_type, object_name) in refs {
+        if called.contains(&expr_id.to_idx())
+            || shadowed.contains(&NormName::intern(collection.as_str()))
+        {
+            continue;
+        }
+        call_edges.push(CallEdge {
+            caller,
+            target: CallTarget::ManagerAccess {
+                manager_type,
+                object_name: object_name.clone(),
+                method_name: None,
+            },
+            kind: EdgeKind::ManagerAccess,
+            range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
+        });
+    }
 }
 
 fn field_callee_to_edge(
@@ -5074,6 +5146,98 @@ EndProcedure
                 summary.call_edges
             );
         }
+    }
+
+    /// Text of every reference to a manager's object that calls no manager method.
+    fn bare_manager_refs(code: &str) -> Vec<&str> {
+        parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| {
+                e.kind == EdgeKind::ManagerAccess
+                    && matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })
+            })
+            .map(|e| &code[e.range])
+            .collect()
+    }
+
+    #[test]
+    fn bare_manager_reference_yields_an_access_edge() {
+        let code = r#"
+Функция МенеджерСклада() Экспорт
+    Менеджер = Справочники.Склады;
+    Возврат Менеджер;
+КонецФункции
+
+Функция ОбычныйПриоритет() Экспорт
+    Возврат Перечисления.Приоритеты.Обычный;
+КонецФункции
+
+Функция ПриоритетТекстом() Экспорт
+    Возврат Enums.Priorities.Normal.Metadata().Name;
+КонецФункции
+
+Приоритет = Перечисления.Приоритеты.Высокий;
+"#;
+        assert_eq!(
+            bare_manager_refs(code),
+            [
+                "Справочники.Склады",
+                "Перечисления.Приоритеты",
+                "Enums.Priorities",
+                "Перечисления.Приоритеты",
+            ]
+        );
+
+        let summary = parse_and_extract(code);
+        assert_eq!(
+            summary.call_edges[0].target,
+            CallTarget::ManagerAccess {
+                manager_type: ManagerType::Catalogs,
+                object_name: Name::new("Склады"),
+                method_name: None,
+            }
+        );
+        assert_eq!(summary.call_edges.last().unwrap().caller, CallerId::ModuleCode);
+    }
+
+    #[test]
+    fn called_manager_method_yields_no_second_access_edge() {
+        let code = r#"
+Процедура Тест()
+    Склад = Справочники.Склады.НайтиПоКоду("1").Родитель;
+    Типы = Справочники.ТипВсеСсылки();
+КонецПроцедуры
+"#;
+        assert!(bare_manager_refs(code).is_empty());
+        let manager_edges = parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| matches!(&e.target, CallTarget::ManagerAccess { .. }))
+            .count();
+        assert_eq!(manager_edges, 1);
+    }
+
+    #[test]
+    fn shadowed_or_nested_collection_name_yields_no_access_edge() {
+        let code = r#"
+Перем Отчеты;
+
+Процедура Тест(Документы)
+    Перем Задачи;
+    Константы = Новый Структура("Ставка", 1);
+    А = Документы.Основание;
+    Б = Задачи.Первая;
+    В = Константы.Ставка;
+    Для Каждого Обработки Из Документы Цикл
+        Г = Обработки.Имя;
+    КонецЦикла;
+    Д = Отчеты.Сводный;
+    Е = Метаданные.Справочники.Склады;
+    Ж = Параметры.Справочники.Склады;
+КонецПроцедуры
+"#;
+        assert_eq!(bare_manager_refs(code), Vec::<&str>::new());
     }
 
     #[test]
