@@ -186,16 +186,21 @@ mod tests {
 
 //- /test.bsl
 Процедура Тест()
-    Метаданные.Найти("Таблица");
+    Метаданные.НайтиПоПолномуИмени("Документ.Таблица");
     Метаданные.СвойМетод();
 КонецПроцедуры
 "#;
         let diags = check_hir_diagnostic_with_fixtures(fixture);
         let unresolved: Vec<_> =
             diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall).collect();
-        assert_eq!(unresolved.len(), 1, "the platform's `Найти` is out of reach: {diags:?}");
+        assert_eq!(
+            unresolved.len(),
+            1,
+            "the platform's `НайтиПоПолномуИмени` is out of reach: {diags:?}"
+        );
         assert!(
-            unresolved[0].message.contains("Метаданные") && unresolved[0].message.contains("Найти"),
+            unresolved[0].message.contains("Метаданные")
+                && unresolved[0].message.contains("НайтиПоПолномуИмени"),
             "got: {}",
             unresolved[0].message
         );
