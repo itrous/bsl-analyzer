@@ -210,7 +210,12 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     }
     outline.finish(response()).unwrap();
     {
-        let index = session.worktree_index().unwrap().unwrap();
+        let mut index = None;
+        wait(|| {
+            index = session.worktree_index().ok().flatten();
+            index.is_some()
+        });
+        let index = index.unwrap();
         assert_eq!(index.files.modules.len(), 1);
         let mut store = Store::open(&cache.search_db_path()).unwrap();
         for (path, text) in [
@@ -232,11 +237,24 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
         }
         let _busy = state.search_engine().lock().unwrap();
         let cancel = CancellationToken::new();
+        // The base owner may still be checking for drift, and a contended resident refuses a read
+        // with "retry". Repeat only that refusal, and only against this same publication.
         let search = |query: &str| {
-            crate::tools::search::worktree_code(&session, &index, &cancel, query, 1)
-                .unwrap()
-                .structured_content
-                .unwrap()
+            let mut answer = None;
+            wait(|| {
+                match crate::tools::search::worktree_code(&session, &index, &cancel, query, 1) {
+                    Ok(found) => answer = Some(found.structured_content.unwrap()),
+                    Err(failure) => {
+                        let error = failure.expect_error();
+                        assert_eq!(error.message, LOADING, "{error:?}");
+                        if let Ok(Some(live)) = session.worktree_index() {
+                            assert!(Arc::ptr_eq(&index, &live), "the publication was replaced");
+                        }
+                    }
+                }
+                answer.is_some()
+            });
+            answer.unwrap()
         };
         for (name, origin) in
             [("MainOnly", "shared"), ("BothCopies", "shared"), ("SavedWorktree", "session")]
