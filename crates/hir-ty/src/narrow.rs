@@ -6850,7 +6850,7 @@ mod branch_guard_tests {
         reachable_in.not_undefined.insert(folded);
 
         let b_sol = solve_with_initial(&cfg, &body, transfer_killing, reachable_in.clone());
-        // Direct check on LoopEntry: lower still sees not_undefined, upper sees it killed.
+        // Explicit check on LoopEntry: lower still sees not_undefined, upper sees it killed.
         assert!(b_sol.is_not_undefined_at(loop_node, None, lower, &name));
         assert!(!b_sol.is_not_undefined_at(loop_node, None, upper, &name));
 
