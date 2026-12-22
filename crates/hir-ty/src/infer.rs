@@ -1835,6 +1835,7 @@ impl TextFlow {
         let mut possible_copies = ModeMasks::default();
         let mut definite_writers = ModeMasks::default();
         let mut possible_writers = ModeMasks::default();
+        let mut missing_variants = ModeMasks::default();
         // Namesakes have contiguous ordinals. Reading those keys through the
         // first miss also observes a newly added variant without depending
         // on the whole interface of the target module.
@@ -1859,22 +1860,34 @@ impl TextFlow {
                 .unwrap_or(possible)
             };
             for mode in 0..2 {
-                if variant.params.get(position).is_some_and(|param| param.is_val) {
-                    copies[mode] = copies[mode] | (variant.preproc_modes.definite[mode] & target);
-                    possible_copies[mode] =
-                        possible_copies[mode] | (variant.preproc_modes.possible[mode] & target);
-                } else {
-                    definite_writers[mode] =
-                        definite_writers[mode] | (variant.preproc_modes.definite[mode] & target);
-                    possible_writers[mode] =
-                        possible_writers[mode] | (variant.preproc_modes.possible[mode] & target);
+                match variant.params.get(position) {
+                    Some(param) if param.is_val => {
+                        copies[mode] =
+                            copies[mode] | (variant.preproc_modes.definite[mode] & target);
+                        possible_copies[mode] =
+                            possible_copies[mode] | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    Some(_) => {
+                        definite_writers[mode] = definite_writers[mode]
+                            | (variant.preproc_modes.definite[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    None => {
+                        missing_variants[mode] = missing_variants[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
                 }
             }
         }
         if self.environments.is_none() {
             let writes = definite_writers.iter().any(|env| !env.is_empty());
             let copies_possible = possible_copies.iter().any(|env| !env.is_empty());
-            if writes && !copies_possible && copies.iter().all(|env| env.is_empty()) {
+            let has_missing = missing_variants.iter().any(|env| !env.is_empty());
+            if writes && !copies_possible && !has_missing && copies.iter().all(|env| env.is_empty())
+            {
                 return Rebinding::Certain;
             }
             return if possible_writers.iter().all(|env| env.is_empty())
@@ -1892,7 +1905,8 @@ impl TextFlow {
                 continue;
             }
             saw_caller = true;
-            if caller.intersects(possible_copies[mode]) {
+            if caller.intersects(possible_copies[mode]) || caller.intersects(missing_variants[mode])
+            {
                 certain = false;
                 continue;
             }
@@ -1903,6 +1917,7 @@ impl TextFlow {
             if !remote_callers.contains(missing)
                 || !definite_writers[mode].contains(EnvFlags::SERVER)
                 || possible_copies[mode].intersects(EnvFlags::SERVER)
+                || missing_variants[mode].intersects(EnvFlags::SERVER)
             {
                 certain = false;
             }

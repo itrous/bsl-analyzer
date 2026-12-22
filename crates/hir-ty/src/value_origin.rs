@@ -694,7 +694,7 @@ impl<'a> ValueOriginWalk<'a> {
             }
             None => match self.body.expr(target) {
                 Expr::Path(name) => !crate::infer::is_non_val_param(self.body, name.as_str()),
-                _ => true,
+                _ => false,
             },
         }
     }
@@ -863,13 +863,15 @@ impl<'a> ValueOriginWalk<'a> {
 
     fn shadowed_by_value(&self, binding: &CallArgBinding) -> bool {
         let Some(globals) = self.globals else { return false };
-        !globals.contains(&binding.call_expr)
-            && selected_signature(&binding.candidate).is_some_and(|s| {
-                matches!(
-                    s.id,
-                    CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. }
-                )
-            })
+        if globals.contains(&binding.call_expr) {
+            return false;
+        }
+        binding.candidate.candidates.as_slice().iter().any(|signature| {
+            matches!(
+                signature.id,
+                CandidateId::Builtin { callable: BuiltinCallableId::PlatformGlobal(_), .. }
+            )
+        })
     }
 
     /// The executable definitions: a write the walk cannot read is one of them, and a value that
@@ -896,8 +898,10 @@ impl<'a> ValueOriginWalk<'a> {
                 for (position, &arg) in binding.args.iter().enumerate() {
                     if matches!(self.body.expr(arg), Expr::Path(_)) {
                         let direction = self.argument_direction(binding, position);
-                        if let Some(base) = receiver.filter(|_| direction == Rebinding::Cannot) {
-                            deferred.push((base, arg));
+                        if let Some(base) = receiver
+                            .filter(|_| matches!(direction, Rebinding::Cannot | Rebinding::Certain))
+                        {
+                            deferred.push((base, arg, direction));
                         } else {
                             self.argument_directions.insert(arg, direction);
                         }
@@ -932,12 +936,12 @@ impl<'a> ValueOriginWalk<'a> {
                 let Some(current) = &solved else { break };
                 let mut memo = FxHashMap::default();
                 let pending = deferred.len();
-                deferred.retain(|&(base, arg)| {
+                deferred.retain(|&(base, arg, direction)| {
                     let Some(&ty) = self.expr_types.get(&base) else { return true };
                     if !self.receiver_matches(current, base, ty, 0, &mut memo) {
                         return true;
                     }
-                    self.argument_directions.insert(arg, Rebinding::Cannot);
+                    self.argument_directions.insert(arg, direction);
                     false
                 });
                 if pending == deferred.len() {

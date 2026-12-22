@@ -1141,3 +1141,78 @@ fn a_type_rejected_call_keeps_the_argument_passing_direction() {
 ";
     assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::Rewritten));
 }
+
+#[test]
+fn an_unproven_platform_call_does_not_remove_a_possible_write() {
+    let src = "Процедура П()
+    Перем Фраза;
+    Фраза = \"Д\";
+    Р = СтрСоединить(Фраза);
+    Итог = Фраза;
+КонецПроцедуры
+";
+    let (mut db, file_id) = setup(src);
+    db.set_workspace_load_complete(false);
+    let batch = Batch::for_method(&db, file_id, "П");
+    assert!(batch.globals.is_empty());
+    let (read, facts) = batch.of_last_assignment_to("Итог");
+    assert_eq!(facts.get(&read), None);
+}
+
+#[test]
+fn a_missing_parameter_variant_does_not_prove_a_reference_write() {
+    let src = "#Если ТонкийКлиент Тогда
+Процедура Сменить(Арг)
+    Арг = 1;
+КонецПроцедуры
+#Иначе
+Процедура Сменить()
+КонецПроцедуры
+#КонецЕсли
+Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя);
+    Итог = Имя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("Ext/ManagedApplicationModule.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        ValueOrigin::Unproven(Unproven::RewriteDirectionUnknown)
+    );
+}
+
+#[test]
+fn public_walk_does_not_take_an_index_element_for_the_container() {
+    let src = "Процедура П()
+    οσ = Новый Массив(1);
+    οσ[0] = Строка(ТипЗнч(1));
+    Итог = ΟΣ;
+КонецПроцедуры
+";
+    let (db, file_id) = setup(src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let infer = db.infer_method_ref(input);
+    let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+    let read = assigned_value(body, "Итог");
+    let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+        &db,
+        &flow,
+        &infer.call_arg_bindings,
+        &infer.expr_types,
+        &infer.implicit_locals,
+    );
+    assert_eq!(walk.value_origin_on_every_path(read), origin(src));
+    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::OpaqueDefinition));
+}
