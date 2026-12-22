@@ -8,6 +8,7 @@ mod properties;
 pub use dump_info::XmlDumpInfoEntry;
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -22,6 +23,109 @@ const DCS: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
 const EXTERNAL: &str = "http://v8.1c.ru/8.3/xcf/extrnprops";
 const READABLE: &str = "http://v8.1c.ru/8.3/xcf/readable";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const EDT_MD: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
+const EDT_MD_EXT: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
+const EDT_FORM: &str = "http://g5.1c.ru/v8/dt/form";
+const EDT_CMI: &str = "http://g5.1c.ru/v8/dt/cmi";
+const EDT_CONFIGURATION_CHILD_TAGS: &[&str] = &[
+    "languages",
+    "subsystems",
+    "styleItems",
+    "styles",
+    "commonPictures",
+    "sessionParameters",
+    "roles",
+    "commonTemplates",
+    "filterCriteria",
+    "commonModules",
+    "commonAttributes",
+    "exchangePlans",
+    "xdtoPackages",
+    "webServices",
+    "httpServices",
+    "wsReferences",
+    "eventSubscriptions",
+    "scheduledJobs",
+    "settingsStorages",
+    "functionalOptions",
+    "functionalOptionsParameters",
+    "definedTypes",
+    "commonCommands",
+    "commandGroups",
+    "constants",
+    "commonForms",
+    "catalogs",
+    "documents",
+    "documentNumerators",
+    "sequences",
+    "documentJournals",
+    "enums",
+    "reports",
+    "dataProcessors",
+    "chartsOfCharacteristicTypes",
+    "chartsOfAccounts",
+    "chartsOfCalculationTypes",
+    "informationRegisters",
+    "accumulationRegisters",
+    "accountingRegisters",
+    "calculationRegisters",
+    "businessProcesses",
+    "tasks",
+    "externalDataSources",
+    "integrationServices",
+    "bots",
+];
+const EDT_PATH_REF_TAGS: &[&str] = &[
+    "registerRecords",
+    "owners",
+    "basedOn",
+    "content",
+    "mdObject",
+    "subsystems",
+    "metadata",
+    "chartOfAccounts",
+    "extDimensionTypes",
+    "location",
+    "dataSeparationValue",
+    "dataSeparationUse",
+    "conditionalSeparation",
+    "defaultLanguage",
+    "defaultRoles",
+    "defaultStyle",
+    "defaultInterface",
+    "defaultConstantsForm",
+    "defaultReportForm",
+    "defaultReportVariantForm",
+    "defaultReportSettingsForm",
+    "defaultDynamicListSettingsForm",
+    "defaultSearchForm",
+    "defaultDataHistoryChangeHistoryForm",
+    "defaultDataHistoryVersionDataForm",
+    "defaultDataHistoryVersionDifferencesForm",
+    "defaultCollaborationSystemUsersChoiceForm",
+    "defaultReportAppearanceTemplate",
+    "inputByString",
+    "dataLockFields",
+    "mainTable",
+    "mainDataCompositionSchema",
+    "variantsStorage",
+    "settingsStorage",
+    "defaultForm",
+    "defaultObjectForm",
+    "defaultListForm",
+    "defaultChoiceForm",
+    "defaultFolderForm",
+    "defaultFolderChoiceForm",
+    "defaultRecordForm",
+    "auxiliaryForm",
+    "auxiliaryObjectForm",
+    "auxiliaryListForm",
+    "auxiliaryChoiceForm",
+    "auxiliaryFolderForm",
+    "auxiliaryFolderChoiceForm",
+    "auxiliaryRecordForm",
+    "choiceForm",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmlEncoding {
@@ -56,8 +160,15 @@ pub struct XmlNameToken {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmlReferenceAnchor {
-    Metadata { kind: MdoType, name: XmlNameToken },
-    FormValue(FormAttribute),
+    Metadata {
+        kind: MdoType,
+        name: XmlNameToken,
+    },
+    /// Relative child `<subsystems>Child</subsystems>` inside a parent `Subsystem.mdo`.
+    ChildSubsystem {
+        name: XmlNameToken,
+    },
+    FormValue(Arc<FormAttribute>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +245,16 @@ impl XmlQueryText {
                 Some(token)
             })
             .collect()
+    }
+
+    pub(crate) fn trimmed(&self) -> Option<Self> {
+        let lead = self.text.len() - self.text.trim_start().len();
+        let trimmed = self.text[lead..].trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let end = lead + trimmed.len();
+        Some(Self { text: trimmed.to_string(), spans: self.spans.get(lead..end)?.to_vec() })
     }
 }
 
@@ -263,6 +384,18 @@ impl MetadataXmlSource {
                 self.exchange_content(root, &mut result)
             }
             (Some(EXTERNAL), "CommandInterface") => self.commands(root, &mut result),
+            (Some(ns), _) if ns == EDT_MD || ns == EDT_MD_EXT => {
+                self.edt_declarations(root, &mut result);
+                return result;
+            }
+            (Some(EDT_FORM), "Form") => {
+                self.edt_form(root, effective_form_attributes, &mut result);
+                return result;
+            }
+            (Some(EDT_CMI), "CommandInterface") => {
+                self.edt_commands(root, &mut result);
+                return result;
+            }
             _ => result.problems.push(XmlReferenceProblem::UnsupportedSurface),
         }
         self.generated_types(root, &mut result);
@@ -580,6 +713,8 @@ impl MetadataXmlSource {
             result.problems.push(XmlReferenceProblem::UnknownFormBinding);
             return;
         };
+        let shared_attributes: Vec<Arc<FormAttribute>> =
+            attributes.iter().cloned().map(Arc::new).collect();
         for node in root.descendants().filter(|node| {
             node.is_element()
                 && node.tag_name().namespace() == Some(FORM)
@@ -590,7 +725,7 @@ impl MetadataXmlSource {
                 continue;
             };
             let Some(head) = tokens.first() else { continue };
-            let matches = attributes
+            let matches = shared_attributes
                 .iter()
                 .filter(|attribute| stdx::case::eq_ignore_case(&attribute.name, &head.text))
                 .collect::<Vec<_>>();
@@ -599,7 +734,7 @@ impl MetadataXmlSource {
                 continue;
             };
             result.references.push(XmlMetadataReference {
-                anchor: XmlReferenceAnchor::FormValue((*attribute).clone()),
+                anchor: XmlReferenceAnchor::FormValue(Arc::clone(attribute)),
                 members: tokens[1..].to_vec(),
                 declared_member_kinds: Vec::new(),
             });
@@ -848,6 +983,421 @@ impl MetadataXmlSource {
                 None => result.problems.push(XmlReferenceProblem::UnknownReferenceContract),
             }
         }
+    }
+
+    fn edt_declarations(&self, root: roxmltree::Node<'_, '_>, result: &mut XmlMetadataReferences) {
+        if root.tag_name().name() == "Configuration" {
+            let name = find_child(root, "name")
+                .and_then(|node| self.value(node))
+                .and_then(|value| value.trimmed());
+            let uuid = root
+                .attribute("uuid")
+                .and_then(|id| id.parse::<crate::Uuid>().ok())
+                .filter(|id| !id.is_nil());
+            if let Some((name, uuid)) =
+                name.filter(|name| properties::identifier(&name.text)).zip(uuid)
+            {
+                if let Some(range) = name.original_range(0..name.text.len()) {
+                    result.container_identities.push(XmlContainerIdentity {
+                        uuid,
+                        name: XmlNameToken { text: name.text, range },
+                        internal_object_ids: Vec::new(),
+                    });
+                } else {
+                    result.problems.push(XmlReferenceProblem::UnmappableValue);
+                }
+            }
+            for child in
+                root.children().filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+            {
+                let tag = child.tag_name().name();
+                if !EDT_CONFIGURATION_CHILD_TAGS.contains(&tag) || EDT_PATH_REF_TAGS.contains(&tag)
+                {
+                    continue;
+                }
+                if let Some(value) = self.value(child).and_then(|v| v.trimmed()) {
+                    if let Some(reference) = explicit_reference(&value) {
+                        result.references.push(reference);
+                    }
+                }
+            }
+        } else {
+            match metadata_declarations(&self.text) {
+                Ok(declarations) => {
+                    fn collect_decl_nodes<'a, 'input>(
+                        node: roxmltree::Node<'a, 'input>,
+                        out: &mut std::collections::HashMap<
+                            crate::Uuid,
+                            roxmltree::Node<'a, 'input>,
+                        >,
+                    ) {
+                        if let Some(uuid) =
+                            node.attribute("uuid").and_then(|u| u.parse::<crate::Uuid>().ok())
+                        {
+                            out.entry(uuid).or_insert(node);
+                        }
+                        for child in node
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+                        {
+                            if matches!(
+                                child.tag_name().name(),
+                                "attributes"
+                                    | "addressingAttributes"
+                                    | "accountingFlags"
+                                    | "dimensions"
+                                    | "resources"
+                                    | "tabularSections"
+                                    | "enumValues"
+                                    | "extDimensionAccountingFlags"
+                            ) {
+                                collect_decl_nodes(child, out);
+                            }
+                        }
+                    }
+                    let mut nodes_by_uuid =
+                        std::collections::HashMap::with_capacity(declarations.len());
+                    collect_decl_nodes(root, &mut nodes_by_uuid);
+                    for declaration in declarations {
+                        let Some(&node) = nodes_by_uuid.get(&declaration.uuid) else {
+                            continue;
+                        };
+                        let Some(value) = node
+                            .children()
+                            .find(|n| {
+                                n.is_element()
+                                    && n.tag_name().namespace().is_none()
+                                    && n.tag_name().name() == "name"
+                            })
+                            .and_then(|n| self.value(n))
+                            .and_then(|v| v.trimmed())
+                        else {
+                            result.problems.push(XmlReferenceProblem::UnmappableValue);
+                            continue;
+                        };
+                        let Some(range) = value.original_range(0..value.text.len()) else {
+                            continue;
+                        };
+                        result.declarations.push(XmlDeclarationName {
+                            declaration,
+                            internal_object_ids: Vec::new(),
+                            name: XmlNameToken { text: value.text, range },
+                        });
+                    }
+                }
+                Err(_) => result.problems.push(XmlReferenceProblem::UnknownReferenceContract),
+            }
+        }
+        self.edt_mdo_references(root, result);
+    }
+
+    fn edt_mdo_references(
+        &self,
+        root: roxmltree::Node<'_, '_>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let is_subsystem_root = root.tag_name().name() == "Subsystem";
+        for node in
+            root.descendants().filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+        {
+            let tag = node.tag_name().name();
+            if tag == "types" {
+                self.edt_type_reference(node, result);
+            } else if matches!(tag, "handler" | "methodName") {
+                self.edt_handler_reference(node, result);
+            } else if is_subsystem_root && tag == "subsystems" && node.parent() == Some(root) {
+                self.edt_child_subsystem_reference(node, result);
+            } else if EDT_PATH_REF_TAGS.contains(&tag) || is_edt_reference_value_node(node) {
+                self.edt_path_reference(node, result);
+            }
+        }
+    }
+
+    fn edt_child_subsystem_reference(
+        &self,
+        node: roxmltree::Node<'_, '_>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let Some(value) = self.value(node).and_then(|v| v.trimmed()) else {
+            return;
+        };
+        if value.text.contains('.') {
+            self.edt_path_reference(node, result);
+            return;
+        }
+        if properties::identifier(&value.text) {
+            if let Some(range) = value.original_range(0..value.text.len()) {
+                result.references.push(XmlMetadataReference {
+                    anchor: XmlReferenceAnchor::ChildSubsystem {
+                        name: XmlNameToken { text: value.text, range },
+                    },
+                    members: Vec::new(),
+                    declared_member_kinds: Vec::new(),
+                });
+            } else {
+                result.problems.push(XmlReferenceProblem::UnmappableValue);
+            }
+        }
+    }
+
+    fn edt_handler_reference(
+        &self,
+        node: roxmltree::Node<'_, '_>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let Some(value) = self.value(node).and_then(|v| v.trimmed()) else {
+            return;
+        };
+        let Some(tokens) = value.tokens() else {
+            return;
+        };
+        if tokens.len() != 3 {
+            return;
+        }
+        if tokens[0].text.parse::<MdoType>().ok() != Some(MdoType::CommonModule) {
+            return;
+        }
+        result.references.push(XmlMetadataReference {
+            anchor: XmlReferenceAnchor::Metadata {
+                kind: MdoType::CommonModule,
+                name: tokens[1].clone(),
+            },
+            members: Vec::new(),
+            declared_member_kinds: Vec::new(),
+        });
+    }
+
+    fn edt_type_reference(
+        &self,
+        node: roxmltree::Node<'_, '_>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let Some(value) = self.value(node).and_then(|v| v.trimmed()) else {
+            return;
+        };
+        let Ok(ty) = crate::xml_parser::parse_edt_type_name(&value.text) else {
+            return;
+        };
+        let owner =
+            ty.as_reference_target().map(|(kind, name)| (kind, name.to_owned())).or(match ty {
+                AttributeType::InformationRegisterRecordManager { name } => {
+                    Some((MdoType::InformationRegister, name))
+                }
+                _ => None,
+            });
+        let Some((kind, name)) = owner else { return };
+        let Some((_, token)) = value.text.rsplit_once('.') else {
+            return;
+        };
+        if token != name {
+            return;
+        }
+        let start = value.text.len() - name.len();
+        if let Some(range) = value.original_range(start..value.text.len()) {
+            result.references.push(XmlMetadataReference {
+                anchor: XmlReferenceAnchor::Metadata {
+                    kind,
+                    name: XmlNameToken { text: name, range },
+                },
+                members: Vec::new(),
+                declared_member_kinds: Vec::new(),
+            });
+        }
+    }
+
+    fn edt_path_reference(
+        &self,
+        node: roxmltree::Node<'_, '_>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let Some(value) = self.value(node).and_then(|v| v.trimmed()) else {
+            return;
+        };
+        let Some(tokens) = value.tokens() else {
+            return;
+        };
+        let Some(kind) = tokens.first().and_then(|t| t.text.parse::<MdoType>().ok()) else {
+            return;
+        };
+        let Some(name) = tokens.get(1).cloned() else {
+            return;
+        };
+        let tail = &tokens[2..];
+        if tail.is_empty() {
+            result.references.push(XmlMetadataReference {
+                anchor: XmlReferenceAnchor::Metadata { kind, name },
+                members: Vec::new(),
+                declared_member_kinds: Vec::new(),
+            });
+            return;
+        }
+        if tail.len() % 2 == 0
+            && tail.as_chunks::<2>().0.iter().all(|pair| {
+                matches!(
+                    pair[0].text.as_str(),
+                    "Attribute"
+                        | "TabularSection"
+                        | "Dimension"
+                        | "Resource"
+                        | "EnumValue"
+                        | "Subsystem"
+                )
+            })
+        {
+            let mut members = Vec::new();
+            let mut kinds = Vec::new();
+            for pair in tail.as_chunks::<2>().0 {
+                kinds.push(pair[0].text.clone());
+                members.push(pair[1].clone());
+            }
+            result.references.push(XmlMetadataReference {
+                anchor: XmlReferenceAnchor::Metadata { kind, name },
+                members,
+                declared_member_kinds: kinds,
+            });
+            return;
+        }
+        if let Some(reference) = explicit_reference(&value) {
+            result.references.push(reference);
+            return;
+        }
+        result.property_references.push(XmlPropertyReference { names: tokens });
+    }
+
+    fn edt_form(
+        &self,
+        root: roxmltree::Node<'_, '_>,
+        attributes: Option<&[FormAttribute]>,
+        result: &mut XmlMetadataReferences,
+    ) {
+        let parsed = crate::xml_parser::parse_form_xml(&self.text).ok();
+        let inherited = find_child(root, "baseForm").is_some();
+        if inherited {
+            result.form_bindings_required = true;
+            if attributes.is_none() {
+                result.problems.push(XmlReferenceProblem::InheritedFormBindings);
+            }
+        }
+        let attributes_by_name: Option<rustc_hash::FxHashMap<String, Option<Arc<FormAttribute>>>> =
+            attributes.or_else(|| parsed.as_ref().map(|form| form.attributes())).map(|slice| {
+                let mut map: rustc_hash::FxHashMap<String, Option<Arc<FormAttribute>>> =
+                    rustc_hash::FxHashMap::with_capacity_and_hasher(
+                        slice.len(),
+                        Default::default(),
+                    );
+                for attr in slice {
+                    let key = stdx::case::fold_lower_per_char(&attr.name);
+                    map.entry(key)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert_with(|| Some(Arc::new(attr.clone())));
+                }
+                map
+            });
+        for node in root.descendants().filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace().is_none()
+                && !n.ancestors().any(|a| {
+                    a.tag_name().namespace().is_none() && a.tag_name().name() == "baseForm"
+                })
+        }) {
+            match node.tag_name().name() {
+                "dataPath" | "datapath" | "tablePath" => {
+                    let mut tokens = Vec::new();
+                    let mut unmappable = false;
+                    for seg in node
+                        .children()
+                        .filter(|c| c.is_element() && c.tag_name().name() == "segments")
+                    {
+                        let Some(seg_tokens) =
+                            self.value(seg).and_then(|v| v.trimmed()).and_then(|v| v.tokens())
+                        else {
+                            unmappable = true;
+                            break;
+                        };
+                        tokens.extend(seg_tokens);
+                    }
+                    if unmappable {
+                        result.form_bindings_required = true;
+                        result.problems.push(XmlReferenceProblem::UnmappableValue);
+                        continue;
+                    }
+                    let Some(head) = tokens.first() else { continue };
+                    if tokens.len() <= 1 {
+                        continue;
+                    }
+                    result.form_bindings_required = true;
+                    let Some(attributes_by_name) = attributes_by_name.as_ref() else {
+                        result.problems.push(XmlReferenceProblem::UnknownFormBinding);
+                        continue;
+                    };
+                    let Some(Some(attribute)) =
+                        attributes_by_name.get(&stdx::case::fold_lower_per_char(&head.text))
+                    else {
+                        result.problems.push(XmlReferenceProblem::UnknownFormBinding);
+                        continue;
+                    };
+                    result.references.push(XmlMetadataReference {
+                        anchor: XmlReferenceAnchor::FormValue(Arc::clone(attribute)),
+                        members: tokens[1..].to_vec(),
+                        declared_member_kinds: Vec::new(),
+                    });
+                }
+                "types" => self.edt_type_reference(node, result),
+                "mainTable" => self.edt_path_reference(node, result),
+                "value" if is_edt_reference_value_node(node) => {
+                    self.edt_path_reference(node, result)
+                }
+                "queryText" => {
+                    if let Some(query) = self.value(node) {
+                        if !query.text.trim().is_empty() {
+                            result.queries.push(query);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn edt_commands(&self, root: roxmltree::Node<'_, '_>, result: &mut XmlMetadataReferences) {
+        for node in
+            root.descendants().filter(|n| n.is_element() && n.tag_name().namespace().is_none())
+        {
+            match node.tag_name().name() {
+                "subsystem" | "subsystems" => self.edt_path_reference(node, result),
+                "command" | "commands" | "role" => {
+                    if let Some(value) = self.value(node).and_then(|v| v.trimmed()) {
+                        if let Some(reference) = explicit_reference(&value) {
+                            result.references.push(reference);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+const EDT_MCORE_NS: &str = "http://g5.1c.ru/v8/dt/mcore";
+
+fn is_edt_reference_value_node(node: roxmltree::Node<'_, '_>) -> bool {
+    if node.tag_name().name() != "value" || node.tag_name().namespace().is_some() {
+        return false;
+    }
+    let Some(parent) = node.parent_element() else {
+        return false;
+    };
+    let Some(xsi_type) = parent.attribute((XSI, "type")) else {
+        return false;
+    };
+    match xsi_type.split_once(':') {
+        Some((prefix, "ReferenceValue")) => {
+            parent.lookup_namespace_uri(Some(prefix)) == Some(EDT_MCORE_NS)
+        }
+        None if xsi_type == "ReferenceValue" => {
+            parent.lookup_namespace_uri(None) == Some(EDT_MCORE_NS)
+        }
+        _ => false,
     }
 }
 
@@ -1358,5 +1908,219 @@ mod tests {
             .inspect(None)
             .problems
             .contains(&XmlReferenceProblem::UnknownReferenceContract));
+    }
+
+    #[test]
+    fn edt_mdo_form_and_cmi_emit_exact_read_only_reference_spans() {
+        let mdo = "\u{feff}<mdclass:Catalog xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"10000000-0000-0000-0000-000000000001\">
+            <name>Orders</name>
+            <owners>Catalog.Partners</owners>
+            <attributes uuid=\"10000000-0000-0000-0000-000000000002\">
+                <name>Partner</name>
+                <type><types>CatalogRef.Partners</types></type>
+            </attributes>
+        </mdclass:Catalog>";
+        let mdo_bytes = mdo.as_bytes();
+        let mdo_facts = MetadataXmlSource::decode(mdo_bytes).unwrap().inspect(None);
+        assert!(mdo_facts.problems.is_empty(), "{mdo_facts:#?}");
+        assert_eq!(mdo_facts.declarations.len(), 2);
+        for decl in &mdo_facts.declarations {
+            assert_eq!(&mdo_bytes[decl.name.range.clone()], decl.name.text.as_bytes());
+        }
+        assert_eq!(mdo_facts.references.len(), 2);
+        for reference in &mdo_facts.references {
+            let XmlReferenceAnchor::Metadata { kind, name } = &reference.anchor else {
+                panic!("expected metadata anchor");
+            };
+            assert_eq!(*kind, MdoType::Catalog);
+            assert_eq!(name.text, "Partners");
+            assert_eq!(&mdo_bytes[name.range.clone()], b"Partners");
+        }
+
+        let form = r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <items xsi:type="form:FormField">
+                <name>CaptionField</name><id>1</id>
+                <dataPath><segments>Object.Rows.Caption</segments></dataPath>
+            </items>
+            <attributes>
+                <name>Object</name>
+                <valueType><types>CatalogObject.Partners</types></valueType>
+            </attributes>
+            <attributes>
+                <name>List</name>
+                <valueType><types>DynamicList</types></valueType>
+                <extInfo xsi:type="form:DynamicListExtInfo">
+                    <queryText>SELECT P.Caption FROM Catalog.Partners AS P</queryText>
+                    <mainTable>Catalog.Partners</mainTable>
+                </extInfo>
+            </attributes>
+        </form:Form>"#;
+        let form_bytes = form.as_bytes();
+        let form_facts = MetadataXmlSource::decode(form_bytes).unwrap().inspect(None);
+        assert!(form_facts.problems.is_empty(), "{form_facts:#?}");
+        assert!(form_facts.form_bindings_required);
+        let form_binding = form_facts
+            .references
+            .iter()
+            .find(|r| matches!(r.anchor, XmlReferenceAnchor::FormValue(_)))
+            .unwrap();
+        assert_eq!(
+            form_binding.members.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["Rows", "Caption"]
+        );
+        assert_eq!(&form_bytes[form_binding.members[1].range.clone()], b"Caption");
+        assert_eq!(form_facts.queries.len(), 1);
+        assert!(form_facts.queries[0].text.contains("Catalog.Partners"));
+
+        let cmi = r#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi">
+            <commandsVisibility>
+                <visibilityFragments>
+                    <command>Catalog.Partners.StandardCommand.OpenList</command>
+                    <visible><for><value>true</value><role>Role.Admin</role></for></visible>
+                </visibilityFragments>
+            </commandsVisibility>
+        </cmi:CommandInterface>"#;
+        let cmi_bytes = cmi.as_bytes();
+        let cmi_facts = MetadataXmlSource::decode(cmi_bytes).unwrap().inspect(None);
+        assert!(cmi_facts.problems.is_empty(), "{cmi_facts:#?}");
+        assert_eq!(cmi_facts.references.len(), 2);
+        let XmlReferenceAnchor::Metadata { kind, name } = &cmi_facts.references[0].anchor else {
+            panic!("expected metadata anchor");
+        };
+        assert_eq!(*kind, MdoType::Catalog);
+        assert_eq!(&cmi_bytes[name.range.clone()], b"Partners");
+
+        // Configuration.mdo ignores free-text <comment> while reading declared children.
+        let cfg = r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>Demo</name><comment>Catalog.Partners</comment><catalogs>Catalog.Partners</catalogs></m:Configuration>"#;
+        let cfg_facts = MetadataXmlSource::decode(cfg.as_bytes()).unwrap().inspect(None);
+        assert_eq!(cfg_facts.references.len(), 1);
+        let XmlReferenceAnchor::Metadata { name, .. } = &cfg_facts.references[0].anchor else {
+            panic!("expected metadata anchor");
+        };
+        assert!(name.range.start > cfg.find("<catalogs>").unwrap());
+
+        // Trailing/leading whitespace in EDT tokens preserves exact byte ranges.
+        let ws_mdo = "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>C</name><attributes uuid='10000000-0000-0000-0000-000000000002'><name>P</name><type><types>  CatalogRef.Partners\n</types></type></attributes></m:Catalog>";
+        let ws_facts = MetadataXmlSource::decode(ws_mdo.as_bytes()).unwrap().inspect(None);
+        assert_eq!(ws_facts.references.len(), 1);
+        let XmlReferenceAnchor::Metadata { name, .. } = &ws_facts.references[0].anchor else {
+            panic!("expected metadata anchor");
+        };
+        assert_eq!(&ws_mdo.as_bytes()[name.range.clone()], b"Partners");
+
+        // ReferenceValue inside EDT Form.form choiceParameters is extracted.
+        let ref_form = r#"<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:form="http://g5.1c.ru/v8/dt/form">
+            <items xsi:type="form:FormField"><name>F</name><id>1</id>
+                <extInfo xsi:type="form:InputFieldExtInfo">
+                    <choiceParameters><name>Filter.Kind</name><value xsi:type="core:ReferenceValue"><value>Enum.Kinds.EnumValue.Primary</value></value></choiceParameters>
+                </extInfo>
+            </items>
+        </form:Form>"#;
+        let ref_form_facts = MetadataXmlSource::decode(ref_form.as_bytes()).unwrap().inspect(None);
+        assert!(ref_form_facts.references.iter().any(|r| {
+            r.members
+                .iter()
+                .any(|m| m.text == "Primary" && &ref_form.as_bytes()[m.range.clone()] == b"Primary")
+        }));
+
+        // ExchangePlan <content><mdObject> is extracted.
+        let ep_xml = r#"<mdclass:ExchangePlan xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>Sync</name><content><mdObject>Catalog.Partners</mdObject><autoRecord>Allow</autoRecord></content></mdclass:ExchangePlan>"#;
+        let ep_facts = MetadataXmlSource::decode(ep_xml.as_bytes()).unwrap().inspect(None);
+        assert!(ep_facts.problems.is_empty());
+        assert_eq!(ep_facts.references.len(), 1);
+
+        // FormValue shares one Arc<FormAttribute> across all DataPath references to the same table.
+        let cols = (0..10)
+            .map(|i| format!("<columns><name>C{i}</name><valueType><types>String</types></valueType></columns>"))
+            .collect::<String>();
+        let fields = (0..10)
+            .map(|i| format!("<items xsi:type='f:FormField'><name>F{i}</name><id>{}</id><dataPath><segments>T.C{i}</segments></dataPath></items>", i + 1))
+            .collect::<String>();
+        let table_form = format!("<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><attributes><name>T</name><valueType><types>ValueTable</types></valueType>{cols}</attributes>{fields}</f:Form>");
+        let table_facts = MetadataXmlSource::decode(table_form.as_bytes()).unwrap().inspect(None);
+        let ptrs: std::collections::HashSet<_> = table_facts
+            .references
+            .iter()
+            .filter_map(|r| match &r.anchor {
+                XmlReferenceAnchor::FormValue(a) => Some(a.columns.as_ptr()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ptrs.len(), 1);
+
+        // EventSubscription <handler> and ScheduledJob <methodName> emit CommonModule references.
+        let sub_xml = "<m:EventSubscription xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='11111111-1111-4111-8111-111111111111'><name>S</name><handler>CommonModule.A.Run</handler></m:EventSubscription>";
+        let sub_facts = MetadataXmlSource::decode(sub_xml.as_bytes()).unwrap().inspect(None);
+        assert_eq!(sub_facts.references.len(), 1);
+        let XmlReferenceAnchor::Metadata { kind, name } = &sub_facts.references[0].anchor else {
+            panic!("expected CommonModule anchor");
+        };
+        assert_eq!(*kind, MdoType::CommonModule);
+        assert_eq!(&sub_xml.as_bytes()[name.range.clone()], b"A");
+
+        // Configuration.mdo <subsystems> is emitted once, not duplicated.
+        let cfg_sub = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>C</name><subsystems>Subsystem.Sales</subsystems></m:Configuration>";
+        let cfg_sub_facts = MetadataXmlSource::decode(cfg_sub.as_bytes()).unwrap().inspect(None);
+        assert_eq!(cfg_sub_facts.references.len(), 1);
+
+        // Subsystem.mdo short child <subsystems>Низ</subsystems> emits a ChildSubsystem reference.
+        let child_sub = "<m:Subsystem xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='22222222-2222-4222-8222-222222222211'><name>Верх</name><subsystems>Низ</subsystems></m:Subsystem>";
+        let child_sub_facts =
+            MetadataXmlSource::decode(child_sub.as_bytes()).unwrap().inspect(None);
+        assert!(child_sub_facts.problems.is_empty());
+        assert_eq!(child_sub_facts.references.len(), 1);
+        let XmlReferenceAnchor::ChildSubsystem { name } = &child_sub_facts.references[0].anchor
+        else {
+            panic!("expected ChildSubsystem anchor");
+        };
+        assert_eq!(&child_sub.as_bytes()[name.range.clone()], "Низ".as_bytes());
+
+        // Foreign namespace ReferenceValue / elements are ignored in EDT XML.
+        let foreign_ns = r#"<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xmlns:vendor='urn:vendor'><value xsi:type='vendor:ReferenceValue'><value>Catalog.Partners</value></value><vendor:types>CatalogRef.Partners</vendor:types></f:Form>"#;
+        assert!(MetadataXmlSource::decode(foreign_ns.as_bytes())
+            .unwrap()
+            .inspect(None)
+            .references
+            .is_empty());
+
+        // EDT Form.form <additionalColumns><tablePath><segments> emits a FormValue binding.
+        let table_path_form = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form'><attributes><name>Object</name><valueType><types>CatalogObject.Partners</types></valueType><additionalColumns><tablePath><segments>Object.Rows</segments></tablePath><columns><name>Extra</name><valueType><types>String</types></valueType></columns></additionalColumns></attributes></f:Form>";
+        let tp_facts = MetadataXmlSource::decode(table_path_form.as_bytes()).unwrap().inspect(None);
+        assert!(tp_facts.references.iter().any(|r| r.members.iter().any(|m| m.text == "Rows")));
+
+        // ChartOfAccounts <extDimensionTypes> and <types>Characteristic.* emit ChartOfCharacteristicTypes refs.
+        let coa_xml = "<m:ChartOfAccounts xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>Accounts</name><extDimensionTypes>ChartOfCharacteristicTypes.Analytics</extDimensionTypes><attributes uuid='10000000-0000-0000-0000-000000000002'><name>Value</name><type><types>Characteristic.Analytics</types></type></attributes></m:ChartOfAccounts>";
+        let coa_facts = MetadataXmlSource::decode(coa_xml.as_bytes()).unwrap().inspect(None);
+        assert_eq!(coa_facts.references.len(), 2);
+
+        // Foreign namespace child in EDT Configuration.mdo is ignored.
+        let foreign_cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' xmlns:v='urn:vendor'><name>Demo</name><v:catalogs>Catalog.Partners</v:catalogs></m:Configuration>";
+        assert!(MetadataXmlSource::decode(foreign_cfg.as_bytes())
+            .unwrap()
+            .inspect(None)
+            .references
+            .is_empty());
+
+        // Non-declaration UUID collision (<forms> vs <attributes>) keeps the attribute's name span.
+        let dup_uuid_mdo = "<m:Catalog xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>C</name><forms uuid='10000000-0000-0000-0000-000000000002'><name>Dialog</name></forms><attributes uuid='10000000-0000-0000-0000-000000000002'><name>Caption</name></attributes></m:Catalog>";
+        let dup_uuid_facts =
+            MetadataXmlSource::decode(dup_uuid_mdo.as_bytes()).unwrap().inspect(None);
+        assert!(dup_uuid_facts
+            .declarations
+            .iter()
+            .all(|d| d.name.text == d.declaration.path.last().unwrap().name));
+
+        // Historical <baseForm> with v8:Type inside EDT Form.form produces zero references.
+        let base_form_v8 = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:v='http://v8.1c.ru/8.1/data/core' xmlns:cfg='http://v8.1c.ru/8.1/data/enterprise/current-config'><baseForm><v:Type>cfg:CatalogRef.Old</v:Type></baseForm></f:Form>";
+        assert!(MetadataXmlSource::decode(base_form_v8.as_bytes())
+            .unwrap()
+            .inspect(Some(&[]))
+            .references
+            .is_empty());
+
+        // Hierarchical Subsystem path in CommandInterface.cmi preserves nested Subsystem members.
+        let cmi_sub = "<c:CommandInterface xmlns:c='http://g5.1c.ru/v8/dt/cmi'><subsystems>Subsystem.Top.Subsystem.Middle</subsystems></c:CommandInterface>";
+        let cmi_facts = MetadataXmlSource::decode(cmi_sub.as_bytes()).unwrap().inspect(None);
+        assert!(cmi_facts.references.iter().any(|r| r.members.iter().any(|m| m.text == "Middle")));
     }
 }

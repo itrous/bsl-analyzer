@@ -22,6 +22,33 @@ pub fn metadata_path_for_address(
         Some(kind) => kind,
         None => return MetadataPathResolution::NonMetadata,
     };
+    if kind == MdoType::Subsystem
+        && parts.len().is_multiple_of(2)
+        && parts.iter().step_by(2).all(|p| p.parse::<MdoType>().ok() == Some(MdoType::Subsystem))
+    {
+        return MetadataPathResolution::Resolved(MetadataSymbolPath {
+            owner_kind: kind,
+            owner_name: Name::new(parts[1]),
+            members: parts[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| bsl_metadata::declaration_identity::DeclarationSegment {
+                    kind: "Subsystem".into(),
+                    name: pair[1].to_owned(),
+                })
+                .collect(),
+        });
+    }
+    if parts.len() == 2
+        && matches!(kind, MdoType::Role | MdoType::CommonModule | MdoType::EventSubscription)
+    {
+        return MetadataPathResolution::Resolved(MetadataSymbolPath {
+            owner_kind: kind,
+            owner_name: Name::new(parts[1]),
+            members: Vec::new(),
+        });
+    }
     let name = resolver
         .resolve_metadata_object(kind, parts[1])
         .map(|object| object.name.clone())

@@ -91,8 +91,14 @@ pub fn is_known_collection_dir(segment: &str) -> bool {
     if collection_directory(segment).is_some() {
         return true;
     }
+    let folded = segment.fold_lower();
+    let composed = if folded.contains('\u{0308}') || folded.contains('\u{0306}') {
+        folded.replace("е\u{0308}", "ё").replace("и\u{0306}", "й")
+    } else {
+        folded
+    };
     matches!(
-        segment.fold_lower().as_str(),
+        composed.as_str(),
         "documentjournals"
             | "журналыдокументов"
             | "externaldataprocessors"

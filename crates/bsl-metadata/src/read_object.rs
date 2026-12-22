@@ -94,11 +94,23 @@ impl ReadObject {
             let optional_string = |field| {
                 find_child(root, field).map(|node| node.text().unwrap_or_default().to_string())
             };
-            let optional_bool = |field| match child_text(root, field) {
-                Some("true" | "1") => Some(true),
-                Some("false" | "0") => Some(false),
-                _ => None,
+            let optional_bool_default_false = |field, applies: bool| match find_child(root, field) {
+                Some(node) => match node.text().map(str::trim) {
+                    Some("true" | "1") => Some(true),
+                    Some("false" | "0") => Some(false),
+                    _ => None,
+                },
+                None if applies && object_belonging == ObjectBelonging::Own => Some(false),
+                None => None,
             };
+            let picture = find_child(root, "picture").and_then(|node| {
+                child_text(node, "picture")
+                    .or_else(|| node.text())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| (!node.children().any(|c| c.is_element())).then(String::new))
+            });
             let has_content = root
                 .children()
                 .any(|child| child.is_element() && child.tag_name().name() == "content");
@@ -134,14 +146,20 @@ impl ReadObject {
                 extended_configuration_object,
                 synonym,
                 location: optional_string("location"),
-                privileged_get_mode: optional_bool("privilegedGetMode"),
+                privileged_get_mode: optional_bool_default_false(
+                    "privilegedGetMode",
+                    kind == ReadObjectKind::FunctionalOption,
+                ),
                 content,
                 group: optional_string("group"),
-                picture: optional_string("picture"),
+                picture,
                 parameter_type: find_child(root, "commandParameterType")
                     .map(crate::xml_parser::parse_edt_type_description)
                     .transpose()?,
-                modifies_data: optional_bool("modifiesData"),
+                modifies_data: optional_bool_default_false(
+                    "modifiesData",
+                    kind == ReadObjectKind::CommonCommand,
+                ),
                 resolution_incomplete: false,
             });
         }
@@ -272,5 +290,23 @@ mod tests {
         assert!(adopted.content.is_none());
         base.apply_overlay(&adopted);
         assert_eq!(base.content, Some(vec!["Catalog.Products".into()]));
+    }
+
+    #[test]
+    fn edt_read_object_defaults_and_nested_picture_ref() {
+        let fo = ReadObject::from_xml(
+            r#"<mdclass:FunctionalOption xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000001"><name>UseX</name><location>Constant.X</location></mdclass:FunctionalOption>"#,
+            ReadObjectKind::FunctionalOption,
+        )
+        .unwrap();
+        assert_eq!(fo.privileged_get_mode, Some(false));
+
+        let cmd = ReadObject::from_xml(
+            r#"<mdclass:CommonCommand xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="10000000-0000-0000-0000-000000000002"><name>Run</name><picture xsi:type="core:PictureRef"><picture>CommonPicture.Icon</picture></picture></mdclass:CommonCommand>"#,
+            ReadObjectKind::CommonCommand,
+        )
+        .unwrap();
+        assert_eq!(cmd.modifies_data, Some(false));
+        assert_eq!(cmd.picture.as_deref(), Some("CommonPicture.Icon"));
     }
 }

@@ -107,6 +107,7 @@ pub struct RootDatabaseImpl {
     files: Files,
     disk_file_opener: Option<Arc<dyn base_db::DiskFileOpener>>,
     frozen_file_content: Arc<OnceLock<Arc<base_db::FrozenFileContentSnapshot>>>,
+    pub(crate) frozen_metadata_dir_index: Option<Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>>,
 
     /// Per-config-root revision inputs, keyed by the canonical root path. Shared
     /// across cloned database handles (snapshots) so every handle reads and bumps
@@ -182,6 +183,7 @@ pub struct ReferenceSnapshot<'a> {
     roots: Vec<(base_db::SourceRootId, base_db::SourceRoot)>,
     content: Arc<base_db::FrozenFileContentSnapshot>,
     cache: Arc<GraphConfigCache>,
+    metadata_dir_index: Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>,
 }
 
 impl ReferenceSnapshot<'_> {
@@ -220,6 +222,7 @@ impl ReferenceSnapshot<'_> {
             RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
         db.disk_file_opener.clone_from(&source.disk_file_opener);
         db.set_frozen_file_content(Arc::clone(&self.content));
+        db.frozen_metadata_dir_index = Some(Arc::clone(&self.metadata_dir_index));
         db.set_graph_config_cache(Arc::clone(&self.cache));
         for (root_id, root) in &self.roots {
             db.set_source_root(*root_id, root.clone());
@@ -286,6 +289,7 @@ impl Clone for RootDatabaseImpl {
             files: self.files.clone(),
             disk_file_opener: self.disk_file_opener.clone(),
             frozen_file_content: Arc::clone(&self.frozen_file_content),
+            frozen_metadata_dir_index: self.frozen_metadata_dir_index.clone(),
             config_revisions: Arc::clone(&self.config_revisions),
             metadata_listings: Arc::clone(&self.metadata_listings),
             metadata_listings_present: Arc::clone(&self.metadata_listings_present),
@@ -344,7 +348,13 @@ impl RootDatabaseImpl {
                 .with_unreadable_files(unreadable)
                 .with_disk_aliases(aliases)
         };
-        ReferenceSnapshot { source: self, roots, content: Arc::new(content), cache: Arc::default() }
+        ReferenceSnapshot {
+            source: self,
+            roots,
+            content: Arc::new(content),
+            cache: Arc::default(),
+            metadata_dir_index: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn new() -> Self {
@@ -444,6 +454,7 @@ impl RootDatabaseImpl {
             files: Files::new(),
             disk_file_opener: None,
             frozen_file_content: Arc::new(OnceLock::new()),
+            frozen_metadata_dir_index: None,
             config_revisions: Arc::new(DashMap::default()),
             metadata_listings: Arc::new(DashMap::default()),
             metadata_listings_present: Arc::new(AtomicBool::new(false)),

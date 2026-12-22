@@ -1773,7 +1773,6 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut seen_nodes = FxHashSet::default();
-    let mut seen_edges = FxHashSet::default();
     for edge in projected {
         let owner_delta = owner_affected(&edge.from)
             || owner_affected(&edge.to)
@@ -1788,19 +1787,7 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
                 nodes.push(row);
             }
         }
-        let row = encoder.edge_row(&edge);
-        if seen_edges.insert((
-            row.from_id.clone(),
-            row.to_id.clone(),
-            row.kind,
-            row.provenance,
-            row.call_start,
-            row.call_end,
-            row.call_site_absent,
-            row.crosses,
-        )) {
-            edges.push(row);
-        }
+        edges.push(encoder.edge_row(&edge));
     }
     (nodes, edges)
 }

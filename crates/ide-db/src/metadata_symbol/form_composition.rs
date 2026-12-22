@@ -2,8 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use base_db::SourceDatabase;
-use bsl_conventions::{ConventionalName, XML_EXTENSION};
 use bsl_metadata::inspection_sources::{BinaryFingerprint, InspectionIdentity};
+use bsl_metadata::source_layout::{
+    form_inspection_layouts_for_format, inspection_container_aliases, is_common_forms_container,
+    owner_kind_and_name_for_container,
+};
 use bsl_metadata::xml_parser::form_inspection::{
     parse_managed_form_inspection, parse_prepared_ordinary_form_inspection, FormInspection,
 };
@@ -49,8 +52,12 @@ pub(super) struct FormRequest {
     pub roots: Vec<(String, PathBuf)>,
     pub selected: PathBuf,
     pub directory: String,
-    pub descriptor: String,
-    pub managed: String,
+    /// When set (form-binding resolution for one specific `Form.xml` or `Form.form`),
+    /// restricts layout matching to the file whose managed path matches this relative path.
+    pub managed: Option<String>,
+    /// Exact `FileId` of the requested managed form file in `selected`, ensuring a case-variant
+    /// sibling directory cannot supply another file's attributes.
+    pub managed_file: Option<vfs::FileId>,
     pub kind: FormDescriptorKind,
     pub purpose: FormPurpose,
 }
@@ -145,7 +152,11 @@ impl FormSource {
             }
             _ => unreachable!("an overlay uses the same representation as its base"),
         }
+        let inherited_form_type = self.identity.form_type.take();
         self.identity = overlay.identity;
+        if self.identity.form_type.is_none() {
+            self.identity.form_type = inherited_form_type;
+        }
     }
 
     fn inspection_problem(&mut self, origin: &str, problem: FormProblem) {
@@ -218,14 +229,10 @@ impl RootDatabaseImpl {
             FormRequest {
                 selected: selected.clone(),
                 roots,
-                descriptor: format!("{directory}.{XML_EXTENSION}"),
-                managed: format!(
-                    "{directory}/{}/{}",
-                    ConventionalName::Ext.canonical(),
-                    ConventionalName::FormXml.canonical()
-                ),
                 directory,
-                kind: if container == "CommonForms" {
+                managed: None,
+                managed_file: None,
+                kind: if is_common_forms_container(container) {
                     FormDescriptorKind::CommonForm
                 } else {
                     FormDescriptorKind::Form
@@ -263,14 +270,9 @@ fn effective_form_query(
     let db = db.as_any().downcast_ref::<RootDatabaseImpl>().expect("prepared form source database");
     let snapshot = db.workspace_configs_snapshot();
     let rename = matches!(&request.purpose, FormPurpose::Rename(_));
-    let ext = format!("{}/{}", request.directory, ConventionalName::Ext.canonical());
-    let sidecar_path = format!(
-        "{ext}/{}/{}",
-        ConventionalName::Form.canonical(),
-        ConventionalName::FormJson.canonical()
-    );
-    let binary_path = format!("{ext}/{}", ConventionalName::FormBin.canonical());
-    let name = request.directory.rsplit('/').next().unwrap_or(&request.directory);
+    let (container, name) =
+        request.directory.rsplit_once('/').unwrap_or(("", request.directory.as_str()));
+    let container_aliases = inspection_container_aliases(container);
     let mut result = EffectiveFormComposition::default();
     let mut proved: Option<FormSource> = None;
     // An orphan can supply card content, but cannot attest the next overlay.
@@ -283,7 +285,94 @@ fn effective_form_query(
             .iter()
             .position(|(_, path)| path == root)
             .is_some_and(|index| snapshot.kinds.get(index) == Some(&RootKind::Extension));
-        let descriptor_file = db.inspection_file_id(root, &request.descriptor);
+        let active_format = db.inspection_root_format(root);
+        let mut layouts: Vec<(String, bsl_metadata::source_layout::FormInspectionPaths)> =
+            container_aliases
+                .iter()
+                .flat_map(|alias| {
+                    form_inspection_layouts_for_format(alias, name, active_format)
+                        .into_iter()
+                        .map(move |layout| (alias.clone(), layout))
+                })
+                .collect();
+        if root == &request.selected {
+            if let Some(expected_managed) = &request.managed {
+                layouts.retain(|(_, layout)| {
+                    stdx::case::eq_ignore_case(&layout.managed, expected_managed)
+                });
+            }
+        }
+        let mut matched_layout = None;
+        let mut descriptor_file = None;
+        let mut identity: Option<InspectionIdentity> = None;
+        let mut invalid_descriptor = None;
+        let mut inline_proved_absent = false;
+        for (alias, layout) in &layouts {
+            let Some(file) = db.inspection_file_id(root, &layout.descriptor.relative) else {
+                continue;
+            };
+            if db.file_is_unread(file) {
+                matched_layout = Some(layout);
+                descriptor_file = Some(file);
+                break;
+            }
+            let text = db.file_text_ref(file);
+            let kind = request.kind.xml_name();
+            if let Some(inline_name) = &layout.descriptor.inline_item {
+                let expected_owner = owner_kind_and_name_for_container(alias);
+                match db.edt_owner_inline_index(file).lookup(
+                    kind,
+                    inline_name,
+                    is_extension,
+                    expected_owner,
+                ) {
+                    Ok(Some(id)) => {
+                        matched_layout = Some(layout);
+                        descriptor_file = Some(file);
+                        identity = Some(id);
+                        break;
+                    }
+                    Ok(None) => {
+                        inline_proved_absent = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        matched_layout = Some(layout);
+                        descriptor_file = Some(file);
+                        invalid_descriptor = Some(error.to_string());
+                        break;
+                    }
+                }
+            } else {
+                matched_layout = Some(layout);
+                descriptor_file = Some(file);
+                let parsed = if is_extension {
+                    InspectionIdentity::from_extension_form_xml(text, kind)
+                } else {
+                    InspectionIdentity::from_xml(text, kind)
+                };
+                match parsed {
+                    Ok(id)
+                        if !id.name.is_empty() && !stdx::case::eq_ignore_case(&id.name, name) =>
+                    {
+                        invalid_descriptor = Some(format!(
+                            "Descriptor name mismatch: expected {name}, got {}",
+                            id.name
+                        ));
+                    }
+                    Ok(id) => identity = Some(id),
+                    Err(error) => invalid_descriptor = Some(error.to_string()),
+                }
+                break;
+            }
+        }
+        if descriptor_file.is_none() && inline_proved_absent {
+            if rename && root == &request.selected {
+                report(FormProblem::DescriptorUnavailable);
+                break;
+            }
+            continue;
+        }
         if rename && descriptor_file.is_none() {
             if root == &request.selected {
                 report(FormProblem::DescriptorUnavailable);
@@ -307,28 +396,14 @@ fn effective_form_query(
                 }
             }
         }
-        let descriptor = descriptor_file
-            .filter(|&file| !db.file_is_unread(file))
-            .map(|file| db.file_text_ref(file));
-        if rename && descriptor.is_none() {
+        if let Some(error) = invalid_descriptor {
+            report(FormProblem::InvalidDescriptor(error));
+            break;
+        }
+        if rename && identity.is_none() {
             report(FormProblem::Rename(MetadataIdentityError::UnreadSource));
             break;
         }
-        let identity = descriptor.map(|text| {
-            let kind = request.kind.xml_name();
-            if is_extension {
-                InspectionIdentity::from_extension_form_xml(text, kind)
-            } else {
-                InspectionIdentity::from_xml(text, kind)
-            }
-        });
-        let identity = match identity.transpose() {
-            Ok(identity) => identity,
-            Err(error) => {
-                report(FormProblem::InvalidDescriptor(error.to_string()));
-                break;
-            }
-        };
         let form_type = identity.as_ref().and_then(|identity| identity.form_type.as_deref());
         if rename
             && (identity.as_ref().is_some_and(|identity| identity.uuid.is_nil())
@@ -343,7 +418,113 @@ fn effective_form_query(
             report(FormProblem::UnprovedAdoption);
             break;
         }
-        let managed = db.inspection_file(root, &request.managed);
+        // Keep descriptor, managed content, ordinary sidecar, and binary fingerprint strictly
+        // inside the descriptor's physical directory so leftover files from another format or
+        // case-variant sibling owner directories cannot cross-pollinate.
+        let declared_name = identity.as_ref().map(|id| id.name.as_str());
+        let exact_base_dir = descriptor_file
+            .and_then(|file| db.inspection_file_path(file))
+            .and_then(|path| bsl_metadata::source_layout::descriptor_base_dir(&path));
+        let layout_file_id = |layout: &bsl_metadata::source_layout::FormInspectionPaths,
+                              rel: &str|
+         -> Option<vfs::FileId> {
+            if let Some(dir) = &exact_base_dir {
+                let tail = layout.relative_to_descriptor_dir_for(rel, declared_name)?;
+                return db.inspection_file_id_in_exact_dir(dir, &tail);
+            }
+            db.inspection_file_id(root, rel)
+        };
+        let read_layout_file = |layout: &bsl_metadata::source_layout::FormInspectionPaths,
+                                rel: &str|
+         -> Option<(vfs::FileId, Arc<str>)> {
+            let id = layout_file_id(layout, rel)?;
+            (!db.file_is_unread(id)).then(|| (id, db.file_text_ref(id).clone()))
+        };
+        let layout_fingerprint = |layout: &bsl_metadata::source_layout::FormInspectionPaths,
+                                  sidecar_file: Option<vfs::FileId>|
+         -> Option<
+            bsl_metadata::inspection_sources::BinaryFingerprint,
+        > {
+            if let Some((bin_dir, bin_name)) = sidecar_file
+                .and_then(|id| db.inspection_file_path(id))
+                .and_then(|path| layout.binary_dir_and_name_from_sidecar(&path))
+            {
+                return db.ordinary_form_fingerprint_in_exact_dir(&bin_dir, bin_name);
+            }
+            if let Some(dir) = &exact_base_dir {
+                let tail = layout.relative_to_descriptor_dir_for(&layout.binary, declared_name)?;
+                return db.ordinary_form_fingerprint_in_exact_dir(dir, &tail);
+            }
+            db.ordinary_form_fingerprint(root, &layout.binary)
+        };
+        // When an adopted form omits <formType>, inherit the proven base form's type so an
+        // ordinary sidecar can never be selected or overlaid onto a managed base form.
+        let inherited_form_type = if belonging == ObjectBelonging::Adopted {
+            proved
+                .as_ref()
+                .filter(|base| identity.as_ref().is_some_and(|id| id.adopts(&base.identity)))
+                .and_then(|base| {
+                    base.identity.form_type.as_deref().or(match &base.view {
+                        FormView::Inspection(view) => Some(view.form_type.as_str()),
+                        FormView::Managed(_) => Some("Managed"),
+                    })
+                })
+        } else {
+            None
+        };
+        let effective_form_type = form_type.or(inherited_form_type);
+        // For an inline EDT owner `.mdo`, the descriptor is shared across English/Russian
+        // content leaf dirs (`Forms` / `Формы`), so choose the sibling matching `effective_form_type`.
+        let active_layout = matched_layout
+            .map(|matched| {
+                if matched.descriptor.inline_item.is_none() {
+                    return matched;
+                }
+                let siblings = || {
+                    std::iter::once(matched).chain(layouts.iter().filter_map(|(_, sibling)| {
+                        (sibling.descriptor.relative == matched.descriptor.relative)
+                            .then_some(sibling)
+                    }))
+                };
+                match effective_form_type {
+                    Some("Ordinary") => siblings()
+                        .find(|cand| layout_file_id(cand, &cand.sidecar).is_some())
+                        .or_else(|| {
+                            fingerprints.and_then(|_| {
+                                siblings().find(|cand| layout_fingerprint(cand, None).is_some())
+                            })
+                        })
+                        .unwrap_or(matched),
+                    Some("Managed") => siblings()
+                        .find(|cand| layout_file_id(cand, &cand.managed).is_some())
+                        .unwrap_or(matched),
+                    _ => siblings()
+                        .find(|cand| layout_file_id(cand, &cand.managed).is_some())
+                        .or_else(|| {
+                            siblings().find(|cand| layout_file_id(cand, &cand.sidecar).is_some())
+                        })
+                        .unwrap_or(matched),
+                }
+            })
+            .or_else(|| {
+                layouts
+                    .iter()
+                    .find_map(|(_, layout)| {
+                        layout_file_id(layout, &layout.managed).is_some().then_some(layout)
+                    })
+                    .or_else(|| {
+                        layouts.iter().find_map(|(_, layout)| {
+                            layout_file_id(layout, &layout.sidecar).is_some().then_some(layout)
+                        })
+                    })
+            });
+        let managed = active_layout
+            .and_then(|layout| read_layout_file(layout, &layout.managed))
+            .filter(|(id, _)| {
+                !(root == &request.selected
+                    && request.managed_file.is_some_and(|expected| expected != *id))
+            })
+            .map(|(_, text)| text);
         let view = if rename {
             managed
                 .ok_or_else(|| "managed_representation_unavailable".into())
@@ -359,13 +540,25 @@ fn effective_form_query(
                     }
                 })
         } else {
-            let sidecar = db.inspection_file(root, &sidecar_path);
+            let sidecar_entry =
+                active_layout.and_then(|layout| read_layout_file(layout, &layout.sidecar));
+            let sidecar_file = sidecar_entry.as_ref().map(|(id, _)| *id);
+            let sidecar = sidecar_entry.map(|(_, text)| text);
             if descriptor_file.is_none() && managed.is_none() && sidecar.is_none() {
                 continue;
             }
-            inspect_form(form_type, managed.as_deref(), sidecar.as_deref(), name, &origin, || {
-                fingerprints.and_then(|_| db.ordinary_form_fingerprint(root, &binary_path))
-            })
+            inspect_form(
+                effective_form_type,
+                managed.as_deref(),
+                sidecar.as_deref(),
+                name,
+                &origin,
+                || {
+                    fingerprints.and_then(|_| {
+                        active_layout.and_then(|layout| layout_fingerprint(layout, sidecar_file))
+                    })
+                },
+            )
             .map(FormView::Inspection)
         };
         if unknown_extension {

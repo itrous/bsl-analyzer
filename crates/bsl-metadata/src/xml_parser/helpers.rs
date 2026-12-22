@@ -48,6 +48,19 @@ pub(crate) fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option
     find_child(node, tag).and_then(|n| n.text())
 }
 
+pub(crate) fn edt_find_child<'a>(
+    node: roxmltree::Node<'a, 'a>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    node.children().find(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == tag
+    })
+}
+
+pub(crate) fn edt_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    edt_find_child(node, tag).and_then(|n| n.text())
+}
+
 pub(crate) fn parse_object_belonging(props: roxmltree::Node<'_, '_>) -> ObjectBelonging {
     match find_child(props, "ObjectBelonging") {
         None => ObjectBelonging::Own,
@@ -107,7 +120,7 @@ pub(crate) fn is_edt_form_root(root: roxmltree::Node<'_, '_>) -> bool {
 pub(crate) fn parse_edt_extension_ownership(
     root: roxmltree::Node<'_, '_>,
 ) -> (ObjectBelonging, Option<Uuid>) {
-    let belonging = match find_child(root, "objectBelonging") {
+    let belonging = match edt_find_child(root, "objectBelonging") {
         None => ObjectBelonging::Own,
         Some(node) => match node.text().map(str::trim) {
             Some("Native" | "Own") => ObjectBelonging::Own,
@@ -115,7 +128,7 @@ pub(crate) fn parse_edt_extension_ownership(
             _ => ObjectBelonging::Unknown,
         },
     };
-    let extends = child_text(root, "extendedConfigurationObject").and_then(|raw| {
+    let extends = edt_child_text(root, "extendedConfigurationObject").and_then(|raw| {
         Uuid::parse_str(raw.trim())
             .inspect_err(|err| {
                 tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");

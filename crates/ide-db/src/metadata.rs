@@ -3200,8 +3200,8 @@ fn resolve_edt_owner_children(
 /// probe is O(1) instead of scanning the entire `FileSet`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SnapshotDirIndex {
-    children: rustc_hash::FxHashMap<PathBuf, Vec<std::ffi::OsString>>,
-    dirs: rustc_hash::FxHashSet<PathBuf>,
+    pub(crate) children: rustc_hash::FxHashMap<PathBuf, Vec<std::ffi::OsString>>,
+    pub(crate) dirs: rustc_hash::FxHashSet<PathBuf>,
     binaries: rustc_hash::FxHashSet<PathBuf>,
     /// Canonical target -> logical symlinked directory pairs (longest prefix first)
     /// so modules registered under a physical canonical path still match metadata
@@ -3277,7 +3277,7 @@ impl SnapshotDirIndex {
 }
 
 #[salsa::tracked(lru = 8, heap_size = heap_estimate::snapshot_dir_index_heap, returns(clone))]
-fn metadata_snapshot_dir_index_query(
+pub(crate) fn metadata_snapshot_dir_index_query(
     db: &dyn crate::RootDatabase,
     meta_root: base_db::SourceRootInput,
 ) -> Arc<SnapshotDirIndex> {

@@ -289,7 +289,7 @@ fn collect_attached_items(
 /// elements one parent. Any other value that does not fit in `u32` is not an id:
 /// truncating it would reuse another element's id and attach children to the
 /// wrong parent.
-fn parse_form_item_id(raw: &str) -> Option<u32> {
+pub(super) fn parse_form_item_id(raw: &str) -> Option<u32> {
     if let Ok(id) = raw.parse::<u32>() {
         return (id != u32::MAX).then_some(id);
     }
@@ -639,10 +639,14 @@ fn edt_item_kind(node: roxmltree::Node<'_, '_>) -> Option<FormElementKind> {
     }
 }
 
-fn parse_edt_data_path(node: roxmltree::Node<'_, '_>) -> Option<String> {
+pub(super) fn parse_edt_data_path(node: roxmltree::Node<'_, '_>) -> Option<String> {
     let segments: Vec<&str> = node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "segments")
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace().is_none()
+                && n.tag_name().name() == "segments"
+        })
         .filter_map(|n| n.text().map(str::trim))
         .filter(|s| !s.is_empty())
         .collect();
