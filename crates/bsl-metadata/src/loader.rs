@@ -5376,4 +5376,265 @@ mod tree_source_tests {
             .contains(&dim_cmd));
         assert!(is_read_metadata_file(&designer_root, &dim_cmd));
     }
+
+    #[test]
+    fn designer_and_edt_parity_across_registers_families_and_vendor_support() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let des = dir.path().join("designer");
+        let edt = dir.path().join("edt");
+        let write = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        let root_uuid = "11111111-1111-4111-8111-111111111101";
+        let reg_uuid = "11111111-1111-4111-8111-111111111102";
+
+        // Configuration + VendorSupport
+        write(
+            &des,
+            "Configuration.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="{root_uuid}"><Properties><Name>App</Name></Properties></Configuration></MetaDataObject>"#
+            ),
+        );
+        write(
+            &des,
+            "Ext/ParentConfigurations.bin",
+            &format!("{{6,0,1,0f6a1c2e-0000-4000-8000-0000000000a1,0,0f6a1c2e-0000-4000-8000-0000000000a2,\"1.0\",\"V\",\"App\",2,1,0,{root_uuid},{root_uuid},2,0,{reg_uuid},{reg_uuid},0}}"),
+        );
+        write(
+            &edt,
+            "Configuration/Configuration.mdo",
+            &format!(
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{root_uuid}"><name>App</name></mdclass:Configuration>"#
+            ),
+        );
+        write(
+            &edt,
+            "Configuration/Configuration.distr",
+            &format!(
+                r#"<distributionSupport:DistributionSupport xmlns:distributionSupport="http://g5.1c.ru/v8/dt/distribution/model" version="6"><parentConfigurationInfos id="0f6a1c2e-0000-4000-8000-0000000000a1" configName="App"><items userId="{root_uuid}" parentId="{root_uuid}" userMode="ChangesAllowed"/><items userId="{reg_uuid}" parentId="{reg_uuid}"/></parentConfigurationInfos></distributionSupport:DistributionSupport>"#
+            ),
+        );
+
+        // InformationRegister + AccountingRegister + AccumulationRegister + CalculationRegister
+        write(
+            &des,
+            "InformationRegisters/Курсы.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><InformationRegister uuid="{reg_uuid}"><Properties><Name>Курсы</Name><InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity><WriteMode>Independent</WriteMode></Properties><ChildObjects><Dimension uuid="22222222-2222-4222-8222-222222222201"><Properties><Name>Валюта</Name><Type><v8:Type>xs:string</v8:Type></Type><Indexing>DontIndex</Indexing></Properties></Dimension><Resource uuid="22222222-2222-4222-8222-222222222202"><Properties><Name>Курс</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties></Resource></ChildObjects></InformationRegister></MetaDataObject>"#
+            ),
+        );
+        write(
+            &edt,
+            "InformationRegisters/Курсы/Курсы.mdo",
+            &format!(
+                r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{reg_uuid}"><name>Курсы</name><dimensions uuid="22222222-2222-4222-8222-222222222201"><name>Валюта</name><type><types>String</types></type></dimensions><resources uuid="22222222-2222-4222-8222-222222222202"><name>Курс</name><type><types>Number</types></type></resources></mdclass:InformationRegister>"#
+            ),
+        );
+        write(
+            &des,
+            "AccumulationRegisters/Остатки.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><AccumulationRegister uuid="22222222-2222-4222-8222-222222222203"><Properties><Name>Остатки</Name><RegisterType>Balance</RegisterType></Properties></AccumulationRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "AccumulationRegisters/Остатки/Остатки.mdo",
+            r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222203"><name>Остатки</name></mdclass:AccumulationRegister>"#,
+        );
+        write(
+            &des,
+            "AccountingRegisters/Хозрасчетный.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><AccountingRegister uuid="22222222-2222-4222-8222-222222222204"><Properties><Name>Хозрасчетный</Name><ChartOfAccounts>ChartOfAccounts.План</ChartOfAccounts><Correspondence>true</Correspondence></Properties></AccountingRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "AccountingRegisters/Хозрасчетный/Хозрасчетный.mdo",
+            r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222204"><name>Хозрасчетный</name><chartOfAccounts>ChartOfAccounts.План</chartOfAccounts><correspondence>true</correspondence></mdclass:AccountingRegister>"#,
+        );
+        write(
+            &des,
+            "CalculationRegisters/Начисления.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><CalculationRegister uuid="22222222-2222-4222-8222-222222222205"><Properties><Name>Начисления</Name></Properties></CalculationRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "CalculationRegisters/Начисления/Начисления.mdo",
+            r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222205"><name>Начисления</name></mdclass:CalculationRegister>"#,
+        );
+
+        // DefinedType, CommonAttribute, EventSubscription, ScheduledJob, Role+Rights, Subsystem, Services
+        write(
+            &des,
+            "DefinedTypes/Сумма.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><DefinedType uuid="22222222-2222-4222-8222-222222222206"><Properties><Name>Сумма</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "DefinedTypes/Сумма/Сумма.mdo",
+            r#"<mdclass:DefinedType xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222206"><name>Сумма</name><type><types>Number</types></type></mdclass:DefinedType>"#,
+        );
+        write(
+            &des,
+            "CommonAttributes/Область.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><CommonAttribute uuid="22222222-2222-4222-8222-222222222207"><Properties><Name>Область</Name><Type><v8:Type>xs:decimal</v8:Type></Type><AutoUse>Use</AutoUse><DataSeparation>Separate</DataSeparation><SeparatedDataUse>Independently</SeparatedDataUse><ConfigurationExtensionsSeparation>Separate</ConfigurationExtensionsSeparation></Properties></CommonAttribute></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "CommonAttributes/Область/Область.mdo",
+            r#"<mdclass:CommonAttribute xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222207"><name>Область</name><type><types>Number</types></type></mdclass:CommonAttribute>"#,
+        );
+        write(
+            &des,
+            "EventSubscriptions/Подп.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><EventSubscription uuid="22222222-2222-4222-8222-222222222208"><Properties><Name>Подп</Name><Event>OnWrite</Event><Handler>CommonModule.М.Обработчик</Handler></Properties></EventSubscription></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "EventSubscriptions/Подп/Подп.mdo",
+            r#"<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222208"><name>Подп</name><event>OnWrite</event><handler>CommonModule.М.Обработчик</handler></mdclass:EventSubscription>"#,
+        );
+        write(
+            &des,
+            "ScheduledJobs/Регл.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ScheduledJob uuid="22222222-2222-4222-8222-222222222209"><Properties><Name>Регл</Name><MethodName>CommonModule.М.Задание</MethodName><Predefined>true</Predefined><Use>false</Use></Properties></ScheduledJob></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "ScheduledJobs/Регл/Регл.mdo",
+            r#"<mdclass:ScheduledJob xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222209"><name>Регл</name><methodName>CommonModule.М.Задание</methodName><predefined>true</predefined></mdclass:ScheduledJob>"#,
+        );
+        write(
+            &des,
+            "Roles/Админ.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="22222222-2222-4222-8222-222222222210"><Properties><Name>Админ</Name></Properties></Role></MetaDataObject>"#,
+        );
+        let rights_xml = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles"><setForNewObjects>true</setForNewObjects><object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object></Rights>"#;
+        write(&des, "Roles/Админ/Ext/Rights.xml", rights_xml);
+        write(
+            &edt,
+            "Roles/Админ/Админ.mdo",
+            r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222210"><name>Админ</name></mdclass:Role>"#,
+        );
+        write(&edt, "Roles/Админ/Rights.rights", rights_xml);
+        write(
+            &des,
+            "Subsystems/Верх.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Subsystem uuid="22222222-2222-4222-8222-222222222211"><Properties><Name>Верх</Name><Content/></Properties><ChildObjects><Subsystem>Низ</Subsystem></ChildObjects></Subsystem></MetaDataObject>"#,
+        );
+        write(
+            &des,
+            "Subsystems/Верх/Subsystems/Низ.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Subsystem uuid="22222222-2222-4222-8222-222222222212"><Properties><Name>Низ</Name><Content><Item>Catalog.Товары</Item></Content></Properties></Subsystem></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "Subsystems/Верх/Верх.mdo",
+            r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222211"><name>Верх</name><subsystems>Низ</subsystems></mdclass:Subsystem>"#,
+        );
+        write(
+            &edt,
+            "Subsystems/Верх/Subsystems/Низ/Низ.mdo",
+            r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222212"><name>Низ</name><content>Catalog.Товары</content></mdclass:Subsystem>"#,
+        );
+        write(
+            &des,
+            "HTTPServices/API.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><HTTPService uuid="22222222-2222-4222-8222-222222222213"><Properties><Name>API</Name><RootURL>api</RootURL></Properties><ChildObjects><URLTemplate><Properties><Name>T</Name><Template>/ping</Template></Properties><ChildObjects><Method><Properties><Name>Ping</Name><HTTPMethod>GET</HTTPMethod><Handler>PingGet</Handler></Properties></Method></ChildObjects></URLTemplate></ChildObjects></HTTPService></MetaDataObject>"#,
+        );
+        write(&des, "HTTPServices/API/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "HTTPServices/API/API.mdo",
+            r#"<mdclass:HTTPService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222213"><name>API</name><rootURL>api</rootURL><urlTemplates><name>T</name><template>/ping</template><methods><name>Ping</name><handler>PingGet</handler></methods></urlTemplates></mdclass:HTTPService>"#,
+        );
+        write(&edt, "HTTPServices/API/Module.bsl", "");
+        write(
+            &des,
+            "WebServices/SOAP.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><WebService uuid="22222222-2222-4222-8222-222222222214"><Properties><Name>SOAP</Name><Namespace>urn:test</Namespace></Properties><ChildObjects><Operation><Properties><Name>Op</Name><ProcedureName>RunOp</ProcedureName></Properties></Operation></ChildObjects></WebService></MetaDataObject>"#,
+        );
+        write(&des, "WebServices/SOAP/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "WebServices/SOAP/SOAP.mdo",
+            r#"<mdclass:WebService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222214"><name>SOAP</name><namespace>urn:test</namespace><operations><name>Op</name><procedureName>RunOp</procedureName></operations></mdclass:WebService>"#,
+        );
+        write(&edt, "WebServices/SOAP/Module.bsl", "");
+        write(
+            &des,
+            "IntegrationServices/Bus.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><IntegrationService uuid="22222222-2222-4222-8222-222222222215"><Properties><Name>Bus</Name></Properties><ChildObjects><IntegrationServiceChannel><Properties><Name>In</Name><ReceiveMessageProcessing>OnMsg</ReceiveMessageProcessing></Properties></IntegrationServiceChannel></ChildObjects></IntegrationService></MetaDataObject>"#,
+        );
+        write(&des, "IntegrationServices/Bus/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "IntegrationServices/Bus/Bus.mdo",
+            r#"<mdclass:IntegrationService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222215"><name>Bus</name><integrationServiceChannels><name>In</name><receiveMessageProcessing>OnMsg</receiveMessageProcessing></integrationServiceChannels></mdclass:IntegrationService>"#,
+        );
+        write(&edt, "IntegrationServices/Bus/Module.bsl", "");
+
+        let d_cfg = load_from_directory(&des).unwrap();
+        let e_cfg = load_from_directory(&edt).unwrap();
+
+        assert_eq!(d_cfg.registers().len(), 4);
+        assert_eq!(e_cfg.registers().len(), 4);
+        for d_reg in d_cfg.registers() {
+            let e_reg = e_cfg.find_register(d_reg.name()).expect("matching EDT register");
+            assert_eq!(d_reg.mdo_type(), e_reg.mdo_type());
+            assert_eq!(d_reg.periodicity(), e_reg.periodicity());
+            assert_eq!(d_reg.register_type(), e_reg.register_type());
+            assert_eq!(d_reg.is_recorder_subordinate(), e_reg.is_recorder_subordinate());
+            assert_eq!(d_reg.correspondence(), e_reg.correspondence());
+            assert_eq!(d_reg.chart_of_accounts(), e_reg.chart_of_accounts());
+            assert_eq!(d_reg.dimensions().len(), e_reg.dimensions().len());
+            for (dd, ed) in d_reg.dimensions().iter().zip(e_reg.dimensions()) {
+                assert_eq!(dd.indexing(), ed.indexing());
+            }
+        }
+        assert_eq!(d_cfg.defined_types().len(), 1);
+        assert_eq!(e_cfg.defined_types().len(), 1);
+        assert_eq!(d_cfg.common_attribute_set().attributes.len(), 1);
+        assert_eq!(e_cfg.common_attribute_set().attributes.len(), 1);
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].auto_use,
+            e_cfg.common_attribute_set().attributes[0].auto_use
+        );
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].data_separation,
+            e_cfg.common_attribute_set().attributes[0].data_separation
+        );
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].configuration_extensions_separation,
+            e_cfg.common_attribute_set().attributes[0].configuration_extensions_separation
+        );
+        assert_eq!(d_cfg.event_subscriptions(), e_cfg.event_subscriptions());
+        assert_eq!(d_cfg.scheduled_jobs(), e_cfg.scheduled_jobs());
+        assert_eq!(d_cfg.roles(), e_cfg.roles());
+        assert_eq!(d_cfg.subsystems().len(), 2);
+        assert_eq!(e_cfg.subsystems().len(), 2);
+        let d_child = d_cfg.subsystems().iter().find(|s| s.name() == "Низ").unwrap();
+        let e_child = e_cfg.subsystems().iter().find(|s| s.name() == "Низ").unwrap();
+        assert_eq!(d_child.address(), e_child.address());
+        assert_eq!(d_child.content(), e_child.content());
+        assert_eq!(
+            d_cfg.http_services()[0].url_templates()[0].methods()[0].http_method(),
+            e_cfg.http_services()[0].url_templates()[0].methods()[0].http_method()
+        );
+        assert_eq!(
+            d_cfg.web_services()[0].operations()[0].procedure_name(),
+            e_cfg.web_services()[0].operations()[0].procedure_name()
+        );
+        assert_eq!(
+            d_cfg.integration_services()[0].receive_handlers().collect::<Vec<_>>(),
+            e_cfg.integration_services()[0].receive_handlers().collect::<Vec<_>>()
+        );
+
+        // VendorSupport parity
+        let d_vs = crate::VendorSupport::load(&des).unwrap().unwrap();
+        let e_vs = crate::VendorSupport::load(&edt).unwrap().unwrap();
+        assert_eq!(d_vs, e_vs);
+    }
 }

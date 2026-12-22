@@ -43,13 +43,14 @@ pub fn parse_subsystem_xml(xml: &str) -> Result<Subsystem> {
             .collect();
         let mut subsystem =
             Subsystem::new(name).with_content(content).with_child_subsystems(child_subsystems);
-        subsystem.picture =
-            find_child(root, "picture").and_then(|n| n.text()).map(|s| s.trim().to_string());
+        (subsystem.object_belonging, subsystem.extended_configuration_object) =
+            parse_edt_extension_ownership(root);
+        subsystem.picture = find_child(root, "picture").map(|n| {
+            child_text(n, "picture").or_else(|| n.text()).unwrap_or_default().trim().to_string()
+        });
         subsystem.content_refs = Some(content_refs);
         subsystem.content_unread = false;
         subsystem.uuid = root.attribute("uuid").and_then(|v| uuid::Uuid::parse_str(v).ok());
-        (subsystem.object_belonging, subsystem.extended_configuration_object) =
-            parse_edt_extension_ownership(root);
         return Ok(subsystem);
     }
     let mdo = find_mdo_element(&doc)
@@ -188,5 +189,35 @@ mod tests {
   </Catalog>
 </MetaDataObject>"#;
         assert!(parse_subsystem_xml(xml).is_err(), "a non-Subsystem root must be rejected");
+    }
+
+    #[test]
+    fn edt_subsystem_parses_picture_ref_content_children_and_defaults() {
+        let xml = r#"<mdclass:Subsystem xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:core="http://g5.1c.ru/v8/dt/mcore" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="86e05022-b8c0-4115-b7db-bc4853c53e50">
+            <name>CRMИМаркетинг</name>
+            <picture xsi:type="core:PictureRef">
+                <picture>CommonPicture.РазделМаркетинг16</picture>
+            </picture>
+            <content>Catalog.Пользователи</content>
+            <content>Document.ЗаказКлиента</content>
+            <subsystems>CRM</subsystems>
+        </mdclass:Subsystem>"#;
+        let sub = parse_subsystem_xml(xml).unwrap();
+        assert_eq!(sub.name(), "CRMИМаркетинг");
+        assert_eq!(sub.picture.as_deref(), Some("CommonPicture.РазделМаркетинг16"));
+        assert_eq!(
+            sub.content(),
+            &[
+                (MdoType::Catalog, "Пользователи".to_string()),
+                (MdoType::Document, "ЗаказКлиента".to_string()),
+            ]
+        );
+        assert_eq!(sub.child_subsystems(), &["CRM".to_string()]);
+
+        let own_no_pic = r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="86e05022-b8c0-4115-b7db-bc4853c53e51"><name>Пустая</name></mdclass:Subsystem>"#;
+        assert_eq!(parse_subsystem_xml(own_no_pic).unwrap().picture, None);
+
+        let adopted_no_pic = r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="86e05022-b8c0-4115-b7db-bc4853c53e52"><name>Заимств</name><objectBelonging>Adopted</objectBelonging></mdclass:Subsystem>"#;
+        assert_eq!(parse_subsystem_xml(adopted_no_pic).unwrap().picture, None);
     }
 }

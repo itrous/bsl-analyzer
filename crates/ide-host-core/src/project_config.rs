@@ -194,9 +194,10 @@ pub fn apply_vendor_support_to_db(
     project: Option<&project_model::Project>,
 ) {
     let support = project.and_then(|project| {
-        ide::load_vendor_support(
+        ide::load_vendor_support_scoped(
             &project.config.diagnostics.rules_json(),
             project.configuration_path(),
+            project.source_exclusions(),
         )
     });
     if db.vendor_support() != support {
@@ -711,5 +712,31 @@ checked_environments = ["ТонкийКлиент", "Server", "Неизвест�
             Some("OrdinaryApplication"),
             "[diagnostics]\nordinaryAppSupport = false\n"
         ));
+    }
+
+    #[test]
+    fn vendor_support_respects_project_source_exclude_globs_for_edt_distr() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Configuration")).unwrap();
+        fs::write(
+            dir.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \".\"\nexclude_globs = [\"*.distr\"]\n\
+             [diagnostics.parameters.CommentedCode]\nskipSupported = true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111111"><name>App</name></m:Configuration>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Configuration/Configuration.distr"),
+            r#"<DistributionSupport><parentConfigurationInfos><items userId="11111111-1111-4111-8111-111111111111"/></parentConfigurationInfos></DistributionSupport>"#,
+        )
+        .unwrap();
+        let project = Project::new(dir.path()).unwrap();
+        let mut db = RootDatabaseImpl::new();
+        super::apply_vendor_support_to_db(&mut db, Some(&project));
+        assert!(db.vendor_support().is_none());
     }
 }

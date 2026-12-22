@@ -55,10 +55,78 @@ fn resolve_metadata_reference_xml_file<DB: RootDatabase>(
     kind: MetadataReferenceKind,
     name: &str,
 ) -> Option<FileId> {
+    // Match each family's canonical semantic resolver order:
+    // - EventSubscription & Subsystem walk `main` -> dependency extensions -> own extension.
+    // - Role, ScheduledJob, HTTPService, WebService walk `main` -> own extension -> dependencies.
+    let forward_chain =
+        matches!(kind, MetadataReferenceKind::EventSubscription | MetadataReferenceKind::Subsystem);
+    let visible_roots: Vec<PathBuf> = match db.visible_roots_for_file(from_file_id) {
+        Some(visible) => {
+            let mut roots = Vec::with_capacity(visible.chain.len() + 1);
+            if let Some(main) = visible.main {
+                roots.push(main);
+            }
+            if forward_chain {
+                roots.extend(visible.chain.into_iter().map(|(_, path)| path));
+            } else {
+                roots.extend(visible.chain.into_iter().rev().map(|(_, path)| path));
+            }
+            roots
+        }
+        None => db.all_config_paths().into_iter().map(|(_, path)| path).collect(),
+    };
+
+    // Prefer the bootstrapped metadata substrate index so navigation matches the exact
+    // FileId resolved by `resolve_*_for_file`, verifying that the declaration actually
+    // parses in that root before returning its FileId.
+    if let Some(rdb) = db.as_any().downcast_ref::<ide_db::RootDatabaseImpl>() {
+        for config_root in &visible_roots {
+            let Some(listing) = rdb.metadata_listing(&config_root.to_string_lossy()) else {
+                continue;
+            };
+            let indexed = match kind {
+                MetadataReferenceKind::Role => {
+                    ide_db::metadata::resolve_role(rdb, listing, name.to_string()).and_then(|_| {
+                        ide_db::metadata::role_index(rdb, listing).lookup(name).map(|ids| ids.main)
+                    })
+                }
+                MetadataReferenceKind::EventSubscription => {
+                    ide_db::metadata::resolve_event_subscription(rdb, listing, name.to_string())
+                        .and_then(|_| {
+                            ide_db::metadata::event_subscription_index(rdb, listing).lookup(name)
+                        })
+                }
+                MetadataReferenceKind::ScheduledJob => {
+                    ide_db::metadata::resolve_scheduled_job(rdb, listing, name.to_string())
+                        .and_then(|_| {
+                            ide_db::metadata::scheduled_job_index(rdb, listing).lookup(name)
+                        })
+                }
+                MetadataReferenceKind::HttpService => {
+                    ide_db::metadata::resolve_http_service(rdb, listing, name.to_string()).and_then(
+                        |_| ide_db::metadata::http_service_index(rdb, listing).lookup(name),
+                    )
+                }
+                MetadataReferenceKind::WebService => {
+                    ide_db::metadata::resolve_web_service(rdb, listing, name.to_string()).and_then(
+                        |_| ide_db::metadata::web_service_index(rdb, listing).lookup(name),
+                    )
+                }
+                MetadataReferenceKind::Subsystem => {
+                    ide_db::metadata::resolve_subsystem(rdb, listing, name.to_string())
+                        .and_then(|_| ide_db::metadata::subsystem_index(rdb, listing).lookup(name))
+                }
+            };
+            if let Some(file_id) = indexed {
+                return Some(file_id);
+            }
+        }
+    }
+
     let candidates = metadata_reference_xml_relative_paths(db, from_file_id, kind, name);
     let source_root_id = db.file_source_root_input(from_file_id).source_root_id(db);
-    for (relative, modes) in &candidates {
-        for (_config_name, config_root) in db.all_config_paths() {
+    for config_root in &visible_roots {
+        for (relative, modes) in &candidates {
             let candidate = config_root.join(relative).to_string_lossy().into_owned();
             for (idx, candidate_source_root) in
                 [source_root_id, METADATA_SOURCE_ROOT].into_iter().enumerate()
@@ -66,9 +134,12 @@ fn resolve_metadata_reference_xml_file<DB: RootDatabase>(
                 if idx == 1 && candidate_source_root == source_root_id {
                     continue;
                 }
+                let Some(root_input) = db.try_source_root_input(candidate_source_root) else {
+                    continue;
+                };
                 if let Some(file_id) = ide_db::base_db::resolve_vfs_path_ci_query(
                     db,
-                    db.source_root_input(candidate_source_root),
+                    root_input,
                     candidate.clone(),
                     modes,
                 ) {
@@ -86,54 +157,57 @@ fn metadata_reference_xml_relative_paths<DB: RootDatabase>(
     kind: MetadataReferenceKind,
     name: &str,
 ) -> Vec<(PathBuf, Vec<bsl_conventions::SegmentMatch>)> {
-    use bsl_conventions::SegmentMatch as M;
-    // Каталог — конвенционный (ci), а `{name}` — имя объекта: стебель точный,
-    // регистронезависимо только расширение.
-    let flat = |dir: &str| {
-        (PathBuf::from(dir).join(format!("{name}.xml")), vec![M::Ci, M::StemExactExtCi])
-    };
+    let flat =
+        |dir: &str| bsl_metadata::source_layout::metadata_descriptor_relative_paths(dir, name);
     match kind {
-        MetadataReferenceKind::Role => vec![flat("Roles")],
-        MetadataReferenceKind::EventSubscription => vec![flat("EventSubscriptions")],
-        MetadataReferenceKind::ScheduledJob => vec![flat("ScheduledJobs")],
-        MetadataReferenceKind::HttpService => vec![flat("HTTPServices")],
-        MetadataReferenceKind::WebService => vec![flat("WebServices")],
-        // Subsystems nest on disk as `<Parent>/Subsystems/<Child>.xml`; the parent chain is
-        // recorded in each subsystem's `child_subsystems`, so reconstruct the nested path and
-        // keep the flat top-level path as a fallback.
+        MetadataReferenceKind::Role => flat("Roles"),
+        MetadataReferenceKind::EventSubscription => flat("EventSubscriptions"),
+        MetadataReferenceKind::ScheduledJob => flat("ScheduledJobs"),
+        MetadataReferenceKind::HttpService => flat("HTTPServices"),
+        MetadataReferenceKind::WebService => flat("WebServices"),
+        // Subsystems nest on disk under `<Parent>/Subsystems/<Child>` in both layouts; use
+        // the resolved subsystem's established parent chain when present, otherwise reconstruct
+        // from `child_subsystems` and keep the flat top-level paths as a fallback.
         MetadataReferenceKind::Subsystem => {
             let mut candidates = Vec::new();
+            if let Some(resolved) = db.resolve_subsystem(from_file_id, name) {
+                if resolved.parent.is_some() {
+                    let addr = resolved.address();
+                    let chain: Vec<&str> = addr.split(".Subsystem.").collect();
+                    candidates.extend(
+                        bsl_metadata::source_layout::subsystem_descriptor_relative_paths(&chain),
+                    );
+                    candidates.extend(flat("Subsystems"));
+                    return candidates;
+                }
+                if !resolved.source_roots.is_empty() {
+                    return flat("Subsystems");
+                }
+            }
             let subsystems = db
                 .subsystem_names(from_file_id)
                 .into_iter()
                 .filter_map(|subsystem_name| db.resolve_subsystem(from_file_id, &subsystem_name))
                 .collect::<Vec<_>>();
-            if let Some(nested) = subsystem_xml_relative_path(
-                subsystems.iter().map(|subsystem| subsystem.as_ref()),
-                name,
-            ) {
-                // Каждый уровень: `Subsystems` — конвенционный, имя предка —
-                // точное; последний компонент — имя со свободным расширением.
-                let levels = nested.components().count() / 2;
-                let mut modes = Vec::with_capacity(levels * 2);
-                for _ in 0..levels.saturating_sub(1) {
-                    modes.extend([M::Ci, M::Exact]);
-                }
-                modes.extend([M::Ci, M::StemExactExtCi]);
-                candidates.push((nested, modes));
+            if let Some(chain) =
+                subsystem_name_chain(subsystems.iter().map(|subsystem| subsystem.as_ref()), name)
+            {
+                candidates.extend(
+                    bsl_metadata::source_layout::subsystem_descriptor_relative_paths(&chain),
+                );
             }
-            candidates.push(flat("Subsystems"));
+            candidates.extend(flat("Subsystems"));
             candidates
         }
     }
 }
 
-/// Reconstruct the on-disk relative path of a (possibly nested) subsystem from the flat
-/// subsystem list, where each subsystem records its direct children by name.
-fn subsystem_xml_relative_path<'a>(
+/// Reconstruct the ancestor-to-leaf name chain of a (possibly nested) subsystem from the
+/// flat subsystem list, where each subsystem records its direct children by name.
+fn subsystem_name_chain<'a>(
     subsystems: impl IntoIterator<Item = &'a bsl_metadata::Subsystem>,
     name: &str,
-) -> Option<PathBuf> {
+) -> Option<Vec<&'a str>> {
     use std::collections::HashMap;
     use stdx::case::CaseExt;
 
@@ -156,15 +230,19 @@ fn subsystem_xml_relative_path<'a>(
         current = parent;
     }
     chain.reverse();
+    Some(chain)
+}
 
-    let mut path = PathBuf::new();
-    for ancestor in &chain[..chain.len() - 1] {
-        path.push("Subsystems");
-        path.push(ancestor);
-    }
-    path.push("Subsystems");
-    path.push(format!("{}.xml", chain[chain.len() - 1]));
-    Some(path)
+#[cfg(test)]
+fn subsystem_xml_relative_path<'a>(
+    subsystems: impl IntoIterator<Item = &'a bsl_metadata::Subsystem>,
+    name: &str,
+) -> Option<PathBuf> {
+    let chain = subsystem_name_chain(subsystems, name)?;
+    bsl_metadata::source_layout::subsystem_descriptor_relative_paths(&chain)
+        .into_iter()
+        .next()
+        .map(|(path, _)| path)
 }
 
 pub(crate) fn metadata_reference_name_range<DB: RootDatabase>(
@@ -173,14 +251,7 @@ pub(crate) fn metadata_reference_name_range<DB: RootDatabase>(
     name: &str,
 ) -> Option<TextRange> {
     let text = db.file_text(file_id);
-    // Bind to the `<Name>…</Name>` element so a bare substring search cannot land on a
-    // longer sibling name (`Роль1` inside `Роль10`) or on the name echoed in a `<Synonym>`.
-    let (start, end) = text.match_indices(name).find_map(|(idx, matched)| {
-        let end = idx.checked_add(matched.len())?;
-        let before = text.get(..idx)?.trim_end();
-        let after = text.get(end..)?.trim_start();
-        (before.ends_with("<Name>") && after.starts_with("</Name>")).then_some((idx, end))
-    })?;
+    let (start, end) = bsl_metadata::source_layout::find_descriptor_name_byte_range(&text, name)?;
     let start = u32::try_from(start).ok()?;
     let end = u32::try_from(end).ok()?;
     Some(TextRange::new(TextSize::from(start), TextSize::from(end)))
@@ -1128,8 +1199,298 @@ mod tests {
                     .join("Родитель")
                     .join("Subsystems")
                     .join("Дочерняя.xml"),
+                &PathBuf::from("Subsystems")
+                    .join("Родитель")
+                    .join("Subsystems")
+                    .join("Дочерняя")
+                    .join("Дочерняя.mdo"),
                 &PathBuf::from("Subsystems").join("Дочерняя.xml"),
+                &PathBuf::from("Subsystems").join("Дочерняя").join("Дочерняя.mdo"),
             ]
+        );
+    }
+
+    #[test]
+    fn goto_definition_navigates_to_edt_role_and_nested_subsystem_mdo() {
+        use ide_db::base_db::SourceRoot;
+        use ide_db::metadata::{MetadataListingData, SubsystemEntry};
+        use vfs::{FileSet, VfsPath};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Configuration")).unwrap();
+        std::fs::write(
+            root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>App</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let role_path = root.join("Roles/Админ/Админ.mdo");
+        let parent_path = root.join("Subsystems/Родитель/Родитель.mdo");
+        let child_path = root.join("Subsystems/Родитель/Subsystems/Дочерняя/Дочерняя.mdo");
+        for p in [&role_path, &parent_path, &child_path] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        let role_xml = r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111111"><name>Админ</name></mdclass:Role>"#;
+        let parent_xml = r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111112"><name>Родитель</name><subsystems>Дочерняя</subsystems></mdclass:Subsystem>"#;
+        let child_xml = r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111113"><name>Дочерняя</name></mdclass:Subsystem>"#;
+        std::fs::write(&role_path, role_xml).unwrap();
+        std::fs::write(&parent_path, parent_xml).unwrap();
+        std::fs::write(&child_path, child_xml).unwrap();
+
+        let consumer_file = FileId(0);
+        let role_file = FileId(1);
+        let parent_file = FileId(2);
+        let child_file = FileId(3);
+
+        let mut db = RootDatabaseImpl::new();
+        let mut bsl_set = FileSet::new();
+        bsl_set.insert(consumer_file, VfsPath::new(root.join("CommonModules/M/Module.bsl")));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(bsl_set));
+        db.set_file_source_root(consumer_file, SourceRootId(0));
+        db.set_file_text(consumer_file, "");
+
+        let mut meta_set = FileSet::new();
+        meta_set.insert(role_file, VfsPath::new(role_path));
+        meta_set.insert(parent_file, VfsPath::new(parent_path));
+        meta_set.insert(child_file, VfsPath::new(child_path));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(meta_set));
+        for (fid, xml) in
+            [(role_file, role_xml), (parent_file, parent_xml), (child_file, child_xml)]
+        {
+            db.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+            db.set_file_text(fid, xml);
+        }
+        db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
+        db.set_metadata_listing(
+            &root.to_string_lossy(),
+            MetadataListingData {
+                common_attributes: Vec::new(),
+                document_journals: Vec::new(),
+                document_journals_incomplete: false,
+                entries: Vec::new(),
+                defined_types: Vec::new(),
+                common_modules: Vec::new(),
+                event_subscriptions: Vec::new(),
+                scheduled_jobs: Vec::new(),
+                roles: Vec::new(),
+                http_services: Vec::new(),
+                web_services: Vec::new(),
+                integration_services: Vec::new(),
+                subsystems: vec![
+                    SubsystemEntry { name: "Родитель".to_string(), main: parent_file },
+                    SubsystemEntry { name: "Дочерняя".to_string(), main: child_file },
+                ],
+            },
+        );
+
+        let resolved_role = resolve_metadata_reference_xml_file(
+            &db,
+            consumer_file,
+            MetadataReferenceKind::Role,
+            "Админ",
+        );
+        assert_eq!(resolved_role, Some(role_file));
+        let role_range = metadata_reference_name_range(&db, role_file, "Админ").unwrap();
+        assert_eq!(
+            &role_xml[usize::from(role_range.start())..usize::from(role_range.end())],
+            "Админ"
+        );
+
+        let resolved_sub = resolve_metadata_reference_xml_file(
+            &db,
+            consumer_file,
+            MetadataReferenceKind::Subsystem,
+            "Дочерняя",
+        );
+        assert_eq!(resolved_sub, Some(child_file));
+        let sub_range = metadata_reference_name_range(&db, child_file, "Дочерняя").unwrap();
+        assert_eq!(
+            &child_xml[usize::from(sub_range.start())..usize::from(sub_range.end())],
+            "Дочерняя"
+        );
+    }
+
+    #[test]
+    fn goto_definition_respects_extension_visibility_and_top_level_subsystem_identity() {
+        use ide_db::base_db::SourceRoot;
+        use ide_db::metadata::{MetadataListingData, RoleEntry, SubsystemEntry};
+        use vfs::{FileSet, VfsPath};
+
+        // 1. Two independent extensions A (EDT) and B (Designer) both declare Role `R`:
+        // navigating from B must resolve B's role, never invisible A's `.mdo`.
+        let mut db = RootDatabaseImpl::new();
+        let consumer_b = FileId(0);
+        let role_a = FileId(1);
+        let role_b = FileId(2);
+        let mut bsl_set = FileSet::new();
+        bsl_set.insert(consumer_b, VfsPath::new("/B/CommonModules/M/Ext/Module.bsl"));
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(bsl_set));
+        db.set_file_source_root(consumer_b, SourceRootId(0));
+        db.set_file_text(consumer_b, "");
+
+        let mut meta_set = FileSet::new();
+        meta_set.insert(role_a, VfsPath::new("/A/Roles/R/R.mdo"));
+        meta_set.insert(role_b, VfsPath::new("/B/Roles/R.xml"));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(meta_set));
+        db.set_file_source_root(role_a, METADATA_SOURCE_ROOT);
+        db.set_file_text(
+            role_a,
+            r#"<m:Role xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111111"><name>R</name></m:Role>"#,
+        );
+        db.set_file_source_root(role_b, METADATA_SOURCE_ROOT);
+        db.set_file_text(
+            role_b,
+            r#"<MetaDataObject><Role uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>R</Name></Properties></Role></MetaDataObject>"#,
+        );
+        db.set_all_config_paths(
+            vec![(Some("A".into()), PathBuf::from("/A")), (Some("B".into()), PathBuf::from("/B"))],
+            None,
+        );
+        db.set_metadata_listing(
+            "/A",
+            MetadataListingData {
+                roles: vec![RoleEntry { name: "R".into(), main: role_a, rights: None }],
+                ..MetadataListingData::default()
+            },
+        );
+        db.set_metadata_listing(
+            "/B",
+            MetadataListingData {
+                roles: vec![RoleEntry { name: "R".into(), main: role_b, rights: None }],
+                ..MetadataListingData::default()
+            },
+        );
+        assert_eq!(
+            resolve_metadata_reference_xml_file(&db, consumer_b, MetadataReferenceKind::Role, "R"),
+            Some(role_b)
+        );
+
+        // 1b. When B depends on A and B's role has a broken UUID, navigation falls back to A's
+        // parsed role (matching `resolve_role_for_file`), and for EventSubscription (forward chain)
+        // dependency A wins over B (matching `resolve_event_subscription_for_file`).
+        let mut dep_snap = (*db.workspace_configs_snapshot()).clone();
+        dep_snap.closures[1] = vec![0];
+        db.set_workspace_configs_snapshot(dep_snap);
+        db.set_file_text(
+            role_b,
+            r#"<MetaDataObject><Role uuid="bad"><Properties><Name>R</Name></Properties></Role></MetaDataObject>"#,
+        );
+        assert_eq!(
+            db.resolve_role_for_file(consumer_b, "R").unwrap().uuid().to_string(),
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(
+            resolve_metadata_reference_xml_file(&db, consumer_b, MetadataReferenceKind::Role, "R"),
+            Some(role_a)
+        );
+
+        let sub_a_fid = FileId(10);
+        let sub_b_fid = FileId(11);
+        let mut meta_ext = db.source_root_input(METADATA_SOURCE_ROOT).root(&db).file_set().clone();
+        meta_ext.insert(sub_a_fid, VfsPath::new("/A/EventSubscriptions/S/S.mdo"));
+        meta_ext.insert(sub_b_fid, VfsPath::new("/B/EventSubscriptions/S/S.mdo"));
+        db.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(meta_ext));
+        db.set_file_source_root(sub_a_fid, METADATA_SOURCE_ROOT);
+        db.set_file_text(
+            sub_a_fid,
+            r#"<m:EventSubscription xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111111"><name>S</name><handler>CommonModule.A.Run</handler></m:EventSubscription>"#,
+        );
+        db.set_file_source_root(sub_b_fid, METADATA_SOURCE_ROOT);
+        db.set_file_text(
+            sub_b_fid,
+            r#"<m:EventSubscription xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222222"><name>S</name><handler>CommonModule.B.Run</handler></m:EventSubscription>"#,
+        );
+        db.set_metadata_listing(
+            "/A",
+            MetadataListingData {
+                roles: vec![RoleEntry { name: "R".into(), main: role_a, rights: None }],
+                event_subscriptions: vec![ide_db::metadata::EventSubscriptionEntry {
+                    name: "S".into(),
+                    main: sub_a_fid,
+                }],
+                ..MetadataListingData::default()
+            },
+        );
+        db.set_metadata_listing(
+            "/B",
+            MetadataListingData {
+                roles: vec![RoleEntry { name: "R".into(), main: role_b, rights: None }],
+                event_subscriptions: vec![ide_db::metadata::EventSubscriptionEntry {
+                    name: "S".into(),
+                    main: sub_b_fid,
+                }],
+                ..MetadataListingData::default()
+            },
+        );
+        assert_eq!(
+            db.resolve_event_subscription_for_file(consumer_b, "S").unwrap().handler_string(),
+            "CommonModule.A.Run"
+        );
+        assert_eq!(
+            resolve_metadata_reference_xml_file(
+                &db,
+                consumer_b,
+                MetadataReferenceKind::EventSubscription,
+                "S"
+            ),
+            Some(sub_a_fid)
+        );
+
+        // 2. Duplicate short name `Z` (nested under `A` and top-level `Z`):
+        // navigation must open the exact top-level `Z/Z.mdo` resolved by `subsystem_index`.
+        let mut db2 = RootDatabaseImpl::new();
+        let consumer2 = FileId(0);
+        let sub_a = FileId(2);
+        let sub_az = FileId(3);
+        let sub_z = FileId(4);
+        let mut bsl2 = FileSet::new();
+        bsl2.insert(consumer2, VfsPath::new("/p/CommonModules/M/Module.bsl"));
+        db2.set_source_root(SourceRootId(0), SourceRoot::new_local(bsl2));
+        db2.set_file_source_root(consumer2, SourceRootId(0));
+        db2.set_file_text(consumer2, "");
+        let mut meta2 = FileSet::new();
+        meta2.insert(sub_a, VfsPath::new("/p/Subsystems/A/A.mdo"));
+        meta2.insert(sub_az, VfsPath::new("/p/Subsystems/A/Subsystems/Z/Z.mdo"));
+        meta2.insert(sub_z, VfsPath::new("/p/Subsystems/Z/Z.mdo"));
+        db2.set_source_root(METADATA_SOURCE_ROOT, SourceRoot::new_metadata(meta2));
+        for (fid, xml) in [
+            (
+                sub_a,
+                r#"<m:Subsystem xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111111"><name>A</name><subsystems>Z</subsystems></m:Subsystem>"#,
+            ),
+            (
+                sub_az,
+                r#"<m:Subsystem xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111112"><name>Z</name></m:Subsystem>"#,
+            ),
+            (
+                sub_z,
+                r#"<m:Subsystem xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-4111-8111-111111111113"><name>Z</name></m:Subsystem>"#,
+            ),
+        ] {
+            db2.set_file_source_root(fid, METADATA_SOURCE_ROOT);
+            db2.set_file_text(fid, xml);
+        }
+        db2.set_all_config_paths(vec![(None, PathBuf::from("/p"))], None);
+        db2.set_metadata_listing(
+            "/p",
+            MetadataListingData {
+                subsystems: vec![
+                    SubsystemEntry { name: "A".into(), main: sub_a },
+                    SubsystemEntry { name: "Z".into(), main: sub_az },
+                    SubsystemEntry { name: "Z".into(), main: sub_z },
+                ],
+                ..MetadataListingData::default()
+            },
+        );
+        assert_eq!(db2.resolve_subsystem_for_file(consumer2, "Z").unwrap().address(), "Z");
+        assert_eq!(
+            resolve_metadata_reference_xml_file(
+                &db2,
+                consumer2,
+                MetadataReferenceKind::Subsystem,
+                "Z"
+            ),
+            Some(sub_z)
         );
     }
 
