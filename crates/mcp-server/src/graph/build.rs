@@ -12548,6 +12548,160 @@ mod form_twin_tests {
     }
 
     #[test]
+    fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        for rel in ["CommonForms/Card/Ext", "ext/a/CommonForms/card/Ext"] {
+            write(root, &format!("{rel}/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+            write(
+                root,
+                &format!("{rel}/Form.xml"),
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='X' id='1'/></ChildItems></Form>",
+            );
+        }
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+
+        write(
+            root,
+            "CommonForms/Card/Ext/Form.xml",
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Y' id='1'/></ChildItems></Form>",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+
+        let count: i64 = Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE from_id = 'form/common/card' AND to_id = 'form_item/common/card/X' AND kind = 'contains'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "case-variant extension form edge must not duplicate on reload");
+    }
+
+    #[test]
+    fn incremental_edt_form_reload_updates_file_hash_and_handles_revert() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Configuration/Configuration.mdo",
+            "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Demo</name></m:Configuration>",
+        );
+        write(
+            root,
+            "CommonForms/Card/Card.mdo",
+            "<m:CommonForm xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>Card</name></m:CommonForm>",
+        );
+        write(root, "CommonForms/Card/Module.bsl", "Процедура П()\nКонецПроцедуры");
+        let form_x = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:Button'><name>X</name><id>1</id></items></f:Form>";
+        let form_y = form_x.replace("<name>X</name>", "<name>Y</name>");
+        write(root, "CommonForms/Card/Form.form", form_x);
+
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+
+        let hash_of = || -> Vec<u8> {
+            Connection::open(crate::cache::graph_db_path(root))
+                .unwrap()
+                .query_row(
+                    "SELECT content_hash FROM files WHERE path LIKE '%Form.form'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let hash_x = hash_of();
+        write(root, "CommonForms/Card/Form.form", &form_y);
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        assert_ne!(hash_of(), hash_x, "incremental publish must refresh Form.form content_hash");
+
+        write(root, "CommonForms/Card/Form.form", form_x);
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let cold = root.join("cold-edt-revert.db");
+        build(root, &cold);
+        assert_eq!(
+            full_projection(&crate::cache::graph_db_path(root)),
+            full_projection(&cold),
+            "reverted Form.form must match cold graph projection"
+        );
+
+        // Multi-root EDT form edge multiplicity stays identical to cold build after incremental reload.
+        let ext_dir = stdx::test_temp::tempdir().unwrap();
+        let ext_root = ext_dir.path();
+        super::super::test_support::write_extension_config(ext_root, false);
+        let cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Demo</name></m:Configuration>";
+        let mdo = "<m:CommonForm xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>Card</name></m:CommonForm>";
+        for prefix in ["", "ext/a/", "ext/b/"] {
+            write(ext_root, &format!("{prefix}Configuration/Configuration.mdo"), cfg);
+        }
+        for prefix in ["", "ext/a/"] {
+            write(ext_root, &format!("{prefix}CommonForms/Card/Card.mdo"), mdo);
+            write(
+                ext_root,
+                &format!("{prefix}CommonForms/Card/Module.bsl"),
+                "Процедура П()\nКонецПроцедуры",
+            );
+            write(ext_root, &format!("{prefix}CommonForms/Card/Form.form"), form_x);
+        }
+        let ext_graph = GraphState::for_workspace_with_cache(
+            ext_root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(ext_root),
+        );
+        ext_graph.ensure_loading();
+        wait_ready(&ext_graph);
+        wait_for_build_to_settle(&ext_graph);
+        let form_xy = form_x.replace(
+            "</f:Form>",
+            "<items xsi:type='f:Button'><name>Y</name><id>2</id></items></f:Form>",
+        );
+        write(ext_root, "CommonForms/Card/Form.form", &form_xy);
+        assert!(matches!(
+            ext_graph.try_incremental_reload(ext_root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let ext_cold = ext_root.join("cold-edt-ext.db");
+        build(ext_root, &ext_cold);
+        let degree_of = |db_path: &Path| -> i64 {
+            Connection::open(db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT degree FROM in_degree WHERE id = 'form_item/common/Card/X'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            degree_of(&crate::cache::graph_db_path(ext_root)),
+            degree_of(&ext_cold),
+            "incremental EDT form reload must preserve multi-root edge multiplicity"
+        );
+        assert_eq!(degree_of(&ext_cold), 2);
+    }
+
+    #[test]
     fn adding_and_removing_form_module_with_existing_xml_matches_cold_projection() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();

@@ -197,6 +197,19 @@ pub(crate) fn parse_edt_type_description(
     }
 }
 
+/// Parse a single EDT `<types>` token (e.g. `CatalogRef.Partners`, `String`) without qualifiers.
+pub(crate) fn parse_edt_type_name(token: &str) -> Result<AttributeType> {
+    parse_edt_type_token(
+        token,
+        &TypeQualifiers {
+            string_length: None,
+            number_digits: None,
+            number_fraction_digits: None,
+            date_fractions: None,
+        },
+    )
+}
+
 fn parse_edt_type_token(token: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
     match token {
         "Boolean" => Ok(AttributeType::Boolean),

@@ -56,7 +56,8 @@ pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> Object
             .flatten(),
         ..ObjectReadProperties::default()
     };
-    collect_edt_members(root, &[], &mut result.members);
+    let mut choices = FxHashSet::default();
+    collect_edt_members(root, &[], &mut result.members, &mut choices);
     result
 }
 
@@ -81,8 +82,8 @@ fn collect_edt_members(
     node: roxmltree::Node<'_, '_>,
     parent: &[String],
     members: &mut Vec<MemberReadProperties>,
+    choices: &mut FxHashSet<Arc<super::form_inspection::ChoiceProperties>>,
 ) {
-    let default_choice = Arc::new(super::form_inspection::ChoiceProperties::default());
     for child in node.children().filter(|n| n.is_element()) {
         let Some(kind_name) = edt_member_kind_name(child.tag_name().name()) else {
             continue;
@@ -93,16 +94,24 @@ fn collect_edt_members(
         let mut path = parent.to_vec();
         path.extend([kind_name.to_string(), name.to_string()]);
         let (synonym, synonym_complete) = parse_edt_localized_with_completeness(child);
+        let choice = super::form_inspection::ChoiceProperties::from_edt_node(child, "");
+        let choice = if let Some(shared) = choices.get(&choice) {
+            Arc::clone(shared)
+        } else {
+            let choice = Arc::new(choice);
+            choices.insert(Arc::clone(&choice));
+            choice
+        };
         members.push(MemberReadProperties {
             path: path.clone(),
             synonym,
             synonym_complete,
             use_mode: child_text(child, "use").map(str::to_owned),
             fill_value: find_child(child, "fillValue").map(parse_value),
-            choice: Arc::clone(&default_choice),
+            choice,
         });
         if kind_name == "TabularSection" {
-            collect_edt_members(child, &path, members);
+            collect_edt_members(child, &path, members, choices);
         }
     }
 }
