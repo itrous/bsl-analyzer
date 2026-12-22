@@ -277,11 +277,8 @@ fn format_mask_arg(call: &SyntaxNode) -> Option<SyntaxNode> {
     let mut mask_arg: Option<SyntaxNode> = None;
     for elem in active_children_with_tokens(&arg_list) {
         match elem.kind() {
-            SyntaxKind::L_PAREN
-            | SyntaxKind::R_PAREN
-            | SyntaxKind::WHITESPACE
-            | SyntaxKind::NEWLINE
-            | SyntaxKind::COMMENT => continue,
+            SyntaxKind::L_PAREN | SyntaxKind::R_PAREN => continue,
+            kind if kind.is_trivia() => continue,
             SyntaxKind::COMMA => slot += 1,
             _ => match slot {
                 0 => {}
@@ -309,7 +306,15 @@ fn collect_format_mask_literals(root: SyntaxNode, exempt: &mut HashSet<TextRange
             SyntaxKind::LITERAL => {
                 exempt.insert(node.text_range());
             }
-            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => {
+            SyntaxKind::EXPR => {
+                // `unary_expr` keeps unary `+`/`-` as direct tokens on `EXPR`.
+                if !active_children_with_tokens(&node)
+                    .any(|elem| matches!(elem.kind(), SyntaxKind::PLUS | SyntaxKind::MINUS))
+                {
+                    stack.extend(active_children(&node));
+                }
+            }
+            SyntaxKind::PAREN_EXPR => {
                 stack.extend(active_children(&node));
             }
             SyntaxKind::BINARY_EXPR => {
@@ -526,6 +531,10 @@ mod tests {
 "#;
         assert!(parser::parse(code).errors().is_empty());
         assert!(check_body_diagnostic(code, check_body).is_empty());
+
+        let with_bom = "Процедура Печать()\n\tРез1 = Формат(1, \u{FEFF}\"ЧГ=0\");\n\tРез2 = Формат(2, \u{FEFF}\"ЧГ=0\");\n\tРез3 = Формат(3, \u{FEFF}\"ЧГ=0\");\nКонецПроцедуры\n";
+        assert!(parser::parse(with_bom).errors().is_empty());
+        assert!(check_body_diagnostic(with_bom, check_body).is_empty());
     }
 
     #[test]
@@ -546,13 +555,16 @@ mod tests {
 	Рез13 = Формат(1, "ТриАрг", "Третий");
 	Рез14 = Формат(2, "ТриАрг", "Третий");
 	Рез15 = Формат(3, "ТриАрг", "Третий");
+	Рез16 = "Унарн";
+	Рез17 = "Унарн";
+	Рез18 = Формат(1, "ЧДЦ=" + (5 + (-"Унарн")));
 КонецПроцедуры
 "#;
         assert!(parser::parse(code).errors().is_empty());
         let diagnostics = check_body_diagnostic(code, check_body);
         let texts: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
-        assert_eq!(diagnostics.len(), 6, "{texts:?}");
-        for expected in ["Квалиф", "Индекс", "Условие", "Шаблон", "ТриАрг", "Третий"]
+        assert_eq!(diagnostics.len(), 7, "{texts:?}");
+        for expected in ["Квалиф", "Индекс", "Условие", "Шаблон", "ТриАрг", "Третий", "Унарн"]
         {
             assert!(
                 texts.iter().any(|m| m.contains(expected)),
@@ -562,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn long_concat_chain_inside_format_mask_is_linear() {
+    fn long_concat_chain_inside_format_mask_exempts_literals() {
         let chain = vec!["\"ЧГ=0;\""; 400].join(" + ");
         let code = format!("Процедура Печать()\n\tСтр = Формат(1, {chain});\nКонецПроцедуры\n");
         assert!(parser::parse(&code).errors().is_empty());
