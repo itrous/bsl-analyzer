@@ -1202,7 +1202,7 @@ fn extract_from_body(
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
     method_env: crate::common_module_ref::EnvScope,
-    module_var_scopes: &[(String, crate::common_module_ref::EnvScope)],
+    module_var_scopes: &FxHashMap<String, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -3653,7 +3653,7 @@ mod tests {
 
     #[test]
     fn conditional_module_var_in_disjoint_env_does_not_shadow_owner() {
-        let summary = parse_and_extract(
+        for src in [
             "#Если ТонкийКлиент Тогда\n\
              Перем ОбщегоНазначения;\n\
              #КонецЕсли\n\
@@ -3663,21 +3663,48 @@ mod tests {
                  М.Метод();\n\
              #КонецЕсли\n\
              КонецПроцедуры\n",
-        );
-        assert!(
-            summary.call_edges.iter().any(|e| matches!(
-                &e.target,
-                CallTarget::QualifiedModule { module_name, method_name }
-                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
-            )),
-            "disjoint conditional module var must not shadow server owner: {:?}",
-            summary.call_edges
-        );
+            // Nested `#Если` inside the `then` branch of a module-level `#Если`.
+            "#Если Клиент Тогда\n\
+             #Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если ВебКлиент Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Partial owner shadow in `ThinClient` must not kill a `Server`-only read.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #Если ТонкийКлиент Тогда\n\
+             ОбщегоНазначения = Склад;\n\
+             #КонецЕсли\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "disjoint conditional module var must not shadow owner for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
     }
 
     #[test]
-    fn module_var_lhs_still_binds_when_owner_is_unshadowed() {
-        let summary = parse_and_extract(
+    fn module_var_lhs_binds_only_after_definite_assignment() {
+        let after = parse_and_extract(
             "Перем М;\n\
              Процедура Тест()\n\
                  М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
@@ -3685,13 +3712,32 @@ mod tests {
              КонецПроцедуры\n",
         );
         assert!(
-            summary.call_edges.iter().any(|e| matches!(
+            after.call_edges.iter().any(|e| matches!(
                 &e.target,
                 CallTarget::QualifiedModule { module_name, method_name }
                     if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
             )),
-            "unshadowed owner must still bind module-var receiver: {:?}",
-            summary.call_edges
+            "read immediately after straight-line assignment must bind: {:?}",
+            after.call_edges
+        );
+
+        let before = parse_and_extract(
+            "Var M;\n\
+             Procedure Run()\n\
+                 M.Save();\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             M = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+        );
+        assert!(
+            !before.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Save"
+            )),
+            "read of module var before assignment must not use future Audit binding: {:?}",
+            before.call_edges
         );
     }
 

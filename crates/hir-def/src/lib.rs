@@ -560,8 +560,8 @@ pub struct ModuleBodies {
     all_diagnostics: Vec<(DefWithBodyId, BodyDiagnostic)>,
     diagnostic_spans: rustc_hash::FxHashMap<DefWithBodyId, (usize, usize)>,
     module_vars: Vec<ModuleVarDecl>,
-    /// Lowercased (`fold_lower`) names and enclosing `#Если` scopes of module-level `Перем`s.
-    module_var_scopes: Vec<(String, crate::common_module_ref::EnvScope)>,
+    /// Union of enclosing `#Если` scopes per lowercased (`fold_lower`) module-level `Перем`.
+    module_var_scopes: rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
     /// Enclosing module-level `#Если` scope for methods wrapped in a file-level directive.
     method_env_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
     module_code: Option<Arc<body::LowerResult>>,
@@ -574,7 +574,7 @@ impl ModuleBodies {
             all_diagnostics: Vec::new(),
             diagnostic_spans: rustc_hash::FxHashMap::default(),
             module_vars: Vec::new(),
-            module_var_scopes: Vec::new(),
+            module_var_scopes: rustc_hash::FxHashMap::default(),
             method_env_scopes: rustc_hash::FxHashMap::default(),
             module_code: None,
         }
@@ -750,7 +750,9 @@ impl ModuleBodies {
         &self.module_vars
     }
 
-    pub(crate) fn module_var_scopes(&self) -> &[(String, crate::common_module_ref::EnvScope)] {
+    pub(crate) fn module_var_scopes(
+        &self,
+    ) -> &rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope> {
         &self.module_var_scopes
     }
 
@@ -779,9 +781,10 @@ impl ModuleBodies {
         for var in &self.module_vars {
             bytes += var.name.capacity();
         }
-        bytes +=
-            vec_bytes::<(String, crate::common_module_ref::EnvScope)>(self.module_var_scopes.len());
-        for (name, _) in &self.module_var_scopes {
+        bytes += map_table_bytes::<String, crate::common_module_ref::EnvScope>(
+            self.module_var_scopes.len(),
+        );
+        for name in self.module_var_scopes.keys() {
             bytes += name.capacity();
         }
         bytes += map_table_bytes::<MethodOffset, crate::common_module_ref::EnvScope>(
@@ -882,7 +885,7 @@ pub fn lower_module_bodies(db: &dyn DefDatabase, module_id: ModuleId) -> ModuleB
 
 struct ModuleItemScopes {
     vars: Vec<ModuleVarDecl>,
-    var_scopes: Vec<(String, crate::common_module_ref::EnvScope)>,
+    var_scopes: rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
     method_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
 }
 
@@ -892,70 +895,74 @@ struct ModuleItemScopes {
 fn collect_module_vars_and_method_scopes(root: &syntax::SyntaxNode) -> ModuleItemScopes {
     let mut out = ModuleItemScopes {
         vars: Vec::new(),
-        var_scopes: Vec::new(),
+        var_scopes: rustc_hash::FxHashMap::default(),
         method_scopes: rustc_hash::FxHashMap::default(),
     };
-    walk_module_items(root, crate::common_module_ref::EnvScope::all(), &mut out);
+    walk_module_children(root, crate::common_module_ref::EnvScope::all(), &mut out);
     out
 }
 
-fn walk_module_items(
+fn record_module_var_scope(
+    var_scopes: &mut rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
+    name_lower: String,
+    scope: crate::common_module_ref::EnvScope,
+) {
+    var_scopes
+        .entry(name_lower)
+        .and_modify(|existing| *existing = existing.union(scope))
+        .or_insert(scope);
+}
+
+fn walk_module_children(
+    node: &syntax::SyntaxNode,
+    scope: crate::common_module_ref::EnvScope,
+    out: &mut ModuleItemScopes,
+) {
+    for child in node.children() {
+        walk_module_item(&child, scope, out);
+    }
+}
+
+fn walk_module_item(
     node: &syntax::SyntaxNode,
     scope: crate::common_module_ref::EnvScope,
     out: &mut ModuleItemScopes,
 ) {
     use syntax::SyntaxKind;
 
-    for child in node.children() {
-        match child.kind() {
-            SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => {
-                if scope != crate::common_module_ref::EnvScope::all() {
-                    out.method_scopes.insert(MethodOffset::new(child.text_range().start()), scope);
-                }
+    match node.kind() {
+        SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => {
+            if scope != crate::common_module_ref::EnvScope::all() {
+                out.method_scopes.insert(MethodOffset::new(node.text_range().start()), scope);
             }
-            SyntaxKind::VAR_DEF => {
-                let start = out.vars.len();
-                collect_module_vars(&child, &mut out.vars);
-                out.var_scopes
-                    .extend(out.vars[start..].iter().map(|v| (v.name.fold_lower(), scope)));
-            }
-            SyntaxKind::PRE_IF_DIR => {
-                let mut rem = scope;
-                let cond = crate::body::lower::preproc::parse_header_condition(&child);
-                let then_scope = rem.take_branch(&cond);
-                for sub in child.children() {
-                    match sub.kind() {
-                        SyntaxKind::PRE_EXPR => {}
-                        SyntaxKind::PRE_ELSIF_CLAUSE => {
-                            let elsif_cond =
-                                crate::body::lower::preproc::parse_header_condition(&sub);
-                            let elsif_scope = rem.take_branch(&elsif_cond);
-                            walk_module_items(&sub, elsif_scope, out);
-                        }
-                        SyntaxKind::PRE_ELSE_CLAUSE => {
-                            walk_module_items(&sub, rem, out);
-                        }
-                        SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF => {
-                            if then_scope != crate::common_module_ref::EnvScope::all() {
-                                out.method_scopes.insert(
-                                    MethodOffset::new(sub.text_range().start()),
-                                    then_scope,
-                                );
-                            }
-                        }
-                        SyntaxKind::VAR_DEF => {
-                            let start = out.vars.len();
-                            collect_module_vars(&sub, &mut out.vars);
-                            out.var_scopes.extend(
-                                out.vars[start..].iter().map(|v| (v.name.fold_lower(), then_scope)),
-                            );
-                        }
-                        _ => walk_module_items(&sub, then_scope, out),
-                    }
-                }
-            }
-            _ => walk_module_items(&child, scope, out),
         }
+        SyntaxKind::VAR_DEF => {
+            let start = out.vars.len();
+            collect_module_vars(node, &mut out.vars);
+            for var in &out.vars[start..] {
+                record_module_var_scope(&mut out.var_scopes, var.name.fold_lower(), scope);
+            }
+        }
+        SyntaxKind::PRE_IF_DIR => {
+            let mut rem = scope;
+            let cond = crate::body::lower::preproc::parse_header_condition(node);
+            let then_scope = rem.take_branch(&cond);
+            for sub in node.children() {
+                match sub.kind() {
+                    SyntaxKind::PRE_EXPR => {}
+                    SyntaxKind::PRE_ELSIF_CLAUSE => {
+                        let elsif_cond = crate::body::lower::preproc::parse_header_condition(&sub);
+                        let elsif_scope = rem.take_branch(&elsif_cond);
+                        walk_module_children(&sub, elsif_scope, out);
+                    }
+                    SyntaxKind::PRE_ELSE_CLAUSE => {
+                        walk_module_children(&sub, rem, out);
+                    }
+                    _ => walk_module_item(&sub, then_scope, out),
+                }
+            }
+        }
+        _ => walk_module_children(node, scope, out),
     }
 }
 

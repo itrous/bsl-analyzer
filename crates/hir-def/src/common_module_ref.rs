@@ -48,7 +48,7 @@ pub fn is_common_module_accessor_call(module: &Name, method: &Name) -> bool {
 }
 
 /// Set of modelled 1C compilation environments (`(EnvFlags, server_mode)` plus mobile runtimes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EnvScope {
     server_true: EnvFlags,
     server_false: EnvFlags,
@@ -60,8 +60,36 @@ impl EnvScope {
         Self { server_true: EnvFlags::ALL, server_false: EnvFlags::ALL, mobile: MOBILE_ALL }
     }
 
+    pub(crate) const fn empty() -> Self {
+        Self { server_true: EnvFlags::EMPTY, server_false: EnvFlags::EMPTY, mobile: 0 }
+    }
+
     pub(crate) fn is_dead(self) -> bool {
         self.server_true.is_empty() && self.server_false.is_empty() && self.mobile == 0
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            server_true: self.server_true | other.server_true,
+            server_false: self.server_false | other.server_false,
+            mobile: self.mobile | other.mobile,
+        }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        Self {
+            server_true: self.server_true & other.server_true,
+            server_false: self.server_false & other.server_false,
+            mobile: self.mobile & other.mobile,
+        }
+    }
+
+    pub(crate) fn without(self, other: Self) -> Self {
+        Self {
+            server_true: self.server_true.without(other.server_true),
+            server_false: self.server_false.without(other.server_false),
+            mobile: self.mobile & !other.mobile,
+        }
     }
 
     /// Split the environments that may take a branch guarded by `cond` out of `self`,
@@ -98,38 +126,41 @@ fn is_scope_modelled(cond: &PreprocCondition) -> bool {
 }
 
 /// Compile-time environment slice of a statement inside nested `#Если` directives.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Fully modelled directives (`Сервер`, `Клиент`, `ТонкийКлиент`, mobile runtimes, `#Иначе`)
+/// partition [`EnvScope`] into disjoint bitmasks, so sibling arms are distinguished by `env`
+/// alone and separate directives with the same condition collapse to one key. Only
+/// unmodelled directives (unrecognized symbols or malformed `#Если`) record their
+/// `(preproc_stmt, branch_index)` gate in `unmodelled_branches`.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PreprocScope {
     env: EnvScope,
-    /// `(preproc_stmt, branch_index)` ancestors from outermost to innermost.
-    /// Empty outside `#Если` (no heap allocation on the common path).
-    branches: Vec<(StmtIdx, usize)>,
-    /// Subset of `branches` whose directive condition was not fully modelled by [`EnvScope`]
-    /// (unrecognized symbols or malformed `#Если`).
     unmodelled_branches: Vec<(StmtIdx, usize)>,
 }
 
 impl PreprocScope {
     fn from_env(env: EnvScope) -> Self {
-        Self { env, branches: Vec::new(), unmodelled_branches: Vec::new() }
+        Self { env, unmodelled_branches: Vec::new() }
+    }
+
+    fn with_env(&self, env: EnvScope) -> Self {
+        Self { env, unmodelled_branches: self.unmodelled_branches.clone() }
     }
 
     fn with_branch(&self, stmt: StmtIdx, branch: usize, env: EnvScope, modelled: bool) -> Self {
-        let mut branches = Vec::with_capacity(self.branches.len() + 1);
-        branches.extend_from_slice(&self.branches);
-        branches.push((stmt, branch));
-
         let mut unmodelled_branches = self.unmodelled_branches.clone();
         if !modelled {
             unmodelled_branches.push((stmt, branch));
         }
-
-        Self { env, branches, unmodelled_branches }
+        Self { env, unmodelled_branches }
     }
 
     fn may_overlap(&self, other: &Self) -> bool {
-        for &(stmt, branch) in &self.branches {
-            if other.branches.iter().any(|&(o_stmt, o_branch)| o_stmt == stmt && o_branch != branch)
+        for &(stmt, branch) in &self.unmodelled_branches {
+            if other
+                .unmodelled_branches
+                .iter()
+                .any(|&(o_stmt, o_branch)| o_stmt == stmt && o_branch != branch)
             {
                 return false;
             }
@@ -250,11 +281,12 @@ fn scan_stmts<'a>(
     body: &'a Body,
     stmts: &[StmtIdx],
     scope: &PreprocScope,
+    in_preproc: bool,
     record_exprs: bool,
     scan: &mut BodyScan<'a>,
 ) {
     let record = |expr_idx: ExprIdx, out: &mut FxHashMap<ExprIdx, PreprocScope>| {
-        if record_exprs && !scope.branches.is_empty() {
+        if record_exprs && in_preproc {
             record_expr_scopes(body, expr_idx, scope, out);
         }
     };
@@ -280,13 +312,13 @@ fn scan_stmts<'a>(
             }
             Stmt::If(if_stmt) => {
                 record(if_stmt.condition, &mut scan.expr_scopes);
-                scan_stmts(body, &if_stmt.then_branch, scope, record_exprs, scan);
+                scan_stmts(body, &if_stmt.then_branch, scope, in_preproc, record_exprs, scan);
                 for (cond, branch) in if_stmt.elsif_branches.iter() {
                     record(*cond, &mut scan.expr_scopes);
-                    scan_stmts(body, branch, scope, record_exprs, scan);
+                    scan_stmts(body, branch, scope, in_preproc, record_exprs, scan);
                 }
                 if let Some(branch) = &if_stmt.else_branch {
-                    scan_stmts(body, branch, scope, record_exprs, scan);
+                    scan_stmts(body, branch, scope, in_preproc, record_exprs, scan);
                 }
             }
             Stmt::PreprocIf(preproc) => {
@@ -297,7 +329,7 @@ fn scan_stmts<'a>(
 
                 let then_env = rem.take_branch(&preproc.condition);
                 let then_scope = scope.with_branch(stmt_idx, 0, then_env, then_modelled);
-                scan_stmts(body, &preproc.then_branch, &then_scope, record_exprs, scan);
+                scan_stmts(body, &preproc.then_branch, &then_scope, true, record_exprs, scan);
 
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
                     let (elsif_env, branch_modelled) = match preproc.elsif_conditions.get(idx) {
@@ -313,18 +345,18 @@ fn scan_stmts<'a>(
                     };
                     let elsif_scope =
                         scope.with_branch(stmt_idx, idx + 1, elsif_env, branch_modelled);
-                    scan_stmts(body, branch, &elsif_scope, record_exprs, scan);
+                    scan_stmts(body, branch, &elsif_scope, true, record_exprs, scan);
                 }
 
                 if let Some(branch) = &preproc.else_branch {
                     let else_idx = preproc.elsif_branches.len() + 1;
                     let else_scope = scope.with_branch(stmt_idx, else_idx, rem, all_prior_modelled);
-                    scan_stmts(body, branch, &else_scope, record_exprs, scan);
+                    scan_stmts(body, branch, &else_scope, true, record_exprs, scan);
                 }
             }
             Stmt::While { condition, body: loop_body } => {
                 record(*condition, &mut scan.expr_scopes);
-                scan_stmts(body, loop_body, scope, record_exprs, scan);
+                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
             }
             Stmt::For { var, from, to, body: loop_body } => {
                 record(*from, &mut scan.expr_scopes);
@@ -332,18 +364,18 @@ fn scan_stmts<'a>(
                 let key = body.binding_idx(*var).name.as_str().fold_lower();
                 scan.loop_vars.insert(key.clone());
                 scan.local_shadows.entry(key).or_default().push(scope.clone());
-                scan_stmts(body, loop_body, scope, record_exprs, scan);
+                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
             }
             Stmt::ForEach { var, collection, body: loop_body } => {
                 record(*collection, &mut scan.expr_scopes);
                 let key = body.binding_idx(*var).name.as_str().fold_lower();
                 scan.loop_vars.insert(key.clone());
                 scan.local_shadows.entry(key).or_default().push(scope.clone());
-                scan_stmts(body, loop_body, scope, record_exprs, scan);
+                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
             }
             Stmt::Try { body: try_body, except } => {
-                scan_stmts(body, try_body, scope, record_exprs, scan);
-                scan_stmts(body, except, scope, record_exprs, scan);
+                scan_stmts(body, try_body, scope, in_preproc, record_exprs, scan);
+                scan_stmts(body, except, scope, in_preproc, record_exprs, scan);
             }
             Stmt::Return { value } | Stmt::Raise { value } => {
                 if let Some(expr) = value {
@@ -359,53 +391,60 @@ fn scan_stmts<'a>(
     }
 }
 
-/// Assignment record folded per unique `PreprocScope` so repeated writes in the same
-/// branch collapse to a single entry (keeping `resolve` linear in body size).
-struct ScopedAssign {
-    scope: PreprocScope,
-    /// `Some((canonical_name, fold_lower_name))` when unambiguous in this scope; `None` if poisoned.
-    target: Option<(Name, String)>,
-}
+/// Map from unique [`PreprocScope`] to folded assignment target (`None` = poisoned).
+/// Keying by `(EnvScope, unmodelled_branches)` collapses repeated assignments across
+/// identical directives in O(1) amortized time.
+type ScopedAssignMap = FxHashMap<PreprocScope, Option<(Name, String)>>;
 
-fn push_scoped_assign(assigns: &mut Vec<ScopedAssign>, scope: PreprocScope, target: Option<Name>) {
+fn insert_scoped_assign(assigns: &mut ScopedAssignMap, scope: PreprocScope, target: Option<Name>) {
     let folded = target.map(|m| {
         let lower = m.as_str().fold_lower();
         (m, lower)
     });
-    if let Some(existing) = assigns.iter_mut().find(|entry| entry.scope == scope) {
-        match (&existing.target, folded) {
-            (None, _) => {}
-            (_, None) => existing.target = None,
-            (Some((_, prev_lower)), Some((_, next_lower))) if *prev_lower == next_lower => {}
-            (Some(_), Some(_)) => existing.target = None,
+    match assigns.entry(scope) {
+        std::collections::hash_map::Entry::Vacant(vacant) => {
+            vacant.insert(folded);
         }
-    } else {
-        assigns.push(ScopedAssign { scope, target: folded });
+        std::collections::hash_map::Entry::Occupied(mut occupied) => {
+            match (occupied.get(), folded) {
+                (None, _) => {}
+                (_, None) => {
+                    occupied.insert(None);
+                }
+                (Some((_, prev_lower)), Some((_, next_lower))) if *prev_lower == next_lower => {}
+                (Some(_), Some(_)) => {
+                    occupied.insert(None);
+                }
+            }
+        }
     }
 }
 
-fn resolve_in_scope<'a>(assigns: &'a [ScopedAssign], use_scope: &PreprocScope) -> Option<&'a Name> {
+fn resolve_in_scope<'a>(
+    assigns: &'a ScopedAssignMap,
+    use_scope: &PreprocScope,
+) -> Option<&'a Name> {
     let mut bound: Option<(&Name, &str)> = None;
     let mut covered_st = EnvFlags::EMPTY;
     let mut covered_sf = EnvFlags::EMPTY;
     let mut covered_mob: u8 = 0;
     let mut covered_dead = false;
 
-    for entry in assigns {
-        if !entry.scope.may_overlap(use_scope) {
+    for (assign_scope, target) in assigns {
+        if !assign_scope.may_overlap(use_scope) {
             continue;
         }
-        let (module, lower) = entry.target.as_ref()?;
+        let (module, lower) = target.as_ref()?;
         match bound {
             None => bound = Some((module, lower.as_str())),
             Some((_, prev_lower)) if prev_lower == lower.as_str() => {}
             Some(_) => return None,
         }
-        if entry.scope.unmodelled_gates_satisfied_by(use_scope) {
-            covered_st = covered_st | entry.scope.env.server_true;
-            covered_sf = covered_sf | entry.scope.env.server_false;
-            covered_mob |= entry.scope.env.mobile;
-            if entry.scope.env.is_dead() {
+        if assign_scope.unmodelled_gates_satisfied_by(use_scope) {
+            covered_st = covered_st | assign_scope.env.server_true;
+            covered_sf = covered_sf | assign_scope.env.server_false;
+            covered_mob |= assign_scope.env.mobile;
+            if assign_scope.env.is_dead() {
                 covered_dead = true;
             }
         }
@@ -422,13 +461,118 @@ fn resolve_in_scope<'a>(assigns: &'a [ScopedAssign], use_scope: &PreprocScope) -
     covered.then_some(module)
 }
 
+/// Forward straight-line check for expressions that read a module-level `Перем` variable.
+///
+/// Unlike a body-local variable, a module-level `Перем` can hold an incoming value from
+/// module code or another method. A receiver read of such a variable is therefore attributed
+/// to the body's binding only when a straight-line top-level assignment to it definitely
+/// ran earlier in the same body without any intervening call, control-flow join/label, or
+/// `Execute` that could have observed or overwritten it.
+fn collect_definitely_assigned_module_var_exprs(
+    body: &Body,
+    stmts: &[StmtIdx],
+    module_vars: &FxHashSet<String>,
+    assigned: &mut FxHashSet<String>,
+    out: &mut FxHashSet<ExprIdx>,
+) {
+    fn walk_expr(
+        body: &Body,
+        expr_idx: ExprIdx,
+        assigned: &mut FxHashSet<String>,
+        out: &mut FxHashSet<ExprIdx>,
+    ) {
+        match body.expr_idx(expr_idx) {
+            Expr::Call { callee, args } => {
+                // Evaluate arguments first; any call inside them may mutate module vars before
+                // the outer call executes.
+                for &arg in args.iter() {
+                    walk_expr(body, arg, assigned, out);
+                }
+                if let Expr::Field { base, .. } = body.expr_idx(*callee) {
+                    if let Expr::Path(name) = body.expr_idx(*base) {
+                        if assigned.contains(&name.as_str().fold_lower()) {
+                            out.insert(*base);
+                        }
+                    } else {
+                        walk_expr(body, *base, assigned, out);
+                    }
+                } else {
+                    walk_expr(body, *callee, assigned, out);
+                }
+                // The call itself may mutate any module variable via re-entrant or sibling calls.
+                assigned.clear();
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                for &arg in args.iter() {
+                    walk_expr(body, arg, assigned, out);
+                }
+                walk_expr(body, *receiver, assigned, out);
+                assigned.clear();
+            }
+            Expr::New { args, .. } => {
+                for &arg in args.iter() {
+                    walk_expr(body, arg, assigned, out);
+                }
+                assigned.clear();
+            }
+            _ => {
+                crate::body::events::for_each_expr_child(body, expr_idx, &mut |child| {
+                    walk_expr(body, child, assigned, out);
+                });
+            }
+        }
+    }
+
+    for &stmt_idx in stmts {
+        match body.stmt_idx(stmt_idx) {
+            Stmt::Assign { target, value } => {
+                walk_expr(body, *value, assigned, out);
+                walk_expr(body, *target, assigned, out);
+                if let Expr::Path(name) = body.expr_idx(*target) {
+                    let key = name.as_str().fold_lower();
+                    if module_vars.contains(&key) {
+                        assigned.insert(key);
+                    }
+                }
+            }
+            Stmt::Expr(expr) => {
+                walk_expr(body, *expr, assigned, out);
+            }
+            Stmt::Return { value } | Stmt::Raise { value } => {
+                if let Some(expr) = value {
+                    walk_expr(body, *expr, assigned, out);
+                }
+                assigned.clear();
+            }
+            Stmt::VarDecl { .. } => {}
+            Stmt::If(_)
+            | Stmt::PreprocIf(_)
+            | Stmt::While { .. }
+            | Stmt::For { .. }
+            | Stmt::ForEach { .. }
+            | Stmt::Try { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Goto(_)
+            | Stmt::Label(_)
+            | Stmt::Execute { .. }
+            | Stmt::AddHandler { .. }
+            | Stmt::RemoveHandler { .. } => {
+                // Control-flow joins, labels, loops, or `Execute` invalidate straight-line
+                // definite-assignment guarantees for module-level variables.
+                assigned.clear();
+            }
+        }
+    }
+}
+
 enum BindingsStorage {
-    /// Body has no `#Если` directives: single O(1) lookup per call site.
+    /// Body has no `#Если` directives and no partial owner shadowing: single O(1) lookup.
     Flat(FxHashMap<String, Name>),
-    /// Body has `#Если` directives: branch-scoped resolution with per-scope deduplication.
+    /// Body has `#Если` directives or partial owner shadowing: branch-scoped resolution.
     Scoped {
         base_scope: PreprocScope,
-        entries: FxHashMap<String, Vec<ScopedAssign>>,
+        entries: FxHashMap<String, ScopedAssignMap>,
         expr_scopes: FxHashMap<ExprIdx, PreprocScope>,
     },
 }
@@ -440,13 +584,17 @@ enum BindingsStorage {
 /// or outer branch.
 pub(crate) struct CommonModuleBindings {
     storage: BindingsStorage,
+    /// Lowercased names of module-level `Перем` active in `method_env`. Reads of these
+    /// variables only resolve when the expression is in `assigned_module_var_exprs`.
+    active_module_vars: FxHashSet<String>,
+    assigned_module_var_exprs: FxHashSet<ExprIdx>,
 }
 
 impl CommonModuleBindings {
     pub(crate) fn for_body(
         body: &Body,
         method_env: EnvScope,
-        module_var_scopes: &[(String, EnvScope)],
+        module_var_scopes: &FxHashMap<String, EnvScope>,
     ) -> Self {
         Self::build(body, method_env, module_var_scopes, true)
     }
@@ -454,7 +602,7 @@ impl CommonModuleBindings {
     fn build(
         body: &Body,
         method_env: EnvScope,
-        module_var_scopes: &[(String, EnvScope)],
+        module_var_scopes: &FxHashMap<String, EnvScope>,
         record_exprs: bool,
     ) -> Self {
         let base_scope = PreprocScope::from_env(method_env);
@@ -465,32 +613,69 @@ impl CommonModuleBindings {
             assigns: Vec::new(),
             expr_scopes: FxHashMap::default(),
         };
-        scan_stmts(body, body.body_stmts_typed(), &base_scope, record_exprs, &mut scan);
+        scan_stmts(body, body.body_stmts_typed(), &base_scope, false, record_exprs, &mut scan);
 
         let param_shadows: FxHashSet<String> =
             body.params().map(|param| body.binding(param).name.as_str().fold_lower()).collect();
 
-        // Only parameters and loop variables are excluded on the LHS; module-level `Перем`
-        // only shadows library *owners* on the RHS and may still hold a module assigned in
-        // this body.
         let mut excluded: FxHashSet<String> = param_shadows.clone();
         excluded.extend(scan.loop_vars.iter().cloned());
 
-        let owner_is_shadowed = |owner: &Name, scope: &PreprocScope| -> bool {
+        // Compute the exact subset of `scope.env` where `owner` is shadowed (plus whether an
+        // unmodelled shadow overlaps `scope`), so a shadow restricted to e.g. `ThinClient`
+        // poisons only `ThinClient` while leaving `Server` intact.
+        let owner_shadow_env = |owner: &Name, scope: &PreprocScope| -> (EnvScope, bool) {
             let key = owner.as_str().fold_lower();
             if param_shadows.contains(&key) {
-                return true;
+                return (scope.env, true);
             }
-            if module_var_scopes
-                .iter()
-                .any(|(var_lower, var_env)| var_lower == &key && var_env.may_overlap(scope.env))
-            {
-                return true;
+            let mut shadowed = EnvScope::empty();
+            let mut unmodelled_shadow = false;
+            if let Some(&var_env) = module_var_scopes.get(&key) {
+                if var_env.may_overlap(scope.env) {
+                    shadowed = shadowed.union(var_env);
+                }
             }
-            scan.local_shadows
-                .get(&key)
-                .is_some_and(|scopes| scopes.iter().any(|shadow| shadow.may_overlap(scope)))
+            if let Some(scopes) = scan.local_shadows.get(&key) {
+                for s in scopes {
+                    if !s.may_overlap(scope) {
+                        continue;
+                    }
+                    if s.unmodelled_branches.is_empty() {
+                        shadowed = shadowed.union(s.env);
+                    } else {
+                        unmodelled_shadow = true;
+                        shadowed = shadowed.union(s.env);
+                    }
+                }
+            }
+            (shadowed, unmodelled_shadow)
         };
+
+        // Track module-level `Перем` variables that appear as LHS in this body so reads before
+        // their definite assignment (or after calls/branches) never inherit a future write.
+        let mut active_module_vars: FxHashSet<String> = FxHashSet::default();
+        if !module_var_scopes.is_empty() {
+            for (_, var, _, scope) in &scan.assigns {
+                let key = var.as_str().fold_lower();
+                if let Some(&var_env) = module_var_scopes.get(&key) {
+                    if var_env.may_overlap(scope.env) {
+                        active_module_vars.insert(key);
+                    }
+                }
+            }
+        }
+        let mut assigned_module_var_exprs: FxHashSet<ExprIdx> = FxHashSet::default();
+        if record_exprs && !active_module_vars.is_empty() {
+            let mut assigned = FxHashSet::default();
+            collect_definitely_assigned_module_var_exprs(
+                body,
+                body.body_stmts_typed(),
+                &active_module_vars,
+                &mut assigned,
+                &mut assigned_module_var_exprs,
+            );
+        }
 
         if !scan.has_preproc {
             enum FlatBinding {
@@ -507,7 +692,8 @@ impl CommonModuleBindings {
                     None
                 } else {
                     common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
-                        (!owner_is_shadowed(owner, &scope)).then_some(target)
+                        let (shadowed, unmodelled) = owner_shadow_env(owner, &scope);
+                        (!unmodelled && !shadowed.may_overlap(scope.env)).then_some(target)
                     })
                 };
                 match (acc.get(&key), resolved) {
@@ -533,33 +719,58 @@ impl CommonModuleBindings {
                     FlatBinding::Poisoned => None,
                 })
                 .collect();
-            return Self { storage: BindingsStorage::Flat(flat) };
+            return Self {
+                storage: BindingsStorage::Flat(flat),
+                active_module_vars,
+                assigned_module_var_exprs,
+            };
         }
 
-        let mut entries: FxHashMap<String, Vec<ScopedAssign>> = FxHashMap::default();
+        let mut entries: FxHashMap<String, ScopedAssignMap> = FxHashMap::default();
         for (indexed, var, value, scope) in scan.assigns {
             let key = var.as_str().fold_lower();
             if excluded.contains(&key) {
                 continue;
             }
-            let resolved = if indexed {
-                None
-            } else {
-                common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
-                    (!owner_is_shadowed(owner, &scope)).then_some(target)
-                })
+            let map = entries.entry(key).or_default();
+            if indexed {
+                insert_scoped_assign(map, scope, None);
+                continue;
+            }
+            let Some((owner, target)) = common_module_call_owner_and_target(body, value) else {
+                insert_scoped_assign(map, scope, None);
+                continue;
             };
-            push_scoped_assign(entries.entry(key).or_default(), scope, resolved);
+            let (shadowed, unmodelled) = owner_shadow_env(owner, &scope);
+            if unmodelled {
+                insert_scoped_assign(map, scope, None);
+            } else {
+                let shadowed_slice = scope.env.intersect(shadowed);
+                let unshadowed_slice = scope.env.without(shadowed);
+                if !shadowed_slice.is_dead() {
+                    insert_scoped_assign(map, scope.with_env(shadowed_slice), None);
+                }
+                if !unshadowed_slice.is_dead() {
+                    insert_scoped_assign(map, scope.with_env(unshadowed_slice), Some(target));
+                }
+            }
         }
 
         Self {
             storage: BindingsStorage::Scoped { base_scope, entries, expr_scopes: scan.expr_scopes },
+            active_module_vars,
+            assigned_module_var_exprs,
         }
     }
 
     /// Resolve `var_lower` at receiver expression `expr`, returning the unambiguously bound
     /// common module in `expr`'s preprocessor scope, if any.
     pub(crate) fn resolve(&self, expr: ExprIdx, var_lower: &str) -> Option<&Name> {
+        if self.active_module_vars.contains(var_lower)
+            && !self.assigned_module_var_exprs.contains(&expr)
+        {
+            return None;
+        }
         match &self.storage {
             BindingsStorage::Flat(map) => map.get(var_lower),
             BindingsStorage::Scoped { base_scope, entries, expr_scopes } => {
@@ -572,10 +783,11 @@ impl CommonModuleBindings {
 }
 
 /// Per-body map `var(lowercased) → common-module name` for bindings guaranteed across the
-/// whole body.
+/// whole detached body (assuming [`EnvScope::all`] because a detached [`Body`] does not
+/// carry any enclosing module-level `#Если` directive).
 ///
 /// Soundness is conservative — a variable binds to module `M` only when it unambiguously
-/// holds that module across every compilation of the body:
+/// holds that module across every modelled compilation environment:
 /// - **every** `Stmt::Assign` to it resolves to the same `M` through an unshadowed library
 ///   owner, and the assignments together cover all modelled compilation environments; any
 ///   other assignment (including an indexed write, a shadowed owner, or a different module)
@@ -585,7 +797,8 @@ impl CommonModuleBindings {
 /// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it to an element/counter
 ///   outside the `Stmt::Assign` channel).
 pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
-    let bindings = CommonModuleBindings::build(body, EnvScope::all(), &[], false);
+    let empty_module_vars = FxHashMap::default();
+    let bindings = CommonModuleBindings::build(body, EnvScope::all(), &empty_module_vars, false);
     match bindings.storage {
         BindingsStorage::Flat(map) => map,
         BindingsStorage::Scoped { base_scope, entries, .. } => entries
@@ -611,6 +824,33 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    fn resolved_call_receivers(src: &str) -> Vec<(String, String)> {
+        let parse = parser::parse(src);
+        let module_bodies = crate::ModuleBodies::from_parse(&parse);
+        let (key, lower_result) =
+            module_bodies.iter_lower_results().next().expect("one method body");
+        let body = lower_result.body();
+        let resolved = CommonModuleBindings::for_body(
+            body,
+            module_bodies.method_env_scope(key),
+            module_bodies.module_var_scopes(),
+        );
+        let mut out = Vec::new();
+        for (_, expr) in body.exprs_iter() {
+            if let Expr::Call { callee, .. } = expr {
+                if let Expr::Field { base, field } = body.expr_idx(*callee) {
+                    if let Expr::Path(name) = body.expr_idx(*base) {
+                        if let Some(module) = resolved.resolve(*base, &name.as_str().fold_lower()) {
+                            out.push((module.as_str().to_string(), field.as_str().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     #[test]
@@ -700,16 +940,22 @@ mod tests {
     }
 
     #[test]
-    fn shadow_in_overlapping_preproc_branch_blocks_binding() {
-        for src in [
+    fn shadow_in_overlapping_preproc_branch_blocks_binding_at_call_site() {
+        // Positive control: without `#If Client` shadowing `Common`, the call site inside
+        // `#If Server` resolves to `Utilities.Method`.
+        let unshadowed = resolved_call_receivers(
             "Procedure Test()\n\
              #If Server Then\n\
-                 Common = New Structure;\n\
+                 M = Common.CommonModule(\"Utilities\");\n\
+                 M.Method();\n\
              #EndIf\n\
-             M = Common.CommonModule(\"Utilities\");\n\
-             M.Method();\n\
              EndProcedure",
-            // File-mode thick client compiles both `Server` and `Client` simultaneously.
+        );
+        assert_eq!(unshadowed, vec![("Utilities".to_string(), "Method".to_string())]);
+
+        // File-mode thick client compiles both `Server` and `Client` simultaneously, so
+        // shadowing `Common` under `#If Client` blocks the call site under `#If Server`.
+        let overlapped = resolved_call_receivers(
             "Procedure Test()\n\
              #If Server Then\n\
                  M = Common.CommonModule(\"Utilities\");\n\
@@ -719,13 +965,25 @@ mod tests {
                  Common = New Structure;\n\
              #EndIf\n\
              EndProcedure",
-        ] {
-            let v = bindings(src);
-            assert!(
-                v.is_empty(),
-                "an overlapping preprocessor shadow must block binding, got {v:?} for:\n{src}"
-            );
-        }
+        );
+        assert!(
+            overlapped.is_empty(),
+            "overlapping Server/Client shadow must block call-site resolution, got {overlapped:?}"
+        );
+
+        // Disjoint `#If ThinClient` shadow does NOT block `#If Server`.
+        let disjoint = resolved_call_receivers(
+            "Procedure Test()\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Utilities\");\n\
+                 M.Method();\n\
+             #EndIf\n\
+             #If ThinClient Then\n\
+                 Common = New Structure;\n\
+             #EndIf\n\
+             EndProcedure",
+        );
+        assert_eq!(disjoint, vec![("Utilities".to_string(), "Method".to_string())]);
     }
 
     #[test]
