@@ -410,24 +410,8 @@ pub(crate) fn check_rollback_transaction_in_try(try_stmt: &SyntaxNode) -> Vec<Sy
 
         if let Some(body) = except_body {
             let stmts: Vec<_> = body.children().filter(is_executable_stmt).collect();
-            let first_global_call_idx = stmts.iter().position(|s| {
-                s.kind() == SyntaxKind::CALL_STMT
-                    && !s.descendants().any(|n| n.kind() == SyntaxKind::FIELD_EXPR)
-            });
-
-            for node in except.descendants() {
-                if is_global_rollback_transaction_call(&node) {
-                    let rollback_idx =
-                        stmts.iter().position(|s| s.text_range() == node.text_range());
-                    if let Some(idx) = rollback_idx {
-                        if let Some(first_idx) = first_global_call_idx {
-                            if idx != first_idx {
-                                violations.push(node);
-                            }
-                        }
-                    }
-                }
-            }
+            violations
+                .extend(stmts.into_iter().skip(1).filter(is_global_rollback_transaction_call));
         }
     }
 

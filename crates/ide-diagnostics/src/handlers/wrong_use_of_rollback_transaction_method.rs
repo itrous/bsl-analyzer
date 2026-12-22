@@ -77,6 +77,62 @@ mod tests {
     }
 
     #[test]
+    fn test_any_executable_statement_before_rollback() {
+        for before in [
+            // The example of the rule's own documentation.
+            r#"ЗаписьЖурналаРегистрации("Ошибка", УровеньЖурналаРегистрации.Ошибка,,, Текст);"#,
+            "Текст = ИнформацияОбОшибке();",
+            "ОбщегоНазначения.Записать(Текст);",
+            "Если Отказ Тогда Возврат; КонецЕсли;",
+        ] {
+            let code = format!(
+                r#"Процедура Тест()
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        {before}
+        ОтменитьТранзакцию();
+    КонецПопытки;
+КонецПроцедуры"#
+            );
+
+            check_diagnostics_snapshot_for(
+                &code,
+                DiagnosticCode::WrongUseOfRollbackTransactionMethod,
+                expect![[r#"
+                    WrongUseOfRollbackTransactionMethod @ 6:9..6:30
+                      message: Вызов 'ОтменитьТранзакцию'/'RollbackTransaction' должен находиться в блоке обработки исключений первым оператором
+                      severity: Critical"#]],
+            );
+        }
+    }
+
+    #[test]
+    fn test_comment_and_active_transaction_guard_are_silent() {
+        for allowed in [
+            "// Сначала откат\n        ОтменитьТранзакцию();",
+            "Если ТранзакцияАктивна() Тогда ОтменитьТранзакцию(); КонецЕсли;",
+        ] {
+            let code = format!(
+                r#"Процедура Тест()
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        {allowed}
+        ВызватьИсключение;
+    КонецПопытки;
+КонецПроцедуры"#
+            );
+
+            check_diagnostics_snapshot_for(
+                &code,
+                DiagnosticCode::WrongUseOfRollbackTransactionMethod,
+                expect![[r#""#]],
+            );
+        }
+    }
+
+    #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn test_outside_try_catch() {
         let code = r#"Процедура Тест()
