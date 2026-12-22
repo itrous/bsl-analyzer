@@ -272,9 +272,11 @@ async fn indexing_polling_smoke() {
             }
             drop(held);
             let expected = if malformed { "failed" } else { "ready" };
-            let done =
-                until(&workspace.server, |body| target(body, "semantic")["state"] == expected)
-                    .await;
+            let done = until(&workspace.server, |body| {
+                target(body, "semantic")["state"] == expected
+                    && target(body, "lexical")["state"] != "unknown"
+            })
+            .await;
             assert_eq!(target(&done, "lexical")["state"], "ready");
             assert!(target(&done, "semantic")["progress"].is_null());
             if !malformed {
@@ -315,7 +317,10 @@ async fn indexing_polling_smoke() {
                 assert_eq!(target(&fallback, "semantic")["state"], "ready");
                 assert_eq!(target(&fallback, "lexical")["state"], "ready");
                 assert!(target(&fallback, "semantic")["reason_code"].is_null());
-                assert_eq!(target(&status(&workspace.server).await, "semantic")["state"], "ready");
+                let settled =
+                    until(&workspace.server, |body| target(body, "lexical")["state"] != "unknown")
+                        .await;
+                assert_eq!(target(&settled, "semantic")["state"], "ready");
             }
         })
         .await
@@ -371,8 +376,28 @@ async fn indexing_observation_bounds() {
     assert_eq!(target(&body, "semantic")["reason_code"], "snapshot_unavailable");
     drop(held);
     let runtime = workspace.server.state.semantic_runtime();
-    let held = runtime.lock().unwrap();
-    let contended = serde_json::to_value(workspace.server.state.workspace_indexing()).unwrap();
+    // Wait out any background owner queued behind the 2-second engine hold above; drop
+    // `runtime` before sleeping so we never invert lock order with a holder of `engine`.
+    let contended = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let indexing = {
+                let _held = runtime.lock().unwrap();
+                serde_json::to_value(workspace.server.state.workspace_indexing()).unwrap()
+            };
+            let lexical = indexing["targets"]
+                .as_array()
+                .expect("indexing targets")
+                .iter()
+                .find(|target| target["kind"] == "lexical")
+                .expect("required target");
+            if lexical["state"] != "unknown" {
+                break indexing;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("uncontended engine snapshot while semantic_runtime is held");
     let contended_target = |kind: &str| {
         contended["targets"]
             .as_array()
@@ -387,7 +412,6 @@ async fn indexing_observation_bounds() {
     assert_eq!(contended_target("lexical")["state"], "ready");
     assert_eq!(contended_target("semantic")["state"], "unknown");
     assert!(contended_target("semantic")["progress"].is_null());
-    drop(held);
     for _ in 0..5 {
         let body = status(&workspace.server).await;
         let wire = body["indexing"].to_string();
@@ -407,7 +431,8 @@ async fn indexing_observation_bounds() {
         provider.url,
         workspace._dir.path().display()
     ));
-    let failed = status(&workspace.server).await;
+    let failed =
+        until(&workspace.server, |body| target(body, "lexical")["state"] != "unknown").await;
     assert_eq!(target(&failed, "semantic")["reason_code"], "native_failure");
     let wire = failed["indexing"].to_string();
     assert!(!wire.contains("fixture-secret"));
