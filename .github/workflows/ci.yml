@@ -48,10 +48,12 @@ jobs:
             select: "--lib --bins -- --skip state::overlay_ --skip state::bootstrap:: --skip state::embed:: --skip state::sync::"
           - shard: unit-b
             select: "--lib --bins -- state::overlay_ state::bootstrap:: state::embed:: state::sync::"
-          - shard: tests-a-m
-            select: "--test '[a-m]*'"
-          - shard: tests-n-z
-            select: "--test '[!a-m]*' --examples"
+          - shard: tests-a-g
+            select: "--test '[a-g]*'"
+          - shard: tests-h-r
+            select: "--test '[h-r]*'"
+          - shard: tests-s-z
+            select: "--test '[!a-r]*' --examples"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -361,7 +363,7 @@ jobs:
           list_tests bsl_search --workspace --lib -- lifecycle
           list_tests bsl_analyzer_app --workspace --bin bsl-analyzer-app -- workspace_cache_scope_ cli::logging
       - name: Named integration regressions exist
-        if: matrix.shard == 'tests-n-z'
+        if: matrix.shard == 'tests-s-z'
         shell: bash
         run: |
           set -euo pipefail
