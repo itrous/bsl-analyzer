@@ -1202,7 +1202,7 @@ fn extract_from_body(
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
     method_env: crate::common_module_ref::EnvScope,
-    module_var_scopes: &FxHashMap<String, crate::common_module_ref::EnvScope>,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -2914,7 +2914,7 @@ fn field_callee_to_edge(
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
                 let resolved_module =
-                    common_bindings.resolve(field_base, &module_name_lower).unwrap_or(module_name);
+                    common_bindings.resolve(field_base, module_name).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -3704,24 +3704,47 @@ mod tests {
 
     #[test]
     fn module_var_lhs_binds_only_after_definite_assignment() {
-        let after = parse_and_extract(
+        for src in [
             "Перем М;\n\
              Процедура Тест()\n\
                  М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
                  М.Метод();\n\
              КонецПроцедуры\n",
-        );
-        assert!(
-            after.call_edges.iter().any(|e| matches!(
-                &e.target,
-                CallTarget::QualifiedModule { module_name, method_name }
-                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
-            )),
-            "read immediately after straight-line assignment must bind: {:?}",
-            after.call_edges
-        );
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод(ПолучитьДанные());\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "expected ПривилегМодуль.Метод for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
 
-        let before = parse_and_extract(
+        for src in [
             "Var M;\n\
              Procedure Run()\n\
                  M.Save();\n\
@@ -3729,16 +3752,63 @@ mod tests {
              EndProcedure\n\
              M = Common.CommonModule(\"Files\");\n\
              Run();\n",
-        );
-        assert!(
-            !before.call_edges.iter().any(|e| matches!(
-                &e.target,
-                CallTarget::QualifiedModule { module_name, method_name }
-                    if module_name.as_str() == "Audit" && method_name.as_str() == "Save"
-            )),
-            "read of module var before assignment must not use future Audit binding: {:?}",
-            before.call_edges
-        );
+            "Var M;\n\
+             Function GetSink()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return New Array;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 GetSink().Add(M.Save());\n\
+             EndProcedure\n",
+            "Var M Export;\n\
+             Procedure Run()\n\
+                 Other = Common.CommonModule(\"Files\");\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ThisObject.M = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Procedure Run(P, Other)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 P = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Function SwitchModule()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = 1\n\
+             #If ThinClient Then\n\
+                     + 0\n\
+             #Else\n\
+                     + SwitchModule()\n\
+             #EndIf\n\
+                     + 1;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var A\u{03A3};\n\
+             Procedure Run()\n\
+                 a\u{03C3}.Save();\n\
+                 a\u{03C3} = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             A\u{03A3} = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Audit" && method_name.as_str() == "Save"
+                )),
+                "unexpected Audit.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
     }
 
     #[test]
@@ -3816,7 +3886,7 @@ mod tests {
     #[test]
     fn unicode_sigma_parameter_excludes_binding_consistently() {
         let summary = parse_and_extract(
-            "Процедура Тест(a\u{03C2})\n    A\u{03A3} = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n    a\u{03C2}.Очистить();\nКонецПроцедуры\n",
+            "Процедура Тест(a\u{03C3})\n    A\u{03A3} = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n    a\u{03C3}.Очистить();\nКонецПроцедуры\n",
         );
         assert!(
             !summary.call_edges.iter().any(|e| matches!(
@@ -3824,7 +3894,7 @@ mod tests {
                 CallTarget::QualifiedModule { module_name, method_name }
                     if module_name.as_str() == "Аудит" && method_name.as_str() == "Очистить"
             )),
-            "parameter matching by fold_lower must exclude binding: {:?}",
+            "parameter matching by NormName must exclude binding: {:?}",
             summary.call_edges
         );
     }

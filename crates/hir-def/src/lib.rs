@@ -560,8 +560,8 @@ pub struct ModuleBodies {
     all_diagnostics: Vec<(DefWithBodyId, BodyDiagnostic)>,
     diagnostic_spans: rustc_hash::FxHashMap<DefWithBodyId, (usize, usize)>,
     module_vars: Vec<ModuleVarDecl>,
-    /// Union of enclosing `#Если` scopes per lowercased (`fold_lower`) module-level `Перем`.
-    module_var_scopes: rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
+    /// Union of enclosing `#Если` scopes per `NormName` of module-level `Перем`.
+    module_var_scopes: rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
     /// Enclosing module-level `#Если` scope for methods wrapped in a file-level directive.
     method_env_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
     module_code: Option<Arc<body::LowerResult>>,
@@ -752,7 +752,7 @@ impl ModuleBodies {
 
     pub(crate) fn module_var_scopes(
         &self,
-    ) -> &rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope> {
+    ) -> &rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope> {
         &self.module_var_scopes
     }
 
@@ -781,12 +781,9 @@ impl ModuleBodies {
         for var in &self.module_vars {
             bytes += var.name.capacity();
         }
-        bytes += map_table_bytes::<String, crate::common_module_ref::EnvScope>(
+        bytes += map_table_bytes::<intern::NormName, crate::common_module_ref::EnvScope>(
             self.module_var_scopes.len(),
         );
-        for name in self.module_var_scopes.keys() {
-            bytes += name.capacity();
-        }
         bytes += map_table_bytes::<MethodOffset, crate::common_module_ref::EnvScope>(
             self.method_env_scopes.len(),
         );
@@ -885,7 +882,7 @@ pub fn lower_module_bodies(db: &dyn DefDatabase, module_id: ModuleId) -> ModuleB
 
 struct ModuleItemScopes {
     vars: Vec<ModuleVarDecl>,
-    var_scopes: rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
+    var_scopes: rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
     method_scopes: rustc_hash::FxHashMap<MethodOffset, crate::common_module_ref::EnvScope>,
 }
 
@@ -903,14 +900,11 @@ fn collect_module_vars_and_method_scopes(root: &syntax::SyntaxNode) -> ModuleIte
 }
 
 fn record_module_var_scope(
-    var_scopes: &mut rustc_hash::FxHashMap<String, crate::common_module_ref::EnvScope>,
-    name_lower: String,
+    var_scopes: &mut rustc_hash::FxHashMap<intern::NormName, crate::common_module_ref::EnvScope>,
+    key: intern::NormName,
     scope: crate::common_module_ref::EnvScope,
 ) {
-    var_scopes
-        .entry(name_lower)
-        .and_modify(|existing| *existing = existing.union(scope))
-        .or_insert(scope);
+    var_scopes.entry(key).and_modify(|existing| *existing = existing.union(scope)).or_insert(scope);
 }
 
 fn walk_module_children(
@@ -940,7 +934,11 @@ fn walk_module_item(
             let start = out.vars.len();
             collect_module_vars(node, &mut out.vars);
             for var in &out.vars[start..] {
-                record_module_var_scope(&mut out.var_scopes, var.name.fold_lower(), scope);
+                record_module_var_scope(
+                    &mut out.var_scopes,
+                    intern::NormName::intern(&var.name),
+                    scope,
+                );
             }
         }
         SyntaxKind::PRE_IF_DIR => {
