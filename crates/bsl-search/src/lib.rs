@@ -28,7 +28,7 @@ mod workspace_roots;
 pub mod worktree;
 
 pub use baseline_runtime::BaselineOverlaySearchService;
-pub use code_chunk::{Chunk, ChunkKind, Chunker};
+pub use code_chunk::{base_chunk_name, Chunk, ChunkKind, Chunker};
 
 /// blake3 of a file's bytes, as the skip hash the local index keys on (see
 /// `Store::file_hash`). Exposed so a fused producer in another crate records the SAME
