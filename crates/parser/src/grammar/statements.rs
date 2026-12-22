@@ -75,8 +75,30 @@ pub fn statement(p: &mut Parser) -> bool {
         _ => {
             if p.current().is_some() {
                 let m = p.start();
+                let errors = p.error_checkpoint();
+                let continues_reported = p.nothing_read_since_error();
+                // A bare constructor keeps its old reading: whether the platform
+                // takes `Новый Т();` as a statement is not decided here.
+                let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
+                p.watch_statement_chain();
                 expressions::expression(p);
-                m.complete(p, NodeKind::CallStmt);
+                let chain = p.take_statement_chain();
+                let is_call = chain.is_some_and(|c| c.ends_in_call && c.end == p.token_pos());
+                // An assignment target that is not a name is another owner's to judge,
+                // as it is for a name in `assignment_or_call`.
+                let is_assignment = chain.is_some_and(|c| c.before_eq);
+                // A statement is a call or `Ждать`. What an earlier error already
+                // named, or one raised inside the expression, is not named twice.
+                if is_await_or_new
+                    || is_call
+                    || is_assignment
+                    || continues_reported
+                    || p.has_error_since(errors)
+                {
+                    m.complete(p, NodeKind::CallStmt);
+                } else {
+                    p.error_custom_at_marker(m, "ожидался вызов или присваивание");
+                }
                 p.eat(T![Semicolon]);
             }
         }

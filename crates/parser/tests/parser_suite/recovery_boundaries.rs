@@ -237,6 +237,49 @@ fn valid_identifier_statements_do_not_enter_unknown_statement_recovery() {
     assert!(!parse.has_errors(), "{:?}", parse.errors());
 }
 
+/// Выражение, которое не кончается вызовом, оператором не бывает, и модуль с
+/// ним не компилируется. Лишняя `;` посреди выражения превращает его
+/// продолжение именно в такой оператор: без ошибки разбора потерянная часть
+/// строки не видна.
+#[test]
+fn an_expression_that_is_not_a_call_is_not_a_statement() {
+    let input = "Функция ТекстСообщения() Экспорт\n\tТекст = \"Первая часть \";\n\t+ \"вторая часть\";\n\tВозврат Текст;\nКонецФункции";
+    let parse = parser::parse(input);
+    let errors = parse.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let line = input[..usize::from(errors[0].range().start())].matches('\n').count() + 1;
+    assert_eq!(line, 3, "{errors:?}");
+    let return_stmts =
+        parse.syntax_node().descendants().filter(|n| n.kind() == SyntaxKind::RETURN_STMT).count();
+    assert_eq!(return_stmts, 1, "следующий оператор потерян");
+
+    for statement in ["1 + А;", "\"стр\";", "Истина;", "(А);", "-А;", "?(А, Б, 1);", "А[1];"]
+    {
+        let input = format!("Процедура П()\n\t{statement}\n\tА = 1;\nКонецПроцедуры");
+        assert_eq!(messages(&input, true), ["Ожидался вызов или присваивание"], "{statement}");
+        let assigns = parser::parse(&input)
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::ASSIGN_STMT)
+            .count();
+        assert_eq!(assigns, 1, "{statement}: следующий оператор потерян");
+    }
+}
+
+/// Хвост выражения, начало которого уже названо ошибкой, второй ошибки не даёт.
+#[test]
+fn the_tail_of_a_reported_statement_is_not_reported_again() {
+    let input = "Процедура П()\n\tА.Б + 1;\nКонецПроцедуры";
+    assert_eq!(messages(input, true), ["Ожидался вызов или присваивание"]);
+}
+
+/// Вызов, `Ждать` и конструктор остаются операторами, как и раньше.
+#[test]
+fn calls_and_await_stay_statements() {
+    let input = "Асинх Процедура П()\n\tА();\n\tА.Б();\n\tА[1].Б();\n\tЖдать А();\n\tЖдать Обещание;\n\tНовый ОписаниеОповещения(\"Ф\", ЭтотОбъект);\nКонецПроцедуры";
+    assert!(messages(input, true).is_empty(), "{:?}", messages(input, true));
+}
+
 // --- BSL: a block closer is not a recovery's to take ---------------------
 
 /// Nothing consumed the closer, and nothing claimed it was missing.
