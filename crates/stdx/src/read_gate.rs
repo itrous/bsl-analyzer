@@ -273,46 +273,88 @@ static EXPLICIT_ROOTS: LazyLock<RwLock<HashSet<PathBuf>>> =
 /// configuration can later stop covering it.
 static OWNED_ROOTS: LazyLock<RwLock<HashMap<(String, PathBuf), usize>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-type ThreadCancelHook = Box<dyn Fn() -> bool>;
+type ThreadCancelHook = std::rc::Rc<dyn Fn() -> bool>;
 
 thread_local! {
-    static THREAD_CANCEL: std::cell::RefCell<Option<ThreadCancelHook>> =
-        const { std::cell::RefCell::new(None) };
+    static THREAD_CANCEL: std::cell::RefCell<Vec<(u64, ThreadCancelHook)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_CANCEL_IDS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_THREAD_CANCEL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 pub struct ThreadCancelGuard {
-    previous: Option<ThreadCancelHook>,
+    id: u64,
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ThreadCancelGuard {
     fn drop(&mut self) {
-        THREAD_CANCEL.with(|slot| {
-            *slot.borrow_mut() = self.previous.take();
+        let id = self.id;
+        // Drop the removed closure outside the TLS borrow so captured values (including
+        // nested ThreadCancelGuards) can safely touch THREAD_CANCEL in their own Drop.
+        let removed = THREAD_CANCEL.with(|slot| {
+            let mut slots = slot.borrow_mut();
+            slots
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id)
+                .map(|index| slots.remove(index).1)
         });
+        drop(removed);
     }
 }
 
 /// Install a cancellation predicate consulted by blocking pause waits on this thread.
-/// The hook is thread-local so one caller's Salsa cancellation can never disturb
-/// unrelated readers or workers; the previous hook is restored on drop.
+/// Nested guards compose with logical OR so an inner Salsa cancellation hook never masks
+/// an outer worker or request cancellation hook; each guard removes its own registration on drop.
 pub fn with_thread_cancel(hook: impl Fn() -> bool + 'static) -> ThreadCancelGuard {
-    let previous = THREAD_CANCEL.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
-    ThreadCancelGuard { previous }
+    let id = NEXT_THREAD_CANCEL_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1));
+        id
+    });
+    THREAD_CANCEL.with(|slot| slot.borrow_mut().push((id, std::rc::Rc::new(hook))));
+    ThreadCancelGuard { id, _not_send: std::marker::PhantomData }
 }
 
 fn cancel_requested() -> bool {
-    let hook = THREAD_CANCEL.with(|slot| {
-        // Invoke outside the TLS borrow so the hook may itself inspect gate state.
-        slot.borrow_mut().take()
-    });
-    match hook {
-        Some(hook) => {
-            let result = hook();
-            THREAD_CANCEL.with(|slot| *slot.borrow_mut() = Some(hook));
-            result
+    struct ActiveGuard(u64);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            let id = self.0;
+            ACTIVE_CANCEL_IDS.with(|active| {
+                let mut active = active.borrow_mut();
+                if let Some(index) = active.iter().rposition(|entry| *entry == id) {
+                    active.remove(index);
+                }
+            });
         }
-        None => false,
     }
+
+    let hooks: Vec<(u64, ThreadCancelHook)> = THREAD_CANCEL.with(|slot| {
+        // Snapshot handles under a short shared borrow so hooks can unwind or drop
+        // guards reentrantly without losing outer registrations or reviving removed ones.
+        slot.borrow().iter().map(|(id, hook)| (*id, std::rc::Rc::clone(hook))).collect()
+    });
+    for (id, hook) in hooks {
+        let already_active = ACTIVE_CANCEL_IDS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&id) {
+                true
+            } else {
+                active.push(id);
+                false
+            }
+        });
+        if already_active {
+            continue;
+        }
+        let _active = ActiveGuard(id);
+        if hook() {
+            return true;
+        }
+    }
+    false
 }
 thread_local! {
     static THREAD_PATH_ALIASES: std::cell::RefCell<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
@@ -785,14 +827,22 @@ fn gates_for_paths(watched: &[&Path]) -> Vec<Arc<PauseGate>> {
     out
 }
 
-fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs::File>> {
+/// Open a file through a custom authority unless a pause is in force for any path in `watched`,
+/// checked fresh AFTER the open.
+///
+/// `Ok(None)` means a pause began (or was in force) and the handle has already been given back,
+/// so nothing is held.
+pub fn open_with_unless_paused(
+    watched: &[&Path],
+    open: impl FnOnce() -> io::Result<std::fs::File>,
+) -> io::Result<Option<std::fs::File>> {
     let gates = gates_for_paths(watched);
     // An already-known pause is refused without opening the file at all: the open handle itself
     // is what collides with the writer's exclusive open, not only the bytes read from it.
     if gates.iter().any(|gate| gate.deadline().is_some()) {
         return Ok(None);
     }
-    let opened = std::fs::File::open(primary);
+    let opened = open();
     let paused = gates.iter().any(|gate| gate.deadline_fresh().is_some());
     match (opened, paused) {
         // A missing path stays missing even if a pause appeared meanwhile: turning NotFound
@@ -804,6 +854,10 @@ fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs:
         (Ok(file), false) => Ok(Some(file)),
         (Err(error), false) => Err(error),
     }
+}
+
+fn open_watched(primary: &Path, watched: &[&Path]) -> io::Result<Option<std::fs::File>> {
+    open_with_unless_paused(watched, || std::fs::File::open(primary))
 }
 
 fn read_file(mut file: std::fs::File) -> io::Result<Vec<u8>> {
@@ -948,19 +1002,53 @@ pub fn read_to_string_aliased_until(
     }
 }
 
-/// [`open_settled`] for a canonical path with a walked spelling checked too.
-pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::fs::File> {
+/// Open a file through a custom authority, waiting for pauses covering any path in `watched`,
+/// and ending with `Ok(None)` as soon as `cancelled` or a thread cancel hook fires.
+pub fn open_with_until(
+    watched: &[&Path],
+    cancelled: &dyn Fn() -> bool,
+    mut open: impl FnMut() -> io::Result<std::fs::File>,
+) -> io::Result<Option<std::fs::File>> {
     loop {
-        if refuse_pause_requested(canonical) || refuse_pause_requested(walked) {
+        if cancelled() || cancel_requested() {
+            return Ok(None);
+        }
+        for path in watched {
+            if wait_until_open(path, cancelled) == Wait::Cancelled {
+                return Ok(None);
+            }
+        }
+        match open_with_unless_paused(watched, &mut open) {
+            Ok(Some(file)) => {
+                if cancelled() || cancel_requested() {
+                    return Ok(None);
+                }
+                return Ok(Some(file));
+            }
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Open a file through a custom authority, waiting for pauses covering any path in `watched`.
+pub fn open_with_settled(
+    watched: &[&Path],
+    mut open: impl FnMut() -> io::Result<std::fs::File>,
+) -> io::Result<std::fs::File> {
+    loop {
+        if watched.iter().any(|path| refuse_pause_requested(path)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source pause deferred"));
         }
-        if wait_until_open(canonical, &|| false) == Wait::Cancelled
-            || (walked != canonical && wait_until_open(walked, &|| false) == Wait::Cancelled)
-            || cancel_requested()
-        {
+        for path in watched {
+            if wait_until_open(path, &|| false) == Wait::Cancelled {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
+            }
+        }
+        if cancel_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "source read cancelled"));
         }
-        match open_watched(canonical, &[canonical, walked]) {
+        match open_with_unless_paused(watched, &mut open) {
             Ok(Some(file)) => return Ok(file),
             Ok(None) if REFUSE_PAUSE.with(std::cell::Cell::get) => {
                 note_pause_refusal();
@@ -970,6 +1058,11 @@ pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::
             Err(error) => return Err(error),
         }
     }
+}
+
+/// [`open_settled`] for a canonical path with a walked spelling checked too.
+pub fn open_aliased_settled(canonical: &Path, walked: &Path) -> io::Result<std::fs::File> {
+    open_with_settled(&[canonical, walked], || std::fs::File::open(canonical))
 }
 
 /// `std::fs::read_to_string` behind the pause gate; see [`read`].
@@ -3384,5 +3477,58 @@ mod tests {
         assert!(std::fs::metadata(&file).is_ok(), "a stat is fine");
         let error = std::fs::read(&file).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(32), "a read hits the sharing violation: {error}");
+    }
+
+    #[test]
+    fn nested_thread_cancel_survives_inner_unwind_and_non_lifo_drop() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let outer = with_thread_cancel(move || flag.load(Ordering::SeqCst));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = with_thread_cancel(|| -> bool { panic!("simulated salsa cancel") });
+            let _ = cancel_requested();
+        }));
+        assert!(caught.is_err());
+        assert!(!cancel_requested());
+        stop.store(true, Ordering::SeqCst);
+        assert!(cancel_requested(), "outer hook must survive inner hook unwind");
+
+        // Non-LIFO drop removes only its own registration.
+        let inner = with_thread_cancel(|| false);
+        drop(outer);
+        assert!(!cancel_requested(), "dropping outer must clear its own hook");
+        drop(inner);
+        assert!(!cancel_requested());
+
+        // Reentrant drop from inside a hook must not revive the removed guard.
+        let slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let other = std::rc::Rc::clone(&slot);
+        let a = with_thread_cancel(move || {
+            drop(other.take());
+            false
+        });
+        slot.set(Some(with_thread_cancel(|| true)));
+        let _ = cancel_requested();
+        drop(a);
+        assert!(!cancel_requested());
+
+        // Dropping a guard whose closure captures another guard must not re-borrow TLS.
+        let slot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let captured = std::rc::Rc::clone(&slot);
+        let outer = with_thread_cancel(move || {
+            let _ = &captured;
+            false
+        });
+        slot.set(Some(with_thread_cancel(|| true)));
+        drop(slot);
+        drop(outer);
+        assert!(!cancel_requested());
+
+        // A hook that re-enters read_gate on the same thread must not recurse into itself.
+        let _self_reentrant = with_thread_cancel(|| {
+            let _ = cancel_requested();
+            false
+        });
+        assert!(!cancel_requested());
     }
 }

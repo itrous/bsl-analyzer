@@ -22,6 +22,9 @@ use crate::{
     lsp::{PositionEncoding, Progress},
 };
 
+#[cfg(test)]
+mod worktree_tests;
+
 pub fn main_loop(connection: Connection) -> Result<()> {
     tracing::info!("BSL Analyzer LSP server starting");
 
@@ -1585,7 +1588,12 @@ fn refresh_shared_readiness(state: &mut GlobalState) -> bool {
                 state.shared_seed_queued =
                     !(state.shared_view_seeded && view.generation() == generation);
             }
-            state.vfs_done = state.shared_view_seeded;
+            state.vfs_done = state.shared_view_seeded
+                && (!state.analysis_host.is_worktree()
+                    || state
+                        .analysis_host
+                        .view()
+                        .is_some_and(|view| view.generation() == generation));
         }
         Some(mcp_server::WorkspaceReadiness::Frozen { generation, error }) => {
             if state.shared_configuration_error.as_ref() != Some(&error) {
@@ -1607,6 +1615,9 @@ fn refresh_shared_readiness(state: &mut GlobalState) -> bool {
             state.shared_seed_queued = false;
         }
         Some(mcp_server::WorkspaceReadiness::Failed(message)) => {
+            if state.analysis_host.is_worktree() {
+                state.shutdown_requested = true;
+            }
             state.show_error_message(message);
             state.vfs_done = false;
             state.shared_seed_queued = false;
@@ -1681,7 +1692,13 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
     match task {
         Task::DiskReadCompleted { epoch, task, cancelled } => {
             let read = state.try_disk_read().ok();
-            if read.as_ref().is_some_and(|read| read.epoch() == epoch && read.is_current()) {
+            let current_view = matches!(&*task, Task::SharedWorkspaceSeedReady { .. })
+                || state.analysis_host.view().is_none_or(|view| {
+                    state.analysis_host.accepts_worktree_generation(view.generation())
+                });
+            if current_view
+                && read.as_ref().is_some_and(|read| read.epoch() == epoch && read.is_current())
+            {
                 return handle_task(state, *task);
             }
             match &*cancelled {
@@ -1702,13 +1719,12 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
                     state.workspace_batch_token = None;
                     return Ok(());
                 }
-                Task::SharedWorkspaceSeedReady { epoch } => {
-                    if *epoch == state.shared_view_epoch {
-                        *state.shared_seed_snapshot.lock().unwrap_or_else(|p| p.into_inner()) =
-                            None;
-                        state.shared_seed_running = false;
-                        state.shared_seed_queued = true;
-                    }
+                Task::SharedWorkspaceSeedReady { .. } => {
+                    // A cancelled seed releases the one-per-session slot even when its
+                    // epoch was already replaced: the replacement view still owes a seed.
+                    *state.shared_seed_snapshot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    state.shared_seed_running = false;
+                    state.shared_seed_queued = true;
                     return Ok(());
                 }
                 Task::AnalysisScopeReady { generation, .. } => {
@@ -1765,7 +1781,9 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
                 let mut published = false;
                 let owner_had_no_snapshot = prepared.is_none();
                 if let Some((prepared_epoch, view)) = prepared {
-                    if prepared_epoch == epoch {
+                    if prepared_epoch == epoch
+                        && state.analysis_host.accepts_worktree_generation(view.generation())
+                    {
                         state.analysis_host.request_cancellation();
                         if let Some(current) = state.analysis_host.view_mut() {
                             if current.replace_from_prepared(view) {
@@ -2142,7 +2160,19 @@ fn handle_latency_request_finished(
 
     if matches!(&outcome, LatencyAttemptOutcome::Response(response) if response.error.is_none()) {
         if let Some(&(generation, revision)) = state.shared_request_stamps.get(&key.id) {
-            if generation != state.shared_request_generation {
+            if let Some(owner) = state.analysis_host.owner() {
+                if let Err(message) = owner.validate_worktree_read() {
+                    let response =
+                        Response::new_err(key.id.clone(), worktree_error_code(&message), message);
+                    finish_latency_request(state, &key, response);
+                    return Ok(());
+                }
+            }
+            if generation != state.shared_request_generation
+                || state.analysis_host.view().is_some_and(|view| {
+                    !state.analysis_host.accepts_worktree_generation(view.generation())
+                })
+            {
                 outcome = LatencyAttemptOutcome::Cancelled {
                     kind: salsa::Cancelled::PendingWrite,
                     revision,
@@ -2946,6 +2976,42 @@ fn handle_vfs_msg(
     Ok(())
 }
 
+fn worktree_error_code(message: &str) -> i32 {
+    if message == mcp_server::worktree::LOADING {
+        lsp_server::ErrorCode::ContentModified as i32
+    } else {
+        lsp_server::ErrorCode::RequestFailed as i32
+    }
+}
+
+/// Check the requested URI before an open-file ID or a filesystem alias can
+/// resolve it. A detached tab is read exclusively from its supplied buffer.
+fn validate_worktree_request(state: &GlobalState, request: &Request) -> Result<(), String> {
+    use lsp_types::request::Request as _;
+    let Some(owner) = state.analysis_host.owner() else {
+        return Ok(());
+    };
+    if request.method == Shutdown::METHOD {
+        return Ok(());
+    }
+    owner.validate_worktree_read()?;
+    if !owner.is_worktree() {
+        return Ok(());
+    }
+    let uri =
+        request.params.pointer("/textDocument/uri").or_else(|| request.params.pointer("/item/uri"));
+    if let Some(uri) =
+        uri.and_then(|uri| uri.as_str()).and_then(|uri| lsp_types::Url::parse(uri).ok())
+    {
+        if let Ok(path) = uri.to_file_path() {
+            if !state.mem_docs.contains(&uri) && !owner.permits_worktree_document(&path)? {
+                return Err("Document is outside the saved worktree".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_request(state: &mut GlobalState, req: Request) -> Result<()> {
     use lsp_types::request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
@@ -2957,6 +3023,12 @@ pub(crate) fn handle_request(state: &mut GlobalState, req: Request) -> Result<()
     };
 
     tracing::info!("INCOMING REQUEST: method={} id={:?}", req.method, req.id);
+
+    if let Err(message) = validate_worktree_request(state, &req) {
+        let code = worktree_error_code(&message);
+        state.respond(Response::new_err(req.id, code, message));
+        return Ok(());
+    }
 
     if crate::metadata_rename::runtime::is_request(&req.method) {
         return crate::metadata_rename::runtime::handle_request(state, req);
@@ -9933,7 +10005,9 @@ mod tests {
         };
         assert!(generation > 0, "the owner has a nonempty disk seed");
 
-        for event in ["workspace_changed", "seed_unavailable", "save", "close"] {
+        for event in
+            ["workspace_changed", "seed_unavailable", "stale_seed_cancelled", "save", "close"]
+        {
             let (sender, _receiver) = crossbeam_channel::unbounded();
             let mut state = GlobalState::new_shared(sender, owner.clone());
             apply_shared_project(&mut state, root.path().to_path_buf(), project.clone());
@@ -9969,6 +10043,24 @@ mod tests {
                     state.shared_seed_queued = false;
                     let epoch = state.shared_view_epoch;
                     handle_task(&mut state, Task::SharedWorkspaceSeedReady { epoch }).unwrap();
+                }
+                "stale_seed_cancelled" => {
+                    state.shared_seed_running = true;
+                    state.shared_seed_queued = false;
+                    let stale = state.shared_view_epoch;
+                    state.shared_view_epoch = stale.wrapping_add(1);
+                    handle_task(
+                        &mut state,
+                        Task::DiskReadCompleted {
+                            epoch: u64::MAX,
+                            task: Box::new(Task::SharedWorkspaceSeedReady { epoch: stale }),
+                            cancelled: Box::new(Task::SharedWorkspaceSeedReady { epoch: stale }),
+                        },
+                    )
+                    .unwrap();
+                    assert!(!state.shared_seed_running, "a stale cancelled seed released the slot");
+                    assert!(state.shared_seed_queued, "the replacing view still owes its seed");
+                    state.shared_view_epoch = stale;
                 }
                 "save" => {
                     crate::handlers::notification::handle_did_save(

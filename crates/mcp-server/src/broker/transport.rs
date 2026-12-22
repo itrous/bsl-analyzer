@@ -126,8 +126,61 @@ where
     result
 }
 
+/// Fixed, non-sensitive failure codes. Contexts may contain credentials, so no
+/// underlying deserialization error or path travels in the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AdmissionFailure {
+    InvalidContext = 1,
+    Binding = 2,
+    Capacity = 3,
+    Credentials = 4,
+}
+
+/// Complete the private exchange before forwarding either public protocol.
+pub async fn exchange_session_context<S>(io: &mut S, context: &[u8]) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        write_session_context(io, context).await?;
+        match io.read_u8().await? {
+            0 => Ok(()),
+            2 => anyhow::bail!(
+                "worktree binding, output path or workspace identity changed; reconnect"
+            ),
+            3 => anyhow::bail!("worktree_resource_exhausted: retry after another session closes"),
+            4 => anyhow::bail!("native connection or tool authorization rejected"),
+            _ => anyhow::bail!("shared broker rejected the private session context"),
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("shared broker session admission timed out"))?
+}
+
+pub(super) async fn admit_context<S, T>(
+    io: &mut S,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    admission: impl std::future::Future<Output = Result<T, AdmissionFailure>> + Send + 'static,
+) -> anyhow::Result<T>
+where
+    S: AsyncWrite + Unpin,
+    T: Send + 'static,
+{
+    // A client deadline drops the join handle. The check may still be in spawn_blocking
+    // and must keep its handshake slot until the worker has really finished.
+    let check = tokio::spawn(async move { (admission.await, slot) });
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (result, _slot) = check.await?;
+        io.write_u8(result.as_ref().err().map_or(0, |error| *error as u8)).await?;
+        io.flush().await?;
+        result.map_err(|_| anyhow::anyhow!("session rejected"))
+    })
+    .await?
+}
+
 /// Write session-only context as checked chunks. The receiver allocates only after
-/// validating the advertised total against the 1 MiB cap.
+/// validating the advertised total against the 8 MiB cap.
 pub async fn write_session_context<S>(io: &mut S, context: &[u8]) -> anyhow::Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -501,6 +554,111 @@ mod tests {
         client.flush().await.unwrap();
         assert_eq!(client.read_u8().await.unwrap(), 1);
         assert!(server_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_old_protocol_or_wrong_build_even_with_an_equal_digest() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = identity(&dir, 1);
+        let [scope, config, platform, build] = base.handshake_fingerprints();
+        for (version, build) in
+            [(SHARED_PROTOCOL_VERSION - 1, build), (SHARED_PROTOCOL_VERSION, [0; 32])]
+        {
+            let wire = WireHandshake {
+                version,
+                identity: base.digest(),
+                scope,
+                config,
+                platform,
+                build,
+                adapter: AdapterKind::Mcp,
+            };
+            let (mut client, mut server) = tokio::io::duplex(MAX_HANDSHAKE_BYTES);
+            write_bounded_record(
+                &mut client,
+                &serde_json::to_vec(&wire).unwrap(),
+                MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(server_handshake(&mut server, &SharedBackendKey::new(base.clone()))
+                .await
+                .is_err());
+            assert_eq!(client.read_u8().await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worktree_admission_bounds_both_sides_and_hides_public_data_on_failure() {
+        use AdmissionFailure::*;
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        for (failure, reason) in [
+            (Binding, "binding"),
+            (Capacity, "worktree_resource_exhausted"),
+            (Credentials, "authorization"),
+            (InvalidContext, "context"),
+        ] {
+            let (mut proxy, mut daemon) = tokio::io::duplex(64);
+            let caller = async {
+                exchange_session_context(&mut proxy, b"private").await?;
+                proxy.write_all(b"initialize").await?;
+                anyhow::Ok(())
+            };
+            let gate = async {
+                assert_eq!(read_session_context(&mut daemon).await.unwrap(), b"private");
+                assert!(admit_context(
+                    &mut daemon,
+                    slots.clone().try_acquire_owned().unwrap(),
+                    std::future::ready(Err::<(), _>(failure))
+                )
+                .await
+                .is_err());
+            };
+            let (result, _) = tokio::join!(caller, gate);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(reason) && !error.contains("initialize"), "{error}");
+            drop(proxy);
+            assert!(daemon.read_u8().await.is_err());
+        }
+        let (mut proxy, mut daemon) = tokio::io::duplex(64);
+        let request = exchange_session_context(&mut proxy, b"request");
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let stalled = async {
+            read_session_context(&mut daemon).await.unwrap();
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            admit_context(&mut daemon, slot, async move {
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap()
+                })
+                .await
+                .unwrap();
+                Ok(())
+            })
+            .await
+        };
+        let deadline = async {
+            running.await.unwrap();
+            tokio::time::advance(HANDSHAKE_TIMEOUT).await;
+        };
+        let (client, server, ()) = tokio::join!(request, stalled, deadline);
+        assert!(client.unwrap_err().to_string().contains("timed out"));
+        assert!(server.is_err());
+        assert!(
+            slots.clone().try_acquire_owned().is_err(),
+            "the timed-out check still occupies the only slot"
+        );
+        release.send(()).unwrap();
+        let _next = tokio::time::timeout(HANDSHAKE_TIMEOUT, slots.acquire())
+            .await
+            .expect("the next request can enter after the worker finishes")
+            .unwrap();
+
+        let (mut proxy, mut daemon) = tokio::io::duplex(5);
+        proxy.write_u8(0x20).await.unwrap();
+        proxy.write_u32(MAX_SESSION_CONTEXT_BYTES as u32 + 1).await.unwrap();
+        assert!(read_session_context(&mut daemon).await.unwrap_err().to_string().contains("8 MiB"));
     }
 
     #[tokio::test]

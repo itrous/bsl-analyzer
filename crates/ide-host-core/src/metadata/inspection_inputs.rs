@@ -29,7 +29,7 @@ pub(super) fn is_binary(path: &Path) -> bool {
     })
 }
 
-fn is_ordinary_binary(path: &Path) -> bool {
+pub(crate) fn is_ordinary_binary(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name.to_string_lossy().eq_ignore_ascii_case(ConventionalName::FormBin.canonical())
     })
@@ -64,7 +64,15 @@ pub(super) fn refresh_fingerprints(
                         .is_some_and(|companion| stdx_path_eq(changed, companion))
             });
             if touched || existing.is_none() {
-                let value = bsl_metadata::inspection_sources::binary_fingerprint(&path).ok();
+                let value = match base_db::SourceDatabase::disk_file_opener(db) {
+                    Some(opener) => bsl_metadata::inspection_sources::binary_fingerprint_with(
+                        &path,
+                        tree,
+                        |path| opener.open(path),
+                    ),
+                    None => bsl_metadata::inspection_sources::binary_fingerprint(&path),
+                }
+                .ok();
                 if let Some(index) = existing {
                     values[index].1 = value;
                 } else {

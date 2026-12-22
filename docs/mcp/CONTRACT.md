@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.8",
+  "contract_version": "3.9",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -154,6 +154,14 @@ uri: bsl-analyzer://contract
   прежних профилей не изменились. `document()` остаётся общим, а `tools/list`,
   инструкции и ресурсы — сессионными.
 
+- Контракт `3.9` добавляет `--worktree-extension` для LSP и workspace MCP,
+  а также `--worktree-vector-budget` для MCP. В [сессии с заменой](WORKTREE_EXTENSIONS.md)
+  запрашивайте `bsl-analyzer://contract` и `tools/list` по этому же соединению.
+  В нём `output_schema_version` для `search` равна `11` (поиск кода `10`,
+  статус `5`), для `graph` — `38`, `symbol_info` — `2`, `references` — `3`.
+  Проверяйте `origin` у элементов поиска и графа и `coverage` даже при пустом
+  результате. Идентификаторы методов сессии действуют до следующего поколения.
+  Обычные подключения и поиск справки сохраняют прежнюю форму ответов.
 - `tools` — то, что сервер отдаёт в `tools/list` при обычном запуске;
   `opt_in_tools` — то, что эта же сборка умеет, но отдаёт только по явному
   `mcp serve --enable-tool <имя>`. Читать их так: «сборка умеет» — объединение

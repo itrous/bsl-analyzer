@@ -679,3 +679,8 @@ pub(crate) fn notify_exhaustion_baseline_entries(
         diagnostic_fingerprint(module, "CodeOutOfRegion", "Процедура Зарегистрировать()", 7);
     vec![registered, phantom, entry(neighbour, "Процедура Считать() Экспорт", 0)]
 }
+
+pub(crate) fn while_resident_busy(state: &DiagnosticsState, f: impl FnOnce()) {
+    let _query = state.inner.lock();
+    f();
+}

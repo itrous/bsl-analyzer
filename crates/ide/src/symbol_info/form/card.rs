@@ -247,6 +247,7 @@ fn form_handler_card(
     let sigs = build_signature(db, resolved.file_id, &callee)?;
     let sig = sigs.first()?;
     let mut card = card_from_method_sig(db, symbol, sig, Some(form_container(resolved)), req);
+    card.definition_path = file_path(db, resolved.file_id);
     card.graph_id =
         form_handler_graph_id(db, resolved.file_id, &sig.name_russian, req.workspace_root.as_ref());
     Some(card)

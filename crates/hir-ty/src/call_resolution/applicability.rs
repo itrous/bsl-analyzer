@@ -186,6 +186,17 @@ fn classify_argument(
     }
 }
 
+/// Returns the declared parameter matched to `position`, respecting malformed variadic layouts.
+pub(crate) fn parameter_at_position(
+    signature: &CallSignature,
+    position: usize,
+) -> Option<&super::CallParam> {
+    match parameter_for_argument(signature, parameter_layout(signature), position) {
+        ArgumentParameter::Declared { index, .. } => signature.params.get(index),
+        ArgumentParameter::MissingMetadata => None,
+    }
+}
+
 fn parameter_for_argument(
     signature: &CallSignature,
     layout: ParameterLayout,

@@ -1083,12 +1083,22 @@ impl GlobalState {
     /// given in the client's spelling and in the canonical one a shared session keys
     /// the VFS by, so a symlink or case alias still matches the admitted file.
     fn client_named_excluded_paths(&self) -> HashSet<PathBuf> {
+        let owner = self.analysis_host.owner().cloned();
         self.client_named_excluded
             .iter()
             .filter_map(|u| u.to_file_path().ok())
             .flat_map(|path| {
                 let canonical = canonicalize_shared_path(&path);
-                [path, canonical]
+                // A worktree alias outside the view must stay detached by its own
+                // spelling; its canonical target may be an admitted project module.
+                if owner.as_ref().is_some_and(|owner| {
+                    owner.is_worktree()
+                        && owner.permits_worktree_document(&canonical).unwrap_or(false)
+                }) {
+                    vec![path]
+                } else {
+                    vec![path, canonical]
+                }
             })
             .collect()
     }
@@ -1423,33 +1433,31 @@ impl GlobalState {
 
         if let Some(owner) = self.analysis_host.owner().cloned() {
             let catalog = owner.catalog();
-            let path = canonicalize_shared_path(&path);
+            let path = if owner.permits_worktree_document(&path).unwrap_or(false) {
+                canonicalize_shared_path(&path)
+            } else if self.mem_docs.contains(url) && self.client_named_excluded.contains(url) {
+                // A detached tab holds only supplied text. Resolving its disk alias
+                // could overlay an admitted module with the same physical spelling.
+                path
+            } else {
+                return Err(anyhow!("Document is outside the saved worktree: {}", url));
+            };
             let canonical_id = catalog.intern_path(path.clone());
-            let mut catalog_files = catalog.files();
-            catalog_files.sort_by_key(|file| file.file_id);
             let mut vfs = self.vfs.write();
-            for file in catalog_files {
-                let vfs_path = VfsPath::new(file.path);
-                if let Some(existing) = vfs.file_id(&vfs_path) {
-                    if existing != file.file_id {
-                        return Err(anyhow!(
-                            "Shared VFS id mismatch for {:?}: local {}, owner {}",
-                            vfs_path,
-                            existing.0,
-                            file.file_id.0
-                        ));
-                    }
-                    continue;
-                }
-                let allocated = vfs.alloc_file_id(vfs_path);
-                if allocated != file.file_id {
-                    return Err(anyhow!(
-                        "Shared VFS allocation order mismatch: local {}, owner {}",
-                        allocated.0,
-                        file.file_id.0
-                    ));
-                }
+            let first = if owner.is_worktree() { vfs.num_file_ids() } else { 0 };
+            for (id, path) in catalog.allocated_paths_from(first) {
+                let local = vfs.alloc_file_id(path);
+                anyhow::ensure!(
+                    local == id,
+                    "Shared VFS allocation order mismatch: local {}, owner {}",
+                    local.0,
+                    id.0
+                );
             }
+            anyhow::ensure!(
+                vfs.file_id(&VfsPath::new(path)) == Some(canonical_id),
+                "Shared VFS document ID changed"
+            );
             return Ok(canonical_id);
         }
 

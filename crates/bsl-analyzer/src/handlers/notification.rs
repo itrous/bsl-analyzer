@@ -26,6 +26,12 @@ pub(crate) fn is_excluded_document(state: &GlobalState, uri: &Url) -> bool {
 
 /// Whether the exclusions cover the path of `uri`, whoever asked for it.
 fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
+    if let Some(owner) = state.analysis_host.owner().filter(|owner| owner.is_worktree()) {
+        // This document may still be opened as an editor-only detached buffer.
+        if uri.to_file_path().is_ok_and(|path| owner.permits_worktree_document(&path) != Ok(true)) {
+            return true;
+        }
+    }
     let project = state.project.clone().or_else(|| {
         state.analysis_host.owner().and_then(|owner| match owner.project() {
             mcp_server::WorkspaceRead::Ready(project) => Some(project),
@@ -450,7 +456,20 @@ pub fn handle_did_open(state: &mut GlobalState, params: DidOpenTextDocumentParam
 
     tracing::debug!("Document opened: {} (version {})", uri, version);
 
-    state.mem_docs.insert(uri.clone(), text.clone(), version);
+    let reservation = match state.analysis_host.owner().filter(|o| o.is_worktree()) {
+        Some(owner) => {
+            match owner.reserve_editor(crate::mem_docs::document_bytes(&uri, text.capacity())) {
+                Ok(charge) => charge,
+                Err(error) => {
+                    state.show_error_message(error.to_string());
+                    state.shutdown_requested = true;
+                    return Ok(());
+                }
+            }
+        }
+        None => None,
+    };
+    state.mem_docs.insert_reserved(uri.clone(), text.clone(), version, reservation);
 
     // `exclude` keeps a directory out of the index; it does not refuse a buffer the
     // client opened. Only this one file is admitted: nothing walks its directory.
@@ -633,13 +652,37 @@ pub fn handle_did_change(
         params.content_changes.len()
     );
 
-    if let Err(err) = state.mem_docs.update_versioned(
+    let reservation = match state.analysis_host.owner().filter(|o| o.is_worktree()) {
+        Some(owner) => {
+            if state.mem_docs.get_version(&uri).is_none_or(|current| version <= current) {
+                return Ok(());
+            }
+            match owner.reserve_editor(state.mem_docs.edit_bytes(&uri, &params.content_changes)) {
+                Ok(charge) => charge,
+                Err(error) => {
+                    state.show_error_message(error.to_string());
+                    state.shutdown_requested = true;
+                    return Ok(());
+                }
+            }
+        }
+        None => None,
+    };
+    if let Err(err) = state.mem_docs.apply_changes(
         &uri,
         params.content_changes,
         state.position_encoding,
-        version,
+        Some(version),
+        reservation,
     ) {
         tracing::error!(%uri, error = %err, encoding = ?state.position_encoding, "didChange edit rejected");
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::OutOfMemory)
+        {
+            state.show_error_message(err.to_string());
+            state.shutdown_requested = true;
+        }
         return Ok(());
     }
 
@@ -758,10 +801,7 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
         state.mem_docs.remove(&uri);
         state.client_named_excluded.remove(&uri);
         state.scope_dirty_docs.remove(&uri);
-        if let Some(token) = state.diagnostics_tokens.remove(&uri) {
-            token.cancel();
-        }
-        *state.diagnostics_generation.entry(uri.clone()).or_default() += 1;
+        withdraw_document_diagnostics(state, &uri);
         let file_id = state.open_file_uri_ids.get(&uri).copied().or_else(|| {
             uri.to_file_path()
                 .ok()
@@ -794,6 +834,49 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
     if is_excluded_document(state, &uri) {
         state.scope_dirty_docs.remove(&uri);
         withdraw_document_diagnostics(state, &uri);
+        if let Ok(file_id) = crate::lsp::file_id(state, &uri) {
+            if state.open_files.contains(&file_id) {
+                if let Some(token) = state.preload_tokens.remove(&file_id) {
+                    token.cancel();
+                }
+                let held_elsewhere = state
+                    .open_file_uri_ids
+                    .iter()
+                    .filter(|(other, id)| {
+                        **id == file_id && **other != uri && state.mem_docs.contains(other)
+                    })
+                    .map(|(other, _)| other)
+                    .min()
+                    .and_then(|other| state.mem_docs.get(other))
+                    .map(|text| Arc::<str>::from(text.as_str()));
+                if let Some(text) = held_elsewhere {
+                    if let Some(view) = state.analysis_host.view_mut() {
+                        view.change(file_id, Arc::clone(&text));
+                    }
+                    let path = state.vfs.read().file_path(file_id).clone();
+                    state.vfs.write().set_file_contents(path, Some(text));
+                    if state.analysis_host.owner().is_none() {
+                        state.process_changes(!state.vfs_done);
+                    } else {
+                        let _ = state.vfs.write().take_changes();
+                        state.mark_shared_buffers_changed();
+                    }
+                } else {
+                    state.open_files.remove(&file_id);
+                    if let Some(view) = state.analysis_host.view_mut() {
+                        view.close(file_id);
+                    }
+                    let path = state.vfs.read().file_path(file_id).clone();
+                    state.vfs.write().set_file_contents(path, None);
+                    if state.analysis_host.owner().is_none() {
+                        state.process_changes(!state.vfs_done);
+                    } else {
+                        let _ = state.vfs.write().take_changes();
+                        state.mark_shared_view_changed();
+                    }
+                }
+            }
+        }
         state.mem_docs.remove(&uri);
         state.open_file_uri_ids.remove(&uri);
         return Ok(());
@@ -857,7 +940,9 @@ pub fn handle_did_close(state: &mut GlobalState, params: DidCloseTextDocumentPar
                         }
                     }
                 }
-                owner.request_update();
+                if !owner.is_worktree() {
+                    owner.request_update();
+                }
             }
             let mut vfs = state.vfs.write();
             vfs.set_file_contents(vfs::VfsPath::new(path), None);
@@ -981,6 +1066,18 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
     let uri = params.text_document.uri;
 
     let Ok(_disk_read) = state.prepare_disk_read() else {
+        if let Some(owner) = state.analysis_host.owner() {
+            if owner.is_worktree() {
+                if let Ok(path) = uri.to_file_path() {
+                    if !project_model::is_bsl_source_path(&path)
+                        || owner.permits_worktree_document(&path).unwrap_or(false)
+                    {
+                        owner.notify_changed_path(&path);
+                    }
+                }
+            }
+        }
+        state.scope_dirty_docs.remove(&uri);
         state.metadata_rename.buffers_deferred = true;
         state.enqueue_pending_diagnostics(uri);
         state.request_scope_rebuild();
@@ -989,14 +1086,26 @@ pub fn handle_did_save(state: &mut GlobalState, params: DidSaveTextDocumentParam
 
     if let Some(owner) = state.analysis_host.owner().cloned() {
         let refreshed = uri.to_file_path().ok().is_some_and(|path| {
-            let notified = owner.notify_changed_path(&path);
+            if owner.is_worktree()
+                && project_model::is_bsl_source_path(&path)
+                && !owner.permits_worktree_document(&path).unwrap_or(false)
+            {
+                return true;
+            }
             if project_model::is_bsl_source_path(&path) {
+                if owner.is_worktree() {
+                    return matches!(
+                        owner.refresh_saved_path(&path),
+                        mcp_server::WorkspaceRead::Ready(_) | mcp_server::WorkspaceRead::Busy
+                    );
+                }
+                owner.notify_changed_path(&path);
                 matches!(owner.refresh_saved_path(&path), mcp_server::WorkspaceRead::Ready(_))
             } else {
-                notified
+                owner.notify_changed_path(&path)
             }
         });
-        if !refreshed {
+        if !refreshed && !owner.is_worktree() {
             owner.request_update();
         }
         if state.shared_view_seeded && state.analysis_host.catch_up() {

@@ -1,3 +1,5 @@
+mod worktree;
+
 use crate::document::Document;
 use crate::domain::SourceSpan;
 use crate::error::SearchError;

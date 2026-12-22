@@ -25,6 +25,7 @@ syntax.workspace = true
 profile.workspace = true
 intern.workspace = true
 line-index.workspace = true
+hir.workspace = true
 ide.workspace = true
 base-db.workspace = true
 vcs.workspace = true
@@ -102,7 +103,6 @@ windows-sys = { version = "0.61", features = [
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [dev-dependencies]
-hir.workspace = true
 bsl-search = { workspace = true, features = ["test-seams"] }
 # Paused time keeps the task-finishing grace independent of blocking-thread scheduling.
 tokio = { version = "1", features = ["test-util"] }

@@ -105,6 +105,7 @@ pub struct RootDatabaseImpl {
     prepared_metadata_inputs: bool,
 
     files: Files,
+    disk_file_opener: Option<Arc<dyn base_db::DiskFileOpener>>,
     frozen_file_content: Arc<OnceLock<Arc<base_db::FrozenFileContentSnapshot>>>,
 
     /// Per-config-root revision inputs, keyed by the canonical root path. Shared
@@ -211,6 +212,7 @@ impl ReferenceSnapshot<'_> {
         );
         let mut db =
             RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
+        db.disk_file_opener.clone_from(&source.disk_file_opener);
         db.set_frozen_file_content(Arc::clone(&self.content));
         db.set_graph_config_cache(Arc::clone(&self.cache));
         for (root_id, root) in &self.roots {
@@ -270,6 +272,7 @@ impl Clone for RootDatabaseImpl {
             panic_revision: Arc::clone(&self.panic_revision),
             prepared_metadata_inputs: self.prepared_metadata_inputs,
             files: self.files.clone(),
+            disk_file_opener: self.disk_file_opener.clone(),
             frozen_file_content: Arc::clone(&self.frozen_file_content),
             config_revisions: Arc::clone(&self.config_revisions),
             metadata_listings: Arc::clone(&self.metadata_listings),
@@ -350,6 +353,11 @@ impl RootDatabaseImpl {
         self.prepared_metadata_inputs = true;
     }
 
+    /// Install the source reader before publishing or querying this fresh storage.
+    pub fn set_disk_file_opener(&mut self, opener: Arc<dyn base_db::DiskFileOpener>) {
+        self.disk_file_opener = Some(opener);
+    }
+
     /// Record the walked spelling of one canonical disk path on the frozen source view.
     pub fn record_disk_alias(&self, canonical: &Path, walked: &Path) {
         if let Some(snapshot) = self.frozen_file_content.get() {
@@ -378,7 +386,6 @@ impl RootDatabaseImpl {
     pub fn derived_disk_alias(&self, canonical: &Path) -> Option<PathBuf> {
         self.frozen_file_content.get().and_then(|snapshot| snapshot.derived_disk_alias(canonical))
     }
-
     /// Attach immutable file revisions and overlays for lazy batch reads.
     pub fn set_frozen_file_content(&mut self, snapshot: Arc<base_db::FrozenFileContentSnapshot>) {
         assert!(
@@ -423,6 +430,7 @@ impl RootDatabaseImpl {
             panic_revision: Arc::new(Mutex::new(None)),
             prepared_metadata_inputs: false,
             files: Files::new(),
+            disk_file_opener: None,
             frozen_file_content: Arc::new(OnceLock::new()),
             config_revisions: Arc::new(DashMap::default()),
             metadata_listings: Arc::new(DashMap::default()),
@@ -2838,7 +2846,9 @@ impl RootDatabaseImpl {
             tracing::debug!("workspace load incomplete; whole-config load gated to empty");
             return Arc::new(bsl_metadata::Configuration::new("Configuration"));
         }
-        if self.prepared_metadata_inputs && self.graph_config_cache.is_none() {
+        if self.prepared_metadata_inputs
+            && (self.graph_config_cache.is_none() || self.disk_file_opener.is_some())
+        {
             let root = path_input.path(self);
             if let Some(listing) = self.metadata_listing(root) {
                 return metadata::load_configuration_from_prepared_inputs(
@@ -3508,6 +3518,10 @@ impl salsa::Database for RootDatabaseImpl {}
 
 #[salsa::db]
 impl SourceDatabase for RootDatabaseImpl {
+    fn disk_file_opener(&self) -> Option<&Arc<dyn base_db::DiskFileOpener>> {
+        self.disk_file_opener.as_ref()
+    }
+
     fn file_text_input(&self, file_id: FileId) -> base_db::FileTextInput {
         self.files.file_text(file_id)
     }

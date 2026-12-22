@@ -323,6 +323,9 @@ pub(super) struct Inner {
 /// Handle to the workspace diagnostics database. Cheap to clone (shared `Arc`s).
 #[derive(Clone)]
 pub(crate) struct DiagnosticsState {
+    /// Only the connection owns this view. The worker keeps a weak reference.
+    pub(crate) worktree: Option<Arc<crate::worktree::View>>,
+    pub(crate) worktree_alias: Option<Arc<crate::worktree::Alias>>,
     pub(crate) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<ide::FairMutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
@@ -652,6 +655,9 @@ impl DiagnosticsState {
         &self,
         writer: &ide_host_core::WorkspaceDiskWrite,
     ) -> Result<ide_host_core::WorkspaceSnapshot, String> {
+        if self.worktree.is_some() {
+            return Err("worktree views do not own filesystem transactions".to_owned());
+        }
         if !writer.is_for(&self.disk_gate) {
             return Err("filesystem transaction belongs to another workspace".to_owned());
         }
@@ -821,6 +827,8 @@ impl DiagnosticsState {
 
     fn with_status(status: DiagnosticsStatus, workspace_root: Option<PathBuf>) -> Self {
         Self {
+            worktree: None,
+            worktree_alias: None,
             disk_gate: Default::default(),
             inner: Arc::new(ide::FairMutex::new(Inner {
                 status,
@@ -1022,6 +1030,9 @@ impl DiagnosticsState {
     /// The loader's handle comes back when this call started a build: joining it waits for
     /// publication or for a superseded attempt to discard its outcome, without polling status.
     pub(crate) fn ensure_loading(&self) -> Option<std::thread::JoinHandle<()>> {
+        if self.worktree.is_some() {
+            return None;
+        }
         self.workspace_root.as_ref()?;
         let attempt = {
             let mut inner = lock_inner(&self.inner);
@@ -1155,6 +1166,15 @@ impl DiagnosticsState {
         // same mutex and it is non-reentrant. A full rebuild runs off-thread and this
         // read serves the current (stale) resident meanwhile. After `poll_drift`, the
         // generation read under the lock matches the resident content `f` will query.
+        if let Some(view) = &self.worktree {
+            if let Err(message) = view.validate_read() {
+                return if message == crate::worktree::LOADING {
+                    ResidentOutcome::Loading
+                } else {
+                    ResidentOutcome::Failed(message)
+                };
+            }
+        }
         if self.lite_fresh_read {
             // Drop only the previous walk's snapshot so the poll below observes saved
             // bytes immediately; the shared interval still paces hole retries.
@@ -1181,7 +1201,8 @@ impl DiagnosticsState {
             &self.change_hub,
             Some(hub) if matches!(hub.health_for(cursor), Health::Healthy)
         );
-        let scan = if matches!(self.status(), DiagnosticsStatus::Ready { .. })
+        let scan = if self.worktree.is_none()
+            && matches!(self.status(), DiagnosticsStatus::Ready { .. })
             && !hub_healthy
             && !self.drift_deferred.load(Ordering::SeqCst)
         {
@@ -1291,6 +1312,10 @@ impl DiagnosticsState {
     /// Peak RAM is bounded: the new db is built, then swapped under the write lock and
     /// the old one dropped — the brief overlap is the price of a structural change.
     pub(super) fn kick_full_reload(&self) {
+        if let Some(view) = &self.worktree {
+            view.rescan();
+            return;
+        }
         if self.freeze_if_invalid_or_frozen() {
             return;
         }
@@ -1746,26 +1771,6 @@ impl DiagnosticsState {
         // `ProjectSnapshot` already registers canonical roots, matching the
         // canonical `.bsl` universe the scan produces.
         let configs = snapshot.configs.clone();
-        let diagnostics = project.diagnostics_rules_json();
-        let mut config = ide::DiagnosticsConfig::from_project_file(
-            &diagnostics,
-            project.config.output.resolve_locale().unwrap_or_default(),
-            project.config.config_file_path(),
-        );
-        // `[analysis].diff_base`: restrict diagnostics to the vendor diff. Computed
-        // synchronously — the resident build is already the heavy bootstrap phase —
-        // and refreshed on body drift so the filter tracks the working copy.
-        let diff_base = project.config.analysis.diff_base.clone();
-        let mut scope_identity = None;
-        if let Some(base) = diff_base.as_deref() {
-            let (scope, identity) = super::resident::build_scope(root, base);
-            config.scope = scope;
-            scope_identity = identity;
-        }
-        // `[analysis].ignored_authors`: blame-backed line filter, pinned to the
-        // current HEAD; the drift poll rebuilds it when the refs move.
-        let ignored_authors = project.config.analysis.ignored_authors.clone();
-        let author_filter = super::resident::build_author_filter(root, &ignored_authors);
         let vfs = ResidentVfs(catalog.clone());
         let mut file_set = vfs::file_set::FileSet::new();
         let mut shared_files = Vec::with_capacity(files.len());
@@ -1834,30 +1839,16 @@ impl DiagnosticsState {
         let config_fp = config_identity(config_files_fp, &snapshot.configs);
 
         let topology = snapshot.portable_topology;
-        let diagnostics_baseline =
-            ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
+        let backend = ide_host_core::WorkspaceBackend::from_database_with_catalog(db, catalog);
         Ok(ResidentBuild {
-            resident: DiagnosticsResident {
+            resident: Self::resident_from_backend(
+                project,
+                workspace_roots,
                 dependency_fingerprint,
-                db: ide_host_core::WorkspaceBackend::from_database_with_catalog(db, catalog),
-                #[cfg(test)]
-                read_trims: 0,
-                sweep_pool: std::sync::OnceLock::new(),
-                vfs,
+                backend,
                 by_path,
                 holes,
-                config,
-                workspace_root: root.to_path_buf(),
-                workspace_roots,
-                diff_base,
-                scope_identity,
-                ignored_authors,
-                author_filter,
-                diagnostics_baseline,
-                project,
-                module_members_warm_gen: None,
-                name_indexes_warm_gen: None,
-            },
+            ),
             stats,
             config_fp,
             scan_roots: snapshot.scan_roots,
@@ -1867,6 +1858,61 @@ impl DiagnosticsState {
             scan_clean,
             metadata_targets,
         })
+    }
+
+    pub(super) fn resident_from_backend(
+        project: project_model::Project,
+        workspace_roots: bsl_search::WorkspaceRoots,
+        dependency_fingerprint: Option<[u8; 32]>,
+        db: ide_host_core::WorkspaceBackend,
+        by_path: HashMap<String, vfs::FileId>,
+        holes: HashMap<String, HoleOrigin>,
+    ) -> DiagnosticsResident {
+        let root = &project.root;
+        let self_catalog = db.catalog();
+        let diagnostics = project.diagnostics_rules_json();
+        let mut config = ide::DiagnosticsConfig::from_project_file(
+            &diagnostics,
+            project.config.output.resolve_locale().unwrap_or_default(),
+            project.config.config_file_path(),
+        );
+        // `[analysis].diff_base`: restrict diagnostics to the vendor diff. Computed
+        // synchronously — the resident build is already the heavy bootstrap phase —
+        // and refreshed on body drift so the filter tracks the working copy.
+        let diff_base = project.config.analysis.diff_base.clone();
+        let mut scope_identity = None;
+        if let Some(base) = diff_base.as_deref() {
+            let (scope, identity) = super::resident::build_scope(root, base);
+            config.scope = scope;
+            scope_identity = identity;
+        }
+        // `[analysis].ignored_authors`: blame-backed line filter, pinned to the
+        // current HEAD; the drift poll rebuilds it when the refs move.
+        let ignored_authors = project.config.analysis.ignored_authors.clone();
+        let author_filter = super::resident::build_author_filter(root, &ignored_authors);
+        let diagnostics_baseline =
+            ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
+        DiagnosticsResident {
+            dependency_fingerprint,
+            db,
+            #[cfg(test)]
+            read_trims: 0,
+            sweep_pool: std::sync::OnceLock::new(),
+            vfs: ResidentVfs(self_catalog),
+            by_path,
+            holes,
+            config,
+            workspace_root: root.to_path_buf(),
+            workspace_roots,
+            diff_base,
+            scope_identity,
+            ignored_authors,
+            author_filter,
+            diagnostics_baseline,
+            project,
+            module_members_warm_gen: None,
+            name_indexes_warm_gen: None,
+        }
     }
 
     fn hold_shared_test_gate(variable: &str) {

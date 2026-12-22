@@ -222,6 +222,45 @@ impl PgGraphBackend {
         }
     }
 
+    /// The local overlay masks base rows before they can be offered as a verified
+    /// contribution to another workspace. Its own reprojected rows lack a paired file
+    /// digest, so this path only lends immutable rows from the selected snapshot.
+    fn hashed_methods(
+        &self,
+        query: &str,
+        exact_id: bool,
+        mut visit: impl FnMut(StoredNode, [u8; 32]),
+    ) -> anyhow::Result<()> {
+        self.adapter
+            .visit_hashed_methods(&self.snapshot.snapshot_id, query, exact_id, |row, hash| {
+                if !self.overlay.is_pg_node_masked(&row) {
+                    visit(pg_record_to_stored(row), hash);
+                }
+            })
+            .map_err(|error| anyhow::anyhow!("reading verified graph methods: {error}"))
+    }
+
+    pub(crate) fn worktree_method(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(StoredNode, Vec<u8>)>> {
+        let mut result = None;
+        self.hashed_methods(id, true, |row, hash| result = Some((row, hash.to_vec())))?;
+        Ok(result)
+    }
+
+    pub(crate) fn visit_worktree_methods(
+        &self,
+        query: &str,
+        mut visit: impl FnMut(&str, FileKey, &[u8]),
+    ) -> anyhow::Result<()> {
+        self.hashed_methods(query, false, |row, hash| {
+            if let Some(key) = row.file {
+                visit(&row.id, key, &hash);
+            }
+        })
+    }
+
     pub(crate) fn fetch_nodes_batch(
         &self,
         ids: &[String],

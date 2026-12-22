@@ -242,8 +242,17 @@ enum NarrowValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct VarSnapshot {
+    narrowed: FxHashMap<Name, NarrowValue>,
+    not_undefined: FxHashSet<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NarrowState {
     narrowed: FxHashMap<Name, NarrowValue>,
+    /// Orthogonal must-analysis: folded variable names proven `<> Неопределено` along every
+    /// executable path since the last possible write/rebind. Joined by set intersection.
+    not_undefined: FxHashSet<Name>,
     pending_guard: Option<Guard>,
     /// Branch decision set on a `CfgVertex::PreprocCondition` for the active compilation
     /// environment class: `Some(true)` prunes `FalseBranch`, `Some(false)` prunes `TrueBranch`.
@@ -256,10 +265,10 @@ pub struct NarrowState {
     /// State accumulated from points in the current vertex that may actually raise an
     /// exception (before any direct assignment completes, skipping non-raising assignments).
     /// Consumed by `transfer_edge(CfgEdgeType::Exception)` and cleared on every edge.
-    exceptional: Option<FxHashMap<Name, NarrowValue>>,
+    exceptional: Option<VarSnapshot>,
     /// State before binding the loop variable at a `Для Каждого` header: carried along the
     /// `FalseBranch` exit when the collection yields no further element. Cleared on every edge.
-    skipped: Option<FxHashMap<Name, NarrowValue>>,
+    skipped: Option<VarSnapshot>,
 }
 
 impl NarrowState {
@@ -368,11 +377,31 @@ fn join_narrow_values(a: Option<&NarrowValue>, b: Option<&NarrowValue>) -> Optio
     }
 }
 
+fn intersect_name_sets(a: &FxHashSet<Name>, b: &FxHashSet<Name>) -> FxHashSet<Name> {
+    if a.len() <= b.len() {
+        a.iter().filter(|k| b.contains(*k)).cloned().collect()
+    } else {
+        b.iter().filter(|k| a.contains(*k)).cloned().collect()
+    }
+}
+
+fn merge_snapshots(
+    prev: &VarSnapshot,
+    narrowed: &FxHashMap<Name, NarrowValue>,
+    not_undefined: &FxHashSet<Name>,
+) -> VarSnapshot {
+    VarSnapshot {
+        narrowed: merge_narrow_maps(&prev.narrowed, narrowed),
+        not_undefined: intersect_name_sets(&prev.not_undefined, not_undefined),
+    }
+}
+
 impl Lattice for NarrowState {
     fn join(&self, other: &Self) -> Self {
         if self.unreachable {
             return NarrowState {
                 narrowed: other.narrowed.clone(),
+                not_undefined: other.not_undefined.clone(),
                 pending_guard: None,
                 pending_preproc: None,
                 unreachable: other.unreachable,
@@ -383,6 +412,7 @@ impl Lattice for NarrowState {
         if other.unreachable {
             return NarrowState {
                 narrowed: self.narrowed.clone(),
+                not_undefined: self.not_undefined.clone(),
                 pending_guard: None,
                 pending_preproc: None,
                 unreachable: false,
@@ -392,6 +422,7 @@ impl Lattice for NarrowState {
         }
         NarrowState {
             narrowed: merge_narrow_maps(&self.narrowed, &other.narrowed),
+            not_undefined: intersect_name_sets(&self.not_undefined, &other.not_undefined),
             pending_guard: None,
             pending_preproc: None,
             unreachable: false,
@@ -453,15 +484,23 @@ pub(crate) struct NarrowingTransfer<'db> {
     exception_loop_vars: FxHashSet<hir_def::BindingId>,
     /// Current-module `Перем` declarations referenced in the body.
     own_module_vars: FxHashSet<intern::NormName>,
+    /// By-reference parameters (`!is_val`) of the body, folded. Two by-ref parameters (or a
+    /// by-ref parameter and a module variable) may alias the same storage cell at the caller.
+    by_ref_params: FxHashSet<Name>,
     /// Module-level and application-module exported `Перем` variables invalidated by any
     /// mutating call or `Выполнить` (filtered per compilation-environment class).
     call_mutable_module_vars: Vec<Name>,
-    /// Statements containing a non-constructor, non-guard call or `Выполнить` that can mutate
-    /// module state.
+    /// Statements containing a non-constructor, non-guard call or `Выполнить` that invalidates
+    /// narrowed module variables.
     module_mutating_stmts: FxHashSet<StmtIdx>,
-    /// Header expressions containing a non-constructor, non-guard call that can mutate module
-    /// state.
+    /// Header expressions containing a non-constructor, non-guard call that invalidates narrowed
+    /// module variables.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Statements containing `Выполнить` or a call that may mutate module/caller state (excludes
+    /// constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    not_undefined_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may mutate module/caller state.
+    not_undefined_mutating_headers: FxHashSet<ExprIdx>,
     /// Per-`PreprocCondition` branch truth values for the active environment equivalence class.
     preproc_decisions: FxHashMap<PreprocKey, Option<bool>>,
     /// Whether to fall back to syntactic `*.Свойство(k, out)` invalidation (used only by
@@ -488,15 +527,24 @@ impl<'db> NarrowingTransfer<'db> {
             exception_headers: FxHashSet::default(),
             exception_loop_vars: FxHashSet::default(),
             own_module_vars: FxHashSet::default(),
+            by_ref_params: FxHashSet::default(),
             call_mutable_module_vars: Vec::new(),
             module_mutating_stmts: FxHashSet::default(),
             module_mutating_headers: FxHashSet::default(),
+            not_undefined_mutating_stmts: FxHashSet::default(),
+            not_undefined_mutating_headers: FxHashSet::default(),
             preproc_decisions: FxHashMap::default(),
             syntactic_property_outputs: true,
         }
     }
 
     fn with_cfg_metadata(mut self, cfg: &cfg::ControlFlowGraph, body: &Body) -> Self {
+        for param_id in body.params() {
+            let binding = body.binding(param_id);
+            if !binding.is_val {
+                self.by_ref_params.insert(fold_name(&binding.name));
+            }
+        }
         for (_, stmt) in body.stmts_iter() {
             if let Stmt::ForEach { var, .. } = stmt {
                 self.for_each_loop_vars.insert(hir_def::BindingId::from_idx(*var));
@@ -572,6 +620,8 @@ impl<'db> NarrowingTransfer<'db> {
         self.header_rebound = call_rebound.headers;
         self.module_mutating_stmts = call_rebound.module_mutating_stmts;
         self.module_mutating_headers = call_rebound.module_mutating_headers;
+        self.not_undefined_mutating_stmts = call_rebound.not_undefined_mutating_stmts;
+        self.not_undefined_mutating_headers = call_rebound.not_undefined_mutating_headers;
         self.syntactic_property_outputs = false;
         self
     }
@@ -618,24 +668,63 @@ impl<'db> NarrowingTransfer<'db> {
         self
     }
 
-    fn forget_folded(state: &mut NarrowState, folded: Name) {
+    fn kill_not_undefined_and_aliases(
+        &self,
+        state: &mut NarrowState,
+        folded: &Name,
+        on_kill_not_undefined: &mut impl FnMut(&Name),
+    ) {
+        if state.not_undefined.remove(folded) {
+            on_kill_not_undefined(folded);
+        }
+        if state.not_undefined.is_empty() {
+            return;
+        }
+        let is_by_ref = self.by_ref_params.contains(folded);
+        let is_own_module =
+            self.own_module_vars.contains(&intern::NormName::intern(folded.as_str()));
+        if !is_by_ref && !is_own_module {
+            return;
+        }
+        for alias in &self.by_ref_params {
+            if state.not_undefined.remove(alias) {
+                on_kill_not_undefined(alias);
+            }
+        }
+        if is_by_ref {
+            for &var_norm in &self.own_module_vars {
+                let mod_name = Name::new(var_norm.as_str());
+                if state.not_undefined.remove(&mod_name) {
+                    on_kill_not_undefined(&mod_name);
+                }
+            }
+        }
+    }
+
+    fn forget_folded(&self, state: &mut NarrowState, folded: Name) {
+        self.kill_not_undefined_and_aliases(state, &folded, &mut |_| {});
         state.narrowed.insert(folded, NarrowValue::Opaque(Box::new([])));
     }
 
-    fn forget_name(state: &mut NarrowState, name: &Name) {
-        Self::forget_folded(state, fold_name(name));
+    fn forget_name(&self, state: &mut NarrowState, name: &Name) {
+        self.forget_folded(state, fold_name(name));
     }
 
-    fn forget_property_outputs(body: &Body, expr: ExprIdx, state: &mut NarrowState) {
+    fn forget_property_outputs(&self, body: &Body, expr: ExprIdx, state: &mut NarrowState) {
         for_each_expr_child(body, expr, &mut |child| {
-            Self::forget_property_outputs(body, child, state);
+            self.forget_property_outputs(body, child, state);
         });
         if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
-            Self::forget_name(state, output);
+            self.forget_name(state, output);
         }
     }
 
     fn apply_guard(&self, state: &mut NarrowState, guard: &Guard, on_true: bool) {
+        if guard_excludes_undefined(self.db, guard, on_true) {
+            state.not_undefined.insert(fold_name(guard_var(guard)));
+        } else if guard_confirms_undefined(self.db, guard, on_true) {
+            state.not_undefined.remove(&fold_name(guard_var(guard)));
+        }
         match guard {
             Guard::TypeCheck { var, type_name } => {
                 self.apply_type_check(state, var, type_name, on_true);
@@ -795,11 +884,14 @@ impl<'db> NarrowingTransfer<'db> {
         }
     }
     fn set_and_notify(
+        &self,
         state: &mut NarrowState,
         folded: Name,
         val: NarrowValue,
         on_change: &mut impl FnMut(&Name, &NarrowValue),
+        on_kill_not_undefined: &mut impl FnMut(&Name),
     ) {
+        self.kill_not_undefined_and_aliases(state, &folded, on_kill_not_undefined);
         if state.narrowed.get(&folded) != Some(&val) {
             on_change(&folded, &val);
             state.narrowed.insert(folded, val);
@@ -807,20 +899,29 @@ impl<'db> NarrowingTransfer<'db> {
     }
 
     fn forget_property_outputs_notify(
+        &self,
         body: &Body,
         expr: ExprIdx,
         state: &mut NarrowState,
         on_change: &mut impl FnMut(&Name, &NarrowValue),
+        on_kill_not_undefined: &mut impl FnMut(&Name),
     ) {
         for_each_expr_child(body, expr, &mut |child| {
-            Self::forget_property_outputs_notify(body, child, state, on_change);
+            self.forget_property_outputs_notify(
+                body,
+                child,
+                state,
+                on_change,
+                on_kill_not_undefined,
+            );
         });
         if let Some((_, output, _)) = crate::structure_keys::property_out_arg(body, expr) {
-            Self::set_and_notify(
+            self.set_and_notify(
                 state,
                 fold_name(output),
                 NarrowValue::Opaque(Box::new([])),
                 on_change,
+                on_kill_not_undefined,
             );
         }
     }
@@ -833,6 +934,7 @@ impl<'db> NarrowingTransfer<'db> {
         body: &Body,
         track_exceptional: bool,
         on_change: &mut impl FnMut(&Name, &NarrowValue),
+        on_kill_not_undefined: &mut impl FnMut(&Name),
     ) {
         if self.dead_stmts.contains(&stmt_idx) {
             *state = NarrowState::unreachable_bottom();
@@ -840,29 +942,54 @@ impl<'db> NarrowingTransfer<'db> {
         }
         if self.syntactic_property_outputs {
             for_each_stmt_expr_root(body, stmt_idx, &mut |expr| {
-                Self::forget_property_outputs_notify(body, expr, state, on_change);
+                self.forget_property_outputs_notify(
+                    body,
+                    expr,
+                    state,
+                    on_change,
+                    on_kill_not_undefined,
+                );
             });
         }
         if let Some(names) = self.call_rebound.get(&stmt_idx) {
             for name in names.iter() {
-                Self::set_and_notify(
+                self.set_and_notify(
                     state,
                     name.clone(),
                     NarrowValue::Opaque(Box::new([])),
                     on_change,
+                    on_kill_not_undefined,
                 );
+            }
+        }
+        if matches!(body.stmt_idx(stmt_idx), Stmt::Execute { .. }) {
+            for folded in state.not_undefined.drain() {
+                on_kill_not_undefined(&folded);
             }
         }
         if !self.call_mutable_module_vars.is_empty()
             && self.module_mutating_stmts.contains(&stmt_idx)
         {
+            let opaque = NarrowValue::Opaque(Box::new([]));
             for name in &self.call_mutable_module_vars {
-                Self::set_and_notify(
-                    state,
-                    name.clone(),
-                    NarrowValue::Opaque(Box::new([])),
-                    on_change,
-                );
+                if state.narrowed.get(name) != Some(&opaque) {
+                    on_change(name, &opaque);
+                    state.narrowed.insert(name.clone(), opaque.clone());
+                }
+            }
+        }
+        if (!self.call_mutable_module_vars.is_empty() || !self.by_ref_params.is_empty())
+            && self.not_undefined_mutating_stmts.contains(&stmt_idx)
+        {
+            for name in &self.call_mutable_module_vars {
+                if state.not_undefined.remove(name) {
+                    on_kill_not_undefined(name);
+                }
+            }
+            for param in &self.by_ref_params {
+                if state.not_undefined.remove(param) {
+                    on_kill_not_undefined(param);
+                }
             }
         }
         if track_exceptional
@@ -870,8 +997,11 @@ impl<'db> NarrowingTransfer<'db> {
             && !dataflow::is_non_raising_assignment(body, stmt_idx)
         {
             state.exceptional = Some(match &state.exceptional {
-                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
-                None => state.narrowed.clone(),
+                Some(prev) => merge_snapshots(prev, &state.narrowed, &state.not_undefined),
+                None => VarSnapshot {
+                    narrowed: state.narrowed.clone(),
+                    not_undefined: state.not_undefined.clone(),
+                },
             });
         }
         if let Stmt::Assign { target, value } = body.stmt_idx(stmt_idx) {
@@ -881,16 +1011,23 @@ impl<'db> NarrowingTransfer<'db> {
                         return;
                     }
                     if self.form_member_targets.contains(target) {
-                        Self::set_and_notify(
+                        self.set_and_notify(
                             state,
                             fold_name(name),
                             NarrowValue::Opaque(Box::new([])),
                             on_change,
+                            on_kill_not_undefined,
                         );
                         return;
                     }
                     let next = self.infer_rhs_value(*value, state, body);
-                    Self::set_and_notify(state, fold_name(name), next, on_change);
+                    self.set_and_notify(
+                        state,
+                        fold_name(name),
+                        next,
+                        on_change,
+                        on_kill_not_undefined,
+                    );
                 }
                 _ if !self.own_module_vars.is_empty() => {
                     if let Some((base, write_target)) =
@@ -900,21 +1037,23 @@ impl<'db> NarrowingTransfer<'db> {
                             match write_target {
                                 crate::infer::SelfWriteTarget::Name(var_norm) => {
                                     if self.own_module_vars.contains(&var_norm) {
-                                        Self::set_and_notify(
+                                        self.set_and_notify(
                                             state,
                                             Name::new(var_norm.as_str()),
                                             NarrowValue::Opaque(Box::new([])),
                                             on_change,
+                                            on_kill_not_undefined,
                                         );
                                     }
                                 }
                                 crate::infer::SelfWriteTarget::AnyDynamic => {
                                     for &var_norm in &self.own_module_vars {
-                                        Self::set_and_notify(
+                                        self.set_and_notify(
                                             state,
                                             Name::new(var_norm.as_str()),
                                             NarrowValue::Opaque(Box::new([])),
                                             on_change,
+                                            on_kill_not_undefined,
                                         );
                                     }
                                 }
@@ -963,6 +1102,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             body,
             true,
             &mut |_, _| {},
+            &mut |_| {},
         );
         new_state
     }
@@ -971,7 +1111,14 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         if state.unreachable {
             return;
         }
-        self.apply_stmt_in_place(Idx::from_raw(stmt_id), state, body, true, &mut |_, _| {});
+        self.apply_stmt_in_place(
+            Idx::from_raw(stmt_id),
+            state,
+            body,
+            true,
+            &mut |_, _| {},
+            &mut |_| {},
+        );
     }
 
     fn transfer_expr(&self, expr_id: ExprId, state: &NarrowState, body: &Body) -> NarrowState {
@@ -983,24 +1130,37 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             return NarrowState::unreachable_bottom();
         }
         if self.syntactic_property_outputs {
-            Self::forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
+            self.forget_property_outputs(body, expr_id.to_idx(), &mut new_state);
         }
         if let Some(names) = self.header_rebound.get(&expr_id.to_idx()) {
             for name in names.iter() {
-                Self::forget_folded(&mut new_state, name.clone());
+                self.forget_folded(&mut new_state, name.clone());
             }
         }
         if !self.call_mutable_module_vars.is_empty()
             && self.module_mutating_headers.contains(&expr_id.to_idx())
         {
             for name in &self.call_mutable_module_vars {
-                Self::forget_folded(&mut new_state, name.clone());
+                new_state.narrowed.insert(name.clone(), NarrowValue::Opaque(Box::new([])));
+            }
+        }
+        if (!self.call_mutable_module_vars.is_empty() || !self.by_ref_params.is_empty())
+            && self.not_undefined_mutating_headers.contains(&expr_id.to_idx())
+        {
+            for name in &self.call_mutable_module_vars {
+                new_state.not_undefined.remove(name);
+            }
+            for param in &self.by_ref_params {
+                new_state.not_undefined.remove(param);
             }
         }
         if self.exception_headers.contains(&expr_id.to_idx()) {
             new_state.exceptional = Some(match &new_state.exceptional {
-                Some(prev) => merge_narrow_maps(prev, &new_state.narrowed),
-                None => new_state.narrowed.clone(),
+                Some(prev) => merge_snapshots(prev, &new_state.narrowed, &new_state.not_undefined),
+                None => VarSnapshot {
+                    narrowed: new_state.narrowed.clone(),
+                    not_undefined: new_state.not_undefined.clone(),
+                },
             });
         }
         new_state.pending_guard = recognize_guard_callees(expr_id.to_idx(), body)
@@ -1028,7 +1188,8 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
                 return NarrowState::unreachable_bottom();
             };
             return NarrowState {
-                narrowed: exc.clone(),
+                narrowed: exc.narrowed.clone(),
+                not_undefined: exc.not_undefined.clone(),
                 pending_guard: None,
                 pending_preproc: None,
                 unreachable: false,
@@ -1039,7 +1200,8 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         if edge_kind == CfgEdgeType::FalseBranch {
             if let Some(skipped) = &state.skipped {
                 return NarrowState {
-                    narrowed: skipped.clone(),
+                    narrowed: skipped.narrowed.clone(),
+                    not_undefined: skipped.not_undefined.clone(),
                     pending_guard: None,
                     pending_preproc: None,
                     unreachable: false,
@@ -1050,6 +1212,7 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
         }
         let mut new_state = NarrowState {
             narrowed: state.narrowed.clone(),
+            not_undefined: state.not_undefined.clone(),
             pending_guard: state.pending_guard.clone(),
             pending_preproc: None,
             unreachable: false,
@@ -1079,13 +1242,19 @@ impl Transfer<NarrowState> for NarrowingTransfer<'_> {
             return;
         }
         if self.for_each_loop_vars.contains(&loop_var) {
-            state.skipped = Some(state.narrowed.clone());
+            state.skipped = Some(VarSnapshot {
+                narrowed: state.narrowed.clone(),
+                not_undefined: state.not_undefined.clone(),
+            });
         }
-        Self::forget_name(state, &body.binding(loop_var).name);
+        self.forget_name(state, &body.binding(loop_var).name);
         if self.exception_loop_vars.contains(&loop_var) {
             state.exceptional = Some(match &state.exceptional {
-                Some(prev) => merge_narrow_maps(prev, &state.narrowed),
-                None => state.narrowed.clone(),
+                Some(prev) => merge_snapshots(prev, &state.narrowed, &state.not_undefined),
+                None => VarSnapshot {
+                    narrowed: state.narrowed.clone(),
+                    not_undefined: state.not_undefined.clone(),
+                },
             });
         }
     }
@@ -1313,8 +1482,22 @@ pub struct NarrowSolution {
     stmt_pos: FxHashMap<StmtIdx, u32>,
     block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
     header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
+    /// Per basic block, the earliest statement index that kills a variable's `not_undefined` fact.
+    block_not_undefined_kills: FxHashMap<cfg::NodeIndex, FxHashMap<Name, u32>>,
+    /// Per non-first root of a multi-root `LoopEntry`, variables whose `not_undefined` fact was
+    /// killed by an earlier root of the same loop entry.
+    header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
     rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Per call expression, direct argument-rebound names (excluding indirect module-mutating
+    /// calls) used when checking `not_undefined` hazards within a single expression tree.
+    arg_rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    /// Calls that may mutate module/caller state (excludes constructors, unshadowed guard
+    /// built-ins, and pure state-free platform globals).
+    not_undefined_mutating_calls: FxHashSet<ExprIdx>,
     shadowed_guards: FxHashSet<Name>,
+    by_ref_params: FxHashSet<Name>,
+    own_module_vars: FxHashSet<Name>,
+    call_mutable_module_vars: FxHashSet<Name>,
     syntactic_property_outputs: bool,
 }
 
@@ -1323,13 +1506,17 @@ impl NarrowSolution {
         transfer: &NarrowingTransfer<'_>,
         body: &Body,
         result: dataflow::DataflowResult<NarrowState>,
-        arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
+        arg_rebound_calls_by_expr: &FxHashMap<ExprIdx, Vec<Name>>,
         module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+        not_undefined_mutating_calls_by_node: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     ) -> Self {
         let mut stmt_pos = FxHashMap::default();
         let mut block_deltas = FxHashMap::default();
         let mut header_deltas = FxHashMap::default();
+        let mut block_not_undefined_kills = FxHashMap::default();
+        let mut header_not_undefined_kills = FxHashMap::default();
         let mut rebound_call_sets: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
+        let mut not_undefined_mutating_calls: FxHashSet<ExprIdx> = FxHashSet::default();
         for (node, vertex) in result.cfg().vertices() {
             let Some(block_in) = result.block_in(node) else {
                 continue;
@@ -1347,11 +1534,17 @@ impl NarrowSolution {
                     }
                 }
             }
+            if !transfer.by_ref_params.is_empty() || !transfer.call_mutable_module_vars.is_empty() {
+                if let Some(calls) = not_undefined_mutating_calls_by_node.get(&node) {
+                    not_undefined_mutating_calls.extend(calls.iter().copied());
+                }
+            }
             match vertex {
                 cfg::CfgVertex::BasicBlock(block) => {
                     let mut state = block_in.clone();
                     let mut per_var: FxHashMap<Name, Vec<(u32, NarrowValue)>> =
                         FxHashMap::default();
+                    let mut kills: FxHashMap<Name, u32> = FxHashMap::default();
                     for (idx, &stmt_id) in block.statements().iter().enumerate() {
                         let pos = idx as u32;
                         stmt_pos.insert(stmt_id.to_idx(), pos);
@@ -1366,12 +1559,18 @@ impl NarrowSolution {
                             &mut |folded, val| {
                                 per_var.entry(folded.clone()).or_default().push((pos, val.clone()));
                             },
+                            &mut |folded| {
+                                kills.entry(folded.clone()).or_insert(pos);
+                            },
                         );
                     }
                     if !per_var.is_empty() {
                         let boxed =
                             per_var.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
                         block_deltas.insert(node, boxed);
+                    }
+                    if !kills.is_empty() {
+                        block_not_undefined_kills.insert(node, kills);
                     }
                 }
                 cfg::CfgVertex::LoopEntry(entry) if entry.roots().len() > 1 => {
@@ -1387,6 +1586,15 @@ impl NarrowSolution {
                             if !changed.is_empty() {
                                 header_deltas.insert(root_id.to_idx(), changed);
                             }
+                            let killed: FxHashSet<Name> = block_in
+                                .not_undefined
+                                .iter()
+                                .filter(|k| !state.not_undefined.contains(*k))
+                                .cloned()
+                                .collect();
+                            if !killed.is_empty() {
+                                header_not_undefined_kills.insert(root_id.to_idx(), killed);
+                            }
                         }
                         transfer.transfer_expr_in_place(root_id, &mut state, body);
                     }
@@ -1394,20 +1602,35 @@ impl NarrowSolution {
                 _ => {}
             }
         }
-        for (&call, names) in arg_rebound_calls {
+        for (&call, names) in arg_rebound_calls_by_expr {
             rebound_call_sets.entry(call).or_default().extend(names.iter().cloned());
         }
         let rebound_calls = rebound_call_sets
             .into_iter()
             .map(|(k, v)| (k, v.into_iter().collect::<Vec<_>>().into_boxed_slice()))
             .collect();
+        let arg_rebound_calls = arg_rebound_calls_by_expr
+            .iter()
+            .map(|(&k, v)| (k, v.clone().into_boxed_slice()))
+            .collect();
         Self {
             result,
             stmt_pos,
             block_deltas,
             header_deltas,
+            block_not_undefined_kills,
+            header_not_undefined_kills,
             rebound_calls,
+            arg_rebound_calls,
+            not_undefined_mutating_calls,
             shadowed_guards: transfer.shadowed_guard_callees.clone(),
+            by_ref_params: transfer.by_ref_params.clone(),
+            own_module_vars: transfer
+                .own_module_vars
+                .iter()
+                .map(|norm| Name::new(norm.as_str()))
+                .collect(),
+            call_mutable_module_vars: transfer.call_mutable_module_vars.iter().cloned().collect(),
             syntactic_property_outputs: transfer.syntactic_property_outputs,
         }
     }
@@ -1435,9 +1658,15 @@ impl NarrowSolution {
                     if let Some(deltas) = other.block_deltas.get(&node) {
                         self.block_deltas.insert(node, deltas.clone());
                     }
+                    if let Some(kills) = other.block_not_undefined_kills.get(&node) {
+                        self.block_not_undefined_kills.insert(node, kills.clone());
+                    }
                     for root in loop_roots {
                         if let Some(h) = other.header_deltas.get(&root) {
                             self.header_deltas.insert(root, h.clone());
+                        }
+                        if let Some(hk) = other.header_not_undefined_kills.get(&root) {
+                            self.header_not_undefined_kills.insert(root, hk.clone());
                         }
                     }
                 }
@@ -1506,51 +1735,139 @@ impl NarrowSolution {
                             self.block_deltas.insert(node, merged_node);
                         }
                     }
+                    let a_kills = self.block_not_undefined_kills.get(&node);
+                    let b_kills = other.block_not_undefined_kills.get(&node);
+                    if a_kills.is_some() || b_kills.is_some() {
+                        let mut merged_kills: FxHashMap<Name, u32> = FxHashMap::default();
+                        if let Some(m) = a_kills {
+                            for (k, &pos) in m {
+                                if a_state.not_undefined.contains(k)
+                                    && b_state.not_undefined.contains(k)
+                                {
+                                    merged_kills.insert(k.clone(), pos);
+                                }
+                            }
+                        }
+                        if let Some(m) = b_kills {
+                            for (k, &pos) in m {
+                                if a_state.not_undefined.contains(k)
+                                    && b_state.not_undefined.contains(k)
+                                {
+                                    merged_kills
+                                        .entry(k.clone())
+                                        .and_modify(|existing| *existing = (*existing).min(pos))
+                                        .or_insert(pos);
+                                }
+                            }
+                        }
+                        if merged_kills.is_empty() {
+                            self.block_not_undefined_kills.remove(&node);
+                        } else {
+                            self.block_not_undefined_kills.insert(node, merged_kills);
+                        }
+                    }
                     for root in loop_roots {
                         let a_h = self.header_deltas.get(&root);
                         let b_h = other.header_deltas.get(&root);
-                        if a_h.is_none() && b_h.is_none() {
-                            continue;
+                        if a_h.is_some() || b_h.is_some() {
+                            let mut vars: FxHashSet<Name> = FxHashSet::default();
+                            if let Some(m) = a_h {
+                                vars.extend(m.keys().cloned());
+                            }
+                            if let Some(m) = b_h {
+                                vars.extend(m.keys().cloned());
+                            }
+                            let mut merged_h: FxHashMap<Name, NarrowValue> = FxHashMap::default();
+                            for var in vars {
+                                let av = a_h
+                                    .and_then(|m| m.get(&var))
+                                    .or_else(|| a_state.narrowed.get(&var));
+                                let bv = b_h
+                                    .and_then(|m| m.get(&var))
+                                    .or_else(|| b_state.narrowed.get(&var));
+                                let joined = join_narrow_values(av, bv)
+                                    .unwrap_or_else(|| NarrowValue::Opaque(Box::new([])));
+                                merged_h.insert(var, joined);
+                            }
+                            if !merged_h.is_empty() {
+                                self.header_deltas.insert(root, merged_h);
+                            }
                         }
-                        let mut vars: FxHashSet<Name> = FxHashSet::default();
-                        if let Some(m) = a_h {
-                            vars.extend(m.keys().cloned());
-                        }
-                        if let Some(m) = b_h {
-                            vars.extend(m.keys().cloned());
-                        }
-                        let mut merged_h: FxHashMap<Name, NarrowValue> = FxHashMap::default();
-                        for var in vars {
-                            let av = a_h
-                                .and_then(|m| m.get(&var))
-                                .or_else(|| a_state.narrowed.get(&var));
-                            let bv = b_h
-                                .and_then(|m| m.get(&var))
-                                .or_else(|| b_state.narrowed.get(&var));
-                            let joined = join_narrow_values(av, bv)
-                                .unwrap_or_else(|| NarrowValue::Opaque(Box::new([])));
-                            merged_h.insert(var, joined);
-                        }
-                        if !merged_h.is_empty() {
-                            self.header_deltas.insert(root, merged_h);
+                        let a_hk = self.header_not_undefined_kills.get(&root);
+                        let b_hk = other.header_not_undefined_kills.get(&root);
+                        if a_hk.is_some() || b_hk.is_some() {
+                            let mut merged_hk: FxHashSet<Name> = FxHashSet::default();
+                            for set in [a_hk, b_hk].into_iter().flatten() {
+                                merged_hk.extend(
+                                    set.iter()
+                                        .filter(|k| {
+                                            a_state.not_undefined.contains(*k)
+                                                && b_state.not_undefined.contains(*k)
+                                        })
+                                        .cloned(),
+                                );
+                            }
+                            if merged_hk.is_empty() {
+                                self.header_not_undefined_kills.remove(&root);
+                            } else {
+                                self.header_not_undefined_kills.insert(root, merged_hk);
+                            }
                         }
                     }
                 }
             }
         }
-        for (call, names) in other.rebound_calls {
-            match self.rebound_calls.entry(call) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(names);
-                }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    let mut set: FxHashSet<Name> = slot.get().iter().cloned().collect();
-                    set.extend(names.iter().cloned());
-                    *slot.get_mut() = set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+        fn merge_call_name_maps(
+            dst: &mut FxHashMap<ExprIdx, Box<[Name]>>,
+            src: FxHashMap<ExprIdx, Box<[Name]>>,
+        ) {
+            for (call, names) in src {
+                match dst.entry(call) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(names);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let mut set: FxHashSet<Name> = slot.get().iter().cloned().collect();
+                        set.extend(names.iter().cloned());
+                        *slot.get_mut() = set.into_iter().collect::<Vec<_>>().into_boxed_slice();
+                    }
                 }
             }
         }
+        merge_call_name_maps(&mut self.rebound_calls, other.rebound_calls);
+        merge_call_name_maps(&mut self.arg_rebound_calls, other.arg_rebound_calls);
+        self.not_undefined_mutating_calls.extend(other.not_undefined_mutating_calls);
+        self.by_ref_params.extend(other.by_ref_params);
+        self.own_module_vars.extend(other.own_module_vars);
+        self.call_mutable_module_vars.extend(other.call_mutable_module_vars);
         self.result.join_with(&other.result);
+    }
+
+    /// The flow value for `name` on entry to `stmt` (in a basic block) or `root` (in a
+    /// multi-root loop entry) of `vertex`.
+    fn get_value_at(
+        &self,
+        vertex: cfg::NodeIndex,
+        stmt: Option<StmtIdx>,
+        root: ExprIdx,
+        name: &Name,
+    ) -> Option<&NarrowValue> {
+        let folded = fold_name(name);
+        if let Some(stmt) = stmt {
+            if let Some(pos) = self.stmt_pos.get(&stmt).copied() {
+                if let Some(entries) =
+                    self.block_deltas.get(&vertex).and_then(|map| map.get(&folded))
+                {
+                    let idx = entries.partition_point(|(write_pos, _)| *write_pos < pos);
+                    if idx > 0 {
+                        return Some(&entries[idx - 1].1);
+                    }
+                }
+            }
+        } else if let Some(val) = self.header_deltas.get(&root).and_then(|map| map.get(&folded)) {
+            return Some(val);
+        }
+        self.result.block_in(vertex)?.narrowed.get(&folded)
     }
 
     /// The narrowed arm slice for `name` on entry to `stmt` (in a basic block) or `root` (in a
@@ -1562,23 +1879,44 @@ impl NarrowSolution {
         root: ExprIdx,
         name: &Name,
     ) -> Option<&[TypeId]> {
+        narrow_value_arms(self.get_value_at(vertex, stmt, root, name)?)
+    }
+
+    /// Whether `name` is proven `<> Неопределено` on entry to `stmt` (in a basic block) or `root`
+    /// (in a header/loop entry) of `vertex`.
+    fn is_not_undefined_at(
+        &self,
+        vertex: cfg::NodeIndex,
+        stmt: Option<StmtIdx>,
+        root: ExprIdx,
+        name: &Name,
+    ) -> bool {
+        let Some(block_in) = self.result.block_in(vertex) else {
+            return false;
+        };
         let folded = fold_name(name);
+        if !block_in.not_undefined.contains(&folded) {
+            return false;
+        }
         if let Some(stmt) = stmt {
             if let Some(pos) = self.stmt_pos.get(&stmt).copied() {
-                if let Some(entries) =
-                    self.block_deltas.get(&vertex).and_then(|map| map.get(&folded))
+                if self
+                    .block_not_undefined_kills
+                    .get(&vertex)
+                    .and_then(|kills| kills.get(&folded))
+                    .is_some_and(|&kill_pos| kill_pos < pos)
                 {
-                    let idx = entries.partition_point(|(write_pos, _)| *write_pos < pos);
-                    if idx > 0 {
-                        return narrow_value_arms(&entries[idx - 1].1);
-                    }
+                    return false;
                 }
             }
-        } else if let Some(val) = self.header_deltas.get(&root).and_then(|map| map.get(&folded)) {
-            return narrow_value_arms(val);
+        } else if self
+            .header_not_undefined_kills
+            .get(&root)
+            .is_some_and(|killed| killed.contains(&folded))
+        {
+            return false;
         }
-        let val = self.result.block_in(vertex)?.narrowed.get(&folded)?;
-        narrow_value_arms(val)
+        true
     }
 
     /// Whether any call inside `within` recorded in `self.rebound_calls` for `name` may run
@@ -1713,6 +2051,7 @@ fn preproc_decision_classes(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_narrow_solution(
     cfg: Arc<cfg::ControlFlowGraph>,
     body: &Body,
@@ -1724,6 +2063,7 @@ fn solve_narrow_solution(
     ),
     arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
     module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    not_undefined_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     body_clone_ns: &mut u128,
 ) -> Option<NarrowSolution> {
     let (possible_env, server_true, server_false) = env_modes;
@@ -1740,6 +2080,7 @@ fn solve_narrow_solution(
         *body_clone_ns += clone_start.elapsed().as_nanos();
         let mut solver = dataflow::DataflowSolver::new(cfg, body_cloned, transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
         solver.set_initial_state(initial);
         let result = solver.solve().filter(|r| r.converged())?;
         return Some(NarrowSolution::new(
@@ -1748,6 +2089,7 @@ fn solve_narrow_solution(
             result,
             arg_rebound_calls,
             module_mutating_calls,
+            not_undefined_mutating_calls,
         ));
     }
     let mut merged: Option<NarrowSolution> = None;
@@ -1765,6 +2107,7 @@ fn solve_narrow_solution(
         let mut solver =
             dataflow::DataflowSolver::new(Arc::clone(&cfg), body_cloned, class_transfer);
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_inflationary_join(true);
         solver.set_initial_state(initial.clone());
         let part_result = solver.solve().filter(|r| r.converged())?;
         let part = NarrowSolution::new(
@@ -1773,6 +2116,7 @@ fn solve_narrow_solution(
             part_result,
             arg_rebound_calls,
             module_mutating_calls,
+            not_undefined_mutating_calls,
         );
         match &mut merged {
             Some(acc) => acc.join_with(part),
@@ -1798,6 +2142,7 @@ pub fn narrow_body(
         body,
         transfer,
         (None, st, sf),
+        &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
         &mut body_clone_ns,
@@ -1864,6 +2209,12 @@ pub fn narrow_query(
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
     let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
     let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
+    let shadowed_pure_globals =
+        if !shared_vars.call_mutable.is_empty() || body.params().any(|p| !body.binding(p).is_val) {
+            shadowed_pure_global_callees(db, file_id, owner, body)
+        } else {
+            FxHashSet::default()
+        };
     let flow = match owner {
         DefWithBodyId::ModuleCode => {
             crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
@@ -1880,10 +2231,12 @@ pub fn narrow_query(
         &infer_routed,
         &shared_vars.call_mutable,
         &shadowed_guard_callees,
+        &shadowed_pure_globals,
         &dead_stmts,
     )?;
     let arg_rebound_calls = call_rebound.arg_calls.clone();
     let module_mutating_calls = call_rebound.module_mutating_calls.clone();
+    let not_undefined_mutating_calls = call_rebound.not_undefined_mutating_calls.clone();
     let transfer = NarrowingTransfer::new(db, base_types)
         .with_cfg_metadata(&cfg, body)
         .with_expr_types(infer_routed.expr_types())
@@ -1901,6 +2254,7 @@ pub fn narrow_query(
         env_modes,
         &arg_rebound_calls,
         &module_mutating_calls,
+        &not_undefined_mutating_calls,
         &mut body_clone_ns,
     );
     let solve_ns = solve_start.elapsed().as_nanos().saturating_sub(body_clone_ns);
@@ -1986,6 +2340,173 @@ pub(crate) fn is_unshadowed_guard_call(
     is_guard_builtin_name(name) && !is_guard_callee_shadowed(shadowed_guards, name)
 }
 
+/// Pure state-free platform global functions (canonical Russian names in `bsl-platform`) that
+/// cannot execute arbitrary BSL callbacks or mutate caller-owned module variables.
+fn is_pure_state_free_platform_global(canonical_name: &str) -> bool {
+    matches!(
+        canonical_name,
+        // String operations
+        "СтрДлина"
+            | "СокрЛ"
+            | "СокрП"
+            | "СокрЛП"
+            | "Лев"
+            | "Прав"
+            | "Сред"
+            | "ВРег"
+            | "НРег"
+            | "ТРег"
+            | "Символ"
+            | "КодСимвола"
+            | "ПустаяСтрока"
+            | "Найти"
+            | "СтрНайти"
+            | "СтрЗаменить"
+            | "СтрЧислоВхождений"
+            | "СтрЧислоСтрок"
+            | "СтрПолучитьСтроку"
+            | "СтрНачинаетсяС"
+            | "СтрЗаканчиваетсяНа"
+            | "СтрСравнить"
+            | "СтрРазделить"
+            | "СтрСоединить"
+            | "СтрШаблон"
+            | "СтрНайтиПоРегулярномуВыражению"
+            | "СтрЗаменитьПоРегулярномуВыражению"
+            | "СтрНайтиВсеПоРегулярномуВыражению"
+            | "СтрПодобнаПоРегулярномуВыражению"
+            // Math
+            | "Мин"
+            | "Макс"
+            | "Окр"
+            | "Цел"
+            | "Pow"
+            | "Sqrt"
+            | "Sin"
+            | "Cos"
+            | "Tan"
+            | "ASin"
+            | "ACos"
+            | "ATan"
+            | "Exp"
+            | "Log"
+            | "Log10"
+            // Date & time
+            | "Год"
+            | "Месяц"
+            | "День"
+            | "Час"
+            | "Минута"
+            | "Секунда"
+            | "НачалоГода"
+            | "НачалоКвартала"
+            | "НачалоМесяца"
+            | "НачалоНедели"
+            | "НачалоДня"
+            | "НачалоЧаса"
+            | "НачалоМинуты"
+            | "КонецГода"
+            | "КонецКвартала"
+            | "КонецМесяца"
+            | "КонецНедели"
+            | "КонецДня"
+            | "КонецЧаса"
+            | "КонецМинуты"
+            | "ДеньНедели"
+            | "ДеньГода"
+            | "НеделяГода"
+            | "ДобавитьМесяц"
+            | "ТекущаяДата"
+            | "ТекущаяДатаСеанса"
+            | "ТекущаяУниверсальнаяДата"
+            | "ТекущаяУниверсальнаяДатаВМиллисекундах"
+            | "МестноеВремя"
+            | "УниверсальноеВремя"
+            // Type, conversion & formatting
+            | "Число"
+            | "Булево"
+            | "Дата"
+            | "Строка"
+            | "Тип"
+            | "ТипЗнч"
+            | "ЗначениеЗаполнено"
+            | "Формат"
+            | "НСтр"
+            | "ЧислоПрописью"
+            | "ПредставлениеПериода"
+            | "ЧислоИзДвоичнойСтроки"
+            | "ЧислоИзШестнадцатеричнойСтроки"
+            | "XMLСтрока"
+            | "XMLЗначение"
+            | "XMLТип"
+            | "XMLТипЗнч"
+            | "КодироватьСтроку"
+            | "РаскодироватьСтроку"
+            | "Base64Строка"
+            | "Base64Значение"
+    )
+}
+
+fn shadowed_pure_global_callees(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    body: &Body,
+) -> FxHashSet<Name> {
+    let platform = bsl_platform::PlatformData::instance();
+    let mut seen: FxHashSet<Name> = FxHashSet::default();
+    let mut used: Vec<Name> = Vec::new();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else { continue };
+        let Expr::Path(name) = body.expr_idx(*callee) else { continue };
+        let Some(func) = platform.get_global_function(name.as_str()) else { continue };
+        if is_pure_state_free_platform_global(&func.name) && seen.insert(fold_name(name)) {
+            used.push(name.clone());
+        }
+    }
+    if used.is_empty() {
+        return FxHashSet::default();
+    }
+    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
+}
+
+fn is_pure_platform_global_call(
+    body: &Body,
+    call: ExprId,
+    call_bindings: &FxHashMap<ExprId, Option<&crate::infer::CallArgBinding>>,
+    shadowed_pure_globals: &FxHashSet<Name>,
+) -> bool {
+    let Expr::Call { callee, .. } = body.expr(call) else {
+        return false;
+    };
+    let Expr::Path(name) = body.expr_idx(*callee) else {
+        return false;
+    };
+    if shadowed_pure_globals.contains(&fold_name(name)) {
+        return false;
+    }
+    let Some(Some(binding)) = call_bindings.get(&ExprId::from_idx(*callee)) else {
+        return false;
+    };
+    let sigs = binding.candidate.candidates.as_slice();
+    if sigs.is_empty() {
+        return false;
+    }
+    let platform = bsl_platform::PlatformData::instance();
+    sigs.iter().all(|sig| {
+        let crate::call_resolution::CandidateId::Builtin {
+            callable: crate::call_resolution::BuiltinCallableId::PlatformGlobal(fn_id),
+            ..
+        } = sig.id
+        else {
+            return false;
+        };
+        platform
+            .global_function_by_id(fn_id)
+            .is_some_and(|func| is_pure_state_free_platform_global(&func.name))
+    })
+}
+
 /// The names a call, or `Выполнить`, may write back, by the place that evaluates it.
 #[derive(Default, Clone)]
 struct CallRebound {
@@ -1996,21 +2517,32 @@ struct CallRebound {
     headers: FxHashMap<ExprIdx, Box<[Name]>>,
     /// Per call expression, argument-rebound names for intra-expression invalidation.
     arg_calls: FxHashMap<ExprIdx, Vec<Name>>,
-    /// Per CFG vertex, non-constructor/non-guard calls that can mutate module variables
+    /// Per CFG vertex, non-constructor/non-guard calls that invalidate narrowed module variables
     /// (resolved per compilation-environment class in `NarrowSolution::new`).
     module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     /// Statements containing a non-constructor, non-guard call or `Выполнить`.
     module_mutating_stmts: FxHashSet<StmtIdx>,
     /// Header expressions containing a non-constructor, non-guard call.
     module_mutating_headers: FxHashSet<ExprIdx>,
+    /// Per CFG vertex, calls that may mutate module/caller state for `not_undefined` facts
+    /// (excludes constructors, unshadowed guard built-ins, and pure state-free platform globals).
+    not_undefined_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+    /// Statements containing `Выполнить` or a call that may invalidate `not_undefined` on
+    /// module variables / by-ref parameters.
+    not_undefined_mutating_stmts: FxHashSet<StmtIdx>,
+    /// Header expressions containing a call that may invalidate `not_undefined` on module
+    /// variables / by-ref parameters.
+    not_undefined_mutating_headers: FxHashSet<ExprIdx>,
 }
 
 /// The names a call in each evaluation point, or `Выполнить`, may write back.
 ///
 /// The verdict is `possible_writes::rebinding`, the one inference and the argument diagnostics
 /// ask: a `Знач` parameter and a constructor argument are not writes. For module-level `Перем`
-/// variables, any non-constructor, non-guard call can also overwrite module state without naming
-/// the variable as an argument.
+/// variables, any non-constructor, non-guard call can overwrite narrowed module state; for
+/// `not_undefined` facts on module variables and by-reference parameters, pure state-free
+/// platform globals are additionally exempted.
+#[allow(clippy::too_many_arguments)]
 fn call_rebound_names(
     db: &dyn HirDatabase,
     flow: &crate::body_flow::BodyFlow,
@@ -2018,6 +2550,7 @@ fn call_rebound_names(
     inferred: &crate::infer::InferOwnerResult,
     module_vars: &FxHashSet<Name>,
     shadowed_guards: &FxHashSet<Name>,
+    shadowed_pure_globals: &FxHashSet<Name>,
     dead_stmts: &FxHashSet<StmtIdx>,
 ) -> Option<CallRebound> {
     use crate::possible_writes::{rebinding, Rebinding};
@@ -2028,9 +2561,21 @@ fn call_rebound_names(
     let defs = flow.executable_reaching_defs(db)?;
     let bindings = inferred.call_arg_bindings();
 
+    let has_module_vars = !module_vars.is_empty();
+    let track_mutating_calls = has_module_vars || body.params().any(|p| !body.binding(p).is_val);
+    let mut call_bindings: FxHashMap<ExprId, Option<&crate::infer::CallArgBinding>> =
+        FxHashMap::default();
+    if track_mutating_calls {
+        for binding in bindings {
+            call_bindings
+                .entry(binding.call_expr)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(binding));
+        }
+    }
     let mut stmt_to_node: FxHashMap<StmtIdx, cfg::NodeIndex> = FxHashMap::default();
     let mut header_to_node: FxHashMap<ExprIdx, cfg::NodeIndex> = FxHashMap::default();
-    if !module_vars.is_empty() {
+    if track_mutating_calls {
         for (node, vertex) in cfg.vertices() {
             match vertex {
                 cfg::CfgVertex::BasicBlock(bb) => {
@@ -2056,10 +2601,12 @@ fn call_rebound_names(
 
     let mut arg_call_map: FxHashMap<ExprIdx, FxHashSet<Name>> = FxHashMap::default();
     let mut module_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> = FxHashMap::default();
+    let mut not_undefined_mutating_calls: FxHashMap<cfg::NodeIndex, Vec<ExprIdx>> =
+        FxHashMap::default();
     let mut names_at = |point: EvalPoint,
                         roots: &[&hir_def::body::events::EvalRoot],
                         exec: bool|
-     -> (Box<[Name]>, bool) {
+     -> (Box<[Name]>, bool, bool) {
         let mut names: FxHashSet<Name> = FxHashSet::default();
         for def in defs.writes_at_point(point) {
             if !rebinding(db, body, bindings, &defs, def).is_some_and(|r| r != Rebinding::Cannot) {
@@ -2075,27 +2622,52 @@ fn call_rebound_names(
                 }
             }
         }
-        let mut has_mutating_call = false;
-        if !module_vars.is_empty() {
-            has_mutating_call = exec;
+        let mut has_module_mutating = false;
+        let mut has_not_undefined_mutating = false;
+        if track_mutating_calls {
+            if has_module_vars {
+                has_module_mutating = exec;
+            }
+            has_not_undefined_mutating = exec;
             let owner_node = match point {
                 EvalPoint::Stmt(s) => stmt_to_node.get(&s.to_idx()).copied(),
                 EvalPoint::Header(h) => header_to_node.get(&h.to_idx()).copied(),
             };
             for root in roots {
                 for c in root.calls.iter() {
-                    if !matches!(body.expr(c.call), Expr::New { .. })
-                        && !is_unshadowed_guard_call(body, c.call, shadowed_guards)
+                    if matches!(body.expr(c.call), Expr::New { .. })
+                        || is_unshadowed_guard_call(body, c.call, shadowed_guards)
                     {
-                        has_mutating_call = true;
+                        continue;
+                    }
+                    if has_module_vars {
+                        has_module_mutating = true;
                         if let Some(node) = owner_node {
                             module_mutating_calls.entry(node).or_default().push(c.call.to_idx());
+                        }
+                    }
+                    if !is_pure_platform_global_call(
+                        body,
+                        c.call,
+                        &call_bindings,
+                        shadowed_pure_globals,
+                    ) {
+                        has_not_undefined_mutating = true;
+                        if let Some(node) = owner_node {
+                            not_undefined_mutating_calls
+                                .entry(node)
+                                .or_default()
+                                .push(c.call.to_idx());
                         }
                     }
                 }
             }
         }
-        (names.into_iter().collect::<Vec<_>>().into_boxed_slice(), has_mutating_call)
+        (
+            names.into_iter().collect::<Vec<_>>().into_boxed_slice(),
+            has_module_mutating,
+            has_not_undefined_mutating,
+        )
     };
     let mut rebound = CallRebound::default();
     for events in defs.events().stmts() {
@@ -2104,7 +2676,7 @@ fn call_rebound_names(
         }
         let stmt_roots: Vec<_> =
             events.roots.iter().filter(|r| matches!(r.point, EvalPoint::Stmt(_))).collect();
-        let (names, mutates_module) =
+        let (names, mutates_module, mutates_not_undefined) =
             names_at(EvalPoint::Stmt(events.stmt), &stmt_roots, events.execute);
         if !names.is_empty() {
             rebound.stmts.insert(events.stmt.to_idx(), names);
@@ -2112,22 +2684,30 @@ fn call_rebound_names(
         if mutates_module {
             rebound.module_mutating_stmts.insert(events.stmt.to_idx());
         }
+        if mutates_not_undefined {
+            rebound.not_undefined_mutating_stmts.insert(events.stmt.to_idx());
+        }
         for root in events.roots.iter() {
             if !matches!(root.point, EvalPoint::Header(_)) {
                 continue;
             }
-            let (names, mutates_module) = names_at(root.point, &[root], false);
+            let (names, mutates_module, mutates_not_undefined) =
+                names_at(root.point, &[root], false);
             if !names.is_empty() {
                 rebound.headers.insert(root.root.to_idx(), names);
             }
             if mutates_module {
                 rebound.module_mutating_headers.insert(root.root.to_idx());
             }
+            if mutates_not_undefined {
+                rebound.not_undefined_mutating_headers.insert(root.root.to_idx());
+            }
         }
     }
     rebound.arg_calls =
         arg_call_map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
     rebound.module_mutating_calls = module_mutating_calls;
+    rebound.not_undefined_mutating_calls = not_undefined_mutating_calls;
     Some(rebound)
 }
 
@@ -2284,6 +2864,52 @@ fn expression_holds_rebound_call(
     found
 }
 
+fn expression_holds_call_in_set(body: &Body, expr: ExprIdx, calls: &FxHashSet<ExprIdx>) -> bool {
+    if calls.contains(&expr) {
+        return true;
+    }
+    let mut found = false;
+    for_each_expr_child(body, expr, &mut |child| {
+        if !found {
+            found = expression_holds_call_in_set(body, child, calls);
+        }
+    });
+    found
+}
+
+fn expr_hazard_before_read(
+    body: &Body,
+    stmt: Option<StmtIdx>,
+    root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    shadowed_guards: &FxHashSet<Name>,
+    node_matches: &impl Fn(ExprIdx) -> bool,
+) -> bool {
+    if let Some(stmt_idx) = stmt {
+        let mut sibling_matches = false;
+        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
+            if !sibling_matches && other_root != root && node_matches(other_root) {
+                sibling_matches = true;
+            }
+        });
+        if sibling_matches {
+            return true;
+        }
+    }
+    let mut path = Vec::new();
+    if !path_to(body, root, expr_idx, &mut path) {
+        return false;
+    }
+    let mut events = Vec::new();
+    let mut guard_shadowed = |callee: &Name| is_guard_callee_shadowed(shadowed_guards, callee);
+    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
+    events.into_iter().any(|event| match event {
+        ExprEvent::Hazard(node) => node_matches(node),
+        ExprEvent::Fact(..) => false,
+    })
+}
+
 /// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
 /// may run before `expr_idx` inside the expression tree `root` or in a sibling expression root
 /// of the same statement (whose evaluation order relative to `root` is unspecified).
@@ -2295,35 +2921,33 @@ fn expr_rebound_before_read(
     name: &Name,
     result: &NarrowSolution,
 ) -> bool {
+    expr_rebound_before_read_with(body, stmt, root, expr_idx, name, result, &result.rebound_calls)
+}
+
+fn expr_rebound_before_read_with(
+    body: &Body,
+    stmt: Option<StmtIdx>,
+    root: ExprIdx,
+    expr_idx: ExprIdx,
+    name: &Name,
+    result: &NarrowSolution,
+    rebound_calls: &FxHashMap<ExprIdx, Box<[Name]>>,
+) -> bool {
     let folded = fold_name(name);
     let node_rebinds = |node: ExprIdx| {
         (result.syntactic_property_outputs && expression_writes_property_output(body, node, name))
-            || (!result.rebound_calls.is_empty()
-                && expression_holds_rebound_call(body, node, &folded, &result.rebound_calls))
+            || (!rebound_calls.is_empty()
+                && expression_holds_rebound_call(body, node, &folded, rebound_calls))
     };
-    if let Some(stmt_idx) = stmt {
-        let mut sibling_rebinds = false;
-        for_each_stmt_expr_root(body, stmt_idx, &mut |other_root| {
-            if !sibling_rebinds && other_root != root && node_rebinds(other_root) {
-                sibling_rebinds = true;
-            }
-        });
-        if sibling_rebinds {
-            return true;
-        }
-    }
-    let mut path = Vec::new();
-    if !path_to(body, root, expr_idx, &mut path) {
-        return false;
-    }
-    let mut events = Vec::new();
-    let mut guard_shadowed =
-        |callee: &Name| is_guard_callee_shadowed(&result.shadowed_guards, callee);
-    walk_expr_to_read(body, &path, name, &mut events, &mut guard_shadowed);
-    events.into_iter().any(|event| match event {
-        ExprEvent::Hazard(node) => node_rebinds(node),
-        ExprEvent::Fact(..) => false,
-    })
+    expr_hazard_before_read(
+        body,
+        stmt,
+        root,
+        expr_idx,
+        name,
+        &result.shadowed_guards,
+        &node_rebinds,
+    )
 }
 
 /// Applies guards from enclosing `?(Усл, А, Б)` and lazy `И`/`ИЛИ` expressions to `expr_idx`,
@@ -2453,6 +3077,32 @@ pub fn refine_by_ternary_guard(
         &mut never_rebound,
         guard_shadowed,
     )
+}
+
+/// Whether the branch of `guard` that `on_true` names proves the value is not `Неопределено`.
+fn guard_excludes_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool) -> bool {
+    match (guard, on_true) {
+        (Guard::IsNotUndefined { .. }, true)
+        | (Guard::IsUndefined { .. }, false)
+        | (Guard::ValueFilled { .. }, true) => true,
+        (Guard::NotTypeCheck { type_name, .. }, true)
+        | (Guard::TypeCheck { type_name, .. }, false) => {
+            checked_type_by_name(db, type_name) == Some(db.undefined())
+        }
+        _ => false,
+    }
+}
+
+/// Whether the branch of `guard` that `on_true` names proves the value is `Неопределено`.
+fn guard_confirms_undefined(db: &dyn TypeKernelDb, guard: &Guard, on_true: bool) -> bool {
+    match (guard, on_true) {
+        (Guard::IsUndefined { .. }, true) | (Guard::IsNotUndefined { .. }, false) => true,
+        (Guard::TypeCheck { type_name, .. }, true)
+        | (Guard::NotTypeCheck { type_name, .. }, false) => {
+            checked_type_by_name(db, type_name) == Some(db.undefined())
+        }
+        _ => false,
+    }
 }
 
 /// `ty`, the type of `name`, after the branch of `guard` that `on_true` names.
@@ -3386,6 +4036,102 @@ impl NarrowExprIndex {
             return false;
         };
         result.result.block_in(node).is_some_and(|state| state.unreachable)
+    }
+
+    /// Whether `expr_idx` reads a value whose flow-insensitive `base` and unnarrowed flow arms
+    /// (`Opaque`/`Base`) are exclusively `Неопределено`, while every executable path to this
+    /// point proved `name <> Неопределено` since the last possible write/rebind.
+    pub(crate) fn is_undefined_guard_exhausted(
+        &self,
+        db: &dyn TypeKernelDb,
+        result: &NarrowSolution,
+        body: &Body,
+        expr_idx: ExprIdx,
+        name: &Name,
+        base: TypeId,
+    ) -> bool {
+        let base_arms = arm_set_from_type_id(db, base);
+        if base_arms.is_empty() || !ty_difference(db, &base_arms, db.undefined()).is_empty() {
+            return false;
+        }
+        let Some((node, stmt, root)) = self.site_of(expr_idx) else {
+            return false;
+        };
+        if !result.is_not_undefined_at(node, stmt, root, name) {
+            return false;
+        }
+        let lone_undefined_flow = matches!(
+            result.get_value_at(node, stmt, root, name),
+            Some(NarrowValue::Opaque(arms) | NarrowValue::Base(arms))
+                if !arms.is_empty() && ty_difference(db, arms, db.undefined()).is_empty()
+        );
+        if !lone_undefined_flow {
+            return false;
+        }
+        if expr_rebound_before_read_with(
+            body,
+            stmt,
+            root,
+            expr_idx,
+            name,
+            result,
+            &result.arg_rebound_calls,
+        ) {
+            return false;
+        }
+        let folded = fold_name(name);
+        let is_by_ref = result.by_ref_params.contains(&folded);
+        let is_own_module = result.own_module_vars.contains(&folded);
+        let is_call_mutable_module = result.call_mutable_module_vars.contains(&folded);
+        if (is_by_ref || is_call_mutable_module)
+            && !result.not_undefined_mutating_calls.is_empty()
+            && expr_hazard_before_read(
+                body,
+                stmt,
+                root,
+                expr_idx,
+                name,
+                &result.shadowed_guards,
+                &|node| {
+                    expression_holds_call_in_set(body, node, &result.not_undefined_mutating_calls)
+                },
+            )
+        {
+            return false;
+        }
+        if is_by_ref || is_own_module {
+            if result.by_ref_params.iter().any(|alias| {
+                alias != &folded
+                    && expr_rebound_before_read_with(
+                        body,
+                        stmt,
+                        root,
+                        expr_idx,
+                        alias,
+                        result,
+                        &result.arg_rebound_calls,
+                    )
+            }) {
+                return false;
+            }
+            if is_by_ref
+                && result.own_module_vars.iter().any(|alias| {
+                    alias != &folded
+                        && expr_rebound_before_read_with(
+                            body,
+                            stmt,
+                            root,
+                            expr_idx,
+                            alias,
+                            result,
+                            &result.arg_rebound_calls,
+                        )
+                })
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Indexed equivalent of [`narrowed_type_at`] without per-lookup scans of the
@@ -5492,7 +6238,7 @@ mod tests {
         let union = db.union(vec![db.number(None, None), db.string(None, false)]);
         let tr = transfer_with_bases(&db, &[("Х", union)]);
         let mut s = NarrowState::new();
-        NarrowingTransfer::forget_name(&mut s, &Name::new("Х"));
+        tr.forget_name(&mut s, &Name::new("Х"));
         tr.apply_guard(
             &mut s,
             &Guard::NotTypeCheck { var: Name::new("Х"), type_name: "Число".to_string() },
@@ -5812,5 +6558,360 @@ mod branch_guard_tests {
                 GuardVerdict::NoInformation
             );
         }
+    }
+
+    #[test]
+    fn not_undefined_tracks_all_four_guards_and_confirms_clears_existing_fact() {
+        let db = InMemoryDb::new();
+        let transfer = NarrowingTransfer::new(&db, FxHashMap::default());
+        let var = Name::new("Х");
+        let folded = fold_name(&var);
+        let cases = [
+            (Guard::IsNotUndefined { var: var.clone() }, true),
+            (Guard::IsUndefined { var: var.clone() }, false),
+            (
+                Guard::NotTypeCheck {
+                    var: var.clone(), type_name: "Неопределено".to_owned()
+                },
+                true,
+            ),
+            (
+                Guard::TypeCheck {
+                    var: var.clone(), type_name: "Неопределено".to_owned()
+                },
+                false,
+            ),
+        ];
+        for (guard, excludes_on_true) in cases {
+            let mut state = NarrowState::new();
+            transfer.apply_guard(&mut state, &guard, excludes_on_true);
+            assert!(
+                state.not_undefined.contains(&folded),
+                "excluding branch of {guard:?} must insert not_undefined"
+            );
+            // Confirming branch must remove an already established `{x}` -> empty.
+            transfer.apply_guard(&mut state, &guard, !excludes_on_true);
+            assert!(
+                !state.not_undefined.contains(&folded),
+                "confirming branch of {guard:?} must clear existing not_undefined"
+            );
+        }
+
+        // `ЗначениеЗаполнено(Х)` proves `Х <> Неопределено` on its true branch, and its false
+        // branch does not prove `Х = Неопределено` (empty string/zero/empty collection).
+        let value_filled = Guard::ValueFilled { var };
+        let mut vf_state = NarrowState::new();
+        transfer.apply_guard(&mut vf_state, &value_filled, true);
+        assert!(vf_state.not_undefined.contains(&folded));
+        transfer.apply_guard(&mut vf_state, &value_filled, false);
+        assert!(vf_state.not_undefined.contains(&folded));
+    }
+
+    #[test]
+    fn not_undefined_join_intersects_branches_and_is_associative() {
+        let x = fold_name(&Name::new("Х"));
+        let y = fold_name(&Name::new("У"));
+
+        let mut a = NarrowState::new();
+        a.not_undefined.insert(x.clone());
+        a.not_undefined.insert(y.clone());
+
+        let mut b = NarrowState::new();
+        b.not_undefined.insert(x.clone());
+
+        let c = NarrowState::new();
+        let bottom = NarrowState::unreachable_bottom();
+
+        assert_eq!(a.join(&b).not_undefined, FxHashSet::from_iter([x.clone()]));
+        assert!(a.join(&c).not_undefined.is_empty());
+        assert_eq!(bottom.join(&a).not_undefined, a.not_undefined);
+        assert_eq!(a.join(&bottom).not_undefined, a.not_undefined);
+        assert_eq!(a.join(&b).join(&c), a.join(&b.join(&c)));
+    }
+
+    #[test]
+    fn not_undefined_killed_on_same_opaque_overwrite_and_execute() {
+        let db = InMemoryDb::new();
+        let mut body = Body::new();
+        let x_target = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let call_callee = body.exprs_mut().alloc(Expr::Path(Name::new("Получить")));
+        let call_rhs =
+            body.exprs_mut().alloc(Expr::Call { callee: call_callee, args: Box::new([]) });
+        let assign_stmt =
+            body.stmts_mut().alloc(Stmt::Assign { target: x_target, value: call_rhs });
+        let exec_arg = body.exprs_mut().alloc(Expr::Literal(Literal::String("Х = 1".to_owned())));
+        let exec_stmt = body.stmts_mut().alloc(Stmt::Execute { expr: exec_arg });
+
+        let mut expr_types = FxHashMap::default();
+        expr_types.insert(ExprId::from_idx(call_rhs), db.undefined());
+        let transfer =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_expr_types(&expr_types);
+
+        let folded = fold_name(&Name::new("Х"));
+        let mut state = NarrowState::new();
+        state
+            .narrowed
+            .insert(folded.clone(), NarrowValue::Opaque(arm_set_from_type_id(&db, db.undefined())));
+        state.not_undefined.insert(folded.clone());
+
+        // Overwriting `Х` with another `Opaque([Неопределено])` leaves `state.narrowed` equal,
+        // yet MUST unconditionally kill `not_undefined` and notify the kill callback.
+        let mut killed = Vec::new();
+        transfer.apply_stmt_in_place(
+            assign_stmt,
+            &mut state,
+            &body,
+            false,
+            &mut |_, _| {},
+            &mut |k| killed.push(k.clone()),
+        );
+        assert!(!state.not_undefined.contains(&folded));
+        assert_eq!(killed, vec![folded.clone()]);
+
+        // `Выполнить` clears all `not_undefined` entries even without `call_rebound`.
+        state.not_undefined.insert(folded.clone());
+        let mut exec_killed = Vec::new();
+        transfer.apply_stmt_in_place(
+            exec_stmt,
+            &mut state,
+            &body,
+            false,
+            &mut |_, _| {},
+            &mut |k| exec_killed.push(k.clone()),
+        );
+        assert!(state.not_undefined.is_empty());
+        assert_eq!(exec_killed, vec![folded]);
+    }
+
+    #[test]
+    fn not_undefined_preserved_on_try_exception_and_foreach_skipped_edges() {
+        let db = InMemoryDb::new();
+        let mut body = Body::new();
+        let elem_var = body.bindings_mut().alloc(hir_def::hir::Binding::var(Name::new("Х")));
+        let coll = body.exprs_mut().alloc(Expr::Path(Name::new("Список")));
+        let loop_stmt = body.stmts_mut().alloc(Stmt::ForEach {
+            var: elem_var,
+            collection: coll,
+            body: Box::new([]),
+        });
+        body.set_body_stmts(Box::new([loop_stmt]));
+
+        let cfg =
+            Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
+        let transfer =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_cfg_metadata(&cfg, &body);
+
+        let folded = fold_name(&Name::new("Х"));
+        let mut state = NarrowState::new();
+        state.not_undefined.insert(folded.clone());
+        transfer.transfer_loop_var_bind(hir_def::BindingId::from_idx(elem_var), &mut state, &body);
+        assert!(
+            !state.not_undefined.contains(&folded),
+            "binding the loop variable must kill not_undefined on the body path"
+        );
+        let skipped_exit = transfer.transfer_edge(CfgEdgeType::FalseBranch, &state);
+        assert!(
+            skipped_exit.not_undefined.contains(&folded),
+            "empty ForEach exit (skipped snapshot) must preserve prior not_undefined"
+        );
+
+        let mut exc_state = NarrowState::new();
+        exc_state.exceptional = Some(VarSnapshot {
+            narrowed: FxHashMap::default(),
+            not_undefined: FxHashSet::from_iter([folded.clone()]),
+        });
+        let exc_exit = transfer.transfer_edge(CfgEdgeType::Exception, &exc_state);
+        assert!(exc_exit.not_undefined.contains(&folded));
+    }
+
+    fn solve_with_initial(
+        cfg: &Arc<cfg::ControlFlowGraph>,
+        body: &Body,
+        transfer: NarrowingTransfer<'_>,
+        initial: NarrowState,
+    ) -> NarrowSolution {
+        let fold_transfer = transfer.clone();
+        let mut solver = dataflow::DataflowSolver::new(Arc::clone(cfg), body.clone(), transfer);
+        solver.set_bottom_factory(NarrowState::unreachable_bottom);
+        solver.set_initial_state(initial);
+        let df = solver.solve().filter(|r| r.converged()).expect("converged");
+        NarrowSolution::new(
+            &fold_transfer,
+            body,
+            df,
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+            &FxHashMap::default(),
+        )
+    }
+
+    #[test]
+    fn not_undefined_block_kills_merge_for_both_reachable_and_one_sided_join_with() {
+        let db = InMemoryDb::new();
+        let mut body = Body::new();
+        let x_target = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let call_callee = body.exprs_mut().alloc(Expr::Path(Name::new("Получить")));
+        let call_rhs =
+            body.exprs_mut().alloc(Expr::Call { callee: call_callee, args: Box::new([]) });
+        let stmt0 = body.stmts_mut().alloc(Stmt::Assign { target: x_target, value: call_rhs });
+        let read_x = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let y_target = body.exprs_mut().alloc(Expr::Path(Name::new("У")));
+        let stmt1 = body.stmts_mut().alloc(Stmt::Assign { target: y_target, value: read_x });
+        body.set_body_stmts(Box::new([stmt0, stmt1]));
+
+        let cfg =
+            Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
+        let bb_node = cfg
+            .vertices()
+            .find_map(|(idx, v)| matches!(v, cfg::CfgVertex::BasicBlock(_)).then_some(idx))
+            .expect("basic block");
+
+        let mut expr_types = FxHashMap::default();
+        expr_types.insert(ExprId::from_idx(call_rhs), db.undefined());
+        let transfer =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_expr_types(&expr_types);
+
+        let name = Name::new("Х");
+        let folded = fold_name(&name);
+        let mut reachable_in = NarrowState::new();
+        reachable_in
+            .narrowed
+            .insert(folded.clone(), NarrowValue::Opaque(arm_set_from_type_id(&db, db.undefined())));
+        reachable_in.not_undefined.insert(folded.clone());
+
+        // Case 1: one-sided `(None, Some(_))` join where `a` has unreachable `bb_node` and `b`
+        // enters with `not_undefined = {Х}` and kills it at pos 0 (`stmt0`) without changing `Opaque`.
+        let mut a_sol =
+            solve_with_initial(&cfg, &body, transfer.clone(), NarrowState::unreachable_bottom());
+        let b_sol = solve_with_initial(&cfg, &body, transfer, reachable_in.clone());
+        assert!(b_sol.is_not_undefined_at(bb_node, Some(stmt0), call_rhs, &name));
+        assert!(!b_sol.is_not_undefined_at(bb_node, Some(stmt1), read_x, &name));
+
+        a_sol.join_with(b_sol.clone());
+        assert!(a_sol.is_not_undefined_at(bb_node, Some(stmt0), call_rhs, &name));
+        assert!(
+            !a_sol.is_not_undefined_at(bb_node, Some(stmt1), read_x, &name),
+            "one-sided (None, Some(_)) join_with must preserve block_not_undefined_kills"
+        );
+
+        // Case 2: both-reachable join where left kills at pos 1 and right kills at pos 0 -> min(1, 0) = 0.
+        let mut left_sol = solve_with_initial(
+            &cfg,
+            &body,
+            NarrowingTransfer::new(&db, FxHashMap::default()),
+            reachable_in,
+        );
+        left_sol.block_not_undefined_kills.insert(bb_node, FxHashMap::from_iter([(folded, 1u32)]));
+        left_sol.join_with(b_sol);
+        assert!(left_sol.is_not_undefined_at(bb_node, Some(stmt0), call_rhs, &name));
+        assert!(!left_sol.is_not_undefined_at(bb_node, Some(stmt1), read_x, &name));
+    }
+
+    #[test]
+    fn not_undefined_loop_entry_multi_root_kills_upper_bound_directly_and_after_join_with() {
+        let db = InMemoryDb::new();
+        let mut body = Body::new();
+        let loop_var = body.bindings_mut().alloc(hir_def::hir::Binding::var(Name::new("И")));
+        let reset_fn = body.exprs_mut().alloc(Expr::Path(Name::new("Сбросить")));
+        let lower_arg = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let lower =
+            body.exprs_mut().alloc(Expr::Call { callee: reset_fn, args: Box::new([lower_arg]) });
+        let bound_fn = body.exprs_mut().alloc(Expr::Path(Name::new("Граница")));
+        let upper_arg = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let upper =
+            body.exprs_mut().alloc(Expr::Call { callee: bound_fn, args: Box::new([upper_arg]) });
+        let for_stmt = body.stmts_mut().alloc(Stmt::For {
+            var: loop_var,
+            from: lower,
+            to: upper,
+            body: Box::new([]),
+        });
+        body.set_body_stmts(Box::new([for_stmt]));
+
+        let cfg =
+            Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
+        let loop_node = cfg
+            .vertices()
+            .find_map(|(idx, v)| {
+                matches!(v, cfg::CfgVertex::LoopEntry(entry) if entry.roots().len() > 1)
+                    .then_some(idx)
+            })
+            .expect("multi-root LoopEntry vertex");
+
+        let name = Name::new("Х");
+        let folded = fold_name(&name);
+        let mut rebound = CallRebound::default();
+        rebound.headers.insert(lower, Box::new([folded.clone()]));
+        let transfer_killing =
+            NarrowingTransfer::new(&db, FxHashMap::default()).with_call_rebound(rebound);
+        let transfer_clean = NarrowingTransfer::new(&db, FxHashMap::default());
+
+        let mut reachable_in = NarrowState::new();
+        reachable_in.not_undefined.insert(folded);
+
+        let b_sol = solve_with_initial(&cfg, &body, transfer_killing, reachable_in.clone());
+        // Explicit check on LoopEntry: lower still sees not_undefined, upper sees it killed.
+        assert!(b_sol.is_not_undefined_at(loop_node, None, lower, &name));
+        assert!(!b_sol.is_not_undefined_at(loop_node, None, upper, &name));
+
+        // One-sided `(None, Some(_))` join_with must preserve header_not_undefined_kills.
+        let mut a_unreach = solve_with_initial(
+            &cfg,
+            &body,
+            transfer_clean.clone(),
+            NarrowState::unreachable_bottom(),
+        );
+        a_unreach.join_with(b_sol.clone());
+        assert!(a_unreach.is_not_undefined_at(loop_node, None, lower, &name));
+        assert!(!a_unreach.is_not_undefined_at(loop_node, None, upper, &name));
+
+        // Both-reachable join_with where only the right class kills lower -> upper is killed.
+        let mut a_clean = solve_with_initial(&cfg, &body, transfer_clean, reachable_in);
+        assert!(a_clean.is_not_undefined_at(loop_node, None, upper, &name));
+        a_clean.join_with(b_sol);
+        assert!(a_clean.is_not_undefined_at(loop_node, None, lower, &name));
+        assert!(!a_clean.is_not_undefined_at(loop_node, None, upper, &name));
+    }
+
+    #[test]
+    fn is_undefined_guard_exhausted_checks_flow_value_variants() {
+        let db = InMemoryDb::new();
+        let mut body = Body::new();
+        let read_x = body.exprs_mut().alloc(Expr::Path(Name::new("Х")));
+        let y_target = body.exprs_mut().alloc(Expr::Path(Name::new("У")));
+        let stmt = body.stmts_mut().alloc(Stmt::Assign { target: y_target, value: read_x });
+        body.set_body_stmts(Box::new([stmt]));
+
+        let cfg =
+            Arc::new(cfg::CfgBuilder::new().build_graph_from_hir(body.body_stmts_typed(), &body));
+        let name = Name::new("Х");
+        let folded = fold_name(&name);
+        let index = NarrowExprIndex::build(&body, &cfg);
+
+        let check = |flow_val: Option<NarrowValue>| -> bool {
+            let mut state = NarrowState::new();
+            state.not_undefined.insert(folded.clone());
+            if let Some(v) = flow_val {
+                state.narrowed.insert(folded.clone(), v);
+            }
+            let sol = solve_with_initial(
+                &cfg,
+                &body,
+                NarrowingTransfer::new(&db, FxHashMap::default()),
+                state,
+            );
+            index.is_undefined_guard_exhausted(&db, &sol, &body, read_x, &name, db.undefined())
+        };
+
+        assert!(check(Some(NarrowValue::Opaque(arm_set_from_type_id(&db, db.undefined())))));
+        assert!(check(Some(NarrowValue::Base(arm_set_from_type_id(&db, db.undefined())))));
+        assert!(!check(Some(NarrowValue::Opaque(Box::new([])))));
+        assert!(!check(Some(NarrowValue::Opaque(arm_set_from_type_id(
+            &db,
+            db.number(None, None)
+        )))));
+        assert!(!check(Some(NarrowValue::Narrowed(arm_set_from_type_id(&db, db.undefined())))));
+        assert!(!check(Some(NarrowValue::Unknown)));
+        assert!(!check(None));
     }
 }

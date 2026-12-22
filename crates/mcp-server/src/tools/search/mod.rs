@@ -17,6 +17,7 @@ mod status;
 mod test_support;
 mod types;
 mod wait;
+mod worktree;
 #[cfg(test)]
 pub(crate) use acquire::{try_acquire_engine, ACQUIRE_POLL};
 pub(crate) use acquire::{AdmittedEngine, OwnerLockRefused, OwnerWait};
@@ -26,6 +27,7 @@ pub(crate) use types::{
     lite_search_output_schema, reference_search_output_schema, search_output_schema,
 };
 pub(crate) use wait::{await_reply, Withdrawn, REPLY_POLL};
+pub(crate) use worktree::{with_worktree_status, worktree_code};
 
 #[cfg(test)]
 pub use docs::find_docs;

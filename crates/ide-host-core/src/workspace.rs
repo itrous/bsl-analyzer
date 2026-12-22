@@ -44,6 +44,8 @@ pub struct SnapshotFile {
 
 #[derive(Clone)]
 pub struct WorkspaceSnapshot {
+    pub(crate) settings: SnapshotSettings,
+    opener: Option<Arc<dyn base_db::DiskFileOpener>>,
     pub generation: u64,
     pub metadata_ready: bool,
     pub configs: WorkspaceConfigsSnapshot,
@@ -57,16 +59,69 @@ pub struct WorkspaceSnapshot {
     pub disk_aliases: Vec<(PathBuf, PathBuf)>,
 }
 
+/// Storage-independent semantic settings from the same publication as the source roots.
+#[derive(Clone)]
+pub(crate) struct SnapshotSettings {
+    narrowing: bool,
+    map_keys: bool,
+    environment: hir::execution_env::EnvOptions,
+    target: Option<Arc<str>>,
+    minimum: Option<Arc<str>>,
+    compatibility: Option<Arc<str>>,
+    vendor: Option<Arc<bsl_metadata::VendorSupport>>,
+}
+
+impl SnapshotSettings {
+    fn capture(db: &RootDatabaseImpl) -> Self {
+        Self {
+            narrowing: db.type_narrowing_enabled(),
+            map_keys: db.map_key_types_enabled(),
+            environment: db.env_options(),
+            target: db.target_platform_version(),
+            minimum: db.min_platform_version(),
+            compatibility: db.compatibility_mode(),
+            vendor: db.vendor_support(),
+        }
+    }
+
+    pub(crate) fn apply(&self, db: &mut RootDatabaseImpl) {
+        if db.type_narrowing_enabled() != self.narrowing {
+            db.set_type_narrowing_enabled(self.narrowing);
+        }
+        if db.map_key_types_enabled() != self.map_keys {
+            db.set_map_key_types_enabled(self.map_keys);
+        }
+        if db.env_options() != self.environment {
+            db.set_env_options(self.environment);
+        }
+        if db.target_platform_version() != self.target {
+            db.set_target_platform_version(self.target.clone());
+        }
+        if db.min_platform_version() != self.minimum {
+            db.set_min_platform_version(self.minimum.clone());
+        }
+        if db.compatibility_mode() != self.compatibility {
+            db.set_compatibility_mode(self.compatibility.clone());
+        }
+        if db.vendor_support() != self.vendor {
+            db.set_vendor_support(self.vendor.clone());
+        }
+    }
+}
+
 struct CatalogState {
+    worktree_roots: Option<Arc<crate::worktree::SourceReader>>,
     vfs: Vfs,
     files: HashMap<PathBuf, CatalogFile>,
     /// Shared-VFS ids below this value each have a listing in `files`.
     listed: u32,
+    path_bytes: usize,
 }
 
 impl CatalogState {
     fn new(vfs: Vfs) -> Self {
-        let mut state = Self { vfs, files: HashMap::new(), listed: 0 };
+        let mut state =
+            Self { vfs, files: HashMap::new(), listed: 0, path_bytes: 0, worktree_roots: None };
         state.list_allocated();
         state
     }
@@ -85,6 +140,7 @@ impl CatalogState {
         while self.listed < self.vfs.num_file_ids() {
             let file_id = FileId(self.listed);
             let path = self.vfs.file_path(file_id).as_path().to_path_buf();
+            self.path_bytes = self.path_bytes.saturating_add(path.as_os_str().len());
             self.files.entry(path.clone()).or_insert(CatalogFile {
                 file_id,
                 path,
@@ -111,6 +167,29 @@ impl WorkspaceCatalog {
         Self(Arc::new(Mutex::new(CatalogState::new(Vfs::new()))))
     }
 
+    /// Retire the private path table and directory pins after its writer has
+    /// stopped. A failed client can keep a catalog handle while reconnecting.
+    pub fn retire_worktree(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.worktree_roots.is_some() {
+            *state = CatalogState::new(Vfs::new());
+        }
+    }
+
+    pub(crate) fn worktree_roots(
+        &self,
+        view: &project_model::WorktreeProject,
+    ) -> std::io::Result<Arc<crate::worktree::SourceReader>> {
+        let mut state = self.0.lock().expect("workspace catalog mutex poisoned");
+        if let Some(roots) = &state.worktree_roots {
+            roots.validate(view)?;
+            return Ok(roots.clone());
+        }
+        let roots = Arc::new(crate::worktree::SourceReader::new(view)?);
+        state.worktree_roots = Some(roots.clone());
+        Ok(roots)
+    }
+
     pub fn from_vfs(vfs: Vfs) -> Self {
         Self(Arc::new(Mutex::new(CatalogState::new(vfs))))
     }
@@ -131,6 +210,11 @@ impl WorkspaceCatalog {
         Ok(())
     }
 
+    pub(crate) fn path_allocation(&self) -> (usize, usize) {
+        let state = self.0.lock().expect("workspace catalog mutex poisoned");
+        (state.listed as usize, state.path_bytes)
+    }
+
     pub fn file_id(&self, path: &Path) -> Option<FileId> {
         self.0.lock().expect("workspace catalog mutex poisoned").files.get(path).map(|f| f.file_id)
     }
@@ -147,6 +231,17 @@ impl WorkspaceCatalog {
 
     pub fn files(&self) -> Vec<CatalogFile> {
         self.0.lock().expect("workspace catalog mutex poisoned").files.values().cloned().collect()
+    }
+
+    /// Path identities an editor has yet to mirror, in allocation order.
+    pub fn allocated_paths_from(&self, first: u32) -> Vec<(FileId, VfsPath)> {
+        let state = self.0.lock().expect("workspace catalog mutex poisoned");
+        (first..state.listed)
+            .map(|id| {
+                let id = FileId(id);
+                (id, state.vfs.file_path(id).clone())
+            })
+            .collect()
     }
 
     pub fn set_state(&self, file: CatalogFile) {
@@ -184,6 +279,7 @@ pub enum CatchUp {
 /// The single writer and disk database for one validated workspace. Its caller
 /// provides the existing event-loop/resident serialization point.
 pub struct WorkspaceBackend {
+    pub(crate) worktree: Option<crate::worktree::Session>,
     host: AnalysisHost,
     generation: u64,
     journal: VecDeque<PublishedChange>,
@@ -198,6 +294,7 @@ impl WorkspaceBackend {
                 .set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
         }
         let mut backend = Self {
+            worktree: None,
             host,
             generation: 0,
             journal: VecDeque::new(),
@@ -213,7 +310,7 @@ impl WorkspaceBackend {
             host.raw_database_mut()
                 .set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
         }
-        Self { host, generation: 0, journal: VecDeque::new(), catalog }
+        Self { worktree: None, host, generation: 0, journal: VecDeque::new(), catalog }
     }
 
     pub fn from_database(db: RootDatabaseImpl) -> Self {
@@ -436,6 +533,11 @@ impl DerefMut for WorkspaceBackend {
 }
 
 impl WorkspaceSnapshot {
+    /// Returns the authority for opening saved inputs of a restricted workspace.
+    pub fn disk_file_opener(&self) -> Option<Arc<dyn base_db::DiskFileOpener>> {
+        self.opener.clone()
+    }
+
     pub fn capture(db: &RootDatabaseImpl, generation: u64) -> Self {
         let mut source_roots = Vec::new();
         let mut files = Vec::new();
@@ -477,6 +579,8 @@ impl WorkspaceSnapshot {
             })
             .collect();
         WorkspaceSnapshot {
+            settings: SnapshotSettings::capture(db),
+            opener: db.disk_file_opener().cloned(),
             generation,
             metadata_ready: db.workspace_load_complete(),
             configs,
@@ -490,8 +594,37 @@ impl WorkspaceSnapshot {
     }
 }
 
+/// Resizes the admission charge for a storage. Its captured permit lives until
+/// the last Salsa analysis using that storage drops its reader.
+pub type EditorStorageCharge = Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>;
+
+struct ChargedEditorReader {
+    source: Arc<dyn base_db::DiskFileOpener>,
+    _charge: EditorStorageCharge,
+}
+
+impl base_db::DiskFileOpener for ChargedEditorReader {
+    fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        self.source.open(path)
+    }
+    fn open_unless_paused(&self, path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        self.source.open_unless_paused(path)
+    }
+    fn open_until(
+        &self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<std::fs::File>> {
+        self.source.open_until(path, cancelled)
+    }
+    fn validate_binding(&self) -> std::io::Result<()> {
+        self.source.validate_binding()
+    }
+}
+
 /// One independent Salsa storage for a single editor connection.
 pub struct EditorView {
+    storage_charge: Option<EditorStorageCharge>,
     db: RootDatabaseImpl,
     generation: u64,
     disk: WorkspaceSnapshot,
@@ -506,8 +639,14 @@ impl EditorView {
         Self::prepare(snapshot, || false).expect("an uncancelled editor view must prepare")
     }
 
-    pub fn prepare(
+    pub fn prepare(snapshot: WorkspaceSnapshot, cancelled: impl FnMut() -> bool) -> Option<Self> {
+        Self::prepare_charged(snapshot, None, cancelled)
+    }
+
+    /// Seed with a pre-admitted reservation shared by this view and all its readers.
+    pub fn prepare_charged(
         snapshot: WorkspaceSnapshot,
+        storage_charge: Option<EditorStorageCharge>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<Self> {
         let mut db = RootDatabaseImpl::new();
@@ -516,6 +655,7 @@ impl EditorView {
                 .with_disk_aliases(snapshot.disk_aliases.iter().cloned()),
         ));
         let mut view = Self {
+            storage_charge,
             db,
             generation: 0,
             disk: snapshot.clone(),
@@ -554,6 +694,13 @@ impl EditorView {
         }
         *self = prepared;
         true
+    }
+
+    /// Admit changed catalog inputs before cloning a delta or mutating this storage.
+    pub fn reserve_growth(&self, catalog: &WorkspaceCatalog) -> std::io::Result<()> {
+        self.storage_charge
+            .as_ref()
+            .map_or(Ok(()), |resize| resize(crate::WorktreeBackend::storage_estimate(catalog)))
     }
 
     pub fn into_host(self) -> AnalysisHost {
@@ -748,6 +895,9 @@ impl EditorView {
                 apply_source_batch(&mut self.db, root_id, batch);
             }
         }
+        if snapshot.opener.is_some() {
+            snapshot.settings.apply(&mut self.db);
+        }
         if self.db.workspace_configs_snapshot().as_ref() != &snapshot.configs {
             self.db.set_workspace_configs_snapshot(snapshot.configs.clone());
         }
@@ -819,6 +969,17 @@ impl EditorView {
         if self.db.try_source_root_input(BSL_SOURCE_ROOT).is_none() {
             self.db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
         }
+        if let Some(opener) = &snapshot.opener {
+            let reader: Arc<dyn base_db::DiskFileOpener> = match &self.storage_charge {
+                Some(charge) => Arc::new(ChargedEditorReader {
+                    source: opener.clone(),
+                    _charge: charge.clone(),
+                }),
+                None => opener.clone(),
+            };
+            self.db.set_disk_file_opener(reader);
+        }
+        snapshot.settings.apply(&mut self.db);
         self.db.set_workspace_configs_snapshot(snapshot.configs.clone());
         for root in &snapshot.source_roots {
             if cancelled() {
@@ -884,7 +1045,7 @@ fn hold_shared_test_gate(variable: &str) {
     }
 }
 
-fn source_for_state(state: DiskFileState) -> BatchTextSource {
+pub(crate) fn source_for_state(state: DiskFileState) -> BatchTextSource {
     match state {
         DiskFileState::Readable { revision } => BatchTextSource::DiskRevision(revision),
         DiskFileState::Unreadable => BatchTextSource::Unreadable,

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use base_db::{SourceDatabase, SourceRoot, METADATA_SOURCE_ROOT};
-use bsl_conventions::DirTree as _;
+use bsl_conventions::DirTree;
 use ide_db::metadata::{
     CommonAttributeEntry, CommonModuleEntry, DefinedTypeEntry, DocumentJournalEntry,
     EventSubscriptionEntry, HTTPServiceEntry, IntegrationServiceEntry, MdoEntry,
@@ -27,6 +27,8 @@ use crate::AnalysisHost;
 
 mod inspection_inputs;
 mod owner_sources;
+
+pub(crate) use inspection_inputs::is_ordinary_binary;
 
 /// A lock-flavour-neutral handle to the consumer's VFS. The metadata policy does its
 /// expensive discovery and disk reads *outside* this, then acquires a mutable [`Vfs`]
@@ -329,7 +331,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 // Both outcomes are recorded: the readable id backs the ordinary
                 // back-link, the unread one lets name resolution refuse to read the
                 // shorter list as proof that a method is missing.
-                let body = c.module_file.as_ref().map(|p| module_file_id(db, vfs, p));
+                let body = c.module_file.as_ref().map(|p| module_file_id(db, vfs, p, None));
                 let module_file = match body {
                     Some(BodyRef::Readable(id)) => Some(id),
                     _ => None,
@@ -407,7 +409,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 let module_file = service
                     .module_file
                     .as_ref()
-                    .and_then(|p| module_file_id(db, vfs, p).readable());
+                    .and_then(|p| module_file_id(db, vfs, p, None).readable());
                 http_services.push(HTTPServiceEntry { name: service.name, main, module_file });
             }
             let mut web_services = Vec::new();
@@ -424,7 +426,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 let module_file = service
                     .module_file
                     .as_ref()
-                    .and_then(|p| module_file_id(db, vfs, p).readable());
+                    .and_then(|p| module_file_id(db, vfs, p, None).readable());
                 web_services.push(WebServiceEntry { name: service.name, main, module_file });
             }
             let mut integration_services = Vec::new();
@@ -441,7 +443,7 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
                 let module_file = service
                     .module_file
                     .as_ref()
-                    .and_then(|p| module_file_id(db, vfs, p).readable());
+                    .and_then(|p| module_file_id(db, vfs, p, None).readable());
                 integration_services.push(IntegrationServiceEntry {
                     name: service.name,
                     main,
@@ -573,11 +575,22 @@ pub fn refresh_metadata_substrate(
         return owner_sources_changed;
     }
 
+    refresh_metadata_roots(db, vfs, changed_paths, &affected, &tree, None) || owner_sources_changed
+}
+
+pub(crate) fn refresh_metadata_roots(
+    db: &mut RootDatabaseImpl,
+    vfs: &impl VfsWrite,
+    changed_paths: &[PathBuf],
+    affected: &[(PathBuf, ide_db::metadata::RootKind)],
+    tree: &dyn DirTree,
+    body_aliases: Option<&HashMap<PathBuf, PathBuf>>,
+) -> bool {
     let changed_set: HashSet<&Path> = changed_paths.iter().map(|p| p.as_path()).collect();
     let fingerprints_changed = inspection_inputs::refresh_fingerprints(
         db,
         affected.iter().map(|(root, _)| root.clone()),
-        &tree,
+        tree,
         changed_paths,
     );
 
@@ -594,7 +607,11 @@ pub fn refresh_metadata_substrate(
     let mut listings: Vec<RootStructureListing> = Vec::new();
 
     vfs.with_write(|vfs| {
-        for (root, kind) in &affected {
+        // A worktree installed every composing revision through its own pinned
+        // directory handles before discovery. Reopening here could observe a
+        // second generation and would hash every changed XML twice.
+        let prepared = db.disk_file_opener().is_some().then_some(&*db);
+        for (root, kind) in affected {
             for path in changed_paths {
                 if bsl_metadata::loader::is_read_metadata_file(root, path)
                     && tree.kind_of(path).is_none()
@@ -605,11 +622,12 @@ pub fn refresh_metadata_substrate(
                     }
                 }
             }
-            for path in bsl_metadata::loader::discover_read_metadata_files(root, &tree) {
+            for path in bsl_metadata::loader::discover_read_metadata_files(root, tree) {
                 if inspection_inputs::is_binary(&path) {
                     continue;
                 }
                 enroll_refresh(
+                    prepared,
                     vfs,
                     &path,
                     &changed_set,
@@ -619,7 +637,7 @@ pub fn refresh_metadata_substrate(
                 );
             }
             let header = bsl_conventions::find_stored_child_ci_in(
-                &tree,
+                tree,
                 root,
                 bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
             )
@@ -628,6 +646,7 @@ pub fn refresh_metadata_substrate(
                 !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
             if let Some(header) = header {
                 if enroll_refresh(
+                    prepared,
                     vfs,
                     &header,
                     &changed_set,
@@ -656,16 +675,17 @@ pub fn refresh_metadata_substrate(
                     }
                 }
             }
-            let mut discovered = bsl_metadata::discover_metadata_structure(root, &tree);
-            discovered.extend(bsl_metadata::discover_register_structure(root, &tree));
+            let mut discovered = bsl_metadata::discover_metadata_structure(root, tree);
+            discovered.extend(bsl_metadata::discover_register_structure(root, tree));
             if let ide_db::metadata::RootKind::External(external) = kind {
                 discovered.extend(bsl_metadata::discover_external_object_structure(
-                    root, &tree, *external,
+                    root, tree, *external,
                 ));
             }
             let mut entries = Vec::with_capacity(discovered.len());
             for d in discovered {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -677,6 +697,7 @@ pub fn refresh_metadata_substrate(
                 };
                 let predefined = d.predefined.as_ref().and_then(|p| {
                     enroll_refresh(
+                        prepared,
                         vfs,
                         p,
                         &changed_set,
@@ -688,8 +709,9 @@ pub fn refresh_metadata_substrate(
                 entries.push(MdoEntry { kind: d.mdo_type, name: d.name, main, predefined });
             }
             let mut defined_types = Vec::new();
-            for d in bsl_metadata::discover_defined_type_structure(root, &tree) {
+            for d in bsl_metadata::discover_defined_type_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -702,8 +724,9 @@ pub fn refresh_metadata_substrate(
                 defined_types.push(DefinedTypeEntry { name: d.name, main });
             }
             let mut common_modules = Vec::new();
-            for d in bsl_metadata::discover_common_module_structure(root, &tree) {
+            for d in bsl_metadata::discover_common_module_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -719,7 +742,7 @@ pub fn refresh_metadata_substrate(
                 // Both outcomes are recorded: the readable id backs the ordinary
                 // back-link, the unread one lets name resolution refuse to read the
                 // shorter list as proof that a method is missing.
-                let body = d.module_file.as_ref().map(|p| module_file_id(db, vfs, p));
+                let body = d.module_file.as_ref().map(|p| module_file_id(db, vfs, p, body_aliases));
                 let module_file = match body {
                     Some(BodyRef::Readable(id)) => Some(id),
                     _ => None,
@@ -736,8 +759,9 @@ pub fn refresh_metadata_substrate(
                 });
             }
             let mut event_subscriptions = Vec::new();
-            for d in bsl_metadata::discover_event_subscription_structure(root, &tree) {
+            for d in bsl_metadata::discover_event_subscription_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -750,8 +774,9 @@ pub fn refresh_metadata_substrate(
                 event_subscriptions.push(EventSubscriptionEntry { name: d.name, main });
             }
             let mut scheduled_jobs = Vec::new();
-            for d in bsl_metadata::discover_scheduled_job_structure(root, &tree) {
+            for d in bsl_metadata::discover_scheduled_job_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -764,8 +789,9 @@ pub fn refresh_metadata_substrate(
                 scheduled_jobs.push(ScheduledJobEntry { name: d.name, main });
             }
             let mut roles = Vec::new();
-            for d in bsl_metadata::discover_role_structure(root, &tree) {
+            for d in bsl_metadata::discover_role_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -777,6 +803,7 @@ pub fn refresh_metadata_substrate(
                 };
                 let rights = d.rights.as_ref().and_then(|p| {
                     enroll_refresh(
+                        prepared,
                         vfs,
                         p,
                         &changed_set,
@@ -788,8 +815,9 @@ pub fn refresh_metadata_substrate(
                 roles.push(RoleEntry { name: d.name, main, rights });
             }
             let mut http_services = Vec::new();
-            for d in bsl_metadata::discover_http_service_structure(root, &tree) {
+            for d in bsl_metadata::discover_http_service_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -799,13 +827,16 @@ pub fn refresh_metadata_substrate(
                 ) else {
                     continue;
                 };
-                let module_file =
-                    d.module_file.as_ref().and_then(|p| module_file_id(db, vfs, p).readable());
+                let module_file = d
+                    .module_file
+                    .as_ref()
+                    .and_then(|p| module_file_id(db, vfs, p, body_aliases).readable());
                 http_services.push(HTTPServiceEntry { name: d.name, main, module_file });
             }
             let mut web_services = Vec::new();
-            for d in bsl_metadata::discover_web_service_structure(root, &tree) {
+            for d in bsl_metadata::discover_web_service_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -815,13 +846,16 @@ pub fn refresh_metadata_substrate(
                 ) else {
                     continue;
                 };
-                let module_file =
-                    d.module_file.as_ref().and_then(|p| module_file_id(db, vfs, p).readable());
+                let module_file = d
+                    .module_file
+                    .as_ref()
+                    .and_then(|p| module_file_id(db, vfs, p, body_aliases).readable());
                 web_services.push(WebServiceEntry { name: d.name, main, module_file });
             }
             let mut integration_services = Vec::new();
-            for d in bsl_metadata::discover_integration_service_structure(root, &tree) {
+            for d in bsl_metadata::discover_integration_service_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -831,8 +865,10 @@ pub fn refresh_metadata_substrate(
                 ) else {
                     continue;
                 };
-                let module_file =
-                    d.module_file.as_ref().and_then(|p| module_file_id(db, vfs, p).readable());
+                let module_file = d
+                    .module_file
+                    .as_ref()
+                    .and_then(|p| module_file_id(db, vfs, p, body_aliases).readable());
                 integration_services.push(IntegrationServiceEntry {
                     name: d.name,
                     main,
@@ -840,8 +876,9 @@ pub fn refresh_metadata_substrate(
                 });
             }
             let mut subsystems = Vec::new();
-            for d in bsl_metadata::discover_subsystem_structure(root, &tree) {
+            for d in bsl_metadata::discover_subsystem_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -854,8 +891,9 @@ pub fn refresh_metadata_substrate(
                 subsystems.push(SubsystemEntry { name: d.name, main });
             }
             let mut common_attributes = Vec::new();
-            for d in bsl_metadata::discover_common_attribute_structure(root, &tree) {
+            for d in bsl_metadata::discover_common_attribute_structure(root, tree) {
                 let Some(main) = enroll_refresh(
+                    prepared,
                     vfs,
                     &d.main,
                     &changed_set,
@@ -867,7 +905,7 @@ pub fn refresh_metadata_substrate(
                 };
                 common_attributes.push(CommonAttributeEntry { name: d.name, main });
             }
-            let document_journals = bsl_metadata::discover_document_journal_structure(root, &tree)
+            let document_journals = bsl_metadata::discover_document_journal_structure(root, tree)
                 .into_iter()
                 .map(|name| DocumentJournalEntry { name })
                 .collect();
@@ -895,7 +933,7 @@ pub fn refresh_metadata_substrate(
     let reread = revisions.len();
     let added = new_file_ids.len();
 
-    let mut changed = fingerprints_changed || owner_sources_changed;
+    let mut changed = fingerprints_changed;
     for id in unread_headers {
         db.set_file_unreadable(id);
         changed = true;
@@ -1005,14 +1043,30 @@ impl BodyRef {
 ///
 /// Readability is asked of the database by id, so the spelling the caller composed and
 /// the spelling the host interned no longer have to agree for the answer to be right.
-fn module_file_id(db: &RootDatabaseImpl, vfs: &Vfs, path: &Path) -> BodyRef {
-    let interned = match vfs.file_id(&VfsPath::new(path.to_path_buf())) {
-        Some(id) => Some(id),
-        None => {
-            // A consumer may seed its VFS with canonicalised paths while the caller
-            // here composes `root.join(relative)`, which does not resolve a symlink
-            // inside the tree. Retry once resolved; the syscall runs only on a miss.
-            path.canonicalize().ok().and_then(|c| vfs.file_id(&VfsPath::new(c)))
+fn module_file_id(
+    db: &RootDatabaseImpl,
+    vfs: &Vfs,
+    path: &Path,
+    body_aliases: Option<&HashMap<PathBuf, PathBuf>>,
+) -> BodyRef {
+    let interned = if let Some(aliases) = body_aliases {
+        // Use the physical identity established by the guarded walk. Resolving a
+        // live link again could join an already published body from another root.
+        let path = aliases.get(path).map_or(path, PathBuf::as_path);
+        db.source_root_input(base_db::BSL_SOURCE_ROOT)
+            .root(db)
+            .file_set()
+            .file_for_path(&VfsPath::from(path))
+            .copied()
+    } else {
+        match vfs.file_id(&VfsPath::new(path.to_path_buf())) {
+            Some(id) => Some(id),
+            None => {
+                // A consumer may seed its VFS with canonicalised paths while the caller
+                // here composes `root.join(relative)`, which does not resolve a symlink
+                // inside the tree. Retry once resolved; the syscall runs only on a miss.
+                path.canonicalize().ok().and_then(|c| vfs.file_id(&VfsPath::new(c)))
+            }
         }
     };
     let Some(id) = interned else { return BodyRef::Absent };
@@ -1065,6 +1119,7 @@ fn is_changed(changed: &HashSet<&Path>, path: &Path) -> bool {
 /// its source root. Returns `None` only when a changed/new file cannot be read
 /// (vanished), so the caller drops that MDO.
 fn enroll_refresh(
+    prepared: Option<&RootDatabaseImpl>,
     vfs: &mut Vfs,
     path: &Path,
     changed: &HashSet<&Path>,
@@ -1073,6 +1128,9 @@ fn enroll_refresh(
     revisions: &mut Vec<(FileId, u64)>,
 ) -> Option<FileId> {
     let vfs_path = VfsPath::new(path.to_path_buf());
+    if let Some(db) = prepared {
+        return file_set.file_for_path(&vfs_path).copied().filter(|id| !db.file_is_unread(*id));
+    }
     let is_new = file_set.file_for_path(&vfs_path).is_none();
 
     if is_changed(changed, path) || is_new {

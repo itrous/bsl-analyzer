@@ -11,6 +11,7 @@ pub(crate) use candidate_builders::ParamReceiver;
 mod candidate_set;
 mod resolution;
 
+pub(crate) use applicability::parameter_at_position;
 pub use applicability::{
     evaluate_applicability, evaluate_arity, ArgumentApplicability, ArgumentEvaluation,
     ArgumentIndeterminateReason, ArgumentParameter, ArityMismatch, ArityUsage,

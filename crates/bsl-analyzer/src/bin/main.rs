@@ -311,7 +311,16 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
     let daemon = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_daemon());
 
+    // The LSP root arrives in initialize, after logging starts. An unvalidated
+    // session must not create even a log in a replacement before admission.
+    let worktree_proxy = match &cli.command {
+        Some(Commands::Mcp { command }) => command.has_worktree(),
+        Some(Commands::Lsp(args)) => args.has_worktree(),
+        None => cli::lsp::LspArgs::default().has_worktree(),
+        _ => false,
+    };
     let (log_file, default_log, pid_log_pattern) = match non_empty_env("BSL_LOG_FILE") {
+        _ if worktree_proxy => (None, false, None),
         Some(value) => {
             let pattern = value.contains(PID_PLACEHOLDER).then(|| PathBuf::from(&value));
             let expanded = expand_log_file_path(PathBuf::from(value), std::process::id());
@@ -364,7 +373,9 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     tracing::info!("BSL Analyzer starting (pid: {})", std::process::id());
     tracing::info!("Working directory: {:?}", env::current_dir().ok());
-    tracing::info!("Command line args: {:?}", env::args().collect::<Vec<_>>());
+    if !worktree_proxy {
+        tracing::info!("Command line args: {:?}", env::args().collect::<Vec<_>>());
+    }
 
     if cli.stdio && cli.command.is_some() {
         tracing::error!("Cannot use --stdio with other commands");
@@ -663,6 +674,7 @@ mod contract_surface {
                 write (-w) !check
               lsp
                 mode = auto | stdio
+                worktree-extension
               mcp
                 serve
                   allowed_hosts !config
@@ -686,6 +698,8 @@ mod contract_surface {
                   port !config
                   profile = workspace | reference | lite
                   source-dir (-s)
+                  worktree-extension
+                  worktree-vector-budget
                 install
                   cache-dir
                   configuration-root
