@@ -31,6 +31,20 @@ pub fn parse_command_xml(xml: &str, name: &str) -> Result<Command> {
 /// `…/CommonCommands/<Имя>/Ext/CommandModule.bsl` (a common command) share the
 /// shape `<collection>/<Имя>.xml`.
 pub fn parse_command_from_bsl_path(bsl_path: &std::path::Path) -> Result<Command> {
+    let normalized = bsl_path.to_string_lossy().replace('\\', "/");
+    if matches!(
+        crate::module_path::parse_command_module_path(&normalized),
+        Some(
+            crate::module_path::CommandModulePath::Common { is_edt: true, .. }
+                | crate::module_path::CommandModulePath::Object { is_edt: true, .. }
+        )
+    ) {
+        return Err(MetadataError::InvalidFormat(format!(
+            "EDT command parser not yet implemented for {}",
+            bsl_path.display()
+        )));
+    }
+
     let command_dir = bsl_path.parent().and_then(|ext| ext.parent()).ok_or_else(|| {
         MetadataError::InvalidFormat(format!("Invalid command module path: {}", bsl_path.display()))
     })?;

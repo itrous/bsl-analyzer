@@ -15,6 +15,68 @@ use crate::global_state::GlobalState;
 /// A file the VFS holds, by id and path.
 type VfsEntry = (FileId, VfsPath);
 
+fn compute_root_layout_signature(
+    workspace_root: Option<&Path>,
+    project: &Project,
+) -> Vec<(PathBuf, Option<bsl_metadata::SourceFormat>, bool, Option<bool>)> {
+    const DESCRIPTOR_SCAN_CAP: u64 = 8 * 1024 * 1024;
+    let scoped = bsl_metadata::ScopedFs::new(project.source_exclusions());
+    let mut roots = project.source_roots();
+    roots.extend(project.semantic_dependency_roots());
+    // Also track the raw configured root (before 1-step EDT `src/` normalization)
+    // and workspace root so a newly added direct `Configuration.xml` above `src/`
+    // flips the signature and triggers a live project reload.
+    if let Some(raw) = project.config.configuration_root.as_deref() {
+        let raw_path = project.root.join(raw);
+        if !roots.iter().any(|r| r == &raw_path) {
+            roots.push(raw_path);
+        }
+    } else if let Some(ws) = workspace_root {
+        if !roots.iter().any(|r| r == ws) {
+            roots.push(ws.to_path_buf());
+        }
+    }
+    if project.configuration_path().is_none() {
+        if let Some(ws) = workspace_root {
+            if !roots.iter().any(|r| r == ws) {
+                roots.push(ws.to_path_buf());
+            }
+            if let Some((resolved, _)) =
+                bsl_metadata::source_layout::resolve_explicit_configuration_root(ws, &scoped)
+            {
+                if !roots.iter().any(|r| r == &resolved) {
+                    roots.push(resolved);
+                }
+            }
+        }
+        if let Some(discovered) = project.rediscover_configuration_path() {
+            if !roots.iter().any(|r| r == &discovered) {
+                roots.push(discovered);
+            }
+        }
+    }
+    for ext in project.rediscover_extension_paths() {
+        if !roots.iter().any(|r| r == &ext) {
+            roots.push(ext);
+        }
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            let fmt = bsl_metadata::source_layout::configuration_descriptor_in(&root, &scoped)
+                .map(|d| d.format);
+            let both = bsl_metadata::source_layout::has_both_root_markers_in(&root, &scoped);
+            let is_ext = bsl_metadata::source_layout::read_descriptor_settings_in(
+                &root,
+                &scoped,
+                DESCRIPTOR_SCAN_CAP,
+            )
+            .map(|s| s.is_extension);
+            (root, fmt, both, is_ext)
+        })
+        .collect()
+}
+
 /// Adapts the LSP server's `parking_lot`-locked VFS to the lock-neutral
 /// [`ide_host_core::VfsWrite`] the shared metadata policy expects, keeping the lock
 /// flavour out of `ide-host-core` (the MCP server locks its VFS differently).
@@ -87,11 +149,21 @@ impl GlobalState {
             previous.as_ref().and_then(|old| old.config.analysis.diff_base.as_ref());
         let diff_base_changed = previous_diff_base != project.config.analysis.diff_base.as_ref();
 
-        self.source_exclusions =
-            Arc::new(project.source_exclusions().respelled_under(&project.source_roots()));
+        let roots = project.source_roots();
+        let exclusions = Arc::new(project.source_exclusions().respelled_under(&roots));
+        self.colliding_edt_filter = Arc::new(
+            project_model::source_set::CollidingEdtFilter::new_in_scope(&roots, &exclusions),
+        );
+        self.source_exclusions = exclusions;
         self.workspace_root = Some(root);
         self.project = Some(project);
         self.project_rejected = false;
+        if self.project_roots_paused() {
+            self.root_layout_signature.clear();
+        } else if let Some(project) = self.project.as_ref() {
+            self.root_layout_signature =
+                compute_root_layout_signature(self.workspace_root.as_deref(), project);
+        }
         self.apply_view_configs_or_defer();
         if diff_base_changed {
             self.request_scope_rebuild();
@@ -218,8 +290,13 @@ impl GlobalState {
         let configs_snapshot = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
         let diagnostics_baseline =
             ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
-        self.source_exclusions =
-            Arc::new(project.source_exclusions().respelled_under(&project.source_roots()));
+        let roots = project.source_roots();
+        let exclusions = Arc::new(project.source_exclusions().respelled_under(&roots));
+        self.colliding_edt_filter = Arc::new(
+            project_model::source_set::CollidingEdtFilter::new_in_scope(&roots, &exclusions),
+        );
+        self.source_exclusions = exclusions;
+        self.root_layout_signature = compute_root_layout_signature(Some(&root), &project);
         self.workspace_root = Some(root.clone());
         self.project = Some(project);
         self.install_diagnostics_baseline(diagnostics_baseline);
@@ -274,6 +351,23 @@ impl GlobalState {
             .filter(|path| !self.source_exclusions.is_excluded_resolved(path))
             .map(paths::AbsPathBuf::assert_utf8)
             .collect();
+        // When an EDT layout normalized 1-step into `<raw>/src`, `<raw>` is not in
+        // `project.source_roots()`; watch `<raw>/Configuration.xml` explicitly so
+        // creating a direct Designer root above `src/` triggers a live project reload.
+        let raw_root = project
+            .config
+            .configuration_root
+            .as_deref()
+            .map(|raw| project.root.join(raw))
+            .unwrap_or_else(|| root.clone());
+        let source_roots = project.source_roots();
+        if !source_roots.iter().any(|r| raw_root.starts_with(r)) {
+            let direct_designer =
+                raw_root.join(bsl_conventions::ConventionalName::ConfigurationXml.canonical());
+            if !self.source_exclusions.is_excluded_resolved(&direct_designer) {
+                config_files.push(paths::AbsPathBuf::assert_utf8(direct_designer));
+            }
+        }
         config_files.sort();
         config_files.dedup();
         let baseline_files = self.baseline_watch_files();
@@ -375,6 +469,8 @@ impl GlobalState {
         self.analysis_host.request_cancellation();
 
         let diagnostics_baseline_paths = self.diagnostics_baseline.observation_paths();
+        let colliding_edt = self.colliding_edt_filter();
+        let client_named_excluded = self.client_named_excluded_paths();
 
         let db = self.analysis_host.raw_database_mut();
         let source_root_id = base_db::SourceRootId(0);
@@ -414,7 +510,7 @@ impl GlobalState {
                 continue;
             }
 
-            let (path, is_bsl_path) = {
+            let (path, is_bsl_path, is_colliding_bsl) = {
                 let vfs = self.vfs.read();
                 let path = vfs.file_path(file.file_id);
                 let path_path = path.as_path();
@@ -433,11 +529,27 @@ impl GlobalState {
                     changed_metadata_paths.push(path_path.to_path_buf());
                     call_hierarchy_structural_change = true;
                 }
-                if change_is_structural && project_model::is_substrate_listed_body_path(path_path) {
+                let raw_bsl = project_model::is_bsl_source_path(path_path);
+                let is_colliding = raw_bsl
+                    && colliding_edt.is_colliding_resolved(path_path)
+                    && !client_named_excluded.contains(path_path);
+                let is_bsl = raw_bsl && !is_colliding;
+                if change_is_structural
+                    && is_bsl
+                    && project_model::is_substrate_listed_body_path(path_path)
+                {
                     changed_listed_bodies.push((file.file_id, path_path.to_path_buf()));
                 }
-                (path.clone(), project_model::is_bsl_source_path(path_path))
+                (path.clone(), is_bsl, is_colliding)
             };
+
+            if is_colliding_bsl {
+                if text.is_none() {
+                    source_changes
+                        .push(ide_host_core::SourceBatchChange::Remove { file_id: file.file_id });
+                }
+                continue;
+            }
 
             if is_bsl_path {
                 if change_is_structural {
@@ -537,19 +649,28 @@ impl GlobalState {
                 // run mode are read from the main configuration's `Configuration.xml`,
                 // not derived from the metadata revision.
                 configuration_xml_changed = changed_metadata_paths.iter().any(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .and_then(bsl_conventions::conventional_of)
-                        == Some(bsl_conventions::ConventionalName::ConfigurationXml)
+                    bsl_metadata::source_layout::is_configuration_descriptor_path(path)
+                        || bsl_metadata::source_layout::is_vendor_support_path(path)
                 });
                 if configuration_xml_changed {
-                    self.apply_configuration_xml_settings();
-                    // The support map is not a watched file: it is re-read here, with
-                    // the root, and on a project-config reload.
-                    crate::features_state::apply_vendor_support_to_db(
-                        self.analysis_host.raw_database_mut(),
-                        self.project.as_ref(),
-                    );
+                    if self.config_reload_paused() {
+                        self.pending_paused_config_reload = true;
+                        configuration_xml_changed = false;
+                    } else if self.root_layout_signature_changed() {
+                        if self.reload_project_config() {
+                            config_file_changed = true;
+                            call_hierarchy_structural_change = true;
+                        }
+                        configuration_xml_changed = false;
+                    } else {
+                        self.apply_configuration_xml_settings();
+                        // The support map is not a watched file: it is re-read here, with
+                        // the root, and on a project-config reload.
+                        crate::features_state::apply_vendor_support_to_db(
+                            self.analysis_host.raw_database_mut(),
+                            self.project.as_ref(),
+                        );
+                    }
                 }
             }
         }
@@ -902,6 +1023,37 @@ impl GlobalState {
         self.source_exclusions.is_excluded_resolved(path)
     }
 
+    pub(crate) fn colliding_edt_filter(
+        &self,
+    ) -> Arc<project_model::source_set::CollidingEdtFilter> {
+        Arc::clone(&self.colliding_edt_filter)
+    }
+
+    pub(crate) fn is_colliding_edt_source(&self, path: &Path) -> bool {
+        self.colliding_edt_filter.is_colliding_resolved(path)
+    }
+
+    pub(crate) fn refresh_root_layout_signature(&mut self) {
+        if let Some(project) = self.project.as_ref() {
+            let roots = project.source_roots();
+            self.colliding_edt_filter =
+                Arc::new(project_model::source_set::CollidingEdtFilter::new_in_scope(
+                    &roots,
+                    &self.source_exclusions,
+                ));
+            self.root_layout_signature =
+                compute_root_layout_signature(self.workspace_root.as_deref(), project);
+        }
+    }
+
+    pub(crate) fn root_layout_signature_changed(&self) -> bool {
+        let Some(project) = self.project.as_ref() else {
+            return false;
+        };
+        compute_root_layout_signature(self.workspace_root.as_deref(), project)
+            != self.root_layout_signature
+    }
+
     /// Take every BSL file the exclusions now cover out of the VFS and the source root,
     /// open ones included: the editor keeps its buffer, but the file stops being
     /// analysed, and its pending work and published diagnostics are withdrawn. Done
@@ -910,7 +1062,8 @@ impl GlobalState {
     /// event: a tombstone would route it into the BSL source root, and the metadata
     /// rebuild the reload triggers no longer discovers it.
     fn evict_excluded_sources(&mut self) {
-        if self.source_exclusions.is_empty() {
+        let colliding_edt = self.colliding_edt_filter();
+        if self.source_exclusions.is_empty() && colliding_edt.is_empty() {
             return;
         }
         let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
@@ -922,7 +1075,8 @@ impl GlobalState {
                 .filter(|&file_id| vfs.exists(file_id))
                 .map(|file_id| (file_id, vfs.file_path(file_id).clone()))
                 .filter(|(_, path)| {
-                    self.is_source_excluded(path.as_path(), &mut resolved)
+                    (self.is_source_excluded(path.as_path(), &mut resolved)
+                        || colliding_edt.is_colliding_resolved(path.as_path()))
                         && !client_named.contains(path.as_path())
                 })
                 .partition(|(_, path)| project_model::is_bsl_source_path(path.as_path()))
@@ -935,7 +1089,10 @@ impl GlobalState {
         }
         for uri in self.mem_docs.uris() {
             if !self.client_named_excluded.contains(&uri)
-                && uri.to_file_path().is_ok_and(|path| self.is_source_excluded_resolved(&path))
+                && uri.to_file_path().is_ok_and(|path| {
+                    self.is_source_excluded_resolved(&path)
+                        || colliding_edt.is_colliding_resolved(&path)
+                })
             {
                 crate::handlers::notification::withdraw_document_diagnostics(self, &uri);
             }
@@ -966,10 +1123,13 @@ impl GlobalState {
     /// the editor's buffer as their text: an unsaved buffer stays more authoritative
     /// than the disk it was kept out of while excluded.
     fn readmit_open_documents(&mut self) {
+        let colliding_edt = self.colliding_edt_filter();
         let mut readmitted = false;
         for uri in self.mem_docs.uris() {
             let Ok(path) = uri.to_file_path() else { continue };
-            if !project_model::is_bsl_source_path(&path) || self.is_source_excluded_resolved(&path)
+            if !project_model::is_bsl_source_path(&path)
+                || self.is_source_excluded_resolved(&path)
+                || colliding_edt.is_colliding_resolved(&path)
             {
                 continue;
             }
@@ -1173,6 +1333,7 @@ impl GlobalState {
         let allowed_roots = self.workspace_allowed_roots();
         let open_paths = self.open_doc_paths();
         let client_named = self.client_named_excluded_paths();
+        let colliding_edt = self.colliding_edt_filter();
 
         let vfs = self.vfs.read();
 
@@ -1200,7 +1361,9 @@ impl GlobalState {
                 &client_named,
                 &self.source_exclusions,
                 &mut resolved,
-            ) {
+            ) || (colliding_edt.is_colliding_resolved(path.as_path())
+                && !client_named.contains(path.as_path()))
+            {
                 vfs_files_skipped += 1;
                 continue;
             }
@@ -1266,7 +1429,7 @@ impl GlobalState {
     /// A `<DefaultRunMode>` edit can change the derived `ordinaryAppSupport` of the
     /// diagnostics as well as the execution model; rebuild the diagnostics config
     /// only when it did.
-    fn rederive_diagnostics_ordinary_app_support(&mut self) {
+    pub(crate) fn rederive_diagnostics_ordinary_app_support(&mut self) {
         let derived =
             self.project.as_ref().is_some_and(ide_host_core::effective_ordinary_app_support);
         if derived != self.diagnostics_config.ordinary_app_support {
@@ -1421,7 +1584,9 @@ impl GlobalState {
         if !project_model::is_bsl_source_path(&path) {
             return Err(anyhow!("File is not BSL, LSP unsupported: {}", url));
         }
-        if self.is_source_excluded_resolved(&path) && !self.client_named_excluded.contains(url) {
+        if (self.is_source_excluded_resolved(&path) || self.is_colliding_edt_source(&path))
+            && !self.client_named_excluded.contains(url)
+        {
             return Err(crate::excluded_document::excluded_from_project(url));
         }
 

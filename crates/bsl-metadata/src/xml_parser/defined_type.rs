@@ -1,11 +1,27 @@
 use crate::defined_type::DefinedType;
 use crate::error::{MetadataError, Result};
 
-use super::helpers::{child_text, find_child, find_mdo_element, parse_uuid, parse_xml};
-use super::type_parser::parse_type_xml;
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+};
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
 pub fn parse_defined_type_xml(xml: &str) -> Result<DefinedType> {
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "defined type")?;
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let underlying_type = match find_child(root, "type") {
+            Some(type_node) => parse_edt_type_description(type_node)?,
+            None => crate::metadata_object::AttributeType::Unknown,
+        };
+        return Ok(DefinedType::builder()
+            .uuid(uuid)
+            .name(name)
+            .underlying_type(underlying_type)
+            .build());
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No DefinedType element found".to_string()))?;
 

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::helpers::{
     child_bool, child_text, child_u32, create_register_standard_attribute, find_child,
-    parse_extension_ownership,
+    parse_edt_extension_ownership, parse_extension_ownership,
 };
 
 pub(crate) struct MdoProperties {
@@ -91,6 +91,104 @@ impl MdoProperties {
                     .collect()
             })
             .unwrap_or_default();
+
+        MdoProperties {
+            name,
+            code_length,
+            code_type,
+            number_length,
+            number_type,
+            description_length,
+            hierarchical,
+            hierarchy_type,
+            owners,
+            periodicity,
+            check_unique,
+            code_series,
+            dependence_on_calculation_types,
+            explicit_hierarchical,
+            hierarchical_explicitly_supplied,
+            hierarchy_type_explicitly_supplied,
+            code_length_explicitly_supplied,
+            description_length_explicitly_supplied,
+            number_length_explicitly_supplied,
+            owners_explicitly_supplied,
+            owners_explicitly_empty,
+            object_belonging,
+            extended_configuration_object,
+        }
+    }
+
+    /// Construct [`MdoProperties`] directly from an EDT `<mdclass:*>` root element,
+    /// applying EDT 2026.2.2 EMF defaults for omitted fields on `Own` objects.
+    pub(crate) fn from_edt_node(root: roxmltree::Node<'_, '_>, mdo_type: MdoType) -> Self {
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
+        let is_own = object_belonging == ObjectBelonging::Own;
+
+        let code_length_explicitly_supplied = find_child(root, "codeLength").is_some();
+        let code_length = child_u32(root, "codeLength")
+            .or_else(|| (is_own && !code_length_explicitly_supplied).then_some(0));
+        let code_type = child_text(root, "codeType")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Number".to_string()));
+
+        let number_length_explicitly_supplied = find_child(root, "numberLength").is_some();
+        let number_length = child_u32(root, "numberLength")
+            .or_else(|| (is_own && !number_length_explicitly_supplied).then_some(0));
+        let number_type = child_text(root, "numberType")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Number".to_string()));
+
+        let description_length_explicitly_supplied =
+            find_child(root, "descriptionLength").is_some();
+        let description_length = child_u32(root, "descriptionLength")
+            .or_else(|| (is_own && !description_length_explicitly_supplied).then_some(0));
+
+        let hierarchical_explicitly_supplied = find_child(root, "hierarchical").is_some();
+        let explicit_hierarchical = child_text(root, "hierarchical").and_then(|value| {
+            if value.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if value.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let hierarchical = explicit_hierarchical.unwrap_or(false);
+        let explicit_hierarchical = explicit_hierarchical
+            .or_else(|| (is_own && !hierarchical_explicitly_supplied).then_some(false));
+
+        let hierarchy_type_explicitly_supplied = find_child(root, "hierarchyType").is_some();
+        // EMF default for `Catalog.hierarchyType` is `HierarchyFoldersAndItems`.
+        let hierarchy_type = child_text(root, "hierarchyType")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "HierarchyFoldersAndItems".to_string()));
+
+        let check_unique = child_bool(root, "checkUnique");
+        let periodicity = child_text(root, "informationRegisterPeriodicity")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Nonperiodical".to_string()));
+        let code_series = child_text(root, "codeSeries").map(str::to_owned).or_else(|| {
+            is_own.then(|| match mdo_type {
+                MdoType::ChartOfAccounts => "WholeChartOfAccounts".to_string(),
+                MdoType::ChartOfCharacteristicTypes => "WholeCharacteristicKind".to_string(),
+                _ => "WholeCatalog".to_string(),
+            })
+        });
+        let dependence_on_calculation_types = child_text(root, "dependenceOnCalculationTypes")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "DontUse".to_string()));
+
+        let owners: Vec<String> = root
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "owners")
+            .filter_map(|n| n.text().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let owners_explicitly_supplied = !owners.is_empty();
+        let owners_explicitly_empty = is_own && owners.is_empty();
 
         MdoProperties {
             name,

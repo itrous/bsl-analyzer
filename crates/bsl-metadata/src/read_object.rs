@@ -81,6 +81,70 @@ pub struct ReadObject {
 impl ReadObject {
     pub fn from_xml(xml: &str, kind: ReadObjectKind) -> crate::Result<Self> {
         let doc = parse_xml(xml)?;
+        let root = doc.root_element();
+        if is_edt_mdclass_root(root) {
+            if root.tag_name().name() != kind.english_name() {
+                return Err(crate::MetadataError::InvalidFormat(format!(
+                    "Expected {}",
+                    kind.english_name()
+                )));
+            }
+            let (object_belonging, extended_configuration_object) =
+                parse_edt_extension_ownership(root);
+            let optional_string = |field| {
+                find_child(root, field).map(|node| node.text().unwrap_or_default().to_string())
+            };
+            let optional_bool = |field| match child_text(root, field) {
+                Some("true" | "1") => Some(true),
+                Some("false" | "0") => Some(false),
+                _ => None,
+            };
+            let has_content = root
+                .children()
+                .any(|child| child.is_element() && child.tag_name().name() == "content");
+            let content_items: Vec<String> = root
+                .children()
+                .filter(|child| child.is_element() && child.tag_name().name() == "content")
+                .filter_map(|child| child.text().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let content = if has_content {
+                Some(content_items)
+            } else if object_belonging == ObjectBelonging::Own {
+                Some(Vec::new())
+            } else {
+                None
+            };
+            let synonym_entries: LocalizedString = root
+                .children()
+                .filter(|child| child.is_element() && child.tag_name().name() == "synonym")
+                .filter_map(|node| {
+                    let k = child_text(node, "key")?.trim().to_string();
+                    let v = child_text(node, "value").unwrap_or_default().to_string();
+                    Some((k, v))
+                })
+                .collect();
+            let synonym = (!synonym_entries.is_empty()).then_some(synonym_entries);
+            return Ok(Self {
+                kind,
+                name: child_text(root, "name").unwrap_or_default().into(),
+                uuid: mdo_uuid(root),
+                object_belonging,
+                extended_configuration_object,
+                synonym,
+                location: optional_string("location"),
+                privileged_get_mode: optional_bool("privilegedGetMode"),
+                content,
+                group: optional_string("group"),
+                picture: optional_string("picture"),
+                parameter_type: find_child(root, "commandParameterType")
+                    .map(crate::xml_parser::parse_edt_type_description)
+                    .transpose()?,
+                modifies_data: optional_bool("modifiesData"),
+                resolution_incomplete: false,
+            });
+        }
         let mdo = find_mdo_element(&doc)
             .filter(|node| node.tag_name().name() == kind.english_name())
             .ok_or_else(|| {
@@ -191,5 +255,22 @@ mod tests {
             Some(ReadObjectKind::FunctionalOption)
         );
         assert!(ReadObject::from_xml("<MetaDataObject><Catalog><Properties><Name>X</Name></Properties></Catalog></MetaDataObject>",ReadObjectKind::FunctionalOption).is_err());
+    }
+
+    #[test]
+    fn edt_adopted_functional_option_omitted_content_preserves_base_overlay() {
+        let mut base = ReadObject::from_xml(
+            r#"<mdclass:FunctionalOption xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>UseFeature</name><content>Catalog.Products</content></mdclass:FunctionalOption>"#,
+            ReadObjectKind::FunctionalOption,
+        )
+        .unwrap();
+        let adopted = ReadObject::from_xml(
+            r#"<mdclass:FunctionalOption xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="2"><name>UseFeature</name><objectBelonging>Adopted</objectBelonging></mdclass:FunctionalOption>"#,
+            ReadObjectKind::FunctionalOption,
+        )
+        .unwrap();
+        assert!(adopted.content.is_none());
+        base.apply_overlay(&adopted);
+        assert_eq!(base.content, Some(vec!["Catalog.Products".into()]));
     }
 }

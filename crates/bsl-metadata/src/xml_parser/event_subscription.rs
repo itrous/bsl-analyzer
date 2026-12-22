@@ -1,12 +1,37 @@
 use crate::error::{MetadataError, Result};
 use crate::event_subscription::EventSubscription;
 
-use super::helpers::{child_text, find_child, find_mdo_element, parse_uuid, parse_xml};
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+};
 
 pub fn parse_event_subscription_xml(xml: &str) -> Result<EventSubscription> {
     let _span = tracing::debug_span!("parse_event_subscription_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "event subscription")?;
+        let source = find_child(root, "source")
+            .map(|src_node| {
+                src_node
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "types")
+                    .filter_map(|n| n.text().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .unwrap_or_default();
+        return Ok(EventSubscription {
+            uuid,
+            name: child_text(root, "name").unwrap_or("").to_string(),
+            comment: child_text(root, "comment").map(str::to_owned),
+            source,
+            event: child_text(root, "event").unwrap_or("").to_string(),
+            handler: child_text(root, "handler").unwrap_or("").to_string(),
+        });
+    }
     let mdo = find_mdo_element(&doc).ok_or_else(|| {
         MetadataError::InvalidFormat("No EventSubscription element found".to_string())
     })?;

@@ -29,6 +29,29 @@ pub fn pair_base_module_path(
     roots: &[(Option<String>, PathBuf)],
     ext_path: &Path,
 ) -> Option<PathBuf> {
+    pair_base_module_path_in(roots, ext_path, &bsl_conventions::RealFs)
+}
+
+/// [`pair_base_module_path`] resolving the base root's active storage format
+/// through `tree` (e.g. `ScopedFs` so an excluded `Configuration.xml` cannot
+/// shadow a visible EDT `Configuration/Configuration.mdo`).
+pub fn pair_base_module_path_in(
+    roots: &[(Option<String>, PathBuf)],
+    ext_path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<PathBuf> {
+    let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
+    let target_format = bsl_metadata::source_layout::detect_root_format_in(base_root, tree);
+    pair_base_module_path_for_format(roots, ext_path, target_format)
+}
+
+/// [`pair_base_module_path`] with an already-resolved `target_format` (e.g. from
+/// Salsa's `METADATA_SOURCE_ROOT` snapshot so tracked queries do zero live disk I/O).
+pub fn pair_base_module_path_for_format(
+    roots: &[(Option<String>, PathBuf)],
+    ext_path: &Path,
+    target_format: bsl_metadata::SourceFormat,
+) -> Option<PathBuf> {
     let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
 
     let ext_root = roots
@@ -38,7 +61,10 @@ pub fn pair_base_module_path(
         .max_by_key(|p| p.components().count())?;
 
     let rel = ext_path.strip_prefix(ext_root).ok()?;
-    Some(base_root.join(rel))
+    Some(
+        base_root
+            .join(bsl_metadata::source_layout::rebase_module_path_for_format(rel, target_format)),
+    )
 }
 
 /// The result of recognizing an `&ИзменениеИКонтроль("M")` method: the base

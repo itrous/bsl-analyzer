@@ -92,6 +92,34 @@ pub(crate) fn find_mdo_element<'a>(
     doc.root_element().children().find(|n| n.is_element())
 }
 
+pub(crate) const EDT_MDCLASS_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
+pub(crate) const EDT_MDCLASS_EXT_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
+
+pub(crate) fn is_edt_mdclass_root(root: roxmltree::Node<'_, '_>) -> bool {
+    matches!(root.tag_name().namespace(), Some(EDT_MDCLASS_NS | EDT_MDCLASS_EXT_NS))
+}
+
+pub(crate) fn parse_edt_extension_ownership(
+    root: roxmltree::Node<'_, '_>,
+) -> (ObjectBelonging, Option<Uuid>) {
+    let belonging = match find_child(root, "objectBelonging") {
+        None => ObjectBelonging::Own,
+        Some(node) => match node.text().map(str::trim) {
+            Some("Native" | "Own") => ObjectBelonging::Own,
+            Some("Adopted") => ObjectBelonging::Adopted,
+            _ => ObjectBelonging::Unknown,
+        },
+    };
+    let extends = child_text(root, "extendedConfigurationObject").and_then(|raw| {
+        Uuid::parse_str(raw.trim())
+            .inspect_err(|err| {
+                tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
+            })
+            .ok()
+    });
+    (belonging, extends)
+}
+
 pub(crate) fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse(xml)
         .map_err(|e| MetadataError::InvalidFormat(format!("XML parse error: {}", e)))

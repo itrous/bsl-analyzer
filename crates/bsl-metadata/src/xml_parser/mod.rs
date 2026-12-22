@@ -21,6 +21,7 @@ mod scheduled_job;
 mod standard_attributes;
 mod subsystem;
 mod type_parser;
+pub(crate) use type_parser::parse_edt_type_description;
 pub(crate) use type_parser::parse_type_xml as parse_type_description;
 pub(crate) use type_parser::parse_xml_type_token;
 mod web_service;

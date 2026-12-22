@@ -7,7 +7,97 @@ use crate::read_properties::{
 };
 
 use super::helpers::{child_text, child_u32, find_child};
-use super::type_parser::parse_type_xml;
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
+
+pub(crate) fn parse_edt_localized(node: roxmltree::Node<'_, '_>) -> Option<LocalizedString> {
+    let mut result = LocalizedString::new();
+    let mut saw_any = false;
+    for syn in node.children().filter(|n| n.is_element() && n.tag_name().name() == "synonym") {
+        saw_any = true;
+        let lang = child_text(syn, "key")?.trim();
+        let value = child_text(syn, "value").unwrap_or_default().to_string();
+        if result.insert(lang.to_string(), value).is_some() {
+            return None;
+        }
+    }
+    saw_any.then_some(result)
+}
+
+pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> ObjectReadProperties {
+    let synonym = parse_edt_localized(root);
+    let synonym_complete = synonym.as_ref().map(|_| true);
+    let mut result = ObjectReadProperties {
+        synonym,
+        synonym_complete,
+        hierarchical: match child_text(root, "hierarchical") {
+            Some("true" | "1") => Some(true),
+            Some("false" | "0") => Some(false),
+            _ => None,
+        },
+        hierarchy_type: child_text(root, "hierarchyType").map(str::to_owned),
+        code_type: child_text(root, "codeType").map(str::to_owned),
+        code_length: child_u32(root, "codeLength"),
+        code_allowed_length: child_text(root, "codeAllowedLength").map(str::to_owned),
+        periodicity: child_text(root, "informationRegisterPeriodicity").map(str::to_owned),
+        write_mode: child_text(root, "writeMode").map(str::to_owned),
+        characteristic_value_type: (root.tag_name().name() == "ChartOfCharacteristicTypes")
+            .then(|| {
+                find_child(root, "type").and_then(|node| parse_edt_type_description(node).ok())
+            })
+            .flatten(),
+        ..ObjectReadProperties::default()
+    };
+    collect_edt_members(root, &[], &mut result.members);
+    result
+}
+
+fn edt_member_kind_name(tag: &str) -> Option<&'static str> {
+    match tag {
+        "attributes" => Some("Attribute"),
+        "dimensions" => Some("Dimension"),
+        "resources" => Some("Resource"),
+        "addressingAttributes" => Some("AddressingAttribute"),
+        "accountingFlags" => Some("AccountingFlag"),
+        "extDimensionAccountingFlags" => Some("ExtDimensionAccountingFlag"),
+        "tabularSections" => Some("TabularSection"),
+        "enumValues" => Some("EnumValue"),
+        "forms" => Some("Form"),
+        "commands" => Some("Command"),
+        "templates" => Some("Template"),
+        _ => None,
+    }
+}
+
+fn collect_edt_members(
+    node: roxmltree::Node<'_, '_>,
+    parent: &[String],
+    members: &mut Vec<MemberReadProperties>,
+) {
+    let default_choice = Arc::new(super::form_inspection::ChoiceProperties::default());
+    for child in node.children().filter(|n| n.is_element()) {
+        let Some(kind_name) = edt_member_kind_name(child.tag_name().name()) else {
+            continue;
+        };
+        let Some(name) = child_text(child, "name") else {
+            continue;
+        };
+        let mut path = parent.to_vec();
+        path.extend([kind_name.to_string(), name.to_string()]);
+        let synonym = parse_edt_localized(child);
+        let synonym_complete = synonym.as_ref().map(|_| true);
+        members.push(MemberReadProperties {
+            path: path.clone(),
+            synonym,
+            synonym_complete,
+            use_mode: child_text(child, "use").map(str::to_owned),
+            fill_value: find_child(child, "fillValue").map(parse_value),
+            choice: Arc::clone(&default_choice),
+        });
+        if kind_name == "TabularSection" {
+            collect_edt_members(child, &path, members);
+        }
+    }
+}
 
 pub(crate) fn parse_localized(props: roxmltree::Node<'_, '_>) -> Option<LocalizedString> {
     let synonym = find_child(props, "Synonym")?;

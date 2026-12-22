@@ -187,7 +187,7 @@ pub fn effective_target<'db>(
     // Pairing is a relation between an extension and the base; an external
     // object's file never pairs, whatever relative path it happens to have.
     let roots = db.designer_config_paths();
-    let base_path = hir::pair_base_module_path(&roots, &ext_path)?;
+    let base_path = pair_base_module_path_for_db(db, &roots, &ext_path)?;
 
     let source_root = db.file_source_root_input(ext_file).source_root_id(db);
     let base_file = resolve_pair_candidate(db, source_root, &roots, &base_path)?;
@@ -213,7 +213,7 @@ pub fn weaving_target<'db>(
 ) -> Option<hir::WeavingModuleId<'db>> {
     let ext_path = crate::vfs_helpers::get_file_path(db, ext_file)?;
     let roots = db.designer_config_paths();
-    let base_path = hir::pair_base_module_path(&roots, &ext_path)?;
+    let base_path = pair_base_module_path_for_db(db, &roots, &ext_path)?;
 
     let source_root = db.file_source_root_input(ext_file).source_root_id(db);
     let base_file = resolve_pair_candidate(db, source_root, &roots, &base_path)?;
@@ -394,7 +394,7 @@ fn borrowed_form_with_base_attributes(
         return None;
     }
 
-    let base_path = hir::pair_base_module_path(&roots, file_path)?;
+    let base_path = pair_base_module_path_for_db(db, &roots, file_path)?;
     let source_root = db.file_source_root_input(file_id).source_root_id(db);
     let base_file = resolve_pair_candidate(db, source_root, &roots, &base_path)
         .or_else(|| resolve_borrowed_form_candidate(db, source_root, &roots, &base_path))?;
@@ -458,6 +458,41 @@ fn resolve_borrowed_form_candidate(
                 },
             )
     })
+}
+
+/// Resolve the base configuration's active storage format from the tracked
+/// `METADATA_SOURCE_ROOT` snapshot (falling back to `ScopedFs` only when the
+/// metadata source root was not populated in lightweight tests) and pair
+/// `ext_path` against it.
+fn pair_base_module_path_for_db(
+    db: &dyn RootDatabase,
+    roots: &[(Option<String>, std::path::PathBuf)],
+    ext_path: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
+    let base_format = db
+        .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
+        .and_then(|meta_root| {
+            bsl_metadata::source_layout::header_candidates_with_format(base_root)
+                .into_iter()
+                .find_map(|(fmt, cand, modes)| {
+                    base_db::resolve_vfs_path_ci_query(
+                        db,
+                        meta_root,
+                        cand.to_string_lossy().into_owned(),
+                        modes,
+                    )
+                    .map(|_| fmt)
+                })
+        })
+        .unwrap_or_else(|| {
+            let exclusions = crate::metadata::WorkspaceConfigsInput::try_get(db)
+                .map(|input| input.snapshot(db).source_exclusions.clone())
+                .unwrap_or_default();
+            let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+            bsl_metadata::source_layout::detect_root_format_in(base_root, &scoped)
+        });
+    hir::pair_base_module_path_for_format(roots, ext_path, base_format)
 }
 
 /// Whether the parsed form has a readable dialog under its own source format.

@@ -13,8 +13,8 @@ mod gated_readers_tests;
 mod search_baseline_config;
 mod worktree;
 pub use external_owner::{
-    resolve_external_configuration_owner, ExternalConfigurationOwner, ExternalOwnerError,
-    OwnerConfigurationRoot,
+    resolve_external_configuration_owner, resolve_external_configuration_owner_in,
+    ExternalConfigurationOwner, ExternalOwnerError, OwnerConfigurationRoot,
 };
 pub use search_baseline_config::ExternalSearchBaseline;
 pub use worktree::{WorktreeProject, WorktreeReplacement, WorktreeRootReader};
@@ -455,23 +455,40 @@ impl Project {
             extension: extension_in_config_location,
             excluded: base_excluded,
         } = Self::discover_source_path(&root, &config, &exclusions)?;
+        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
         let mut external_owners = Vec::new();
         for declaration in config.externals.iter().flatten() {
-            if declaration
-                .configuration_root
-                .as_ref()
-                .is_some_and(|path| exclusions.is_excluded_resolved(&root.join(path)))
-            {
-                return Err(TopologyError::InvalidExternalConfigurationOwner {
-                    name: declaration.name.clone(),
-                    reason: "configuration owner root is excluded".to_owned(),
+            if let Some(configured) = declaration.configuration_root.as_deref() {
+                let raw = root.join(configured);
+                let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                    &raw,
+                    &bsl_conventions::RealFs,
+                )
+                .map_or(raw.clone(), |(resolved, _)| resolved);
+                if exclusions.is_excluded_resolved(&raw)
+                    || exclusions.is_excluded_resolved(&normalized)
+                    || bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                        &raw, &scoped,
+                    )
+                    .is_none()
+                        && bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                            &raw,
+                            &bsl_conventions::RealFs,
+                        )
+                        .is_some()
+                {
+                    return Err(TopologyError::InvalidExternalConfigurationOwner {
+                        name: declaration.name.clone(),
+                        reason: "configuration owner root is excluded".to_owned(),
+                    }
+                    .into());
                 }
-                .into());
             }
-            let owner = resolve_external_configuration_owner(
+            let owner = resolve_external_configuration_owner_in(
                 &root,
                 declaration.configuration_root.as_deref(),
                 source_path.as_deref(),
+                &scoped,
             )
             .map_err(|error| TopologyError::InvalidExternalConfigurationOwner {
                 name: declaration.name.clone(),
@@ -494,7 +511,14 @@ impl Project {
             std::fs::canonicalize(base_path).unwrap_or_else(|_| base_path.to_path_buf());
         let mut topology = ExtensionTopology::build(&canonical_base, specs)?;
         let node_excluded = |node: &extension_topology::ExtensionNode| {
-            exclusions.is_excluded(node.path()) || exclusions.is_excluded(node.canonical_path())
+            exclusions.is_excluded(node.path())
+                || exclusions.is_excluded(node.canonical_path())
+                || (!node.kind().is_external()
+                    && bsl_metadata::source_layout::configuration_descriptor_in(
+                        node.path(),
+                        &scoped,
+                    )
+                    .is_none())
         };
         let nodes_cut = topology.nodes().iter().any(node_excluded);
         if nodes_cut {
@@ -607,6 +631,32 @@ impl Project {
         self.source_path.as_deref()
     }
 
+    /// Re-run main configuration discovery with this project's config and
+    /// exclusions (used by live LSP watchers when an anonymous workspace gains
+    /// a nested configuration descriptor).
+    pub fn rediscover_configuration_path(&self) -> Option<PathBuf> {
+        Self::discover_source_path(&self.root, &self.config, &self.exclusions)
+            .ok()
+            .and_then(|found| found.configuration)
+    }
+
+    /// Re-run zero-config extension discovery under this project's exclusions
+    /// (used by live LSP watchers to detect a newly created extension descriptor).
+    pub fn rediscover_extension_paths(&self) -> Vec<PathBuf> {
+        if self.config.extensions.is_some() {
+            return Vec::new();
+        }
+        let mut cut = false;
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
+        Self::auto_discover_extensions(&self.root, &self.exclusions, &mut cut)
+            .into_iter()
+            .filter_map(|path| {
+                bsl_metadata::source_layout::resolve_explicit_configuration_root(&path, &scoped)
+                    .map(|(resolved, _)| resolved)
+            })
+            .collect()
+    }
+
     /// The compatibility mode the project's code compiles under, with where it came
     /// from: the `compatibility_mode` setting first, then `<CompatibilityMode>` of
     /// the main configuration. Extensions and external data processors have no mode
@@ -618,7 +668,8 @@ impl Project {
             return Some((value.to_owned(), CompatibilityModeSource::Setting));
         }
         let configuration = self.configuration_path()?;
-        configuration_compatibility_mode(configuration)
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
+        configuration_compatibility_mode_in(configuration, &scoped)
             .map(|value| (value, CompatibilityModeSource::ConfigurationXml))
     }
 
@@ -627,14 +678,16 @@ impl Project {
     /// an external data processor opens in the base it is run in. `None` when the
     /// project has no main configuration or it states nothing.
     pub fn ordinary_forms_in_managed_app(&self) -> Option<bool> {
-        configuration_ordinary_forms_in_managed_app(self.configuration_path()?)
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
+        configuration_ordinary_forms_in_managed_app_in(self.configuration_path()?, &scoped)
     }
 
     /// `<DefaultRunMode>` of the main configuration ([`configuration_default_run_mode`]),
     /// as written there. Unlike [`Self::ordinary_app_support`] no setting overrides
     /// it. `None` when the project has no main configuration or it states nothing.
     pub fn default_run_mode(&self) -> Option<String> {
-        configuration_default_run_mode(self.configuration_path()?)
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
+        configuration_default_run_mode_in(self.configuration_path()?, &scoped)
     }
 
     /// Whether the ordinary application (legacy thick client) is part of the
@@ -651,7 +704,8 @@ impl Project {
             return value.as_bool().map(|value| (value, OrdinaryAppSupportSource::Setting));
         }
         let configuration = self.configuration_path()?;
-        configuration_default_run_mode(configuration)
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
+        configuration_default_run_mode_in(configuration, &scoped)
             .map(|mode| (mode == "OrdinaryApplication", OrdinaryAppSupportSource::ConfigurationXml))
     }
 
@@ -683,16 +737,17 @@ impl Project {
     /// and a base-less project reports the workspace root as its source path even
     /// when its extension roots are the real subject.
     pub fn standalone_extension_notice(&self) -> Option<String> {
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
         // Whatever the analyzer is treating as the main configuration is the subject:
         // a root pointed at an extension on purpose is just as standalone as one that
         // has no base at all, and both report the same unresolved calls.
         let subject = self
             .configuration_path()
-            .filter(|path| configuration_xml_in(path).is_some())
+            .filter(|path| configuration_xml_in_tree(path, &scoped).is_some())
             .or(self.extension_in_config_location.as_deref())
             .or_else(|| self.extension_paths.first().map(|(_, path)| path.as_path()))
             .unwrap_or(&self.root);
-        (configuration_kind(subject) == ConfigurationKind::Extension).then(|| {
+        (configuration_kind_in(subject, &scoped) == ConfigurationKind::Extension).then(|| {
             format!(
                 "{} is a configuration extension analyzed without its main configuration. \
                  Calls into the main configuration will be reported as unresolved. \
@@ -710,11 +765,12 @@ impl Project {
     /// Unlike an extension, an external root cannot be mistaken for the base,
     /// so the subject is the declared list, not the resolved source path.
     pub fn standalone_external_notice(&self) -> Option<String> {
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
         // A root that is an extension owns no external objects: their calls target the
         // main configuration, which is just as absent as in a project with no root.
         let has_configuration = self.configuration_path().is_some_and(|path| {
-            configuration_xml_in(path).is_some()
-                && configuration_kind(path) != ConfigurationKind::Extension
+            configuration_xml_in_tree(path, &scoped).is_some()
+                && configuration_kind_in(path, &scoped) != ConfigurationKind::Extension
         });
         if has_configuration || self.external_paths.is_empty() {
             return None;
@@ -908,9 +964,10 @@ impl Project {
         // every extension by construction, so including it would make each of them
         // look nested inside the base and reject the whole plan. An anchored `-s`
         // without a `Configuration.xml` is such a root too: it only bounds the walk.
+        let scoped = bsl_metadata::ScopedFs::new(&self.exclusions);
         let configured_base = self.configuration_path().filter(|base| {
             self.config.source_anchor.as_deref() != Some(*base)
-                || configuration_xml_in(base).is_some()
+                || configuration_xml_in_tree(base, &scoped).is_some()
         });
         let mut canonical_roots = match configured_base {
             Some(base) => vec![canonicalize_baseline_path(base)?],
@@ -1195,40 +1252,70 @@ impl Project {
                     excluded: true,
                 });
             }
-            if configuration_xml_in(&path).is_some() {
+            let scoped = bsl_metadata::ScopedFs::new(exclusions);
+            // `resolve_configuration_path` already performed the single allowed EDT
+            // `src/` descent; check the resolved directory directly so an excluded
+            // `A/src/Configuration` cannot descend a second time into `A/src/src`.
+            if bsl_metadata::source_layout::configuration_descriptor_in(&path, &scoped).is_some() {
                 tracing::info!(?path, "found explicitly configured 1C configuration");
                 return Ok(found(path));
             }
+            // If an explicitly named root exists on disk but its descriptor was hidden
+            // by `[source].exclude` (e.g. `exclude = ["A/src/Configuration"]`), treat it
+            // as excluded rather than falling through to auto-discovery of another root.
+            if config.configuration_dependency.is_none()
+                && bsl_metadata::source_layout::configuration_descriptor_in(
+                    &path,
+                    &bsl_conventions::RealFs,
+                )
+                .is_some()
+            {
+                tracing::info!(
+                    ?path,
+                    "configured source root descriptor is excluded by [source].exclude"
+                );
+                return Ok(DiscoveredSource {
+                    configuration: None,
+                    extension: None,
+                    excluded: true,
+                });
+            }
             if config.configuration_dependency.is_some() {
                 return Err(config.config_error(format!(
-                    "shared configuration {} does not contain {}",
+                    "shared configuration {} does not contain {} or {}/{}",
                     path.display(),
-                    bsl_conventions::ConventionalName::ConfigurationXml.canonical()
+                    bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
+                    bsl_conventions::ConventionalName::Configuration.canonical(),
+                    bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
                 )));
             }
-            tracing::warn!(?path, "configuration root specified but Configuration.xml not found");
+            tracing::warn!(
+                ?path,
+                "configuration root specified but no configuration descriptor found"
+            );
         }
 
         let mut excluded = false;
         match search_configuration(root, 2, exclusions, &mut excluded) {
             SearchOutcome::Configuration(path) => {
-                tracing::info!(?path, "found Configuration.xml by search");
+                tracing::info!(?path, "found configuration descriptor by search");
                 return Ok(found(path));
             }
             SearchOutcome::Extension(path) => extension = extension.or(Some(path)),
             SearchOutcome::None => {}
         }
 
-        for pattern in &["src/cf", "Configuration"] {
+        let scoped = bsl_metadata::ScopedFs::new(exclusions);
+        for pattern in &["src/cf", "src", "Configuration"] {
             let path = root.join(pattern);
             if exclusions.is_excluded_resolved(&path) {
                 excluded |= configuration_xml_in(&path).is_some();
                 continue;
             }
-            if configuration_xml_in(&path).is_none() {
+            if configuration_xml_in_tree(&path, &scoped).is_none() {
                 continue;
             }
-            if configuration_kind(&path) == ConfigurationKind::Extension {
+            if configuration_kind_in(&path, &scoped) == ConfigurationKind::Extension {
                 extension = extension.or(Some(path));
                 continue;
             }
@@ -1426,16 +1513,21 @@ impl Project {
         let mut skipped: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for candidate in candidates {
             match candidate {
-                Candidate::Legacy(path) => {
-                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if seen.contains_key(&canonical) || skipped.contains(&canonical) {
+                Candidate::Legacy(raw_path) => {
+                    let raw_canonical =
+                        std::fs::canonicalize(&raw_path).unwrap_or_else(|_| raw_path.clone());
+                    if skipped.contains(&raw_canonical) {
                         continue;
                     }
-                    let label = path.to_string_lossy().into_owned();
-                    let Some((name, path)) = Self::validate_extension(&label, path) else {
-                        skipped.insert(canonical);
+                    let label = raw_path.to_string_lossy().into_owned();
+                    let Some((name, path)) = Self::validate_extension(&label, raw_path) else {
+                        skipped.insert(raw_canonical);
                         continue;
                     };
+                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.contains_key(&canonical) {
+                        continue;
+                    }
                     seen.insert(canonical.clone(), specs.len());
                     specs.push(ExtensionNodeSpec {
                         kind: NodeKind::Extension,
@@ -1454,12 +1546,17 @@ impl Project {
                             path,
                         });
                     }
-                    if configuration_xml_in(&path).is_none() {
+                    let Some((path, _)) =
+                        bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                            &path,
+                            &bsl_conventions::RealFs,
+                        )
+                    else {
                         return Err(TopologyError::StructuredNotAnExtension {
                             name: structured.name,
                             path,
                         });
-                    }
+                    };
                     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     if let Some(&first) = seen.get(&canonical) {
                         return Err(TopologyError::DuplicatePath {
@@ -1738,19 +1835,24 @@ impl Project {
             tracing::warn!(path = %path.display(), "extension path not found, skipping");
             return None;
         }
-        if configuration_xml_in(&path).is_none() {
-            tracing::warn!(
-                path = %path.display(),
-                "extension has no Configuration.xml, skipping"
-            );
-            return None;
-        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| ext_path_str.to_string());
-        tracing::info!(name = %name, path = %path.display(), "resolved extension");
-        Some((name, path))
+        let Some((resolved_path, _)) =
+            bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                &path,
+                &bsl_conventions::RealFs,
+            )
+        else {
+            tracing::warn!(
+                path = %path.display(),
+                "extension has no Configuration.xml or Configuration/Configuration.mdo, skipping"
+            );
+            return None;
+        };
+        tracing::info!(name = %name, path = %resolved_path.display(), "resolved extension");
+        Some((name, resolved_path))
     }
 }
 
@@ -2023,7 +2125,8 @@ fn expand_extension_glob(
 /// or the object XML an exported external keeps at its top. Only the names directly
 /// in `dir` are listed; nothing below it is read.
 fn carries_root_marker(dir: &Path) -> bool {
-    configuration_xml_in(dir).is_some()
+    bsl_metadata::source_layout::resolve_explicit_configuration_root(dir, &bsl_conventions::RealFs)
+        .is_some()
         || std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 entry.file_type().is_ok_and(|t| t.is_file())
@@ -2213,8 +2316,9 @@ fn search_configuration_recursive(
         return None;
     }
 
-    if configuration_xml_in(dir).is_some() {
-        if configuration_kind(dir) != ConfigurationKind::Extension {
+    let scoped = bsl_metadata::ScopedFs::new(exclusions);
+    if configuration_xml_in_tree(dir, &scoped).is_some() {
+        if configuration_kind_in(dir, &scoped) != ConfigurationKind::Extension {
             return Some(dir.to_path_buf());
         }
         if extension.is_none() {
@@ -2268,24 +2372,20 @@ pub enum ConfigurationKind {
 /// dump — it is not meant to be reached by any well-formed input.
 const CONFIGURATION_KIND_SCAN_CAP: u64 = 8 * 1024 * 1024;
 
-/// The element the platform writes only for an extension. Deliberately not
-/// `ConfigurationExtensionCompatibilityMode`, which a *main* configuration also
-/// carries — that one states which extensions it accepts, not that it is one.
-const EXTENSION_MARKER: &[u8] = b"<ConfigurationExtensionPurpose";
-
 /// Classifies a configuration root by its `Configuration.xml`.
 ///
 /// Used to tell an operator that the directory handed to us is an extension
 /// analyzed without its main configuration — the state in which valid calls
 /// into the main configuration's exported common modules are reported as
 /// unresolved.
-/// The root's `Configuration.xml`, in whatever ASCII case the tree spells it.
+/// The root's configuration descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`),
+/// in whatever ASCII case the tree spells it (Designer wins on collision).
+fn configuration_xml_in_tree(dir: &Path, tree: &dyn bsl_conventions::DirTree) -> Option<PathBuf> {
+    bsl_metadata::source_layout::configuration_descriptor_in(dir, tree).map(|desc| desc.path)
+}
+
 fn configuration_xml_in(dir: &Path) -> Option<PathBuf> {
-    bsl_conventions::find_child_ci(
-        dir,
-        bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    )
-    .filter(|p| p.is_file())
+    bsl_metadata::source_layout::configuration_descriptor(dir).map(|desc| desc.path)
 }
 
 /// Why a directory is not one external object export.
@@ -2417,86 +2517,39 @@ fn first_element_under_metadata_object(head: &[u8]) -> Option<String> {
     None
 }
 
+fn configuration_kind_in(root: &Path, tree: &dyn bsl_conventions::DirTree) -> ConfigurationKind {
+    match bsl_metadata::source_layout::read_descriptor_settings_in(
+        root,
+        tree,
+        CONFIGURATION_KIND_SCAN_CAP,
+    ) {
+        Some(settings) if settings.is_extension => ConfigurationKind::Extension,
+        Some(_) => ConfigurationKind::Configuration,
+        None => ConfigurationKind::Unknown,
+    }
+}
+
 pub fn configuration_kind(root: &Path) -> ConfigurationKind {
-    use std::io::Read as _;
-
-    // `is_file` before opening, not just to reject a directory: opening a FIFO
-    // with no writer blocks forever, and this runs on every project build —
-    // including LSP startup, which would never finish.
-    let Some(path) = configuration_xml_in(root) else {
-        return ConfigurationKind::Unknown;
-    };
-    let Ok(file) = stdx::read_gate::open(&path) else {
-        return ConfigurationKind::Unknown;
-    };
-
-    let mut reader = file.take(CONFIGURATION_KIND_SCAN_CAP);
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8 * 1024];
-    let mut scanned = 0usize;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return ConfigurationKind::Unknown,
-        }
-        // Re-scan from a little before the previous end so a marker straddling
-        // two reads is still seen.
-        let from = scanned.saturating_sub(EXTENSION_MARKER.len());
-        match scan_for_extension_marker(&buf[from..]) {
-            MarkerScan::Found => return ConfigurationKind::Extension,
-            MarkerScan::PropertiesClosed => return ConfigurationKind::Configuration,
-            MarkerScan::NeedMore => scanned = buf.len(),
-        }
-    }
-    ConfigurationKind::Configuration
-}
-
-enum MarkerScan {
-    Found,
-    /// `</Properties>` passed without a marker: it cannot appear later.
-    PropertiesClosed,
-    NeedMore,
-}
-
-/// Looks for the marker as an element, skipping comments.
-///
-/// A raw substring search would classify a main configuration as an extension
-/// when the marker merely appears inside `<!-- ... -->`, which is text and
-/// declares nothing.
-fn scan_for_extension_marker(head: &[u8]) -> MarkerScan {
-    const COMMENT_OPEN: &[u8] = b"<!--";
-    const COMMENT_CLOSE: &[u8] = b"-->";
-    const PROPERTIES_CLOSE: &[u8] = b"</Properties>";
-
-    let mut i = 0;
-    while i < head.len() {
-        let rest = &head[i..];
-        if rest.starts_with(COMMENT_OPEN) {
-            match find(&rest[COMMENT_OPEN.len()..], COMMENT_CLOSE) {
-                Some(end) => i += COMMENT_OPEN.len() + end + COMMENT_CLOSE.len(),
-                // Comment continues past what we have; nothing after it can be
-                // read as an element yet.
-                None => return MarkerScan::NeedMore,
-            }
-            continue;
-        }
-        if rest.starts_with(EXTENSION_MARKER) {
-            return MarkerScan::Found;
-        }
-        if rest.starts_with(PROPERTIES_CLOSE) {
-            return MarkerScan::PropertiesClosed;
-        }
-        i += 1;
-    }
-    MarkerScan::NeedMore
+    configuration_kind_in(root, &bsl_conventions::RealFs)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The `<CompatibilityMode>` of a MAIN configuration's `Configuration.xml`, as
+fn configuration_compatibility_mode_in(
+    root: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<String> {
+    bsl_metadata::source_layout::read_descriptor_settings_in(
+        root,
+        tree,
+        CONFIGURATION_KIND_SCAN_CAP,
+    )?
+    .compatibility_mode
+}
+
+/// The `<CompatibilityMode>` of a MAIN configuration's descriptor, as
 /// written there (`Version8_2_13`, `Version8_3_17`, `DontUse`).
 ///
 /// `None` for an extension (its modules run under the mode of the configuration
@@ -2504,82 +2557,64 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// without the element. Comments are skipped, the read is bounded by
 /// [`CONFIGURATION_KIND_SCAN_CAP`] like [`configuration_kind`].
 pub fn configuration_compatibility_mode(root: &Path) -> Option<String> {
-    compatibility_mode_in(&configuration_xml_head(root)?)
+    configuration_compatibility_mode_in(root, &bsl_conventions::RealFs)
+}
+
+fn configuration_ordinary_forms_in_managed_app_in(
+    root: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<bool> {
+    bsl_metadata::source_layout::read_descriptor_settings_in(
+        root,
+        tree,
+        CONFIGURATION_KIND_SCAN_CAP,
+    )?
+    .ordinary_forms_in_managed_app
 }
 
 /// `<UseOrdinaryFormInManagedApplication>` of a MAIN configuration's
-/// `Configuration.xml`: whether its ordinary forms also open in the thick client of
+/// descriptor: whether its ordinary forms also open in the thick client of
 /// the managed application.
 ///
 /// `None` for an extension (its forms open in the configuration it extends), for a
-/// missing or unreadable file, a missing element and a value other than
-/// `true`/`false`. Read the same way as [`configuration_compatibility_mode`].
+/// missing or unreadable file, a missing element (Designer) and a value other than
+/// `true`/`false`.
 pub fn configuration_ordinary_forms_in_managed_app(root: &Path) -> Option<bool> {
-    ordinary_forms_in_managed_app_in(&configuration_xml_head(root)?)
+    configuration_ordinary_forms_in_managed_app_in(root, &bsl_conventions::RealFs)
 }
 
-/// `<DefaultRunMode>` of a MAIN configuration's `Configuration.xml`, as written there
+fn configuration_default_run_mode_in(
+    root: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Option<String> {
+    bsl_metadata::source_layout::read_descriptor_settings_in(
+        root,
+        tree,
+        CONFIGURATION_KIND_SCAN_CAP,
+    )?
+    .default_run_mode
+}
+
+/// `<DefaultRunMode>` of a MAIN configuration's descriptor, as written there
 /// (`ManagedApplication`, `OrdinaryApplication`, `Auto`). `None` under the same
 /// conditions as [`configuration_compatibility_mode`].
 pub fn configuration_default_run_mode(root: &Path) -> Option<String> {
-    default_run_mode_in(&configuration_xml_head(root)?)
+    configuration_default_run_mode_in(root, &bsl_conventions::RealFs)
 }
 
-fn configuration_xml_head(root: &Path) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-
-    let path = configuration_xml_in(root)?;
-    let file = stdx::read_gate::open(&path).ok()?;
-    let mut head = Vec::new();
-    file.take(CONFIGURATION_KIND_SCAN_CAP).read_to_end(&mut head).ok()?;
-    Some(head)
-}
-
+#[cfg(test)]
 fn compatibility_mode_in(head: &[u8]) -> Option<String> {
-    main_configuration_property_in(head, b"<CompatibilityMode>")
+    bsl_metadata::source_layout::parse_designer_head_settings(head).compatibility_mode
 }
 
+#[cfg(test)]
 fn default_run_mode_in(head: &[u8]) -> Option<String> {
-    main_configuration_property_in(head, b"<DefaultRunMode>")
+    bsl_metadata::source_layout::parse_designer_head_settings(head).default_run_mode
 }
 
+#[cfg(test)]
 fn ordinary_forms_in_managed_app_in(head: &[u8]) -> Option<bool> {
-    let value = main_configuration_property_in(head, b"<UseOrdinaryFormInManagedApplication>")?;
-    match value.as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-/// Text of the root property opened by `open` in a main configuration's
-/// `Configuration.xml` head; `None` for an extension and when `</Properties>`
-/// closes first.
-fn main_configuration_property_in(head: &[u8], open: &[u8]) -> Option<String> {
-    const COMMENT_OPEN: &[u8] = b"<!--";
-    const COMMENT_CLOSE: &[u8] = b"-->";
-    const PROPERTIES_CLOSE: &[u8] = b"</Properties>";
-
-    let mut i = 0;
-    while i < head.len() {
-        let rest = &head[i..];
-        if rest.starts_with(COMMENT_OPEN) {
-            i += COMMENT_OPEN.len() + find(&rest[COMMENT_OPEN.len()..], COMMENT_CLOSE)?;
-            i += COMMENT_CLOSE.len();
-            continue;
-        }
-        if rest.starts_with(EXTENSION_MARKER) || rest.starts_with(PROPERTIES_CLOSE) {
-            return None;
-        }
-        if rest.starts_with(open) {
-            let value = &rest[open.len()..];
-            let end = find(value, b"<")?;
-            let value = std::str::from_utf8(&value[..end]).ok()?.trim();
-            return (!value.is_empty()).then(|| value.to_owned());
-        }
-        i += 1;
-    }
-    None
+    bsl_metadata::source_layout::parse_designer_head_settings(head).ordinary_forms_in_managed_app
 }
 
 /// One entry of the `extensions` list: either a bare path string (legacy,
@@ -3468,7 +3503,13 @@ impl ProjectConfig {
     ) -> Result<Option<PathBuf>, ConfigLoadError> {
         self.validate_configuration_source()?;
         if let Some(root) = self.configuration_root.as_deref() {
-            return Ok(Some(project_root.join(root)));
+            let raw = project_root.join(root);
+            let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
+                &raw,
+                &bsl_conventions::RealFs,
+            )
+            .map_or(raw, |(resolved, _)| resolved);
+            return Ok(Some(normalized));
         }
         let Some(configuration) = self.configuration_dependency.as_ref() else {
             return Ok(None);
@@ -3503,7 +3544,12 @@ impl ProjectConfig {
         if let Some(version) = configuration.version.as_deref() {
             resolved.push(version);
         }
-        Ok(Some(resolved))
+        let normalized = bsl_metadata::source_layout::resolve_explicit_configuration_root(
+            &resolved,
+            &bsl_conventions::RealFs,
+        )
+        .map_or(resolved, |(path, _)| path);
+        Ok(Some(normalized))
     }
 
     pub fn diagnostics_baseline_path(&self, project_root: &Path) -> Option<PathBuf> {
@@ -9882,5 +9928,59 @@ externals = [
             with(&["nope"]),
             ProjectError::Topology(TopologyError::UnknownDependency { .. })
         ));
+    }
+
+    #[test]
+    fn excluding_edt_configuration_subdir_hides_descriptor_and_settings() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/A.bsl"), "Процедура Тест() КонецПроцедуры").unwrap();
+        std::fs::create_dir_all(root.join("src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Demo</name><defaultRunMode>OrdinaryApplication</defaultRunMode></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nexclude = [\"src/Configuration\"]\n",
+        )
+        .unwrap();
+
+        let project = Project::new(root).unwrap();
+        assert_eq!(project.configuration_path(), None);
+        assert_eq!(project.source_roots(), vec![root.to_path_buf()]);
+        assert_eq!(project.ordinary_app_support(), None);
+    }
+
+    #[test]
+    fn explicit_configuration_root_with_excluded_edt_marker_never_falls_back() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<MetaDataObject><Configuration><Properties><Name>W</Name></Properties></Configuration></MetaDataObject>").unwrap();
+        std::fs::write(root.join("Other.bsl"), "").unwrap();
+        std::fs::create_dir_all(root.join("A/src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("A/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>A</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("A/src/OnlyA.bsl"), "").unwrap();
+        std::fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nexclude = [\"A/src/Configuration\"]\n",
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::load(root).unwrap().unwrap();
+        crate::SourceSetOverride {
+            configuration_root: Some("A".to_string()),
+            ..crate::SourceSetOverride::default()
+        }
+        .apply_to(&mut cfg);
+        let project = Project::with_config(root, cfg).unwrap();
+        assert_eq!(project.configuration_path(), None);
+        assert!(project.source_roots().is_empty());
     }
 }

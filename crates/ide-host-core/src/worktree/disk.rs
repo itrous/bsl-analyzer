@@ -20,17 +20,27 @@ pub(super) fn refresh(
     let sources = session(backend, view)?.sources.clone();
     for (root, reader) in &sources.replacements {
         let mut prefixes = Vec::new();
+        let mut marker_touched = false;
         for path in changed {
             if let Some(relative) = root.relative_path(path) {
-                prefixes.push(root.canonical.join(relative));
+                let candidate = root.canonical.join(relative);
+                if bsl_metadata::source_layout::is_configuration_descriptor_path(&candidate)
+                    || bsl_metadata::source_layout::header_candidates_for_root(&root.canonical)
+                        .iter()
+                        .any(|(header, _)| header.starts_with(&candidate))
+                {
+                    marker_touched = true;
+                }
+                prefixes.push(candidate);
             }
         }
         if prefixes.is_empty() {
             continue;
         }
-        // An event may arrive under any spelling of a linked directory. Reconcile
-        // just this extension in that case, preserving one physical ID per BSL file.
-        if session(backend, view)?.linked_roots.contains(&root.canonical) {
+        // An event may arrive under any spelling of a linked directory, or may add/remove
+        // a root configuration descriptor that flips colliding EDT BSL filtering for the
+        // whole replacement. Reconcile the full replacement root in both cases.
+        if marker_touched || session(backend, view)?.linked_roots.contains(&root.canonical) {
             prefixes = vec![root.canonical.clone()];
         }
         let mut linked = false;
@@ -154,7 +164,9 @@ pub(super) fn refresh(
             if catalog.file_id(&path).is_none() {
                 budget.extend(&path)?;
             }
-            let state = if is_ordinary_binary(&path) {
+            let state = if is_ordinary_binary(&path)
+                || bsl_metadata::source_layout::is_binary_metadata_path(&path)
+            {
                 DiskFileState::Readable { revision: 0 }
             } else {
                 match base_db::read_disk_revision_with(|| reader.open(&path)) {
@@ -172,6 +184,10 @@ pub(super) fn refresh(
         } else if full {
             session.linked_roots.remove(&root.canonical);
         }
+        let colliding_edt = project_model::source_set::CollidingEdtFilter::new_in_scope(
+            std::slice::from_ref(&root.canonical),
+            view.project.source_exclusions(),
+        );
         let mut metadata_paths: Vec<_> = logical_bodies.keys().cloned().collect();
         let mut bsl = Vec::new();
         let mut xml = Vec::new();
@@ -184,11 +200,15 @@ pub(super) fn refresh(
             {
                 return Err(io::Error::other("worktree source changed binding during preparation"));
             }
-            if is_ordinary_binary(&path) {
-                if state == DiskFileState::Deleted {
-                    binaries.remove(&path);
-                } else {
-                    binaries.insert(path.clone());
+            if is_ordinary_binary(&path)
+                || bsl_metadata::source_layout::is_binary_metadata_path(&path)
+            {
+                if is_ordinary_binary(&path) {
+                    if state == DiskFileState::Deleted {
+                        binaries.remove(&path);
+                    } else {
+                        binaries.insert(path.clone());
+                    }
                 }
                 metadata_paths.push(path);
                 continue;
@@ -199,6 +219,12 @@ pub(super) fn refresh(
                     &mut xml
                 }
                 FileRole::Source => {
+                    if colliding_edt.is_colliding(&path) {
+                        if let Some(id) = catalog.file_id(&path) {
+                            bsl.push(SourceBatchChange::Remove { file_id: id });
+                        }
+                        continue;
+                    }
                     if project_model::is_substrate_listed_body_path(&path) {
                         metadata_paths.push(path.clone());
                     }

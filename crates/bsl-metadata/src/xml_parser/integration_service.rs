@@ -3,12 +3,33 @@ use crate::integration_service::{
     IntegrationService, IntegrationServiceBuilder, IntegrationServiceChannelBuilder,
 };
 
-use super::helpers::{child_text, find_child, find_mdo_element, mdo_uuid, parse_xml};
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, mdo_uuid, parse_xml,
+};
 
 pub fn parse_integration_service_xml(xml: &str, name: &str) -> Result<IntegrationService> {
     let _span = tracing::debug_span!("parse_integration_service_xml", name).entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let svc_name = child_text(root, "name").unwrap_or(name).to_string();
+        let mut builder = IntegrationServiceBuilder::new().name(&svc_name).uuid(mdo_uuid(root));
+        for ch_node in root
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "integrationServiceChannels")
+        {
+            let ch_name = child_text(ch_node, "name").unwrap_or("").to_string();
+            let handler = child_text(ch_node, "receiveMessageProcessing").unwrap_or("").to_string();
+            builder = builder.add_channel(
+                IntegrationServiceChannelBuilder::new()
+                    .name(&ch_name)
+                    .receive_message_processing(&handler)
+                    .build(),
+            );
+        }
+        return Ok(builder.build());
+    }
     let mdo = find_mdo_element(&doc).ok_or_else(|| {
         MetadataError::InvalidFormat("No IntegrationService element found".to_string())
     })?;

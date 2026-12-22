@@ -1986,8 +1986,12 @@ impl GraphState {
         // config-file change may alter the topology AND the scan-root universe.
         // Either way the patched map would lie — drop it so the next check walks
         // (and re-derives the project).
-        if relevant.iter().any(|e| e.kind == ChangeKind::SubtreeRemoved || entry_is_config_file(e))
-        {
+        if relevant.iter().any(|e| {
+            e.kind == ChangeKind::SubtreeRemoved
+                || entry_is_config_file(e)
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.raw)
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.canonical)
+        }) {
             fp_state.map = None;
             fp_state.walked_at = None;
             return;
@@ -2001,8 +2005,21 @@ impl GraphState {
         if fp_state.map.is_none() {
             return;
         }
+        let scan_roots: Vec<PathBuf> = roots
+            .entries_with_canonical()
+            .map(|(_, _, canonical)| canonical.to_path_buf())
+            .collect();
+        let colliding_edt = project_model::source_set::CollidingEdtFilter::new_in_scope(
+            &scan_roots,
+            roots.user_excluded(),
+        );
         let mut updates = Vec::with_capacity(relevant.len());
         for entry in relevant {
+            if colliding_edt.is_colliding(&entry.raw)
+                || colliding_edt.is_colliding(&entry.canonical)
+            {
+                continue;
+            }
             let Some(key) = roots.root_of(&entry.raw, &entry.canonical) else {
                 fp_state.map = None;
                 fp_state.walked_at = None;
@@ -2037,10 +2054,8 @@ pub(super) fn entry_touches_scan_universe(entry: &ChangeEntry) -> bool {
     if entry.kind == ChangeKind::SubtreeRemoved {
         return true;
     }
-    let is_scan_ext = |path: &Path| {
-        bsl_conventions::has_extension(path, bsl_conventions::BSL_EXTENSION)
-            || bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION)
-    };
+    let is_scan_ext =
+        |path: &Path| project_model::file_role(path) != project_model::FileRole::Ignored;
     is_scan_ext(&entry.canonical) || is_scan_ext(&entry.raw) || entry_is_config_file(entry)
 }
 

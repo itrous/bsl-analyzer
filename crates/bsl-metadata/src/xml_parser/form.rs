@@ -341,6 +341,20 @@ fn collect_child_items(
 }
 
 pub fn parse_form_from_bsl_path(bsl_path: &std::path::Path) -> Result<Form> {
+    let normalized = bsl_path.to_string_lossy().replace('\\', "/");
+    if matches!(
+        crate::module_path::parse_form_module_path(&normalized),
+        Some(
+            crate::module_path::FormModulePath::Common { is_edt: true, .. }
+                | crate::module_path::FormModulePath::Object { is_edt: true, .. }
+        )
+    ) {
+        return Err(crate::error::MetadataError::InvalidFormat(format!(
+            "EDT form dialog parser not yet implemented for {}",
+            bsl_path.display()
+        )));
+    }
+
     let mut forms_dir = bsl_path.to_path_buf();
 
     for _ in 0..4 {

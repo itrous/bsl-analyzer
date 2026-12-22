@@ -198,15 +198,11 @@ fn compilation_header<'db>(
         })
         .map_or([&fallback, &fallback], |(_, configured, canonical)| [configured, canonical]);
     let header = paths.into_iter().find_map(|path| {
-        let candidate = path
-            .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
-            .to_string_lossy()
-            .into_owned();
-        base_db::resolve_vfs_path_ci_query(
-            db,
-            source,
-            candidate,
-            &[bsl_conventions::SegmentMatch::Ci],
+        bsl_metadata::source_layout::header_candidates_for_root(path).into_iter().find_map(
+            |(candidate_path, modes)| {
+                let candidate = candidate_path.to_string_lossy().into_owned();
+                base_db::resolve_vfs_path_ci_query(db, source, candidate, modes)
+            },
         )
     })?;
     if db.file_is_unread(header) {

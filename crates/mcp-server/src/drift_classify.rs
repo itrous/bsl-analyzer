@@ -21,7 +21,7 @@
 //!   `structural_rescan` reduces to a real subtree removal.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::change_hub::{ChangeEntry, ChangeKind};
 #[cfg(test)]
@@ -75,9 +75,13 @@ pub(crate) fn classify_drift(
     entries: &[ChangeEntry],
     config_paths: &HashSet<PathBuf>,
     baseline: Option<&HashMap<String, u64>>,
+    source_roots: &[PathBuf],
+    exclusions: &project_model::ExcludedPaths,
 ) -> DriftClassification {
     let mut out = DriftClassification::default();
     let mut seen: HashSet<String> = HashSet::new();
+    let colliding_edt =
+        project_model::source_set::CollidingEdtFilter::new_in_scope(source_roots, exclusions);
 
     for entry in entries {
         // A vanished directory subtree expands into removed descendants the drain could
@@ -97,14 +101,37 @@ pub(crate) fn classify_drift(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let is_xml = bsl_conventions::str_has_extension(&key, bsl_conventions::XML_EXTENSION);
-        let is_bsl = bsl_conventions::str_has_extension(&key, bsl_conventions::BSL_EXTENSION);
-        if !is_xml && !is_bsl {
+        let is_meta = project_model::is_metadata_path(Path::new(&key));
+        let is_bsl = project_model::is_bsl_source_path(Path::new(&key));
+        if !is_meta && !is_bsl {
             continue;
         }
+        if is_bsl
+            && (colliding_edt.is_colliding(&entry.raw)
+                || colliding_edt.is_colliding(&entry.canonical))
+        {
+            continue;
+        }
+        let is_xml = is_meta;
         let drift_path = |k: &str| DriftPath { key: k.to_owned(), raw: entry.raw.clone() };
+        let fp_opt = file_fingerprint_aliased(&entry.canonical, &entry.raw);
 
-        match file_fingerprint_aliased(&entry.canonical, &entry.raw) {
+        // Creating or removing a root descriptor (`Configuration.xml` / `Configuration/Configuration.mdo`)
+        // can flip a root between Designer, EDT, and colliding layouts — force a full rescan so
+        // colliding BSL membership stays history-independent. When `baseline` is `None` (search drift),
+        // also keep flowing into `out.xml_paths` so whole-collection context marks still run.
+        if is_xml
+            && (bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.raw)
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.canonical))
+            && baseline.is_none_or(|base| base.contains_key(&key) != fp_opt.is_some())
+        {
+            out.structural_rescan = true;
+            if baseline.is_some() {
+                continue;
+            }
+        }
+
+        match fp_opt {
             Some(fp) => match baseline {
                 // Search: any present file is a body edit / metadata edit to act on.
                 None => {
@@ -199,7 +226,13 @@ mod tests {
             entry(&root.join("Catalogs").to_string_lossy(), ChangeKind::SubtreeRemoved),
         ];
 
-        let class = classify_drift(&entries, &HashSet::new(), None);
+        let class = classify_drift(
+            &entries,
+            &HashSet::new(),
+            None,
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
 
         assert_eq!(class.bsl_modified.len(), 1);
         assert_eq!(class.bsl_modified[0].key, present_bsl.to_string_lossy());
@@ -244,7 +277,13 @@ mod tests {
             entry(edited_xml.to_str().unwrap(), ChangeKind::MaybeChanged),
         ];
 
-        let class = classify_drift(&entries, &HashSet::new(), Some(&baseline));
+        let class = classify_drift(
+            &entries,
+            &HashSet::new(),
+            Some(&baseline),
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
 
         assert_eq!(class.bsl_modified.len(), 1, "only the content-changed body");
         assert_eq!(class.bsl_modified[0].key, modified.to_string_lossy());
@@ -280,7 +319,13 @@ mod tests {
             entry(tracked_xml.to_str().unwrap(), ChangeKind::MaybeRemoved),
         ];
 
-        let class = classify_drift(&entries, &HashSet::new(), Some(&baseline));
+        let class = classify_drift(
+            &entries,
+            &HashSet::new(),
+            Some(&baseline),
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
 
         assert!(!class.structural_rescan, "a tracked body removal unregisters in place");
         assert_eq!(class.bsl_removed.len(), 1, "only the tracked body removal is drift");
@@ -312,10 +357,22 @@ mod tests {
         // One policy for both callers: `Module.BSL` is a module body whether the
         // classification runs against a baseline (diagnostics) or without one (search).
         let baseline = HashMap::new();
-        let diag = classify_drift(&entries, &HashSet::new(), Some(&baseline));
+        let diag = classify_drift(
+            &entries,
+            &HashSet::new(),
+            Some(&baseline),
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
         assert_eq!(diag.bsl_added.len(), 1, "с бейзлайном новый .BSL — добавленное тело");
 
-        let search = classify_drift(&entries, &HashSet::new(), None);
+        let search = classify_drift(
+            &entries,
+            &HashSet::new(),
+            None,
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
         assert_eq!(search.bsl_modified.len(), 1, "без бейзлайна .BSL — правка тела");
         assert_eq!(search.bsl_modified[0].key, key);
     }
@@ -330,8 +387,56 @@ mod tests {
         config_paths.insert(toml.clone());
 
         let entries = [entry(toml.to_str().unwrap(), ChangeKind::MaybeChanged)];
-        let class = classify_drift(&entries, &config_paths, Some(&HashMap::new()));
+        let class = classify_drift(
+            &entries,
+            &config_paths,
+            Some(&HashMap::new()),
+            &[],
+            &project_model::ExcludedPaths::default(),
+        );
         assert!(class.config_changed);
         assert!(class.xml_paths.is_empty() && class.bsl_modified.is_empty());
+    }
+
+    #[test]
+    fn colliding_edt_bsl_is_skipped_and_descriptor_change_triggers_rescan() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("both");
+        let cfg_xml = root.join("Configuration.xml");
+        let cfg_mdo = root.join("Configuration/Configuration.mdo");
+        let edt_bsl = root.join("CommonModules/Tools/Module.bsl");
+        let designer_bsl = root.join("CommonModules/Tools/Ext/Module.bsl");
+        std::fs::create_dir_all(cfg_mdo.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(edt_bsl.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(designer_bsl.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_xml, "<MetaDataObject/>").unwrap();
+        std::fs::write(&cfg_mdo, "<mdclass:Configuration/>").unwrap();
+        std::fs::write(&edt_bsl, "// colliding edt").unwrap();
+        std::fs::write(&designer_bsl, "// designer").unwrap();
+
+        let entries = [
+            entry(edt_bsl.to_str().unwrap(), ChangeKind::MaybeChanged),
+            entry(designer_bsl.to_str().unwrap(), ChangeKind::MaybeChanged),
+        ];
+        let class = classify_drift(
+            &entries,
+            &HashSet::new(),
+            Some(&HashMap::new()),
+            std::slice::from_ref(&root),
+            &project_model::ExcludedPaths::default(),
+        );
+        assert_eq!(class.bsl_added.len(), 1);
+        assert_eq!(class.bsl_added[0].key, designer_bsl.to_string_lossy());
+
+        // Appearance of Configuration.mdo (absent from baseline) forces a structural rescan.
+        let marker_entries = [entry(cfg_mdo.to_str().unwrap(), ChangeKind::MaybeChanged)];
+        let rescan = classify_drift(
+            &marker_entries,
+            &HashSet::new(),
+            Some(&HashMap::new()),
+            std::slice::from_ref(&root),
+            &project_model::ExcludedPaths::default(),
+        );
+        assert!(rescan.structural_rescan);
     }
 }

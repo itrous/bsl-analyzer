@@ -117,6 +117,12 @@ impl SourceSet {
             }
         }
 
+        // When a scanned root carries both Designer (`Configuration.xml`) and EDT
+        // (`Configuration/Configuration.mdo`) markers, Designer wins: filter out
+        // EDT-layout BSL bodies belonging directly to that colliding root (keeping
+        // Designer bodies, free BSL files, and nested independent roots).
+        filter_colliding_edt_bodies(roots, user_excluded, &mut outcome.files);
+
         let set = SourceSet {
             files: outcome.files,
             unreadable: outcome.unreadable,
@@ -134,6 +140,93 @@ impl SourceSet {
         );
         set
     }
+}
+
+/// Precomputed filter for colliding EDT BSL bodies under roots that carry both
+/// `Configuration.xml` (Designer) and `Configuration/Configuration.mdo` (EDT).
+///
+/// Probes each root once up front so callers walking thousands of files pay zero
+/// extra filesystem calls when no root collides.
+#[derive(Debug, Clone, Default)]
+pub struct CollidingEdtFilter {
+    /// `(root_spelling, is_colliding)` for every declared root and its canonical
+    /// spelling when they differ (handles symlinked roots and directory aliases).
+    roots: Vec<(PathBuf, bool)>,
+    has_colliding: bool,
+}
+
+impl CollidingEdtFilter {
+    pub fn new(roots: &[PathBuf]) -> Self {
+        Self::new_in_scope(roots, &ExcludedPaths::default())
+    }
+
+    /// Build a collision filter respecting `[source].exclude`: a marker hidden
+    /// inside an excluded directory cannot flip a root into colliding mode.
+    pub fn new_in_scope(roots: &[PathBuf], exclusions: &ExcludedPaths) -> Self {
+        let scoped = bsl_metadata::ScopedFs::new(exclusions);
+        let mut entries = Vec::with_capacity(roots.len());
+        let mut has_colliding = false;
+        for root in roots {
+            let is_colliding = bsl_metadata::source_layout::has_both_root_markers_in(root, &scoped);
+            has_colliding |= is_colliding;
+            entries.push((root.clone(), is_colliding));
+            if let Ok(canonical) = std::fs::canonicalize(root) {
+                if canonical != *root && !entries.iter().any(|(existing, _)| existing == &canonical)
+                {
+                    entries.push((canonical, is_colliding));
+                }
+            }
+        }
+        Self { roots: entries, has_colliding }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_colliding
+    }
+
+    pub fn is_colliding(&self, path: &Path) -> bool {
+        if !self.has_colliding || !crate::is_bsl_source_path(path) {
+            return false;
+        }
+        bsl_metadata::source_layout::is_colliding_edt_body_in_roots(&self.roots, path)
+    }
+
+    /// Check both the walked spelling and the canonical physical spelling so a
+    /// symlink alias to a colliding EDT body is filtered consistently with drift
+    /// classification.
+    pub fn is_colliding_walked(&self, walked: &Path, canonical: &Path) -> bool {
+        if !self.has_colliding {
+            return false;
+        }
+        self.is_colliding(walked) || (canonical != walked && self.is_colliding(canonical))
+    }
+
+    /// Check `path` and, if colliding roots exist, its canonical physical path.
+    pub fn is_colliding_resolved(&self, path: &Path) -> bool {
+        if !self.has_colliding {
+            return false;
+        }
+        if self.is_colliding(path) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .is_ok_and(|canonical| canonical != path && self.is_colliding(&canonical))
+    }
+}
+
+fn filter_colliding_edt_bodies(
+    roots: &[PathBuf],
+    exclusions: &ExcludedPaths,
+    files: &mut Vec<WalkedFile>,
+) {
+    let filter = CollidingEdtFilter::new_in_scope(roots, exclusions);
+    if filter.is_empty() {
+        return;
+    }
+    files.retain(|file| {
+        file.role != crate::file_role::FileRole::Source
+            || !filter.is_colliding_walked(&file.walked, &file.canonical)
+    });
 }
 
 thread_local! {
@@ -533,5 +626,60 @@ mod tests {
         assert_eq!(reverse_paths.len(), 2, "{reverse_paths:?}");
         assert!(reverse_paths.iter().all(|path| !path.ends_with(".tmp/Hidden.bsl")));
         assert!(reverse_paths.iter().any(|path| path.ends_with(".tmp2/VisibleToo.bsl")));
+    }
+
+    #[test]
+    fn colliding_markers_filter_only_edt_bodies_of_colliding_root() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("both");
+        let nested_edt = root.join("nested_edt");
+
+        // Colliding root: both Designer and EDT markers present (Designer wins).
+        write(&root.join("Configuration.xml"), "<MetaDataObject/>");
+        write(&root.join("Configuration/Configuration.mdo"), "<mdclass:Configuration/>");
+        write(&root.join("Catalogs/Items/Ext/ObjectModule.bsl"), "// designer");
+        write(&root.join("Catalogs/Items/ObjectModule.bsl"), "// colliding edt");
+        write(&root.join("Configuration/SessionModule.bsl"), "// colliding edt config");
+        write(&root.join("CommonForms/Main/Module.bsl"), "// colliding edt form");
+        write(&root.join("scripts/Free.bsl"), "// free bsl");
+
+        // Nested independent EDT root (only EDT marker).
+        write(&nested_edt.join("Configuration/Configuration.mdo"), "<mdclass:Configuration/>");
+        write(&nested_edt.join("Catalogs/Nested/ObjectModule.bsl"), "// nested edt");
+
+        let roots = vec![root.clone(), nested_edt.clone()];
+        let set = SourceSet::scan(&roots);
+        let paths = walked_paths(&set);
+
+        assert!(paths.iter().any(|p| p.ends_with("Catalogs/Items/Ext/ObjectModule.bsl")));
+        assert!(paths.iter().any(|p| p.ends_with("scripts/Free.bsl")));
+        assert!(paths.iter().any(|p| p.ends_with("nested_edt/Catalogs/Nested/ObjectModule.bsl")));
+        assert!(!paths.iter().any(|p| p.ends_with("Catalogs/Items/ObjectModule.bsl")));
+        assert!(!paths.iter().any(|p| p.ends_with("Configuration/SessionModule.bsl")));
+        assert!(!paths.iter().any(|p| p.ends_with("CommonForms/Main/Module.bsl")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn colliding_edt_filter_rejects_symlink_alias_to_edt_body() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("both");
+        write(&root.join("Configuration.xml"), "<MetaDataObject/>");
+        write(&root.join("Configuration/Configuration.mdo"), "<mdclass:Configuration/>");
+        write(&root.join("CommonModules/M/Module.bsl"), "// colliding edt");
+        write(&root.join("CommonModules/M/Ext/Module.bsl"), "// designer");
+        std::os::unix::fs::symlink(root.join("CommonModules"), root.join("mirror")).unwrap();
+
+        let set = SourceSet::scan(std::slice::from_ref(&root));
+        let bsl_canonicals: Vec<&Path> = set
+            .files
+            .iter()
+            .filter(|f| f.role == FileRole::Source)
+            .map(|f| f.canonical.as_path())
+            .collect();
+        assert!(
+            bsl_canonicals.iter().all(|p| p.ends_with("CommonModules/M/Ext/Module.bsl")),
+            "colliding EDT body reached via symlink alias must be filtered: {bsl_canonicals:?}"
+        );
     }
 }

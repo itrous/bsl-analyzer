@@ -3,12 +3,40 @@ use crate::web_service::{
     WebService, WebServiceBuilder, WebServiceOperationBuilder, WebServiceParameter,
 };
 
-use super::helpers::{child_text, find_child, find_mdo_element, mdo_uuid, parse_xml};
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, mdo_uuid, parse_xml,
+};
 
 pub fn parse_web_service_xml(xml: &str, name: &str) -> Result<WebService> {
     let _span = tracing::debug_span!("parse_web_service_xml", name).entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let svc_name = child_text(root, "name").unwrap_or(name).to_string();
+        let namespace = child_text(root, "namespace").unwrap_or("").to_string();
+        let mut builder = WebServiceBuilder::new()
+            .name(&svc_name)
+            .uuid(mdo_uuid(root))
+            .namespace(&namespace)
+            .uri(format!("WebServices/{}/Module.bsl", name));
+        for op_node in
+            root.children().filter(|n| n.is_element() && n.tag_name().name() == "operations")
+        {
+            let op_name = child_text(op_node, "name").unwrap_or("").to_string();
+            let procedure_name = child_text(op_node, "procedureName").unwrap_or("").to_string();
+            let mut op_builder =
+                WebServiceOperationBuilder::new().name(&op_name).procedure_name(&procedure_name);
+            for param_node in
+                op_node.children().filter(|n| n.is_element() && n.tag_name().name() == "parameters")
+            {
+                let param_name = child_text(param_node, "name").unwrap_or("").to_string();
+                op_builder = op_builder.add_parameter(WebServiceParameter::new(param_name));
+            }
+            builder = builder.add_operation(op_builder.build());
+        }
+        return Ok(builder.build());
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No WebService element found".to_string()))?;
 

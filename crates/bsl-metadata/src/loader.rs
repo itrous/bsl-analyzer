@@ -76,17 +76,19 @@ fn load_from_directory_impl(
         );
     }
 
-    let header_path = bsl_conventions::find_stored_child_ci_in(
-        &scope,
-        path,
-        bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    )
-    .filter(|path| path.is_file());
+    let descriptor = crate::source_layout::configuration_descriptor_in(path, &scope);
+    let format =
+        descriptor.as_ref().map_or(crate::source_layout::SourceFormat::Designer, |d| d.format);
+    let header_path = descriptor.map(|d| d.path);
     let has_configuration_header = header_path.is_some();
     let external = crate::external_object::load_external_object_in(path, &scope);
     let journals_complete = has_configuration_header || external.is_some();
     let loaded = off_exclusive_pool(|| {
-        load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+        if format == crate::source_layout::SourceFormat::Edt {
+            load_all_edt_metadata_parallel(path, &scope, source_origin, include_inspection)
+        } else {
+            load_all_metadata_parallel(path, &scope, source_origin, include_inspection)
+        }
     });
     let mut config = build_configuration(loaded, journals_complete);
     if let Some(header) = header_path
@@ -217,6 +219,234 @@ struct LoadedMetadata {
     subsystems: Vec<crate::subsystem::Subsystem>,
     common_attributes: crate::common_attribute::CommonAttributeSet,
     document_journals: Vec<String>,
+}
+
+fn relative_module_uri(root: &Path, body: &Path) -> String {
+    body.strip_prefix(root).unwrap_or(body).to_string_lossy().replace('\\', "/")
+}
+
+fn load_all_edt_metadata_parallel(
+    path: &Path,
+    scope: &ScopedFs<'_>,
+    source_origin: &(dyn Fn(&Path) -> String + Sync),
+    include_inspection: bool,
+) -> LoadedMetadata {
+    let start = std::time::Instant::now();
+    let common_modules = discover_common_module_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut cm = parse_common_module_from_text(&xml)?;
+            if let Some(body) = item.module_file {
+                cm.set_uri(Some(relative_module_uri(path, &body)));
+            }
+            Some(cm)
+        })
+        .collect();
+
+    let all_mdos: Vec<MetadataObject> = discover_metadata_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut obj = if include_inspection {
+                parse_metadata_object_from_texts(item.mdo_type, &xml, None)?
+            } else {
+                parse_metadata_object_from_texts_semantic(item.mdo_type, &xml, None)?
+            };
+            if include_inspection {
+                let origin = source_origin(&item.main);
+                if !origin.is_empty() {
+                    obj.read_properties.set_source_origin(&origin);
+                }
+            }
+            Some(obj)
+        })
+        .collect();
+
+    let mut catalogs = Vec::new();
+    let mut documents = Vec::new();
+    let mut charts_char_types = Vec::new();
+    let mut constants = Vec::new();
+    let mut exchange_plans = Vec::new();
+    let mut business_processes = Vec::new();
+    let mut enums = Vec::new();
+    let mut tasks = Vec::new();
+    let mut charts_accounts = Vec::new();
+    let mut charts_calc_types = Vec::new();
+    let mut data_processors = Vec::new();
+    let mut reports = Vec::new();
+    let mut queues = Vec::new();
+    let mut palette_colors = Vec::new();
+    for obj in all_mdos {
+        match obj.mdo_type {
+            MdoType::Catalog => catalogs.push(obj),
+            MdoType::Document => documents.push(obj),
+            MdoType::ChartOfCharacteristicTypes => charts_char_types.push(obj),
+            MdoType::Constant => constants.push(obj),
+            MdoType::ExchangePlan => exchange_plans.push(obj),
+            MdoType::BusinessProcess => business_processes.push(obj),
+            MdoType::Enum => enums.push(obj),
+            MdoType::Task => tasks.push(obj),
+            MdoType::ChartOfAccounts => charts_accounts.push(obj),
+            MdoType::ChartOfCalculationTypes => charts_calc_types.push(obj),
+            MdoType::DataProcessor => data_processors.push(obj),
+            MdoType::Report => reports.push(obj),
+            MdoType::Queue => queues.push(obj),
+            MdoType::PaletteColor => palette_colors.push(obj),
+            _ => {}
+        }
+    }
+
+    let external_data_sources =
+        edt_mdo_children(scope, &collection_dir(scope, path, "ExternalDataSources"))
+            .into_iter()
+            .map(|(name, _)| MetadataObject::new(MdoType::ExternalDataSource, name))
+            .collect();
+
+    let all_registers: Vec<crate::register::Register> = discover_register_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut reg = if include_inspection {
+                parse_register_from_text(item.mdo_type, &xml)?
+            } else {
+                parse_register_from_text_semantic(item.mdo_type, &xml)?
+            };
+            if include_inspection {
+                let origin = source_origin(&item.main);
+                if !origin.is_empty() {
+                    reg.read_properties_mut().set_source_origin(&origin);
+                }
+            }
+            Some(reg)
+        })
+        .collect();
+    let mut info_registers = Vec::new();
+    let mut accum_registers = Vec::new();
+    let mut account_registers = Vec::new();
+    let mut calc_registers = Vec::new();
+    for reg in all_registers {
+        match reg.mdo_type() {
+            MdoType::InformationRegister => info_registers.push(reg),
+            MdoType::AccumulationRegister => accum_registers.push(reg),
+            MdoType::AccountingRegister => account_registers.push(reg),
+            MdoType::CalculationRegister => calc_registers.push(reg),
+            _ => {}
+        }
+    }
+
+    let event_subscriptions = discover_event_subscription_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            parse_event_subscription_from_text(&xml)
+        })
+        .collect();
+    let scheduled_jobs = discover_scheduled_job_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            parse_scheduled_job_from_text(&xml)
+        })
+        .collect();
+    let roles = discover_role_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let rights = item.rights.and_then(|p| stdx::read_gate::read_to_string(p).ok());
+            parse_role_from_texts(&xml, rights.as_deref())
+        })
+        .collect();
+    let defined_types = discover_defined_type_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            parse_defined_type_from_text(&xml)
+        })
+        .collect();
+    let http_services = discover_http_service_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut svc = parse_http_service_from_text(&xml, &item.name)?;
+            if let Some(body) = item.module_file {
+                svc.set_uri(relative_module_uri(path, &body));
+            }
+            Some(svc)
+        })
+        .collect();
+    let web_services = discover_web_service_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut svc = parse_web_service_from_text(&xml, &item.name)?;
+            if let Some(body) = item.module_file {
+                svc.set_uri(relative_module_uri(path, &body));
+            }
+            Some(svc)
+        })
+        .collect();
+    let integration_services = discover_integration_service_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            parse_integration_service_from_text(&xml, &item.name)
+        })
+        .collect();
+    let subsystems = discover_subsystem_structure(path, scope)
+        .into_par_iter()
+        .filter_map(|item| {
+            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
+            let mut sub = parse_subsystem_from_text(&xml)?;
+            sub.set_source_identity(path, &item.main);
+            Some(sub)
+        })
+        .collect();
+    let mut common_attributes = crate::common_attribute::CommonAttributeSet::default();
+    for item in discover_common_attribute_structure(path, scope) {
+        let parsed = stdx::read_gate::read_to_string(&item.main)
+            .ok()
+            .and_then(|xml| parse_common_attribute_from_text(&xml));
+        common_attributes.push_parsed(parsed);
+    }
+    let document_journals = discover_document_journal_structure(path, scope);
+
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "parallel EDT metadata load finished"
+    );
+    LoadedMetadata {
+        common_modules,
+        catalogs,
+        documents,
+        info_registers,
+        accum_registers,
+        account_registers,
+        calc_registers,
+        event_subscriptions,
+        scheduled_jobs,
+        roles,
+        defined_types,
+        charts_char_types,
+        constants,
+        exchange_plans,
+        business_processes,
+        enums,
+        tasks,
+        charts_accounts,
+        charts_calc_types,
+        external_data_sources,
+        http_services,
+        web_services,
+        integration_services,
+        data_processors,
+        reports,
+        queues,
+        palette_colors,
+        subsystems,
+        common_attributes,
+        document_journals,
+    }
 }
 
 fn load_all_metadata_parallel(
@@ -1038,18 +1268,30 @@ const SIMPLE_XML_DIRS: &[(&str, MdoType)] = &[
 /// happens lazily in the per-MDO query. Kinds with their own shapes (registers,
 /// roles, subsystems, services, name-only objects) are out of scope here.
 pub fn discover_metadata_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredMdo> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut out = Vec::new();
-    for (subdir, mdo_type) in METADATA_OBJECT_DIRS {
-        discover_dir_with_predefined(
-            tree,
-            &collection_dir(tree, root, subdir),
-            *mdo_type,
-            &mut out,
-        );
-    }
-    for (subdir, mdo_type) in SIMPLE_XML_DIRS {
-        for (name, main) in loose_xml_children(tree, &collection_dir(tree, root, subdir)) {
-            out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+    match format {
+        crate::source_layout::SourceFormat::Designer => {
+            for (subdir, mdo_type) in METADATA_OBJECT_DIRS {
+                discover_dir_with_predefined(
+                    tree,
+                    &collection_dir(tree, root, subdir),
+                    *mdo_type,
+                    &mut out,
+                );
+            }
+            for (subdir, mdo_type) in SIMPLE_XML_DIRS {
+                for (name, main) in loose_xml_children(tree, &collection_dir(tree, root, subdir)) {
+                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                }
+            }
+        }
+        crate::source_layout::SourceFormat::Edt => {
+            for (subdir, mdo_type) in METADATA_OBJECT_DIRS.iter().chain(SIMPLE_XML_DIRS.iter()) {
+                for (name, main) in edt_mdo_children(tree, &collection_dir(tree, root, subdir)) {
+                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                }
+            }
         }
     }
     // `read_dir` yields entries in an unspecified order, so sort to a stable key:
@@ -1126,6 +1368,61 @@ fn loose_xml_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> 
         .collect()
 }
 
+/// Find `<name>.mdo` inside `obj_dir` preserving the actual on-disk filename casing
+/// (required on case-insensitive filesystems so `RealFs` and `PathSetTree` agree).
+fn find_stored_mdo_file(tree: &dyn DirTree, obj_dir: &Path, name: &str) -> Option<PathBuf> {
+    let names = tree.child_names(obj_dir);
+    let path = bsl_conventions::find_listed_child_stem_exact(
+        obj_dir,
+        names.iter().map(std::ffi::OsString::as_os_str),
+        name,
+        bsl_conventions::MDO_EXTENSION,
+    )?;
+    (tree.kind_of(&path) == Some(bsl_conventions::EntryKind::File)).then_some(path)
+}
+
+/// The `<name>/<name>.mdo` entries under an EDT collection directory.
+fn edt_mdo_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> {
+    tree.entries(dir)
+        .into_iter()
+        .filter(|entry| entry.is_dir())
+        .filter_map(|entry| {
+            let name = entry.path.file_name()?.to_str()?.to_string();
+            let main = find_stored_mdo_file(tree, &entry.path, &name)?;
+            Some((name, main))
+        })
+        .collect()
+}
+
+fn collection_items(
+    format: crate::source_layout::SourceFormat,
+    tree: &dyn DirTree,
+    dir: &Path,
+) -> Vec<(String, PathBuf)> {
+    match format {
+        crate::source_layout::SourceFormat::Designer => loose_xml_children(tree, dir),
+        crate::source_layout::SourceFormat::Edt => edt_mdo_children(tree, dir),
+    }
+}
+
+fn probe_module_body(
+    format: crate::source_layout::SourceFormat,
+    tree: &dyn DirTree,
+    obj_dir: &Path,
+) -> Option<PathBuf> {
+    match format {
+        crate::source_layout::SourceFormat::Designer => {
+            probe_ext_child(tree, obj_dir, bsl_conventions::ConventionalName::Module)
+        }
+        crate::source_layout::SourceFormat::Edt => bsl_conventions::find_stored_child_ci_in(
+            tree,
+            obj_dir,
+            bsl_conventions::ConventionalName::Module.canonical(),
+        )
+        .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File)),
+    }
+}
+
 /// Designer folder names for the register kinds, each stored as a loose
 /// `<name>.xml` (no dir, no predefined) like enums/constants.
 const REGISTER_DIRS: &[(&str, MdoType)] = &[
@@ -1141,9 +1438,10 @@ const REGISTER_DIRS: &[(&str, MdoType)] = &[
 /// [`parse_register_from_text`], so they get their own discovery + parse query
 /// while sharing the per-config-root structure listing and `config_index`.
 pub fn discover_register_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredMdo> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut out = Vec::new();
     for (subdir, mdo_type) in REGISTER_DIRS {
-        for (name, main) in loose_xml_children(tree, &collection_dir(tree, root, subdir)) {
+        for (name, main) in collection_items(format, tree, &collection_dir(tree, root, subdir)) {
             out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
         }
     }
@@ -1242,8 +1540,9 @@ pub fn discover_defined_type_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredDefinedType> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "DefinedTypes");
-    let mut out: Vec<DiscoveredDefinedType> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredDefinedType> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| DiscoveredDefinedType { name, main })
         .collect();
@@ -1260,8 +1559,9 @@ pub fn discover_event_subscription_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredEventSubscription> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "EventSubscriptions");
-    let mut out: Vec<DiscoveredEventSubscription> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredEventSubscription> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| DiscoveredEventSubscription { name, main })
         .collect();
@@ -1276,8 +1576,9 @@ pub fn discover_scheduled_job_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredScheduledJob> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "ScheduledJobs");
-    let mut out: Vec<DiscoveredScheduledJob> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredScheduledJob> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| DiscoveredScheduledJob { name, main })
         .collect();
@@ -1296,10 +1597,11 @@ pub fn discover_read_object_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredReadObject> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut objects = Vec::new();
     for kind in crate::read_object::ReadObjectKind::ALL {
         objects.extend(
-            loose_xml_children(tree, &collection_dir(tree, root, kind.collection()))
+            collection_items(format, tree, &collection_dir(tree, root, kind.collection()))
                 .into_iter()
                 .map(|(name, main)| DiscoveredReadObject { kind, name, main }),
         );
@@ -1310,38 +1612,72 @@ pub fn discover_read_object_structure(
 
 /// Additional read-only metadata inputs stored in the same versioned source root.
 pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<PathBuf> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut files: Vec<_> =
         discover_read_object_structure(root, tree).into_iter().map(|value| value.main).collect();
-    let directory = collection_dir(tree, root, "ExchangePlans");
-    for (name, _) in loose_xml_children(tree, &directory) {
-        if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
-            tree,
-            &directory.join(name),
-            &[
-                bsl_conventions::ConventionalName::Ext.canonical(),
-                bsl_conventions::ConventionalName::ContentXml.canonical(),
-            ],
-        ) {
-            files.push(file);
+    if format == crate::source_layout::SourceFormat::Designer {
+        let directory = collection_dir(tree, root, "ExchangePlans");
+        for (name, _) in loose_xml_children(tree, &directory) {
+            if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
+                tree,
+                &directory.join(name),
+                &[
+                    bsl_conventions::ConventionalName::Ext.canonical(),
+                    bsl_conventions::ConventionalName::ContentXml.canonical(),
+                ],
+            ) {
+                files.push(file);
+            }
         }
     }
     files.extend(crate::inspection_sources::discover(root, tree));
-    let mut command_owners = vec![root.to_path_buf()];
-    command_owners.extend(
-        discover_subsystem_structure(root, tree)
-            .into_iter()
-            .map(|subsystem| subsystem.main.with_extension("")),
-    );
-    for owner in command_owners {
-        if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
-            tree,
-            &owner,
-            &[
-                bsl_conventions::ConventionalName::Ext.canonical(),
-                bsl_conventions::ConventionalName::CommandInterfaceXml.canonical(),
-            ],
-        ) {
-            files.push(file);
+    match format {
+        crate::source_layout::SourceFormat::Designer => {
+            let mut command_owners = vec![root.to_path_buf()];
+            command_owners.extend(
+                discover_subsystem_structure(root, tree)
+                    .into_iter()
+                    .map(|subsystem| subsystem.main.with_extension("")),
+            );
+            for owner in command_owners {
+                if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
+                    tree,
+                    &owner,
+                    &[
+                        bsl_conventions::ConventionalName::Ext.canonical(),
+                        bsl_conventions::ConventionalName::CommandInterfaceXml.canonical(),
+                    ],
+                ) {
+                    files.push(file);
+                }
+            }
+        }
+        crate::source_layout::SourceFormat::Edt => {
+            if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
+                tree,
+                root,
+                &[
+                    bsl_conventions::ConventionalName::Configuration.canonical(),
+                    bsl_conventions::ConventionalName::CommandInterfaceCmi.canonical(),
+                ],
+            )
+            .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File))
+            {
+                files.push(file);
+            }
+            for subsystem in discover_subsystem_structure(root, tree) {
+                if let Some(dir) = subsystem.main.parent() {
+                    if let Some(file) = bsl_conventions::find_stored_child_ci_in(
+                        tree,
+                        dir,
+                        bsl_conventions::ConventionalName::CommandInterfaceCmi.canonical(),
+                    )
+                    .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File))
+                    {
+                        files.push(file);
+                    }
+                }
+            }
         }
     }
     files.sort();
@@ -1372,10 +1708,34 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
             return true;
         }
     }
+    // EDT `Configuration/CommandInterface.cmi` or `Subsystems/.../CommandInterface.cmi`.
+    if let [owners @ .., file] = parts.as_slice() {
+        if file.eq_ignore_ascii_case(
+            bsl_conventions::ConventionalName::CommandInterfaceCmi.canonical(),
+        ) && (matches!(
+            owners,
+            [dir] if bsl_conventions::conventional_of(dir)
+                == Some(bsl_conventions::ConventionalName::Configuration)
+        ) || (!owners.is_empty()
+            && owners.len() % 2 == 0
+            && owners
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0].eq_ignore_ascii_case("Subsystems"))))
+        {
+            return true;
+        }
+    }
     match parts.as_slice() {
         [collection, file] => {
             crate::read_object::ReadObjectKind::parse(collection).is_some()
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
+        }
+        [collection, name, file] => {
+            crate::read_object::ReadObjectKind::parse(collection).is_some()
+                && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
+                && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
         }
         [collection, _, ext, file] => {
             collection.eq_ignore_ascii_case("ExchangePlans")
@@ -1388,10 +1748,51 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
 }
 
 pub fn discover_subsystem_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredSubsystem> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut out = Vec::new();
-    collect_subsystem_structure(tree, &collection_dir(tree, root, "Subsystems"), &mut out);
+    match format {
+        crate::source_layout::SourceFormat::Designer => {
+            collect_subsystem_structure(tree, &collection_dir(tree, root, "Subsystems"), &mut out);
+        }
+        crate::source_layout::SourceFormat::Edt => {
+            collect_edt_subsystem_structure(
+                tree,
+                &collection_dir(tree, root, "Subsystems"),
+                &mut out,
+            );
+        }
+    }
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
+}
+
+fn collect_edt_subsystem_structure(
+    tree: &dyn DirTree,
+    dir: &Path,
+    out: &mut Vec<DiscoveredSubsystem>,
+) {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(dir) = stack.pop() {
+        let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canonical) {
+            continue;
+        }
+        for entry in tree.entries(&dir) {
+            if entry.kind != bsl_conventions::EntryKind::Dir {
+                continue;
+            }
+            let path = entry.path;
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+            if let Some(mdo) = find_stored_mdo_file(tree, &path, name) {
+                out.push(DiscoveredSubsystem { name: name.to_string(), main: mdo });
+            }
+            let nested = collection_dir(tree, &path, "Subsystems");
+            if tree.kind_of(&nested) == Some(bsl_conventions::EntryKind::Dir) {
+                stack.push(nested);
+            }
+        }
+    }
 }
 
 fn collect_subsystem_structure(tree: &dyn DirTree, dir: &Path, out: &mut Vec<DiscoveredSubsystem>) {
@@ -1465,12 +1866,12 @@ pub fn discover_common_module_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredCommonModule> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "CommonModules");
-    let mut out: Vec<DiscoveredCommonModule> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredCommonModule> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| {
-            let module_file =
-                probe_ext_child(tree, &dir.join(&name), bsl_conventions::ConventionalName::Module);
+            let module_file = probe_module_body(format, tree, &dir.join(&name));
             DiscoveredCommonModule { name, main, module_file }
         })
         .collect();
@@ -1484,12 +1885,12 @@ pub fn discover_http_service_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredHTTPService> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "HTTPServices");
-    let mut out: Vec<DiscoveredHTTPService> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredHTTPService> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| {
-            let module_file =
-                probe_ext_child(tree, &dir.join(&name), bsl_conventions::ConventionalName::Module);
+            let module_file = probe_module_body(format, tree, &dir.join(&name));
             DiscoveredHTTPService { name, main, module_file }
         })
         .collect();
@@ -1502,12 +1903,12 @@ pub fn discover_web_service_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredWebService> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "WebServices");
-    let mut out: Vec<DiscoveredWebService> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredWebService> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| {
-            let module_file =
-                probe_ext_child(tree, &dir.join(&name), bsl_conventions::ConventionalName::Module);
+            let module_file = probe_module_body(format, tree, &dir.join(&name));
             DiscoveredWebService { name, main, module_file }
         })
         .collect();
@@ -1520,12 +1921,12 @@ pub fn discover_integration_service_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredIntegrationService> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "IntegrationServices");
-    let mut out: Vec<DiscoveredIntegrationService> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredIntegrationService> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| {
-            let module_file =
-                probe_ext_child(tree, &dir.join(&name), bsl_conventions::ConventionalName::Module);
+            let module_file = probe_module_body(format, tree, &dir.join(&name));
             DiscoveredIntegrationService { name, main, module_file }
         })
         .collect();
@@ -1566,8 +1967,9 @@ pub fn discover_common_attribute_structure(
     root: &Path,
     tree: &dyn DirTree,
 ) -> Vec<DiscoveredCommonAttribute> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "CommonAttributes");
-    let mut out: Vec<DiscoveredCommonAttribute> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredCommonAttribute> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| DiscoveredCommonAttribute { name, main })
         .collect();
@@ -1579,9 +1981,10 @@ pub fn discover_common_attribute_structure(
 /// collection alone. Only the NAME of a journal is known to the analyzer: it decides whether a
 /// query source `ЖурналДокументов.<Имя>` exists, and nothing about the journal's columns.
 pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> Vec<String> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "DocumentJournals");
     let mut names: Vec<String> =
-        loose_xml_children(tree, &dir).into_iter().map(|(name, _)| name).collect();
+        collection_items(format, tree, &dir).into_iter().map(|(name, _)| name).collect();
     names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
     let mut unique: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
@@ -1667,15 +2070,24 @@ pub fn parse_role_from_texts(
 /// [`discover_scheduled_job_structure`]. Roles are stored as loose `Roles/<name>.xml`
 /// files, with optional rights under `Roles/<name>/Ext/Rights.xml`.
 pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredRole> {
+    let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "Roles");
-    let mut out: Vec<DiscoveredRole> = loose_xml_children(tree, &dir)
+    let mut out: Vec<DiscoveredRole> = collection_items(format, tree, &dir)
         .into_iter()
         .map(|(name, main)| {
-            let rights = probe_ext_child(
-                tree,
-                &dir.join(&name),
-                bsl_conventions::ConventionalName::RightsXml,
-            )
+            let role_dir = dir.join(&name);
+            let rights = match format {
+                crate::source_layout::SourceFormat::Designer => {
+                    probe_ext_child(tree, &role_dir, bsl_conventions::ConventionalName::RightsXml)
+                }
+                crate::source_layout::SourceFormat::Edt => {
+                    bsl_conventions::find_stored_child_ci_in(
+                        tree,
+                        &role_dir,
+                        bsl_conventions::ConventionalName::RightsRights.canonical(),
+                    )
+                }
+            }
             .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File));
             DiscoveredRole { name, main, rights }
         })
@@ -4685,5 +5097,137 @@ mod tree_source_tests {
         assert_eq!(palette.mdo_type, MdoType::PaletteColor);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_edt_metadata_structure() {
+        let root = Path::new("/edt/src");
+        let tree = bsl_conventions::PathSetTree::from_files([
+            root.join("Configuration/Configuration.mdo"),
+            root.join("Configuration/CommandInterface.cmi"),
+            root.join("Catalogs/Товары/Товары.mdo"),
+            root.join("Catalogs/Товары/ObjectModule.bsl"),
+            root.join("CommonModules/Общий/Общий.mdo"),
+            root.join("CommonModules/Общий/Module.bsl"),
+            root.join("InformationRegisters/Цены/Цены.mdo"),
+            root.join("Roles/Админ/Админ.mdo"),
+            root.join("Roles/Админ/Rights.rights"),
+            root.join("Subsystems/Продажи/Продажи.mdo"),
+            root.join("Subsystems/Продажи/Subsystems/Опт/Опт.mdo"),
+            root.join("Subsystems/Продажи/Subsystems/Опт/CommandInterface.cmi"),
+            root.join("DocumentJournals/ОбщийЖурнал/ОбщийЖурнал.mdo"),
+        ]);
+
+        let mdos = discover_metadata_structure(root, &tree);
+        assert_eq!(mdos.len(), 1);
+        assert_eq!(mdos[0].mdo_type, MdoType::Catalog);
+        assert_eq!(mdos[0].name, "Товары");
+        assert_eq!(mdos[0].main, root.join("Catalogs/Товары/Товары.mdo"));
+
+        let cms = discover_common_module_structure(root, &tree);
+        assert_eq!(cms.len(), 1);
+        assert_eq!(cms[0].name, "Общий");
+        assert_eq!(cms[0].module_file, Some(root.join("CommonModules/Общий/Module.bsl")));
+
+        let regs = discover_register_structure(root, &tree);
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].mdo_type, MdoType::InformationRegister);
+
+        let roles = discover_role_structure(root, &tree);
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].rights, Some(root.join("Roles/Админ/Rights.rights")));
+
+        let subs = discover_subsystem_structure(root, &tree);
+        let sub_names: Vec<&str> = subs.iter().map(|s| s.name.as_str()).collect();
+        assert!(sub_names.contains(&"Продажи"));
+        assert!(sub_names.contains(&"Опт"));
+        assert!(subs.iter().any(|s| {
+            s.name == "Опт" && s.main == root.join("Subsystems/Продажи/Subsystems/Опт/Опт.mdo")
+        }));
+
+        let journals = discover_document_journal_structure(root, &tree);
+        assert_eq!(journals, vec!["ОбщийЖурнал".to_string()]);
+
+        let read_files = discover_read_metadata_files(root, &tree);
+        assert!(read_files.contains(&root.join("Configuration/CommandInterface.cmi")));
+        assert!(read_files
+            .contains(&root.join("Subsystems/Продажи/Subsystems/Опт/CommandInterface.cmi")));
+    }
+
+    #[test]
+    fn load_from_directory_loads_edt_mdo_objects_and_relative_uris() {
+        use crate::traits::MdObject;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("Configuration")).unwrap();
+        fs::create_dir_all(src.join("Catalogs/Items")).unwrap();
+        fs::create_dir_all(src.join("CommonModules/Tools")).unwrap();
+        fs::write(
+            src.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Demo</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("Catalogs/Items/Items.mdo"),
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Items</name></mdclass:Catalog>"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("CommonModules/Tools/Tools.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000003"><name>Tools</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        fs::write(src.join("CommonModules/Tools/Module.bsl"), "// tools").unwrap();
+
+        let cfg = load_from_directory(&src).unwrap();
+        let items = cfg
+            .metadata_objects()
+            .iter()
+            .find(|o| o.mdo_type == MdoType::Catalog && o.name == "Items")
+            .expect("EDT Catalog Items loaded");
+        assert!(items.attributes.iter().any(|a| a.name == "Ссылка"), "standard Ref attribute");
+        let cm = cfg
+            .find_common_module_by_uri_lower("commonmodules/tools/module.bsl")
+            .expect("EDT common module indexed by relative URI");
+        assert_eq!(cm.name(), "Tools");
+        assert!(cm.is_server());
+        assert_eq!(cm.return_values_reuse(), crate::ReturnValueReuse::DontUse);
+
+        // DefinedType, WebService operations, ReadObject, and extension Configuration.mdo namespace.
+        let dt = crate::parse_defined_type_from_text(
+            r#"<mdclass:DefinedType xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111111"><name>T</name><type><types>String</types></type></mdclass:DefinedType>"#,
+        )
+        .expect("EDT DefinedType parses without panicking");
+        assert_eq!(dt.name(), "T");
+        let ws = crate::xml_parser::parse_web_service_xml(
+            r#"<mdclass:WebService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="11111111-1111-1111-1111-111111111111"><name>Svc</name><operations><name>Op</name><procedureName>GetJobsCount</procedureName></operations></mdclass:WebService>"#,
+            "Svc",
+        )
+        .unwrap();
+        assert_eq!(ws.operations().len(), 1);
+        assert_eq!(ws.operations()[0].procedure_name(), "GetJobsCount");
+        let ext_cfg = crate::Configuration::from_xml_str(
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="12345678-1234-1234-1234-1234567890ab"><name>Расш</name><configurationExtensionPurpose>Customization</configurationExtensionPurpose></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        assert!(ext_cfg.is_extension());
+
+        // EDT read_properties + nested subsystem qualified addresses.
+        let cat = crate::xml_parser::parse_catalog_xml(
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Items</name><hierarchical>true</hierarchical><codeType>String</codeType><codeLength>9</codeLength><attributes><name>Article</name><type><types>String</types></type></attributes></mdclass:Catalog>"#,
+        )
+        .unwrap();
+        assert_eq!(cat.read_properties.hierarchical, Some(true));
+        assert_eq!(cat.read_properties.code_type.as_deref(), Some("String"));
+        assert_eq!(cat.read_properties.code_length, Some(9));
+        assert_eq!(cat.read_properties.members.len(), 1);
+
+        let mut sub = crate::Subsystem::new("Rules");
+        sub.set_source_identity(
+            Path::new("/ws"),
+            Path::new("/ws/Subsystems/Operations/Subsystems/Rules/Rules.mdo"),
+        );
+        assert_eq!(sub.address(), "Operations.Subsystem.Rules");
+        assert_eq!(sub.parent.as_deref(), Some("Operations"));
     }
 }

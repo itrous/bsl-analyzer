@@ -426,6 +426,14 @@ pub struct GlobalState {
     /// loader walks — the one test every way into the VFS asks. Shared so a request's
     /// frozen view carries it without re-deriving it.
     pub(crate) source_exclusions: Arc<stdx::path_exclusion::ExcludedPaths>,
+    /// Cached filter for colliding EDT BSL bodies, rebuilt on project load/reload
+    /// and marker changes so per-keystroke LSP handlers do zero directory scans.
+    pub(crate) colliding_edt_filter: Arc<project_model::source_set::CollidingEdtFilter>,
+    /// Snapshot of each source root's `(format, has_both_markers, is_extension)` at the last
+    /// project load, used to detect live marker switches (Designer <-> EDT <-> colliding or
+    /// main <-> extension) without reloading on ordinary edits to `Configuration.xml`/`.mdo`.
+    pub(crate) root_layout_signature:
+        Vec<(PathBuf, Option<bsl_metadata::SourceFormat>, bool, Option<bool>)>,
     /// Documents the client opened while `[source].exclude` covered their path. A path the
     /// client names is a path the user is looking at, so the buffer is analysed; the
     /// exclusion still keeps the directory out of the index, which never learns of the
@@ -786,6 +794,8 @@ impl GlobalState {
             workspace_root: None,
             project: None,
             source_exclusions: Default::default(),
+            colliding_edt_filter: Default::default(),
+            root_layout_signature: Vec::new(),
             client_named_excluded: Default::default(),
             config_extends_paths: Vec::new(),
             diagnostics_baseline: Arc::new(

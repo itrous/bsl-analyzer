@@ -3,8 +3,6 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::configuration_xml_in;
-
 /// A configuration path in the same configured/canonical address spaces as source roots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerConfigurationRoot {
@@ -114,6 +112,22 @@ pub fn resolve_external_configuration_owner(
     configured: Option<&str>,
     project_default: Option<&Path>,
 ) -> Result<ExternalConfigurationOwner, ExternalOwnerError> {
+    resolve_external_configuration_owner_in(
+        project_root,
+        configured,
+        project_default,
+        &bsl_conventions::RealFs,
+    )
+}
+
+/// [`resolve_external_configuration_owner`] constrained to `tree` (e.g. `ScopedFs`
+/// so an excluded `Configuration` subdirectory cannot validate a hidden EDT descriptor).
+pub fn resolve_external_configuration_owner_in(
+    project_root: &Path,
+    configured: Option<&str>,
+    project_default: Option<&Path>,
+    tree: &dyn bsl_conventions::DirTree,
+) -> Result<ExternalConfigurationOwner, ExternalOwnerError> {
     let Some(configured) = configured else {
         return Ok(match project_default {
             Some(path) => {
@@ -129,10 +143,11 @@ pub fn resolve_external_configuration_owner(
     if configured.trim().is_empty() {
         return Err(ExternalOwnerError::EmptyPath);
     }
-    let path = project_root.join(configured);
-    let header = configuration_xml_in(&path)
-        .ok_or_else(|| ExternalOwnerError::ConfigurationNotReadable(path.clone()))?;
-    let text = stdx::read_gate::read_to_string(&header)
+    let raw_path = project_root.join(configured);
+    let (path, desc) =
+        bsl_metadata::source_layout::resolve_explicit_configuration_root(&raw_path, tree)
+            .ok_or_else(|| ExternalOwnerError::ConfigurationNotReadable(raw_path.clone()))?;
+    let text = stdx::read_gate::read_to_string(&desc.path)
         .map_err(|_| ExternalOwnerError::ConfigurationNotReadable(path.clone()))?;
     let configuration = bsl_metadata::Configuration::from_xml_str(&text)
         .map_err(|_| ExternalOwnerError::InvalidConfigurationHeader(path.clone()))?;

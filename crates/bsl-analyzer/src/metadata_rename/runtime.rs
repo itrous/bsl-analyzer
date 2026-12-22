@@ -562,6 +562,13 @@ fn execute(
     ensure!(!cancelled.load(Ordering::Acquire), "metadata rename cancelled");
     match work {
         Work::Preview(params) => {
+            let scoped = bsl_metadata::ScopedFs::new(context.project.source_exclusions());
+            let context_roots: Vec<&Path> =
+                context.roots.iter().map(|root| root.source_path.as_path()).collect();
+            ensure!(
+                !bsl_metadata::source_layout::any_root_is_edt(&context_roots, &scoped),
+                "unsupported: EDT metadata rename"
+            );
             let manifest = freeze_document_manifest(&context.roots, &documents, &params.documents)?;
             let context_documents = freeze_context_manifest(&context.inputs, &params.documents)?;
             if !pending.is_empty() || matches!(snapshot, InputAdmission::Recovery(_)) {
@@ -726,7 +733,12 @@ fn execute(
                 &source,
                 MAX_FILES,
             )
-            .map_err(|error| anyhow::anyhow!("metadata rename plan rejected: {error:?}"))?;
+            .map_err(|error| match error {
+                ide::metadata_rename::MetadataPreviewError::UnsupportedEdtRename => {
+                    anyhow::anyhow!("unsupported: EDT metadata rename")
+                }
+                other => anyhow::anyhow!("metadata rename plan rejected: {other:?}"),
+            })?;
             ensure!(!cancelled.load(Ordering::Acquire), "metadata rename cancelled");
             let mut reply = preview_reply(&plan, &source, params.documents)?;
             reply.context_inputs = preview_context_inputs(&context.inputs)?;
@@ -754,6 +766,17 @@ fn execute(
             params,
             SessionPlan::Recover { roots, context_sha256, documents: expected_documents },
         ) => {
+            let scoped = bsl_metadata::ScopedFs::new(context.project.source_exclusions());
+            let commit_roots: Vec<&Path> = context
+                .roots
+                .iter()
+                .chain(roots.iter())
+                .map(|root| root.source_path.as_path())
+                .collect();
+            ensure!(
+                !bsl_metadata::source_layout::any_root_is_edt(&commit_roots, &scoped),
+                "unsupported: EDT metadata rename"
+            );
             ensure!(
                 roots == context.roots && context_sha256 == context.context_sha256,
                 "recovery_required: source context changed after recovery preview"
@@ -885,6 +908,17 @@ fn execute(
             Ok(Finished::Recovered { receipts, roots, writer, publication, publication_only })
         }
         Work::Commit(params, SessionPlan::Rename { plan, context_documents }) => {
+            let scoped = bsl_metadata::ScopedFs::new(context.project.source_exclusions());
+            let commit_roots: Vec<&Path> = context
+                .roots
+                .iter()
+                .chain(plan.roots.iter())
+                .map(|root| root.source_path.as_path())
+                .collect();
+            ensure!(
+                !bsl_metadata::source_layout::any_root_is_edt(&commit_roots, &scoped),
+                "unsupported: EDT metadata rename"
+            );
             ensure!(
                 pending.is_empty(),
                 "recovery_required: rebuild the preview to recover its pending journal"

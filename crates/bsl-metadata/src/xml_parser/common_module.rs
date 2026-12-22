@@ -4,14 +4,57 @@ use crate::error::{MetadataError, Result};
 use crate::traits::MdObject;
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, parse_extension_ownership, parse_uuid,
-    parse_xml,
+    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
 
 pub fn parse_common_module_xml(xml: &str) -> Result<CommonModule> {
     let _span = tracing::debug_span!("parse_common_module_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "common module")?;
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
+        let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
+        let bool_prop = |tag| {
+            find_child(root, tag).map(|_| child_bool(root, tag)).or_else(|| is_own.then_some(false))
+        };
+        let mut builder = CommonModule::builder()
+            .uuid(uuid)
+            .name(name)
+            .object_belonging(object_belonging)
+            .extended_configuration_object(extended_configuration_object);
+        if let Some(v) = bool_prop("server") {
+            builder = builder.server(v);
+        }
+        if let Some(v) = bool_prop("global") {
+            builder = builder.global(v);
+        }
+        if let Some(v) = bool_prop("clientManagedApplication") {
+            builder = builder.client_managed_application(v);
+        }
+        if let Some(v) = bool_prop("clientOrdinaryApplication") {
+            builder = builder.client_ordinary_application(v);
+        }
+        if let Some(v) = bool_prop("externalConnection") {
+            builder = builder.external_connection(v);
+        }
+        if let Some(v) = bool_prop("serverCall") {
+            builder = builder.server_call(v);
+        }
+        if let Some(v) = bool_prop("privileged") {
+            builder = builder.privileged(v);
+        }
+        if let Some(node) = find_child(root, "returnValuesReuse") {
+            builder =
+                builder.return_values_reuse(ReturnValueReuse::from_name(node.text().unwrap_or("")));
+        } else if is_own {
+            builder = builder.return_values_reuse(ReturnValueReuse::DontUse);
+        }
+        return Ok(builder.build());
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No CommonModule element found".to_string()))?;
 

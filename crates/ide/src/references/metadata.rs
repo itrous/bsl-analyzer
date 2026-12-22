@@ -53,7 +53,9 @@ pub(super) fn at(
         Err(MetadataPreviewError::Identity(reason)) => {
             return Some(unresolved(file_id, offset, reason))
         }
-        Err(MetadataPreviewError::InvalidIdentifier) => return None,
+        Err(
+            MetadataPreviewError::InvalidIdentifier | MetadataPreviewError::UnsupportedEdtRename,
+        ) => return None,
     };
     let mut budget = Budget { max: request.max_files, ..Budget::default() };
     if !budget.admit(file_id) {

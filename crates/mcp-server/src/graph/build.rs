@@ -954,20 +954,14 @@ impl GraphState {
             &pre.stats,
             project.search_roots.as_ref(),
         );
-        let bsl_added = diff
-            .added
-            .iter()
-            .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
-            .count();
-        let bsl_removed = diff
-            .removed
-            .iter()
-            .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
-            .count();
+        let bsl_added =
+            diff.added.iter().filter(|p| project_model::is_bsl_source_path(Path::new(p))).count();
+        let bsl_removed =
+            diff.removed.iter().filter(|p| project_model::is_bsl_source_path(Path::new(p))).count();
         let bsl_modified = diff
             .modified
             .iter()
-            .filter(|p| !bsl_conventions::str_has_extension(p, bsl_conventions::XML_EXTENSION))
+            .filter(|p| project_model::is_bsl_source_path(Path::new(p)))
             .count();
         let trigger = match (bsl_added, bsl_removed, bsl_modified, diff.modified.len()) {
             (0, 0, 0, 0) if diff.added.is_empty() && diff.removed.is_empty() => {
@@ -1013,8 +1007,8 @@ impl GraphState {
         let mut metadata_paths = Vec::new();
         let mut xml_observations = Vec::new();
         for path_str in &diff.modified {
+            let path = PathBuf::from(path_str);
             if bsl_conventions::str_has_extension(path_str, bsl_conventions::XML_EXTENSION) {
-                let path = PathBuf::from(path_str);
                 let key =
                     project.search_roots.as_ref().and_then(|roots| pre.key_for_path(roots, &path));
                 let current_sig = super::scan::xml_semantic_hash_file(&path).map(|h| {
@@ -1027,29 +1021,35 @@ impl GraphState {
                 } else {
                     metadata_paths.push(path);
                 }
-            } else {
+            } else if project_model::is_metadata_path(&path) {
+                metadata_paths.push(path);
+            } else if project_model::is_bsl_source_path(&path) {
                 changed_bsl.push(path_str.clone());
             }
         }
-        for path in &diff.added {
-            if bsl_conventions::str_has_extension(path, bsl_conventions::XML_EXTENSION) {
-                let path = PathBuf::from(path);
+        for path_str in &diff.added {
+            let path = PathBuf::from(path_str);
+            if bsl_conventions::str_has_extension(path_str, bsl_conventions::XML_EXTENSION) {
                 let hash = super::scan::xml_semantic_hash_file(&path).map(|h| {
                     u64::from_le_bytes(h[..8].try_into().expect("blake3 hash >= 8 bytes"))
                 });
                 xml_observations.push((path.clone(), hash));
                 metadata_paths.push(path);
-            } else {
-                added_or_removed_bsl.push(path.clone());
+            } else if project_model::is_metadata_path(&path) {
+                metadata_paths.push(path);
+            } else if project_model::is_bsl_source_path(&path) {
+                added_or_removed_bsl.push(path_str.clone());
             }
         }
-        for path in &diff.removed {
-            if bsl_conventions::str_has_extension(path, bsl_conventions::XML_EXTENSION) {
-                let path = PathBuf::from(path);
+        for path_str in &diff.removed {
+            let path = PathBuf::from(path_str);
+            if bsl_conventions::str_has_extension(path_str, bsl_conventions::XML_EXTENSION) {
                 xml_observations.push((path.clone(), None));
                 metadata_paths.push(path);
-            } else {
-                added_or_removed_bsl.push(path.clone());
+            } else if project_model::is_metadata_path(&path) {
+                metadata_paths.push(path);
+            } else if project_model::is_bsl_source_path(&path) {
+                added_or_removed_bsl.push(path_str.clone());
             }
         }
         let (owner_ids, form_paths) = if metadata_paths.is_empty() {
@@ -3041,7 +3041,9 @@ fn catch_up_straddled_candidate(
                 if current_sig.is_none() || current_sig != stored_sig.get(&key).copied().flatten() {
                     metadata_paths.push(path);
                 }
-            } else {
+            } else if project_model::is_metadata_path(&path) {
+                metadata_paths.push(path);
+            } else if project_model::is_bsl_source_path(&path) {
                 changed.push(path);
             }
         }

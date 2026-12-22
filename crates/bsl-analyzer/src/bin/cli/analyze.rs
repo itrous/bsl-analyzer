@@ -138,6 +138,8 @@ fn collect_bsl_files_in_scope(
     exclusions: &project_model::ExcludedPaths,
 ) -> Result<Vec<PathBuf>, walkdir::Error> {
     let exclusions = exclusions.respelled_under(source_roots);
+    let colliding_edt =
+        project_model::source_set::CollidingEdtFilter::new_in_scope(source_roots, &exclusions);
     let mut bsl_files = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in source_roots {
@@ -156,7 +158,10 @@ fn collect_bsl_files_in_scope(
             });
         for entry in walk {
             let entry = entry?;
-            if entry.file_type().is_file() && project_model::is_bsl_source_path(entry.path()) {
+            if entry.file_type().is_file()
+                && project_model::is_bsl_source_path(entry.path())
+                && !colliding_edt.is_colliding_resolved(entry.path())
+            {
                 let path = entry.path().to_path_buf();
                 if seen.insert(path.clone()) {
                     bsl_files.push(path);

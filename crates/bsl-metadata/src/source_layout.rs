@@ -1,0 +1,1023 @@
+//! Layout Gateway for 1C configuration trees (Designer XML vs 1C:EDT).
+//!
+//! All structural layout decisions — root descriptor probing, Designer-over-EDT
+//! precedence, binary/text metadata classification, and header candidate paths —
+//! live here once so outer crates stay format-agnostic.
+
+use std::path::{Path, PathBuf};
+
+use bsl_conventions::{
+    conventional_of, find_stored_child_ci_in, resolve_stored_chain_ci_in, ConventionalName,
+    DirTree, EntryKind, RealFs, SegmentMatch,
+};
+
+/// On-disk storage format of a single configuration root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceFormat {
+    Designer,
+    Edt,
+}
+
+/// Detected root descriptor file and its storage format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootDescriptor {
+    pub format: SourceFormat,
+    pub path: PathBuf,
+}
+
+fn designer_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
+    find_stored_child_ci_in(tree, root, ConventionalName::ConfigurationXml.canonical())
+        .filter(|path| tree.kind_of(path) == Some(EntryKind::File))
+}
+
+fn edt_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
+    resolve_stored_chain_ci_in(
+        tree,
+        root,
+        &[
+            ConventionalName::Configuration.canonical(),
+            ConventionalName::ConfigurationMdo.canonical(),
+        ],
+    )
+    .filter(|path| tree.kind_of(path) == Some(EntryKind::File))
+}
+
+/// Probe a root for its configuration descriptor.
+///
+/// Designer (`Configuration.xml`) always takes precedence over EDT
+/// (`Configuration/Configuration.mdo`) when both markers coexist in the same root.
+pub fn configuration_descriptor_in(root: &Path, tree: &dyn DirTree) -> Option<RootDescriptor> {
+    if let Some(path) = designer_descriptor_in(root, tree) {
+        return Some(RootDescriptor { format: SourceFormat::Designer, path });
+    }
+    if let Some(path) = edt_descriptor_in(root, tree) {
+        return Some(RootDescriptor { format: SourceFormat::Edt, path });
+    }
+    None
+}
+
+/// Convenience wrapper around [`configuration_descriptor_in`] over [`RealFs`].
+pub fn configuration_descriptor(root: &Path) -> Option<RootDescriptor> {
+    configuration_descriptor_in(root, &RealFs)
+}
+
+/// Bounded header properties read from a configuration root's descriptor
+/// (`Configuration.xml` or `Configuration/Configuration.mdo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptorSettings {
+    pub is_extension: bool,
+    pub compatibility_mode: Option<String>,
+    pub default_run_mode: Option<String>,
+    pub ordinary_forms_in_managed_app: Option<bool>,
+}
+
+/// Resolve an explicitly specified configuration path (CLI `--configuration-root`,
+/// TOML `configuration_root`, shared dependency).
+///
+/// Checks `path` directly first; if absent, checks exactly one EDT project
+/// nesting step `path/src/Configuration/Configuration.mdo` and normalizes the
+/// returned root to `path/src` (still letting Designer win if `path/src` also
+/// carries `Configuration.xml`).
+pub fn resolve_explicit_configuration_root(
+    path: &Path,
+    tree: &dyn DirTree,
+) -> Option<(PathBuf, RootDescriptor)> {
+    if let Some(desc) = configuration_descriptor_in(path, tree) {
+        return Some((path.to_path_buf(), desc));
+    }
+    let src_dir = find_stored_child_ci_in(tree, path, "src")
+        .filter(|p| tree.kind_of(p) == Some(EntryKind::Dir))?;
+    edt_descriptor_in(&src_dir, tree)?;
+    let desc = configuration_descriptor_in(&src_dir, tree)?;
+    Some((src_dir, desc))
+}
+
+/// Read bounded header settings from a configuration root in either format
+/// (`Configuration.xml` or `Configuration/Configuration.mdo`), respecting `tree`.
+///
+/// Returns `None` when no descriptor is visible in `tree`, the file cannot be
+/// opened/read, or an EDT descriptor exceeds `cap` bytes or fails to parse.
+pub fn read_descriptor_settings_in(
+    root: &Path,
+    tree: &dyn DirTree,
+    cap: u64,
+) -> Option<DescriptorSettings> {
+    use std::io::Read as _;
+
+    let desc = configuration_descriptor_in(root, tree)?;
+    let file = stdx::read_gate::open(&desc.path).ok()?;
+    match desc.format {
+        SourceFormat::Edt => {
+            let mut buf = Vec::new();
+            file.take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
+            if buf.len() as u64 > cap {
+                return None;
+            }
+            let text = std::str::from_utf8(&buf).ok()?;
+            let header = crate::Configuration::from_xml_str(text).ok()?;
+            let is_extension = header.is_extension();
+            Some(DescriptorSettings {
+                is_extension,
+                compatibility_mode: (!is_extension)
+                    .then(|| header.compatibility_mode().map(str::to_owned))
+                    .flatten(),
+                default_run_mode: (!is_extension)
+                    .then(|| header.default_run_mode().map(str::to_owned))
+                    .flatten(),
+                ordinary_forms_in_managed_app: (!is_extension)
+                    .then(|| header.ordinary_forms_in_managed_application_declared())
+                    .flatten(),
+            })
+        }
+        SourceFormat::Designer => {
+            let mut reader = file.take(cap);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8 * 1024];
+            let mut scan = DesignerStreamScan::default();
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => return None,
+                }
+                match scan.advance(&buf) {
+                    DesignerHeadScan::Extension => {
+                        return Some(DescriptorSettings {
+                            is_extension: true,
+                            compatibility_mode: None,
+                            default_run_mode: None,
+                            ordinary_forms_in_managed_app: None,
+                        });
+                    }
+                    DesignerHeadScan::PropertiesClosed => break,
+                    DesignerHeadScan::NeedMore => {}
+                }
+            }
+            Some(parse_designer_head_settings(&buf))
+        }
+    }
+}
+
+/// Convenience wrapper around [`read_descriptor_settings_in`] over [`RealFs`].
+pub fn read_descriptor_settings(root: &Path, cap: u64) -> Option<DescriptorSettings> {
+    read_descriptor_settings_in(root, &RealFs, cap)
+}
+
+const DESIGNER_EXTENSION_MARKER: &[u8] = b"<ConfigurationExtensionPurpose";
+
+enum DesignerHeadScan {
+    Extension,
+    PropertiesClosed,
+    NeedMore,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[derive(Default)]
+struct DesignerStreamScan {
+    pos: usize,
+    in_comment: bool,
+}
+
+impl DesignerStreamScan {
+    fn advance(&mut self, buf: &[u8]) -> DesignerHeadScan {
+        const COMMENT_OPEN: &[u8] = b"<!--";
+        const COMMENT_CLOSE: &[u8] = b"-->";
+        const PROPERTIES_CLOSE: &[u8] = b"</Properties>";
+        let max_marker = DESIGNER_EXTENSION_MARKER.len().max(PROPERTIES_CLOSE.len());
+
+        while self.pos < buf.len() {
+            if self.in_comment {
+                let rest = &buf[self.pos..];
+                match find_bytes(rest, COMMENT_CLOSE) {
+                    Some(end) => {
+                        self.pos += end + COMMENT_CLOSE.len();
+                        self.in_comment = false;
+                    }
+                    None => {
+                        self.pos = buf.len().saturating_sub(COMMENT_CLOSE.len() - 1);
+                        return DesignerHeadScan::NeedMore;
+                    }
+                }
+                continue;
+            }
+            let rest = &buf[self.pos..];
+            if rest.starts_with(COMMENT_OPEN) {
+                self.pos += COMMENT_OPEN.len();
+                self.in_comment = true;
+                continue;
+            }
+            if rest.starts_with(DESIGNER_EXTENSION_MARKER) {
+                return DesignerHeadScan::Extension;
+            }
+            if rest.starts_with(PROPERTIES_CLOSE) {
+                return DesignerHeadScan::PropertiesClosed;
+            }
+            if rest.len() < max_marker {
+                return DesignerHeadScan::NeedMore;
+            }
+            self.pos += 1;
+        }
+        DesignerHeadScan::NeedMore
+    }
+}
+
+fn scan_designer_head_marker(head: &[u8]) -> DesignerHeadScan {
+    const COMMENT_OPEN: &[u8] = b"<!--";
+    const COMMENT_CLOSE: &[u8] = b"-->";
+    const PROPERTIES_CLOSE: &[u8] = b"</Properties>";
+
+    let mut i = 0;
+    while i < head.len() {
+        let rest = &head[i..];
+        if rest.starts_with(COMMENT_OPEN) {
+            match find_bytes(&rest[COMMENT_OPEN.len()..], COMMENT_CLOSE) {
+                Some(end) => i += COMMENT_OPEN.len() + end + COMMENT_CLOSE.len(),
+                None => return DesignerHeadScan::NeedMore,
+            }
+            continue;
+        }
+        if rest.starts_with(DESIGNER_EXTENSION_MARKER) {
+            return DesignerHeadScan::Extension;
+        }
+        if rest.starts_with(PROPERTIES_CLOSE) {
+            return DesignerHeadScan::PropertiesClosed;
+        }
+        i += 1;
+    }
+    DesignerHeadScan::NeedMore
+}
+
+pub fn parse_designer_head_settings(head: &[u8]) -> DescriptorSettings {
+    if matches!(scan_designer_head_marker(head), DesignerHeadScan::Extension) {
+        return DescriptorSettings {
+            is_extension: true,
+            compatibility_mode: None,
+            default_run_mode: None,
+            ordinary_forms_in_managed_app: None,
+        };
+    }
+    let compatibility_mode = designer_head_property(head, b"<CompatibilityMode>");
+    let default_run_mode = designer_head_property(head, b"<DefaultRunMode>");
+    let ordinary_forms_in_managed_app =
+        designer_head_property(head, b"<UseOrdinaryFormInManagedApplication>").and_then(|value| {
+            match value.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }
+        });
+    DescriptorSettings {
+        is_extension: false,
+        compatibility_mode,
+        default_run_mode,
+        ordinary_forms_in_managed_app,
+    }
+}
+
+fn designer_head_property(head: &[u8], open: &[u8]) -> Option<String> {
+    const COMMENT_OPEN: &[u8] = b"<!--";
+    const COMMENT_CLOSE: &[u8] = b"-->";
+    const PROPERTIES_CLOSE: &[u8] = b"</Properties>";
+
+    let mut i = 0;
+    while i < head.len() {
+        let rest = &head[i..];
+        if rest.starts_with(COMMENT_OPEN) {
+            i += COMMENT_OPEN.len() + find_bytes(&rest[COMMENT_OPEN.len()..], COMMENT_CLOSE)?;
+            i += COMMENT_CLOSE.len();
+            continue;
+        }
+        if rest.starts_with(DESIGNER_EXTENSION_MARKER) || rest.starts_with(PROPERTIES_CLOSE) {
+            return None;
+        }
+        if rest.starts_with(open) {
+            let value = &rest[open.len()..];
+            let end = find_bytes(value, b"<")?;
+            let value = std::str::from_utf8(&value[..end]).ok()?.trim();
+            return (!value.is_empty()).then(|| value.to_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Determine the storage format of `root`. Markerless directories stay
+/// [`SourceFormat::Designer`] so legacy heuristics never trigger EDT discovery.
+pub fn detect_root_format_in(root: &Path, tree: &dyn DirTree) -> SourceFormat {
+    configuration_descriptor_in(root, tree).map_or(SourceFormat::Designer, |d| d.format)
+}
+
+/// Whether `dir` is a genuine configuration root directory on disk, rejecting
+/// metadata collection directories (e.g. `Catalogs/`) that happen to contain an
+/// object literally named `Configuration` (`Catalogs/Configuration/Configuration.mdo`
+/// or `Catalogs/Configuration.xml`).
+pub fn is_configuration_root_dir(dir: &Path) -> bool {
+    let Some(desc) = configuration_descriptor(dir) else {
+        return false;
+    };
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::module_path::is_known_collection_dir)
+        && dir.parent().is_some_and(|parent| configuration_descriptor(parent).is_some())
+    {
+        return false;
+    }
+    if desc.format == SourceFormat::Edt {
+        // Verify an on-disk EDT descriptor actually opens `<...Configuration`,
+        // not `<mdclass:Catalog>` for an object named `Configuration`.
+        if let Ok(text) = stdx::read_gate::read_to_string(&desc.path) {
+            if !text.trim().is_empty() {
+                return crate::Configuration::from_xml_str(&text).is_ok();
+            }
+        }
+    }
+    true
+}
+
+/// Whether `root` carries both a Designer and an EDT root descriptor.
+pub fn has_both_root_markers_in(root: &Path, tree: &dyn DirTree) -> bool {
+    designer_descriptor_in(root, tree).is_some() && edt_descriptor_in(root, tree).is_some()
+}
+
+/// Whether `path` points to a configuration root descriptor in either format
+/// (`Configuration.xml` or `Configuration/Configuration.mdo`).
+pub fn is_configuration_descriptor_path(path: &Path) -> bool {
+    descriptor_root_of(path).is_some()
+}
+
+/// Extract `(format, config_root)` from a root descriptor path without I/O.
+pub fn descriptor_root_of(path: &Path) -> Option<(SourceFormat, PathBuf)> {
+    let file = path.file_name()?.to_str()?;
+    match conventional_of(file)? {
+        ConventionalName::ConfigurationXml => {
+            Some((SourceFormat::Designer, path.parent()?.to_path_buf()))
+        }
+        ConventionalName::ConfigurationMdo => {
+            let parent = path.parent()?;
+            let parent_name = parent.file_name()?.to_str()?;
+            if conventional_of(parent_name) == Some(ConventionalName::Configuration) {
+                Some((SourceFormat::Edt, parent.parent()?.to_path_buf()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path` is the vendor support file of a configuration in either format
+/// (`Ext/ParentConfigurations.bin` or `Configuration/Configuration.distr`).
+pub fn is_vendor_support_path(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        (conventional_of(parent), conventional_of(file)),
+        (Some(ConventionalName::Ext), Some(ConventionalName::ParentConfigurationsBin))
+            | (Some(ConventionalName::Configuration), Some(ConventionalName::ConfigurationDistr))
+    )
+}
+
+/// Whether `ext` is an EDT metadata file extension (excluding `.bsl`).
+pub fn is_edt_metadata_extension(ext: &str) -> bool {
+    [
+        bsl_conventions::MDO_EXTENSION,
+        bsl_conventions::FORM_EXTENSION,
+        bsl_conventions::OFORM_EXTENSION,
+        bsl_conventions::RIGHTS_EXTENSION,
+        bsl_conventions::DISTR_EXTENSION,
+        bsl_conventions::CMI_EXTENSION,
+        bsl_conventions::DCS_EXTENSION,
+        bsl_conventions::MXLX_EXTENSION,
+        bsl_conventions::PMF_EXTENSION,
+    ]
+    .iter()
+    .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Whether `path` is a binary metadata file that must never be decoded as UTF-8.
+pub fn is_binary_metadata_path(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        conventional_of(file),
+        Some(
+            ConventionalName::FormOform
+                | ConventionalName::FormBin
+                | ConventionalName::TemplateBin
+                | ConventionalName::ModuleBin
+        )
+    )
+}
+
+/// Ordered candidate header paths with their storage format and segment match modes
+/// for VFS resolution (Designer first, then EDT).
+pub fn header_candidates_with_format(
+    root: &Path,
+) -> [(SourceFormat, PathBuf, &'static [SegmentMatch]); 2] {
+    const DESIGNER_MODES: &[SegmentMatch] = &[SegmentMatch::Ci];
+    const EDT_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci];
+    [
+        (
+            SourceFormat::Designer,
+            root.join(ConventionalName::ConfigurationXml.canonical()),
+            DESIGNER_MODES,
+        ),
+        (
+            SourceFormat::Edt,
+            root.join(ConventionalName::Configuration.canonical())
+                .join(ConventionalName::ConfigurationMdo.canonical()),
+            EDT_MODES,
+        ),
+    ]
+}
+
+/// Ordered candidate header paths and segment match modes for VFS resolution
+/// (Designer first, then EDT).
+pub fn header_candidates_for_root(root: &Path) -> [(PathBuf, &'static [SegmentMatch]); 2] {
+    let [(_, d_path, d_modes), (_, e_path, e_modes)] = header_candidates_with_format(root);
+    [(d_path, d_modes), (e_path, e_modes)]
+}
+
+/// Candidate path and segment match modes for a configuration application module
+/// in a specific storage format (`Ext/<Module>.bsl` for Designer,
+/// `Configuration/<Module>.bsl` for EDT).
+pub fn application_module_candidate(
+    root: &Path,
+    format: SourceFormat,
+    file_name: &str,
+) -> (PathBuf, &'static [SegmentMatch]) {
+    const MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci];
+    let dir = match format {
+        SourceFormat::Designer => ConventionalName::Ext.canonical(),
+        SourceFormat::Edt => ConventionalName::Configuration.canonical(),
+    };
+    (root.join(dir).join(file_name), MODES)
+}
+
+/// Candidate path and segment match modes for a [`crate::read_object::ReadObject`]
+/// in a specific storage format (`<Collection>/<Name>.xml` for Designer,
+/// `<Collection>/<Name>/<Name>.mdo` for EDT).
+pub fn read_object_candidate(
+    root: &Path,
+    format: SourceFormat,
+    collection: &str,
+    name: &str,
+) -> (PathBuf, &'static [SegmentMatch]) {
+    const DESIGNER_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci];
+    const EDT_MODES: &[SegmentMatch] = &[SegmentMatch::Ci, SegmentMatch::Ci, SegmentMatch::Ci];
+    match format {
+        SourceFormat::Designer => (
+            root.join(collection).join(format!("{name}.{}", bsl_conventions::XML_EXTENSION)),
+            DESIGNER_MODES,
+        ),
+        SourceFormat::Edt => (
+            root.join(collection)
+                .join(name)
+                .join(format!("{name}.{}", bsl_conventions::MDO_EXTENSION)),
+            EDT_MODES,
+        ),
+    }
+}
+
+/// Whether `relative` (relative to a config root) has the valid file shape of a
+/// [`crate::read_object::ReadObject`] for the given active `format`.
+pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bool {
+    let mut parts = relative.iter();
+    let Some(_collection) = parts.next() else { return false };
+    let Some(second) = parts.next() else { return false };
+    match (format, parts.next(), parts.next()) {
+        (SourceFormat::Designer, None, None) => {
+            bsl_conventions::has_extension(second.as_ref(), bsl_conventions::XML_EXTENSION)
+        }
+        (SourceFormat::Edt, Some(third), None) => {
+            bsl_conventions::has_extension(third.as_ref(), bsl_conventions::MDO_EXTENSION)
+                && Path::new(third).file_stem() == Some(second)
+        }
+        _ => false,
+    }
+}
+
+/// Candidate path and segment match modes for a subsystem chain `names`
+/// (e.g. `["Operations", "Rules"]`) in a specific storage format.
+pub fn subsystem_candidate(
+    root: &Path,
+    format: SourceFormat,
+    names: &[&str],
+) -> Option<(PathBuf, Vec<SegmentMatch>)> {
+    let leaf = *names.last()?;
+    let mut path = root.to_path_buf();
+    for seg in names {
+        path.push("Subsystems");
+        path.push(seg);
+    }
+    match format {
+        SourceFormat::Designer => {
+            path.set_extension(bsl_conventions::XML_EXTENSION);
+            Some((path, vec![SegmentMatch::Ci; names.len() * 2]))
+        }
+        SourceFormat::Edt => {
+            let edt = path.join(format!("{leaf}.{}", bsl_conventions::MDO_EXTENSION));
+            Some((edt, vec![SegmentMatch::Ci; names.len() * 2 + 1]))
+        }
+    }
+}
+
+/// Whether any root in `roots` is an EDT configuration root.
+pub fn any_root_is_edt(roots: &[&Path], tree: &dyn DirTree) -> bool {
+    roots.iter().any(|root| detect_root_format_in(root, tree) == SourceFormat::Edt)
+}
+
+/// Rebase a module path relative to one configuration root into the equivalent
+/// relative path for `target_format` (Designer ↔ EDT).
+///
+/// Handles config modules (`Ext/*` ↔ `Configuration/*`), object/manager/recordset/
+/// common-module bodies (`<Col>/<Obj>/Ext/<Mod>.bsl` ↔ `<Col>/<Obj>/<Mod>.bsl`),
+/// common/object forms (`.../Ext/Form/Module.bsl` ↔ `.../Module.bsl`), and
+/// common/object commands (`.../Ext/CommandModule.bsl` ↔ `.../CommandModule.bsl`).
+/// Unrecognized paths pass through unchanged.
+pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) -> PathBuf {
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let n = parts.len();
+    if n < 2 {
+        return rel.to_path_buf();
+    }
+    let last = parts[n - 1];
+    let Some(last_conv) = conventional_of(last) else {
+        return rel.to_path_buf();
+    };
+
+    // Configuration-level modules: Ext/<File> <-> Configuration/<File>
+    if n == 2
+        && matches!(
+            conventional_of(parts[0]),
+            Some(ConventionalName::Ext | ConventionalName::Configuration)
+        )
+        && matches!(
+            last_conv,
+            ConventionalName::ManagedApplicationModule
+                | ConventionalName::OrdinaryApplicationModule
+                | ConventionalName::ApplicationModule
+                | ConventionalName::SessionModule
+                | ConventionalName::ExternalConnectionModule
+        )
+    {
+        let dir = match target_format {
+            SourceFormat::Designer => ConventionalName::Ext.canonical(),
+            SourceFormat::Edt => ConventionalName::Configuration.canonical(),
+        };
+        return PathBuf::from(dir).join(last);
+    }
+
+    // Form modules (common or object): .../Ext/Form/Module.bsl <-> .../Module.bsl
+    if let Some(form) = crate::module_path::parse_form_module_path(&normalized) {
+        let mut out = PathBuf::new();
+        let tail_len = match form {
+            crate::module_path::FormModulePath::Common { is_edt: false, .. } => 5,
+            crate::module_path::FormModulePath::Common { is_edt: true, .. } => 3,
+            crate::module_path::FormModulePath::Object { is_edt: false, .. } => 7,
+            crate::module_path::FormModulePath::Object { is_edt: true, .. } => 5,
+        };
+        let prefix_len = n.saturating_sub(tail_len);
+        for seg in &parts[..prefix_len] {
+            out.push(seg);
+        }
+        match form {
+            crate::module_path::FormModulePath::Common { form_name, .. } => {
+                out.push(parts[prefix_len]);
+                out.push(form_name);
+            }
+            crate::module_path::FormModulePath::Object {
+                collection,
+                object_name,
+                form_name,
+                ..
+            } => {
+                out.push(collection);
+                out.push(object_name);
+                out.push(parts[prefix_len + 2]);
+                out.push(form_name);
+            }
+        }
+        if target_format == SourceFormat::Designer {
+            out.push(ConventionalName::Ext.canonical());
+            out.push(ConventionalName::Form.canonical());
+        }
+        out.push(last);
+        return out;
+    }
+
+    // Command modules: .../Ext/CommandModule.bsl <-> .../CommandModule.bsl
+    if let Some(cmd) = crate::module_path::parse_command_module_path(&normalized) {
+        let mut out = PathBuf::new();
+        let tail_len = match cmd {
+            crate::module_path::CommandModulePath::Common { is_edt: false, .. } => 4,
+            crate::module_path::CommandModulePath::Common { is_edt: true, .. } => 3,
+            crate::module_path::CommandModulePath::Object { is_edt: false, .. } => 6,
+            crate::module_path::CommandModulePath::Object { is_edt: true, .. } => 5,
+        };
+        let prefix_len = n.saturating_sub(tail_len);
+        for seg in &parts[..prefix_len] {
+            out.push(seg);
+        }
+        match cmd {
+            crate::module_path::CommandModulePath::Common { command_name, .. } => {
+                out.push(parts[prefix_len]);
+                out.push(command_name);
+            }
+            crate::module_path::CommandModulePath::Object {
+                collection,
+                object_name,
+                command_name,
+                ..
+            } => {
+                out.push(collection);
+                out.push(object_name);
+                out.push(parts[prefix_len + 2]);
+                out.push(command_name);
+            }
+        }
+        if target_format == SourceFormat::Designer {
+            out.push(ConventionalName::Ext.canonical());
+        }
+        out.push(last);
+        return out;
+    }
+
+    // Standard object/manager/recordset/common/service modules:
+    // ONLY rewrite when the path actually matches a known metadata collection
+    // (leaving unrecognized paths like `tools/Module.bsl` untouched).
+    if matches!(
+        last_conv,
+        ConventionalName::Module
+            | ConventionalName::ObjectModule
+            | ConventionalName::ManagerModule
+            | ConventionalName::RecordSetModule
+            | ConventionalName::ValueManagerModule
+    ) {
+        let is_valid_collection = |seg: &str| {
+            crate::module_path::is_known_collection_dir(seg)
+                || seg.eq_ignore_ascii_case("HTTPServices")
+                || seg.eq_ignore_ascii_case("WebServices")
+                || seg.eq_ignore_ascii_case("IntegrationServices")
+                || stdx::case::eq_ignore_case(seg, "HTTPСервисы")
+                || stdx::case::eq_ignore_case(seg, "WebСервисы")
+                || stdx::case::eq_ignore_case(seg, "СервисыИнтеграции")
+        };
+        if let Some(split) =
+            crate::module_path::split_module_path_with_edt_ext(&normalized, is_valid_collection)
+        {
+            let has_ext = n >= 4
+                && conventional_of(parts[n - 2]) == Some(ConventionalName::Ext)
+                && parts[n - 3] == split.object_name
+                && parts[n - 4] == split.collection;
+            let stem_parts = if has_ext { &parts[..n - 2] } else { &parts[..n - 1] };
+            let mut out = PathBuf::new();
+            for seg in stem_parts {
+                out.push(seg);
+            }
+            if target_format == SourceFormat::Designer {
+                out.push(ConventionalName::Ext.canonical());
+            }
+            out.push(last);
+            return out;
+        }
+    }
+
+    rel.to_path_buf()
+}
+
+/// Whether `path` belongs to the nearest root in `roots` that is marked colliding
+/// and lies at a canonical EDT body position beneath that root.
+pub fn is_colliding_edt_body_in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
+    let Some((nearest, is_colliding)) = roots
+        .iter()
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+    else {
+        return false;
+    };
+    *is_colliding && is_edt_body_under_root(nearest, path)
+}
+
+/// Whether `path` (under `root`) is an EDT-layout BSL body that should be excluded
+/// when `root` has both Designer and EDT root markers (Designer precedence).
+///
+/// Only matches canonical EDT module placements relative to `root` without `Ext`:
+/// - `Configuration/<ConfigModule>.bsl`
+/// - `<Collection>/<Obj>/<Object|Manager|RecordSet|ValueManager|Module>.bsl`
+/// - `CommonForms/<Form>/Module.bsl`
+/// - `<Collection>/<Obj>/Forms/<Form>/Module.bsl`
+/// - `CommonCommands/<Cmd>/CommandModule.bsl`
+/// - `<Collection>/<Obj>/Commands/<Cmd>/CommandModule.bsl`
+pub fn is_edt_body_under_root(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    // Preserve non-UTF-8 components as `None` instead of dropping them so an invalid
+    // UTF-8 segment can never shift segment depth and misclassify the path shape.
+    let parts: Vec<Option<&str>> = rel.iter().map(|p| p.to_str()).collect();
+    match parts.as_slice() {
+        [Some(dir), Some(file)] => {
+            conventional_of(dir) == Some(ConventionalName::Configuration)
+                && matches!(
+                    conventional_of(file),
+                    Some(
+                        ConventionalName::SessionModule
+                            | ConventionalName::ManagedApplicationModule
+                            | ConventionalName::OrdinaryApplicationModule
+                            | ConventionalName::ApplicationModule
+                            | ConventionalName::ExternalConnectionModule
+                    )
+                )
+        }
+        [Some(collection), _name, Some(file)] => {
+            let Some(file_conv) = conventional_of(file) else {
+                return false;
+            };
+            if crate::module_path::is_common_forms_dir(collection) {
+                return file_conv == ConventionalName::Module;
+            }
+            if crate::module_path::is_common_commands_dir(collection) {
+                return file_conv == ConventionalName::CommandModule;
+            }
+            if collection.eq_ignore_ascii_case("HTTPServices")
+                || collection.eq_ignore_ascii_case("WebServices")
+                || collection.eq_ignore_ascii_case("IntegrationServices")
+                || collection.eq_ignore_ascii_case("CommonModules")
+                || stdx::case::eq_ignore_case(collection, "ОбщиеМодули")
+                || stdx::case::eq_ignore_case(collection, "HTTPСервисы")
+                || stdx::case::eq_ignore_case(collection, "WebСервисы")
+                || stdx::case::eq_ignore_case(collection, "СервисыИнтеграции")
+            {
+                return file_conv == ConventionalName::Module;
+            }
+            match crate::module_path::collection_directory(collection) {
+                Some(crate::MdoType::CommonModule) => file_conv == ConventionalName::Module,
+                Some(crate::MdoType::Constant) => matches!(
+                    file_conv,
+                    ConventionalName::ValueManagerModule | ConventionalName::ManagerModule
+                ),
+                Some(
+                    crate::MdoType::InformationRegister
+                    | crate::MdoType::AccumulationRegister
+                    | crate::MdoType::AccountingRegister
+                    | crate::MdoType::CalculationRegister,
+                ) => matches!(
+                    file_conv,
+                    ConventionalName::RecordSetModule | ConventionalName::ManagerModule
+                ),
+                Some(crate::MdoType::Enum | crate::MdoType::Queue) => {
+                    file_conv == ConventionalName::ManagerModule
+                }
+                Some(
+                    crate::MdoType::Catalog
+                    | crate::MdoType::Document
+                    | crate::MdoType::BusinessProcess
+                    | crate::MdoType::Task
+                    | crate::MdoType::ExchangePlan
+                    | crate::MdoType::ChartOfCharacteristicTypes
+                    | crate::MdoType::ChartOfAccounts
+                    | crate::MdoType::ChartOfCalculationTypes
+                    | crate::MdoType::DataProcessor
+                    | crate::MdoType::Report
+                    | crate::MdoType::ExternalDataProcessor
+                    | crate::MdoType::ExternalReport,
+                ) => matches!(
+                    file_conv,
+                    ConventionalName::ObjectModule | ConventionalName::ManagerModule
+                ),
+                Some(crate::MdoType::ExternalDataSource) => matches!(
+                    file_conv,
+                    ConventionalName::ObjectModule | ConventionalName::ManagerModule
+                ),
+                Some(_) => false,
+                None => {
+                    let folded = stdx::case::fold_lower_per_char(collection);
+                    if matches!(
+                        folded.as_str(),
+                        "sequences"
+                            | "последовательности"
+                            | "recalculations"
+                            | "перерасчеты"
+                            | "перерасчёты"
+                    ) {
+                        matches!(
+                            file_conv,
+                            ConventionalName::RecordSetModule | ConventionalName::ManagerModule
+                        )
+                    } else if crate::module_path::is_known_collection_dir(collection) {
+                        matches!(
+                            file_conv,
+                            ConventionalName::ManagerModule | ConventionalName::ObjectModule
+                        )
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        [Some(collection), _obj, Some(kind_dir), _child, Some(file)] => {
+            let Some(file_conv) = conventional_of(file) else {
+                return false;
+            };
+            let kind_folded = stdx::case::fold_lower_per_char(kind_dir);
+            if crate::module_path::collection_directory(collection)
+                == Some(crate::MdoType::ExternalDataSource)
+                && matches!(kind_folded.as_str(), "tables" | "таблицы" | "cubes" | "кубы")
+            {
+                return matches!(
+                    file_conv,
+                    ConventionalName::ObjectModule
+                        | ConventionalName::ManagerModule
+                        | ConventionalName::RecordSetModule
+                );
+            }
+            crate::module_path::is_known_collection_dir(collection)
+                && ((crate::module_path::is_forms_dir(kind_dir)
+                    && file_conv == ConventionalName::Module)
+                    || (crate::module_path::is_commands_dir(kind_dir)
+                        && file_conv == ConventionalName::CommandModule)
+                    || (matches!(
+                        kind_folded.as_str(),
+                        "recalculations" | "перерасчеты" | "перерасчёты"
+                    ) && file_conv == ConventionalName::RecordSetModule))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bsl_conventions::PathSetTree;
+
+    #[test]
+    fn designer_wins_over_edt_when_both_markers_coexist() {
+        let root = Path::new("/ws/src");
+        let tree = PathSetTree::from_files([
+            root.join("Configuration.xml"),
+            root.join("Configuration/Configuration.mdo"),
+        ]);
+        let desc = configuration_descriptor_in(root, &tree).unwrap();
+        assert_eq!(desc.format, SourceFormat::Designer);
+        assert!(has_both_root_markers_in(root, &tree));
+    }
+
+    #[test]
+    fn explicit_root_resolves_single_src_step_for_edt() {
+        let proj = Path::new("/ws/demo");
+        let tree = PathSetTree::from_files([proj.join("src/Configuration/Configuration.mdo")]);
+        let (resolved, desc) = resolve_explicit_configuration_root(proj, &tree).unwrap();
+        assert_eq!(resolved, proj.join("src"));
+        assert_eq!(desc.format, SourceFormat::Edt);
+    }
+
+    #[test]
+    fn explicit_root_resolves_src_with_both_markers_preferring_designer() {
+        let proj = Path::new("/ws/app");
+        let tree = PathSetTree::from_files([
+            proj.join("src/Configuration.xml"),
+            proj.join("src/Configuration/Configuration.mdo"),
+        ]);
+        let (resolved, desc) = resolve_explicit_configuration_root(proj, &tree).unwrap();
+        assert_eq!(resolved, proj.join("src"));
+        assert_eq!(desc.format, SourceFormat::Designer);
+
+        // Plain Designer inside `src` without an EDT marker does NOT auto-descend.
+        let designer_only = PathSetTree::from_files([proj.join("src/Configuration.xml")]);
+        assert!(resolve_explicit_configuration_root(proj, &designer_only).is_none());
+    }
+
+    #[test]
+    fn designer_head_scan_ignores_extension_tag_inside_long_comment_across_chunks() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let pad = "x".repeat(8300);
+        let xml = format!(
+            "<MetaDataObject><Configuration><Properties><!--{pad}<ConfigurationExtensionPurpose/> --><DefaultRunMode>OrdinaryApplication</DefaultRunMode></Properties></Configuration></MetaDataObject>"
+        );
+        std::fs::write(dir.path().join("Configuration.xml"), xml).unwrap();
+
+        let settings = read_descriptor_settings(dir.path(), 8 * 1024 * 1024).unwrap();
+        assert!(!settings.is_extension);
+        assert_eq!(settings.default_run_mode.as_deref(), Some("OrdinaryApplication"));
+    }
+
+    #[test]
+    fn descriptor_root_of_handles_both_formats() {
+        assert_eq!(
+            descriptor_root_of(Path::new("/a/b/Configuration.xml")),
+            Some((SourceFormat::Designer, PathBuf::from("/a/b")))
+        );
+        assert_eq!(
+            descriptor_root_of(Path::new("/a/b/Configuration/Configuration.mdo")),
+            Some((SourceFormat::Edt, PathBuf::from("/a/b")))
+        );
+        assert_eq!(descriptor_root_of(Path::new("/a/b/Other/Configuration.mdo")), None);
+    }
+
+    #[test]
+    fn collision_filter_matches_only_edt_bodies_not_designer_or_free_bsl() {
+        let root = Path::new("/ws");
+        assert!(is_edt_body_under_root(root, Path::new("/ws/Configuration/SessionModule.bsl")));
+        assert!(is_edt_body_under_root(root, Path::new("/ws/CommonModules/Tools/Module.bsl")));
+        assert!(is_edt_body_under_root(
+            root,
+            Path::new("/ws/Catalogs/Products/Forms/ItemForm/Module.bsl")
+        ));
+        assert!(is_edt_body_under_root(root, Path::new("/ws/CommonForms/Main/Module.bsl")));
+        assert!(is_edt_body_under_root(root, Path::new("/ws/ОбщиеФормы/Главная/Module.bsl")));
+        assert!(is_edt_body_under_root(
+            root,
+            Path::new("/ws/ОбщиеКоманды/Печать/CommandModule.bsl")
+        ));
+        assert!(is_edt_body_under_root(
+            root,
+            Path::new("/ws/Catalogs/Products/Commands/Print/CommandModule.bsl")
+        ));
+        // Free BSL under a collection with an invalid module kind for that collection stays visible.
+        assert!(!is_edt_body_under_root(root, Path::new("/ws/Catalogs/Products/Module.bsl")));
+        assert!(!is_edt_body_under_root(root, Path::new("/ws/CommonModules/Tools/Ext/Module.bsl")));
+        assert!(!is_edt_body_under_root(
+            root,
+            Path::new("/ws/Catalogs/Products/Forms/ItemForm/Ext/Form/Module.bsl")
+        ));
+        assert!(!is_edt_body_under_root(root, Path::new("/ws/scripts/helper.bsl")));
+    }
+
+    #[test]
+    fn rebase_module_path_preserves_prefix_and_leaves_free_scripts_alone() {
+        assert_eq!(
+            rebase_module_path_for_format(Path::new("tools/Module.bsl"), SourceFormat::Designer),
+            PathBuf::from("tools/Module.bsl")
+        );
+        assert_eq!(
+            rebase_module_path_for_format(Path::new("tools/Module.bsl"), SourceFormat::Edt),
+            PathBuf::from("tools/Module.bsl")
+        );
+        assert_eq!(
+            rebase_module_path_for_format(
+                Path::new("archive/CommonForms/F/Ext/Form/Module.bsl"),
+                SourceFormat::Edt
+            ),
+            PathBuf::from("archive/CommonForms/F/Module.bsl")
+        );
+        assert_eq!(
+            rebase_module_path_for_format(
+                Path::new("archive/CommonForms/F/Module.bsl"),
+                SourceFormat::Designer
+            ),
+            PathBuf::from("archive/CommonForms/F/Ext/Form/Module.bsl")
+        );
+        assert_eq!(
+            rebase_module_path_for_format(
+                Path::new("archive/Catalogs/C/Commands/Cmd/CommandModule.bsl"),
+                SourceFormat::Designer
+            ),
+            PathBuf::from("archive/Catalogs/C/Commands/Cmd/Ext/CommandModule.bsl")
+        );
+    }
+
+    #[test]
+    fn is_configuration_root_dir_rejects_catalog_named_configuration() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let catalog_dir = dir.path().join("Catalogs/Configuration");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("Configuration.mdo"),
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>Configuration</name></mdclass:Catalog>"#,
+        )
+        .unwrap();
+        assert!(!is_configuration_root_dir(&dir.path().join("Catalogs")));
+
+        let cfg_dir = dir.path().join("Configuration");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="1"><name>App</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        assert!(is_configuration_root_dir(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collision_filter_does_not_shift_depth_on_non_utf8_segment() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = Path::new("/ws");
+        let non_utf8 = OsStr::from_bytes(b"\xffbad");
+        let p = root.join(non_utf8).join("CommonModules").join("Tools").join("Module.bsl");
+        assert!(!is_edt_body_under_root(root, &p));
+    }
+}

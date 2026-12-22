@@ -8,12 +8,102 @@ use crate::common_attribute::{
 use crate::error::{MetadataError, Result};
 use crate::metadata_object::AttributeType;
 
-use super::helpers::{child_text, find_child, find_mdo_element, parse_object_belonging, parse_xml};
-use super::type_parser::parse_type_xml;
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    parse_object_belonging, parse_xml,
+};
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 use uuid::Uuid;
 
 pub fn parse_common_attribute_xml(xml: &str) -> Result<CommonAttribute> {
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        if root.tag_name().name() != "CommonAttribute" {
+            return Err(MetadataError::InvalidFormat(
+                "No CommonAttribute element found".to_string(),
+            ));
+        }
+        let name = child_text(root, "name").map(str::trim).unwrap_or("").to_string();
+        if name.is_empty() {
+            return Err(MetadataError::InvalidFormat("CommonAttribute without a Name".to_string()));
+        }
+        let (object_belonging, extended_configuration_object) = parse_edt_extension_ownership(root);
+        let is_own = object_belonging == crate::enums::ObjectBelonging::Own;
+        let type_node = find_child(root, "type");
+        let attr_type = match type_node {
+            Some(node) => parse_edt_type_description(node)?,
+            None => AttributeType::Unknown,
+        };
+        let auto_use = child_text(root, "autoUse").is_some_and(|s| s.trim() == "Use");
+        let data_separation_value = child_text(root, "dataSeparation");
+        let data_separation_present = data_separation_value.is_some() || is_own;
+        let data_separation = match data_separation_value.map(str::trim) {
+            Some("Separate") => Some(true),
+            Some("DontUse") => Some(false),
+            None if is_own => Some(false),
+            _ => None,
+        };
+        let configuration_extensions_separation =
+            match child_text(root, "configurationExtensionsSeparation").map(str::trim) {
+                Some("Separate") => Some(ConfigurationExtensionsSeparation::Separate),
+                Some("DontUse") => Some(ConfigurationExtensionsSeparation::DontUse),
+                None if is_own => Some(ConfigurationExtensionsSeparation::DontUse),
+                _ => None,
+            };
+        let separated_data_use_value = child_text(root, "separatedDataUse");
+        let separated_data_use_present = separated_data_use_value.is_some() || is_own;
+        let separated_data_use = match separated_data_use_value.map(str::trim) {
+            Some("Independently") => Some(SeparatedDataUse::Independently),
+            Some("IndependentlyAndSimultaneously") => {
+                Some(SeparatedDataUse::IndependentlyAndSimultaneously)
+            }
+            None if is_own => Some(SeparatedDataUse::Independently),
+            _ => None,
+        };
+        let mut content = FxHashMap::default();
+        let mut unattributed_members = false;
+        for item in root.children().filter(|n| n.is_element() && n.tag_name().name() == "content") {
+            let reference = child_text(item, "metadata").map(str::trim).unwrap_or("");
+            // In EDT `CommonAttributeContentItem`, `<use>` defaults to `Auto` when omitted.
+            let usage = match child_text(item, "use").map(str::trim) {
+                Some("Use") => Some(CommonAttributeUse::Use),
+                Some("DontUse") => Some(CommonAttributeUse::DontUse),
+                Some("Auto") | None => Some(CommonAttributeUse::Auto),
+                _ => None,
+            };
+            match (classify_content_reference(reference), usage) {
+                (ContentTarget::Object(mdo_type, object), Some(usage)) => {
+                    content.insert((mdo_type, object.fold_lower()), usage);
+                }
+                (ContentTarget::Ignored, _) => {}
+                (ContentTarget::Object(..), None) => unattributed_members = true,
+                (ContentTarget::Unknown, Some(CommonAttributeUse::Use) | None) => {
+                    unattributed_members = true;
+                }
+                (
+                    ContentTarget::Unknown,
+                    Some(CommonAttributeUse::DontUse | CommonAttributeUse::Auto),
+                ) => {}
+            }
+        }
+        return Ok(CommonAttribute {
+            name,
+            uuid: root.attribute("uuid").and_then(|v| v.parse::<Uuid>().ok()),
+            object_belonging,
+            extended_configuration_object,
+            attr_type,
+            attr_type_present: type_node.is_some(),
+            auto_use,
+            data_separation,
+            data_separation_present,
+            configuration_extensions_separation,
+            separated_data_use,
+            separated_data_use_present,
+            content,
+            unattributed_members,
+        });
+    }
     let mdo =
         find_mdo_element(&doc).filter(|n| n.tag_name().name() == "CommonAttribute").ok_or_else(
             || MetadataError::InvalidFormat("No CommonAttribute element found".to_string()),

@@ -70,7 +70,13 @@ impl DirTree for RealFs {
 
     fn kind_of(&self, path: &Path) -> Option<EntryKind> {
         let meta = std::fs::metadata(path).ok()?;
-        Some(if meta.is_dir() { EntryKind::Dir } else { EntryKind::File })
+        if meta.is_dir() {
+            Some(EntryKind::Dir)
+        } else if meta.is_file() {
+            Some(EntryKind::File)
+        } else {
+            None
+        }
     }
 
     /// The kind is asked of the TARGET, not of the link: a dump may place an

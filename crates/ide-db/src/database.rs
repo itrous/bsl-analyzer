@@ -3251,13 +3251,35 @@ impl RootDatabaseImpl {
         let source_root_id = self.file_source_root_input(file_id).source_root_id(self);
         let source_root = self.source_root_input(source_root_id);
         let relative_path = kind.relative_path();
-        let modes =
-            hir::module_path_segment_modes(&relative_path.to_string_lossy()).unwrap_or_default();
+        let file_name = relative_path.file_name().and_then(|n| n.to_str())?;
+        let metadata_root = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT);
         let mut bodies = hir::CommonModuleBodies::default();
         for root in roots {
-            let candidate = root.join(&relative_path).to_string_lossy().into_owned();
+            let format = metadata_root
+                .and_then(|meta_root| {
+                    bsl_metadata::source_layout::header_candidates_with_format(&root)
+                        .into_iter()
+                        .find_map(|(fmt, cand, modes)| {
+                            base_db::resolve_vfs_path_ci_query(
+                                self,
+                                meta_root,
+                                cand.to_string_lossy().into_owned(),
+                                modes,
+                            )
+                            .map(|_| fmt)
+                        })
+                })
+                .unwrap_or_else(|| {
+                    bsl_metadata::source_layout::detect_root_format_in(
+                        &root,
+                        &bsl_conventions::RealFs,
+                    )
+                });
+            let (candidate_path, modes) =
+                bsl_metadata::source_layout::application_module_candidate(&root, format, file_name);
+            let candidate = candidate_path.to_string_lossy().into_owned();
             if let Some(found) =
-                base_db::resolve_vfs_path_ci_query(self, source_root, candidate, &modes)
+                base_db::resolve_vfs_path_ci_query(self, source_root, candidate, modes)
             {
                 bodies.push(found, self.file_is_unread(found));
             }
@@ -3464,19 +3486,14 @@ impl RootDatabaseImpl {
 }
 
 /// Whether `dir` holds a configuration's markers: a `CommonModules/` directory or a
-/// `Configuration.xml` in any letter case.
+/// root descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`).
 fn is_configuration_root(dir: &Path) -> bool {
     if dir.join("CommonModules").is_dir() {
         tracing::debug!(?dir, "Found configuration root via CommonModules/");
         return true;
     }
-    let config_xml = bsl_conventions::find_child_ci(
-        dir,
-        bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    )
-    .filter(|p| p.is_file());
-    if config_xml.is_some() {
-        tracing::debug!(?dir, "Found configuration root via Configuration.xml");
+    if bsl_metadata::source_layout::is_configuration_root_dir(dir) {
+        tracing::debug!(?dir, "Found configuration root via descriptor");
         return true;
     }
     false
@@ -4127,11 +4144,9 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         };
         // A project that is only a directory of sources registers that directory as
         // an anonymous main root; it describes no configuration.
-        let described = bsl_conventions::find_child_ci(
-            main,
-            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-        )
-        .is_some_and(|path| path.is_file());
+        let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+        let described =
+            bsl_metadata::source_layout::configuration_descriptor_in(main, &scoped).is_some();
         described
             && RootDatabaseImpl::config_root_rank_and_label(self, file_id)
                 .and_then(|(rank, _)| snapshot.topological_order.get(rank).copied())

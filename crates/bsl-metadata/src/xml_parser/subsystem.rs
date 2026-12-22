@@ -4,7 +4,10 @@ use crate::error::{MetadataError, Result};
 use crate::metadata_object::MdoType;
 use crate::subsystem::Subsystem;
 
-use super::helpers::{child_text, find_child, find_mdo_element, parse_xml};
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    parse_xml,
+};
 
 /// Parse a subsystem `.xml` file: its name, its `<Content>` member objects (each a
 /// `Type.Name` MDObjectRef), and its directly-nested child subsystems.
@@ -12,6 +15,43 @@ pub fn parse_subsystem_xml(xml: &str) -> Result<Subsystem> {
     let _span = tracing::debug_span!("parse_subsystem_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        if root.tag_name().name() != "Subsystem" {
+            return Err(MetadataError::InvalidFormat(format!(
+                "expected a Subsystem element, found {}",
+                root.tag_name().name()
+            )));
+        }
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let mut content = Vec::new();
+        let mut content_refs = Vec::new();
+        for item in root.children().filter(|n| n.is_element() && n.tag_name().name() == "content") {
+            if let Some(raw) = item.text().map(str::trim).filter(|s| !s.is_empty()) {
+                content_refs.push(raw.to_string());
+                if let Some((mdo_type, obj_name)) = parse_mdo_ref(raw) {
+                    content.push((mdo_type, obj_name));
+                }
+            }
+        }
+        let child_subsystems: Vec<String> = root
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "subsystems")
+            .filter_map(|n| n.text().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut subsystem =
+            Subsystem::new(name).with_content(content).with_child_subsystems(child_subsystems);
+        subsystem.picture =
+            find_child(root, "picture").and_then(|n| n.text()).map(|s| s.trim().to_string());
+        subsystem.content_refs = Some(content_refs);
+        subsystem.content_unread = false;
+        subsystem.uuid = root.attribute("uuid").and_then(|v| uuid::Uuid::parse_str(v).ok());
+        (subsystem.object_belonging, subsystem.extended_configuration_object) =
+            parse_edt_extension_ownership(root);
+        return Ok(subsystem);
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No metadata element found".to_string()))?;
     // Only a `<Subsystem>` element is a subsystem — a different metadata object that happens

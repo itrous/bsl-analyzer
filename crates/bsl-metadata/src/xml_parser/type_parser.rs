@@ -126,6 +126,142 @@ pub(crate) fn parse_xml_type_token(node: roxmltree::Node<'_, '_>) -> Result<Attr
     parse_single_type(&canonical_type_name(node, raw), &TypeQualifiers::from_node(parent))
 }
 
+/// Parse an EDT `mcore:TypeDescription` element (`<type>` / `<valueType>` /
+/// `<commandParameterType>`): unprefixed `<types>` tokens plus optional
+/// `<stringQualifiers>`, `<numberQualifiers>`, `<dateQualifiers>`.
+pub(crate) fn parse_edt_type_description(
+    type_node: roxmltree::Node<'_, '_>,
+) -> Result<AttributeType> {
+    let string_length = type_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "stringQualifiers")
+        .map(|sq| {
+            sq.children()
+                .find(|n| n.is_element() && n.tag_name().name() == "length")
+                .and_then(|n| n.text())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        });
+
+    let (number_digits, number_fraction_digits) = type_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "numberQualifiers")
+        .map(|nq| {
+            let digits = nq
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "precision")
+                .and_then(|n| n.text())
+                .and_then(|s| s.trim().parse().ok());
+            let frac = nq
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "scale")
+                .and_then(|n| n.text())
+                .and_then(|s| s.trim().parse().ok())
+                .or(Some(0));
+            (digits, frac)
+        })
+        .unwrap_or((None, None));
+
+    // In `core:DateQualifiers`, `dateFractions` defaults to `DateTime` when omitted.
+    let date_fractions = type_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "dateQualifiers")
+        .and_then(|dq| {
+            dq.children()
+                .find(|n| n.is_element() && n.tag_name().name() == "dateFractions")
+                .and_then(|n| n.text())
+                .map(|s| s.trim().to_string())
+        })
+        .or_else(|| Some("DateTime".to_string()));
+
+    let qualifiers =
+        TypeQualifiers { string_length, number_digits, number_fraction_digits, date_fractions };
+
+    let mut all_types = Vec::new();
+    for token in type_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "types")
+        .filter_map(|n| n.text().map(str::trim))
+        .filter(|s| !s.is_empty())
+    {
+        all_types.push(parse_edt_type_token(token, &qualifiers)?);
+    }
+
+    match all_types.len() {
+        0 => Ok(AttributeType::Unknown),
+        1 => Ok(all_types.into_iter().next().unwrap()),
+        _ => Ok(AttributeType::Composite { types: all_types }),
+    }
+}
+
+fn parse_edt_type_token(token: &str, qualifiers: &TypeQualifiers) -> Result<AttributeType> {
+    match token {
+        "Boolean" => Ok(AttributeType::Boolean),
+        "String" => Ok(AttributeType::String { length: qualifiers.string_length }),
+        "Number" => {
+            let precision = qualifiers.number_digits.unwrap_or(10);
+            let scale = qualifiers.number_fraction_digits.unwrap_or(0);
+            Ok(AttributeType::Number { precision, scale })
+        }
+        "Date" => {
+            let is_datetime = qualifiers
+                .date_fractions
+                .as_deref()
+                .is_some_and(|df| df.eq_ignore_ascii_case("DateTime"));
+            Ok(if is_datetime { AttributeType::DateTime } else { AttributeType::Date })
+        }
+        "UUID" => Ok(AttributeType::Uuid),
+        "ValueStorage" => Ok(AttributeType::ValueStorage),
+        "AnyRef" | "AnyIBRef" => Ok(AttributeType::AnyRef),
+        "ValueList" | "ValueListType" => Ok(AttributeType::Platform(PlatformValueType::ValueList)),
+        "ValueTable" => Ok(AttributeType::Platform(PlatformValueType::ValueTable)),
+        "ValueTree" => Ok(AttributeType::Platform(PlatformValueType::ValueTree)),
+        "StandardPeriod" => Ok(AttributeType::Platform(PlatformValueType::StandardPeriod)),
+        "StandardBeginningDate" => {
+            Ok(AttributeType::Platform(PlatformValueType::StandardBeginningDate))
+        }
+        "TypeDescription" => Ok(AttributeType::Platform(PlatformValueType::TypeDescription)),
+        "FixedStructure" => Ok(AttributeType::Platform(PlatformValueType::FixedStructure)),
+        "FixedArray" => Ok(AttributeType::Platform(PlatformValueType::FixedArray)),
+        "FixedMap" => Ok(AttributeType::Platform(PlatformValueType::FixedMap)),
+        "Type" => Ok(AttributeType::Platform(PlatformValueType::Type)),
+        "Null" => Ok(AttributeType::Platform(PlatformValueType::Null)),
+        "FormattedString" => Ok(AttributeType::Platform(PlatformValueType::FormattedString)),
+        "Picture" => Ok(AttributeType::Platform(PlatformValueType::Picture)),
+        "Color" => Ok(AttributeType::Platform(PlatformValueType::Color)),
+        "Font" => Ok(AttributeType::Platform(PlatformValueType::Font)),
+        "SpreadsheetDocument" => {
+            Ok(AttributeType::Platform(PlatformValueType::SpreadsheetDocument))
+        }
+        "FormattedDocument" => Ok(AttributeType::Platform(PlatformValueType::FormattedDocument)),
+        "Chart" => Ok(AttributeType::Platform(PlatformValueType::Chart)),
+        "GanttChart" => Ok(AttributeType::Platform(PlatformValueType::GanttChart)),
+        "DataCompositionSettingsComposer" | "SettingsComposer" => {
+            Ok(AttributeType::Platform(PlatformValueType::SettingsComposer))
+        }
+        "DataCompositionFilter" => {
+            Ok(AttributeType::Platform(PlatformValueType::DataCompositionFilter))
+        }
+        "DynamicList" => Ok(AttributeType::Platform(PlatformValueType::DynamicList)),
+        "ConstantsSet" => Ok(AttributeType::Platform(PlatformValueType::ConstantsSet)),
+        "ReportBuilder" => Ok(AttributeType::Platform(PlatformValueType::ReportBuilder)),
+        _ => {
+            let cfg_token = format!("cfg:{token}");
+            if let Some(ts) = parse_type_set(&cfg_token) {
+                return Ok(ts);
+            }
+            if token.contains('.') || OBJECT_TYPE_MAP.iter().any(|(k, _)| *k == cfg_token.as_str())
+            {
+                return parse_reference_type(&cfg_token);
+            }
+            if let Some(ty) = bsl_platform::PlatformDataInner::instance().get_type(token) {
+                return Ok(AttributeType::PlatformNamed(ty.name.to_string()));
+            }
+            Ok(AttributeType::UnknownNamed(token.to_string()))
+        }
+    }
+}
+
 pub(crate) fn parse_type_xml(type_node: roxmltree::Node<'_, '_>) -> Result<AttributeType> {
     let qualifiers = TypeQualifiers::from_node(type_node);
 

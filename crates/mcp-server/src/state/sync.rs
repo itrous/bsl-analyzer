@@ -704,8 +704,36 @@ impl SharedState {
         if !graph.validate_workspace_scope() {
             return SearchDriftPlan { preparation_stopping: true, ..SearchDriftPlan::default() };
         }
-        let class =
-            crate::drift_classify::classify_drift(entries, &std::collections::HashSet::new(), None);
+        let roots = match engine.acquire_for_owner(stop) {
+            Ok(guard) => guard.as_ref().and_then(|e| e.workspace_roots().cloned()),
+            Err(crate::tools::search::OwnerLockRefused::Closing) => {
+                plan.preparation_stopping = true;
+                return plan;
+            }
+            Err(crate::tools::search::OwnerLockRefused::Poisoned) => {
+                plan.preparation_error = Some("search engine lock poisoned".to_owned());
+                return plan;
+            }
+        };
+        let (source_roots, source_exclusions): (Vec<PathBuf>, project_model::ExcludedPaths) = roots
+            .as_ref()
+            .map(|roots| {
+                (
+                    roots
+                        .entries_with_canonical()
+                        .map(|(_, _, canonical)| canonical.to_path_buf())
+                        .collect(),
+                    roots.user_excluded().clone(),
+                )
+            })
+            .unwrap_or_default();
+        let class = crate::drift_classify::classify_drift(
+            entries,
+            &std::collections::HashSet::new(),
+            None,
+            &source_roots,
+            &source_exclusions,
+        );
         plan.removed_paths.extend(class.bsl_removed.iter().map(|path| path.raw.clone()));
         plan.removed_subtrees.extend(
             entries
@@ -743,25 +771,6 @@ impl SharedState {
             || !class.bsl_removed.is_empty()
             || class.structural_rescan;
         if !class.xml_paths.is_empty() {
-            let roots = {
-                // The root table decides which `.xml` is a root descriptor, so a plan made
-                // without it is not a smaller plan but a different one. Refused, the pass has
-                // prepared nothing, and the reason is recorded rather than left as an empty
-                // plan the caller would acknowledge.
-                match engine.acquire_for_owner(stop) {
-                    Ok(guard) => {
-                        guard.as_ref().and_then(|engine| engine.workspace_roots().cloned())
-                    }
-                    Err(crate::tools::search::OwnerLockRefused::Closing) => {
-                        plan.preparation_stopping = true;
-                        return plan;
-                    }
-                    Err(crate::tools::search::OwnerLockRefused::Poisoned) => {
-                        plan.preparation_error = Some("search engine lock poisoned".to_owned());
-                        return plan;
-                    }
-                }
-            };
             let mut mark_whole = false;
             for path in &class.xml_paths {
                 if is_root_descriptor(roots.as_ref(), &path.raw) {
@@ -1382,7 +1391,15 @@ impl SharedState {
 /// resident lookup and no resident/engine lock coupling.
 fn owned_module_subtree(xml: &Path) -> Option<PathBuf> {
     let stem = xml.file_stem()?;
-    let subtree = xml.parent()?.join(stem);
+    let parent = xml.parent()?;
+    // EDT stores `<Collection>/<Name>/<Name>.mdo` inside the object's own directory,
+    // so `parent` itself is the owned module subtree.
+    if bsl_conventions::has_extension(xml, bsl_conventions::MDO_EXTENSION)
+        && parent.file_name() == Some(stem)
+    {
+        return parent.is_dir().then(|| parent.to_path_buf());
+    }
+    let subtree = parent.join(stem);
     subtree.is_dir().then_some(subtree)
 }
 
@@ -1407,7 +1424,14 @@ fn walk_bsl_files(dir: &Path) -> Vec<PathBuf> {
 /// [`bsl_metadata::MdoType::from_plural`] table rather than duplicating a directory map.
 fn xml_to_mdo_id(xml: &Path) -> Option<String> {
     let name = xml.file_stem()?.to_str()?;
-    let kind_dir = xml.parent()?.file_name()?.to_str()?;
+    let parent = xml.parent()?;
+    let kind_dir = if bsl_conventions::has_extension(xml, bsl_conventions::MDO_EXTENSION)
+        && parent.file_name().and_then(|n| n.to_str()) == Some(name)
+    {
+        parent.parent()?.file_name()?.to_str()?
+    } else {
+        parent.file_name()?.to_str()?
+    };
     let mdo_type = bsl_metadata::MdoType::from_plural(kind_dir)?;
     Some(format!("mdo/{}/{name}", mdo_type.english_name()))
 }
@@ -1437,16 +1461,11 @@ fn is_root_descriptor(roots: Option<&bsl_search::WorkspaceRoots>, xml: &Path) ->
     if at_root_of_a_registered_root {
         return true;
     }
-    let beside_a_configuration_xml = xml.parent().is_some_and(|dir| {
-        bsl_conventions::find_child_ci(
-            dir,
-            bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-        )
-        .is_some_and(|found| found.is_file())
-    });
-    beside_a_configuration_xml
-        || xml.file_name().and_then(|n| n.to_str()).and_then(bsl_conventions::conventional_of)
-            == Some(bsl_conventions::ConventionalName::ConfigurationXml)
+    let beside_a_configuration_descriptor = xml
+        .parent()
+        .is_some_and(|dir| bsl_metadata::source_layout::configuration_descriptor(dir).is_some());
+    beside_a_configuration_descriptor
+        || bsl_metadata::source_layout::is_configuration_descriptor_path(xml)
 }
 
 #[cfg(test)]

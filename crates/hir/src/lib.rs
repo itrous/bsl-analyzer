@@ -220,8 +220,9 @@ pub use hir_def::effective_module::{
     EffectiveModuleId,
 };
 pub use hir_def::extension_merge::{
-    cav_body_ranges, extract_change_and_validate, pair_base_module_path, unquote_bsl_string,
-    Origin, Segment,
+    cav_body_ranges, extract_change_and_validate, pair_base_module_path,
+    pair_base_module_path_for_format, pair_base_module_path_in, unquote_bsl_string, Origin,
+    Segment,
 };
 pub use hir_def::weaving::{
     interception_applicable, interception_effective, interceptor_target, signature_mismatch,
