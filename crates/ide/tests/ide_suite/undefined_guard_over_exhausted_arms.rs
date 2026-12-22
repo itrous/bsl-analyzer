@@ -982,3 +982,74 @@ fn shadowed_pure_global_or_eval_still_invalidates_guarded_by_ref_param() {
 ",
     );
 }
+
+#[test]
+fn late_converging_nested_loop_does_not_reintroduce_excluded_undefined() {
+    let mut code = String::from("Процедура Тест()\n");
+    for i in 0..=24 {
+        code.push_str(&format!("    П{i} = Неопределено;\n"));
+    }
+    code.push_str(
+        "    Для Счетчик = 1 По 30 Цикл\n\
+             Если П0 <> Неопределено Тогда\n\
+                 Для Шаг = 1 По 2 Цикл\n\
+                     Результат = Лев(\"abc\", П0);\n\
+                     П0 = 2;\n\
+                 КонецЦикла;\n\
+             КонецЕсли;\n",
+    );
+    for i in 0..24 {
+        code.push_str(&format!("        П{i} = П{};\n", i + 1));
+    }
+    code.push_str("        П24 = 1;\n    КонецЦикла;\nКонецПроцедуры\n");
+    let (db, file) = setup(&code);
+    let diags = ide_diagnostics::file_diagnostics(&db, file, &DiagnosticsConfig::all_enabled());
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::PossiblyUndefinedValue),
+        "converging nested loop must not reintroduce Неопределено after >16 header visits: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.code == DiagnosticCode::TypeMismatch),
+        "converging nested loop must not report TypeMismatch: {diags:?}"
+    );
+}
+
+#[test]
+fn pure_platform_global_does_not_invalidate_by_ref_param_when_module_var_is_also_read() {
+    // Statement position (`СтрДлина`).
+    assert_silent(
+        "\
+Перем Буфер;
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Копия = Буфер;
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Длина = СтрДлина(\"abc\");
+        Результат = Лев(\"abc\", Позиция);
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+
+    // Header position (`СтрДлина` inside nested `Если` condition) and sibling argument (`СокрЛП`).
+    assert_silent(
+        "\
+Перем Буфер;
+
+Процедура Проверить(Позиция, Знач Ключ)
+    Копия = Буфер;
+    Данные = Новый Соответствие;
+    Данные.Вставить(Ключ, 1);
+    Позиция = Данные.Получить(Ключ);
+    Если ЗначениеЗаполнено(Позиция) Тогда
+        Если СтрДлина(\"abc\") > 0 Тогда
+            Результат = Лев(СокрЛП(\"abcdef\"), Позиция);
+        КонецЕсли;
+    КонецЕсли;
+КонецПроцедуры
+",
+    );
+}

@@ -303,7 +303,6 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
         } else {
             FxHashSet::default()
         };
-        let mut widening_visits: FxHashMap<NodeIndex, usize> = FxHashMap::default();
         let mut worklist: VecDeque<NodeIndex> = rpo.into_iter().collect();
 
         let mut worklist_set: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
@@ -387,22 +386,13 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 }
             };
 
-            // Delay widening at retreating-edge headers so converging loops (including nested
-            // loops whose inner header initially sees a stale first-iteration arm) reach their
-            // exact fixed point without widening, while non-monotone oscillating cycles still
-            // terminate once a header is revisited past the delay threshold.
-            const WIDENING_DELAY: usize = 16;
             if self.inflationary_join && widening_nodes.contains(&block_idx) {
-                let visits = widening_visits.entry(block_idx).or_insert(0);
-                *visits += 1;
-                if *visits > WIDENING_DELAY {
-                    if let Some(old_in) = self.block_in.get(&block_idx) {
-                        if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
-                            converged = false;
-                            break;
-                        }
-                        in_state.join_in_place(old_in);
+                if let Some(old_in) = self.block_in.get(&block_idx) {
+                    if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
+                        converged = false;
+                        break;
                     }
+                    in_state.join_in_place(old_in);
                 }
             }
 
