@@ -3,7 +3,7 @@ use crate::metadata::*;
 use crate::{AnalysisContext, BodyContext, Diagnostic, DiagnosticCode, DiagnosticsContext};
 use hir::LocalRange;
 use ide_db::TextRange;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use stdx::case::CaseExt;
 use syntax::ast_utils::{active_children, active_children_with_tokens};
 use syntax::{SyntaxKind, SyntaxNode};
@@ -153,9 +153,17 @@ fn collect_strings(
     config: &Config,
 ) -> HashMap<String, Vec<(String, TextRange)>> {
     let mut groups: HashMap<String, Vec<(String, TextRange)>> = HashMap::new();
+    let mut format_masks: HashSet<TextRange> = HashSet::new();
     let mut string_count = 0;
 
     for node in scope.descendants() {
+        if node.kind() == SyntaxKind::CALL_EXPR {
+            if let Some(mask_arg) = format_mask_arg(&node) {
+                collect_format_mask_literals(mask_arg, &mut format_masks);
+            }
+            continue;
+        }
+
         if node.kind() == SyntaxKind::LITERAL {
             let has_string = node.children_with_tokens().any(|elem| {
                 elem.as_token()
@@ -196,7 +204,7 @@ fn collect_strings(
                 continue;
             }
 
-            if is_format_mask_argument(&node) {
+            if !format_masks.is_empty() && format_masks.contains(&node.text_range()) {
                 continue;
             }
 
@@ -252,57 +260,22 @@ fn report_duplicates<R: Copy>(
 
 // shortcut: syntactic match like `excludedMethods` (does not distinguish a bare user-defined
 // `Format` shadowing the global builtin), upgrade to semantic resolution only if real false negatives appear.
-fn is_format_mask_argument(literal: &SyntaxNode) -> bool {
-    let mut current = literal.clone();
-    while let Some(parent) = current.parent() {
-        match parent.kind() {
-            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => current = parent,
-            SyntaxKind::BINARY_EXPR => {
-                if !active_children_with_tokens(&parent).any(|elem| elem.kind() == SyntaxKind::PLUS)
-                {
-                    return false;
-                }
-                current = parent;
-            }
-            SyntaxKind::TERNARY_EXPR => {
-                let commas_before = active_children_with_tokens(&parent)
-                    .take_while(|elem| elem.as_node() != Some(&current))
-                    .filter(|elem| elem.kind() == SyntaxKind::COMMA)
-                    .count();
-                if !matches!(commas_before, 1 | 2) {
-                    return false;
-                }
-                current = parent;
-            }
-            SyntaxKind::ARG_LIST => return is_format_second_arg(&parent, &current),
-            _ => return false,
-        }
+fn format_mask_arg(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut call_children = active_children(call);
+    let callee = call_children.next().filter(|n| n.kind() == SyntaxKind::IDENT)?;
+    let arg_list = call_children.next().filter(|n| n.kind() == SyntaxKind::ARG_LIST)?;
+    if call_children.next().is_some() {
+        return None;
     }
-    false
-}
-
-fn is_format_second_arg(arg_list: &SyntaxNode, arg_node: &SyntaxNode) -> bool {
-    let Some(call) = arg_list.parent().filter(|p| p.kind() == SyntaxKind::CALL_EXPR) else {
-        return false;
-    };
-    let mut call_children = active_children(&call);
-    let Some(callee) = call_children.next().filter(|n| n.kind() == SyntaxKind::IDENT) else {
-        return false;
-    };
-    if call_children.next().as_ref() != Some(arg_list) || call_children.next().is_some() {
-        return false;
-    }
-    let Some(ident) = callee.first_token().filter(|t| t.kind() == SyntaxKind::IDENT) else {
-        return false;
-    };
+    let ident = callee.first_token().filter(|t| t.kind() == SyntaxKind::IDENT)?;
     let name = ident.text();
     if !(name.eq_ignore_ascii_case("format") || name.fold_lower() == "формат") {
-        return false;
+        return None;
     }
 
     let mut slot = 0usize;
-    let mut target_slot = None;
-    for elem in active_children_with_tokens(arg_list) {
+    let mut mask_arg: Option<SyntaxNode> = None;
+    for elem in active_children_with_tokens(&arg_list) {
         match elem.kind() {
             SyntaxKind::L_PAREN
             | SyntaxKind::R_PAREN
@@ -310,16 +283,55 @@ fn is_format_second_arg(arg_list: &SyntaxNode, arg_node: &SyntaxNode) -> bool {
             | SyntaxKind::NEWLINE
             | SyntaxKind::COMMENT => continue,
             SyntaxKind::COMMA => slot += 1,
-            _ => {
-                if elem.as_node() == Some(arg_node) {
-                    target_slot = Some(slot);
-                } else if slot >= 2 {
-                    return false;
+            _ => match slot {
+                0 => {}
+                1 => {
+                    if mask_arg.is_some() {
+                        return None;
+                    }
+                    mask_arg = elem.into_node();
+                    mask_arg.as_ref()?;
                 }
-            }
+                _ => return None,
+            },
         }
     }
-    target_slot == Some(1)
+    mask_arg
+}
+
+/// Top-down iterative walk over a `Format` mask argument: each node in a long `+` chain
+/// is visited once (O(n), no stack recursion), stopping at nested calls, indexes, and
+/// ternary conditions.
+fn collect_format_mask_literals(root: SyntaxNode, exempt: &mut HashSet<TextRange>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            SyntaxKind::LITERAL => {
+                exempt.insert(node.text_range());
+            }
+            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => {
+                stack.extend(active_children(&node));
+            }
+            SyntaxKind::BINARY_EXPR => {
+                if active_children_with_tokens(&node).any(|elem| elem.kind() == SyntaxKind::PLUS) {
+                    stack.extend(active_children(&node));
+                }
+            }
+            SyntaxKind::TERNARY_EXPR => {
+                let mut commas = 0usize;
+                for elem in active_children_with_tokens(&node) {
+                    if elem.kind() == SyntaxKind::COMMA {
+                        commas += 1;
+                    } else if matches!(commas, 1 | 2) {
+                        if let Some(child) = elem.into_node() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_excluded_call_argument(literal: &SyntaxNode, excluded: &[String]) -> bool {
@@ -498,43 +510,45 @@ mod tests {
     #[test]
     fn format_masks_handle_trailing_comma_concat_ternary_and_raise() {
         let code = r#"Процедура Печать(Флаг, Код, Точность)
-	А = Формат(1, "ЧГ=0",);
-	Б = Формат(2, "ЧГ=0",);
-	В = Формат(3, "ЧГ=0",);
-	Г = Формат(1, "ЧДЦ=" + Точность + "; ЧН=0");
-	Д = Формат(2, "ЧДЦ=" + Точность + "; ЧН=0");
-	Е = Формат(3, "ЧДЦ=" + Точность + "; ЧН=0");
-	Ж = Формат(1, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
-	З = Формат(2, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
-	И = Формат(3, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
-	К = "ЧЛЦ=2";
-	Л = "ЧЛЦ=2";
+	Рез1 = Формат(1, "ЧГ=0",);
+	Рез2 = Формат(2, "ЧГ=0",);
+	Рез3 = Формат(3, "ЧГ=0",);
+	Рез4 = Формат(1, "ЧДЦ=" + Точность + "; ЧН=0");
+	Рез5 = Формат(2, "ЧДЦ=" + Точность + "; ЧН=0");
+	Рез6 = Формат(3, "ЧДЦ=" + Точность + "; ЧН=0");
+	Рез7 = Формат(1, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	Рез8 = Формат(2, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	Рез9 = Формат(3, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	Рез10 = "ЧЛЦ=2";
+	Рез11 = "ЧЛЦ=2";
 	ВызватьИсключение("Сбой", , , Формат(Код, "ЧЛЦ=2"));
 КонецПроцедуры
 "#;
+        assert!(parser::parse(code).errors().is_empty());
         assert!(check_body_diagnostic(code, check_body).is_empty());
     }
 
     #[test]
     fn non_mask_positions_and_qualified_format_calls_still_count() {
         let code = r#"Процедура Печать(Объект, Маски, Режим)
-	А = Объект.Формат(1, "Квалиф");
-	Б = Объект.Формат(2, "Квалиф");
-	В = Объект.Формат(3, "Квалиф");
-	Г = Формат(1, Маски["Индекс"]);
-	Д = Формат(2, Маски["Индекс"]);
-	Е = Формат(3, Маски["Индекс"]);
-	Ж = Формат(1, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
-	З = Формат(2, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
-	И = Формат(3, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
-	К = Формат(1, СтрШаблон("Шаблон", 1));
-	Л = Формат(2, СтрШаблон("Шаблон", 2));
-	М = Формат(3, СтрШаблон("Шаблон", 3));
-	Н = Формат(1, "ТриАрг", "Третий");
-	О = Формат(2, "ТриАрг", "Третий");
-	П = Формат(3, "ТриАрг", "Третий");
+	Рез1 = Объект.Формат(1, "Квалиф");
+	Рез2 = Объект.Формат(2, "Квалиф");
+	Рез3 = Объект.Формат(3, "Квалиф");
+	Рез4 = Формат(1, Маски["Индекс"]);
+	Рез5 = Формат(2, Маски["Индекс"]);
+	Рез6 = Формат(3, Маски["Индекс"]);
+	Рез7 = Формат(1, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	Рез8 = Формат(2, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	Рез9 = Формат(3, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	Рез10 = Формат(1, СтрШаблон("Шаблон", 1));
+	Рез11 = Формат(2, СтрШаблон("Шаблон", 2));
+	Рез12 = Формат(3, СтрШаблон("Шаблон", 3));
+	Рез13 = Формат(1, "ТриАрг", "Третий");
+	Рез14 = Формат(2, "ТриАрг", "Третий");
+	Рез15 = Формат(3, "ТриАрг", "Третий");
 КонецПроцедуры
 "#;
+        assert!(parser::parse(code).errors().is_empty());
         let diagnostics = check_body_diagnostic(code, check_body);
         let texts: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(diagnostics.len(), 6, "{texts:?}");
@@ -545,6 +559,14 @@ mod tests {
                 "expected duplicate diagnostic for {expected}, got {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn long_concat_chain_inside_format_mask_is_linear() {
+        let chain = vec!["\"ЧГ=0;\""; 400].join(" + ");
+        let code = format!("Процедура Печать()\n\tСтр = Формат(1, {chain});\nКонецПроцедуры\n");
+        assert!(parser::parse(&code).errors().is_empty());
+        assert!(check_body_diagnostic(&code, check_body).is_empty());
     }
 
     #[test]
