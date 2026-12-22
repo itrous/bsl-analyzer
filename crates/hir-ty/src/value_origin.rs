@@ -33,8 +33,7 @@ use crate::body_flow::BodyFlow;
 use crate::call_resolution::{BuiltinCallableId, CallSignature, CandidateId};
 use crate::db::HirDatabase;
 use crate::infer::{
-    selected_signature, BareNameOrigin, CallArgBinding, CandidateCallBinding, ImplicitLocalInfo,
-    InferOwnerResult,
+    selected_signature, BareNameOrigin, CallArgBinding, CandidateCallBinding, InferOwnerResult,
 };
 use crate::possible_writes::Rebinding;
 
@@ -168,26 +167,13 @@ pub fn text_comparison_facts(
                 && enclosing[id.into_raw().into_u32() as usize]
                     .is_none_or(|stmt| !compilation.excluded.contains(&stmt))
         };
-        let mut walk = ValueOriginWalk::new(
-            db,
-            flow,
-            infer.call_arg_bindings(),
-            infer.expr_types(),
-            infer.implicit_locals(),
-        );
+        let mut walk =
+            ValueOriginWalk::new(db, flow, infer.call_arg_bindings(), infer.expr_types());
         walk.globals = Some(globals);
         walk.torn_methods = Some(&torn_methods);
         walk.text_infer = Some(infer);
         walk.enclosing = Some(&enclosing);
         walk.compilation = Some(&compilation);
-        walk.local_names.extend(
-            infer.text_flow().local_writes.iter().chain(&compilation.declared_writes).filter_map(
-                |&id| {
-                    let Expr::Path(name) = walk.body.expr(id) else { return None };
-                    Some(NormName::intern(name.as_str()))
-                },
-            ),
-        );
         walk.by_callee = walk.bindings.iter().map(|b| (b.call_expr, b)).collect();
         let mut facts = FxHashMap::default();
         for &operand in operands {
@@ -402,7 +388,6 @@ pub struct ValueOriginWalk<'a> {
     body: &'a Body,
     bindings: &'a [CallArgBinding],
     expr_types: &'a FxHashMap<ExprId, TypeId>,
-    implicit_locals: &'a FxHashMap<String, ImplicitLocalInfo>,
     reaching: Option<Option<Arc<ReachingDefsResult>>>,
     memo: FxHashMap<(ExprId, u32), Proof>,
     active: FxHashSet<ExprId>,
@@ -410,7 +395,6 @@ pub struct ValueOriginWalk<'a> {
     globals: Option<&'a FxHashSet<ExprId>>,
     torn_methods: Option<&'a FxHashSet<NormName>>,
     text_infer: Option<&'a InferOwnerResult>,
-    local_names: FxHashSet<NormName>,
     compilation: Option<&'a crate::infer::TextCompilation>,
     stmt_reads: Option<StatementReadIndex>,
     enclosing: Option<&'a [Option<StmtId>]>,
@@ -423,7 +407,6 @@ impl<'a> ValueOriginWalk<'a> {
         flow: &'a BodyFlow,
         bindings: &'a [CallArgBinding],
         expr_types: &'a FxHashMap<ExprId, TypeId>,
-        implicit_locals: &'a FxHashMap<String, ImplicitLocalInfo>,
     ) -> Self {
         Self {
             db,
@@ -431,7 +414,6 @@ impl<'a> ValueOriginWalk<'a> {
             body: flow.body(),
             bindings,
             expr_types,
-            implicit_locals,
             reaching: None,
             memo: FxHashMap::default(),
             active: FxHashSet::default(),
@@ -439,7 +421,6 @@ impl<'a> ValueOriginWalk<'a> {
             globals: None,
             torn_methods: None,
             text_infer: None,
-            local_names: FxHashSet::default(),
             compilation: None,
             stmt_reads: None,
             enclosing: None,
@@ -614,34 +595,21 @@ impl<'a> ValueOriginWalk<'a> {
             .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::TypeDescriptor))
     }
 
-    /// Whether the name is a local of this body, as type inference decides it: a binding
-    /// this body declares, or an implicit local inference admitted. "There is an assignment
-    /// to this name somewhere in the body" is a different question with a different answer:
-    /// a module variable assigned in one branch has such an assignment and is still not a
-    /// local, and a read on a path that does not pass that assignment is not a value this
-    /// body wrote.
-    fn is_local(&self, key: &str) -> bool {
-        if self.text_infer.is_some() {
-            return self.local_names.contains(&NormName::intern(key));
-        }
-        self.implicit_locals.contains_key(key)
-            || self
-                .body
-                .bindings_iter()
-                .any(|(_, binding)| binding.name.as_str().fold_lower() == key)
-    }
-
     fn walk_name(&mut self, expr: ExprId, name: &str, depth: u32) -> Proof {
         // A missing arm can hide a write, but the remaining graph can still
         // rule out direct comparisons behind an unconditional exit.
         if self.compilation.is_some() && self.body.has_torn_conditionals() {
             return Proof::OPAQUE;
         }
-        let key = name.fold_lower();
         // A module variable or a global is not a value this body wrote: stating "every value
         // here is a type name's text" about it is false for want of any such write, which is
-        // a proven negative, not an unseen set.
-        if !self.is_local(&key) {
+        // a proven negative, not an unseen set. Locality is inference's own answer, not a
+        // copy of its criterion.
+        let local = self
+            .text_infer
+            .zip(self.compilation)
+            .is_some_and(|(infer, compilation)| infer.owns_local_name(compilation, name));
+        if !local {
             return Proof::OTHER;
         }
         let Some(reaching) = self.reaching() else {
@@ -930,15 +898,18 @@ pub fn value_origin_of(
             let method = MethodId { module: ModuleId::new(file_id), local_id };
             let input = MethodIdInput::new(db, method);
             let flow = BodyFlow::for_method(db, input, db.method_body_ref(input));
-            let infer = db.infer_method_ref(input);
-            ValueOriginWalk::new(
-                db,
-                &flow,
-                &infer.call_arg_bindings,
-                &infer.expr_types,
-                &infer.implicit_locals,
-            )
-            .value_origin_on_every_path(expr)
+            let infer = InferOwnerResult::Method(db.infer_method_ref(input).clone());
+            let compilation = infer
+                .text_flow()
+                .compilations(flow.body(), infer.owner())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| infer.text_flow().unscoped_compilation(flow.body()));
+            let mut walk =
+                ValueOriginWalk::new(db, &flow, infer.call_arg_bindings(), infer.expr_types());
+            walk.text_infer = Some(&infer);
+            walk.compilation = Some(&compilation);
+            walk.value_origin_on_every_path(expr)
         }
         DefWithBodyId::ModuleCode => {
             let module_bodies = db.module_bodies_ref(ModuleId::new(file_id));
@@ -946,15 +917,18 @@ pub fn value_origin_of(
                 return ValueOrigin::Unproven(Unproven::OpaqueDefinition);
             };
             let flow = BodyFlow::for_module_code(db, file_id, body);
-            let infer = db.infer_module_code_ref(file_id);
-            ValueOriginWalk::new(
-                db,
-                &flow,
-                &infer.call_arg_bindings,
-                &infer.expr_types,
-                &infer.implicit_locals,
-            )
-            .value_origin_on_every_path(expr)
+            let infer = InferOwnerResult::ModuleCode(db.infer_module_code_ref(file_id).clone());
+            let compilation = infer
+                .text_flow()
+                .compilations(flow.body(), infer.owner())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| infer.text_flow().unscoped_compilation(flow.body()));
+            let mut walk =
+                ValueOriginWalk::new(db, &flow, infer.call_arg_bindings(), infer.expr_types());
+            walk.text_infer = Some(&infer);
+            walk.compilation = Some(&compilation);
+            walk.value_origin_on_every_path(expr)
         }
     }
 }

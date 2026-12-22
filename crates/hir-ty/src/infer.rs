@@ -1612,10 +1612,22 @@ pub(crate) struct TextCompilation {
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,
+    /// Names of local writes inference attributed to this body in this compilation.
+    local_names: FxHashSet<NormName>,
 }
 
 fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
     hir_def::module_interface::torn_method_names_query(db, base_db::FileIdInput::new(db, file))
+}
+
+fn local_write_names(body: &Body, writes: &FxHashSet<ExprId>) -> FxHashSet<NormName> {
+    writes
+        .iter()
+        .filter_map(|&id| match body.expr(id) {
+            Expr::Path(name) => Some(NormName::intern(name.as_str())),
+            _ => None,
+        })
+        .collect()
 }
 
 impl TextFlow {
@@ -1637,6 +1649,7 @@ impl TextFlow {
         if !body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::PreprocIf(_))) {
             return vec![TextCompilation {
                 environments: self.environments.unwrap_or_default(),
+                local_names: local_write_names(body, &self.local_writes),
                 ..Default::default()
             }];
         }
@@ -1699,11 +1712,26 @@ impl TextFlow {
                     }
                 }
             }
+            let mut local_names = local_write_names(body, &self.local_writes);
+            local_names.extend(local_write_names(body, &declared_writes));
             let mut environments = ModeMasks::default();
             environments[mode] = env;
-            result.push(TextCompilation { environments, choices, excluded, declared_writes });
+            result.push(TextCompilation {
+                environments,
+                choices,
+                excluded,
+                declared_writes,
+                local_names,
+            });
         }
         result
+    }
+
+    pub(crate) fn unscoped_compilation(&self, body: &Body) -> TextCompilation {
+        TextCompilation {
+            local_names: local_write_names(body, &self.local_writes),
+            ..Default::default()
+        }
     }
 
     // A user candidate identifies one declaration, not necessarily the one
@@ -2096,6 +2124,15 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => &r.implicit_locals,
             InferOwnerResult::ModuleCode(r) => &r.implicit_locals,
         }
+    }
+
+    /// Whether `name` is a local this body owns in `compilation`, by inference's own
+    /// criterion: an implicit local admitted by `assignment_can_declare_implicit_local`,
+    /// or a write inference attributed to a local of this body.
+    pub(crate) fn owns_local_name(&self, compilation: &TextCompilation, name: &str) -> bool {
+        let key = name.fold_lower();
+        self.implicit_locals().contains_key(&key)
+            || compilation.local_names.contains(&NormName::intern(&key))
     }
 
     pub fn binding_types(&self) -> &FxHashMap<BindingId, TypeId> {
