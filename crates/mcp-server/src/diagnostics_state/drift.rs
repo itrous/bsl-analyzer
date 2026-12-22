@@ -120,17 +120,10 @@ impl DiagnosticsState {
         let path =
             if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
         if let Some(hub) = self.change_hub.as_ref() {
-            if hub.notify_path_changed(&path) {
-                self.force_rescan_after_drift();
-                return true;
-            }
-            return false;
+            return hub.notify_path_changed(&path);
         }
-        if self.inner.try_lock().is_none() {
-            self.force_rescan_after_drift();
-            return true;
-        }
-        self.notify_changed_path(&path)
+        self.force_rescan_after_drift();
+        true
     }
 
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {

@@ -287,7 +287,13 @@ impl View {
                 WorkspaceRead::Failed(message)
             };
         }
-        let Ok(snapshot) = self.disk.workspace_snapshot() else { return WorkspaceRead::Loading };
+        let Ok(snapshot) = self.disk.workspace_snapshot() else {
+            let path = self.client_path(path);
+            if self.permits_document(&path).unwrap_or(false) {
+                self.notify(&path);
+            }
+            return WorkspaceRead::Loading;
+        };
         let Some(opener) = snapshot.disk_file_opener() else { return WorkspaceRead::Busy };
         let path = self.client_path(path);
         let path = path.as_path();

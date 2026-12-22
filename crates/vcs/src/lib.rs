@@ -345,7 +345,16 @@ fn collect_file_changes(
             // Patch generation reads the working-tree file for this delta; wait for the
             // pause before asking for the next one so no new file is opened under it.
             if let Some(root) = pause_root {
-                stdx::read_gate::wait_until_open_tree(root, &|| false);
+                if stdx::read_gate::is_paused_tree(root)
+                    && stdx::read_gate::wait_until_open_tree(root, &|| false)
+                        == stdx::read_gate::Wait::Cancelled
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "workdir diff patch cancelled while waiting for source pause",
+                    )
+                    .into());
+                }
             }
             let mut ranges = Vec::new();
             if let Some(patch) =
