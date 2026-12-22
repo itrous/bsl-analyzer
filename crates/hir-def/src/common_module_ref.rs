@@ -648,64 +648,42 @@ impl FlowState {
 /// For any environment bit `b`, variable `V` holds module `M` after the join iff at least
 /// one branch covers `b` and every branch covering `b` binds `V` to `M`. Disjoint `#Если`
 /// arms therefore combine seamlessly, while overlapping runtime or unmodelled `#Если` arms
-/// intersect.
+/// intersect in a single pass without enumerating candidate modules across all branches.
 fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
-    if branches.is_empty() {
-        return FlowState::default();
-    }
-    if branches.len() == 1 {
-        let (env, state) = &branches[0];
-        let mut out = state.clone();
-        out.narrow(*env);
-        return out;
-    }
-
-    let mut candidate_vars: FxHashSet<NormName> = FxHashSet::default();
-    for (env, state) in branches {
-        if !env.is_dead() {
-            candidate_vars.extend(state.vars.keys().copied());
-        }
-    }
-
+    let mut seen_env = EnvScope::empty();
     let mut merged = FlowState::default();
-    for var in candidate_vars {
-        let mut modules: Vec<(NormName, Name)> = Vec::new();
-        for (env, state) in branches {
-            if env.is_dead() {
-                continue;
-            }
-            if let Some(binding) = state.vars.get(&var) {
-                for (key, name, _) in &binding.modules {
-                    if !modules.iter().any(|(k, _)| k == key) {
-                        modules.push((*key, name.clone()));
+    for (env, state) in branches {
+        if env.is_dead() {
+            continue;
+        }
+        let overlap = seen_env.intersect(*env);
+        let fresh = env.without(seen_env);
+        if !overlap.is_dead() && !merged.vars.is_empty() {
+            merged.vars.retain(|var, binding| {
+                match state.vars.get(var) {
+                    None => binding.kill(overlap),
+                    Some(rhs) => {
+                        binding.modules.retain_mut(|(key, _, e)| {
+                            let kept_overlap = e.intersect(overlap).intersect(rhs.env_for(*key));
+                            *e = e.without(overlap).union(kept_overlap);
+                            !e.is_dead()
+                        });
+                    }
+                }
+                !binding.is_empty()
+            });
+        }
+        if !fresh.is_dead() {
+            for (&var, rhs) in &state.vars {
+                for (_, name, e) in &rhs.modules {
+                    let slice = e.intersect(fresh);
+                    if !slice.is_dead() {
+                        merged.set_var(var, slice, name.clone());
                     }
                 }
             }
         }
-        let mut var_binding = VarEnvBinding::default();
-        for (key, name) in modules {
-            let mut any_has = EnvScope::empty();
-            let mut any_disagree = EnvScope::empty();
-            for (env, state) in branches {
-                if env.is_dead() {
-                    continue;
-                }
-                let has = state
-                    .vars
-                    .get(&var)
-                    .map_or(EnvScope::empty(), |b| b.env_for(key))
-                    .intersect(*env);
-                any_has = any_has.union(has);
-                any_disagree = any_disagree.union(env.without(has));
-            }
-            let agreed = any_has.without(any_disagree);
-            if !agreed.is_dead() {
-                var_binding.modules.push((key, name, agreed));
-            }
-        }
-        if !var_binding.is_empty() {
-            merged.vars.insert(var, var_binding);
-        }
+        seen_env = seen_env.union(*env);
     }
     merged
 }
@@ -928,6 +906,9 @@ impl<'a> FlowContext<'a> {
                     self.collect_expr_effects(*from, env, effects);
                     self.collect_expr_effects(*to, env, effects);
                     let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    if self.by_ref_params.contains(&key) {
+                        effects.kills_module_vars = effects.kills_module_vars.union(env);
+                    }
                     if self.candidates.contains(&key) {
                         effects.kill_var(key, env);
                     }
@@ -937,6 +918,9 @@ impl<'a> FlowContext<'a> {
                 Stmt::ForEach { var, collection, body: loop_body } => {
                     self.collect_expr_effects(*collection, env, effects);
                     let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    if self.by_ref_params.contains(&key) {
+                        effects.kills_module_vars = effects.kills_module_vars.union(env);
+                    }
                     if self.candidates.contains(&key) {
                         effects.kill_var(key, env);
                     }
@@ -948,10 +932,15 @@ impl<'a> FlowContext<'a> {
                     effects.merge_from(&sub);
                     self.collect_stmts_effects(except, env, effects);
                 }
-                Stmt::Return { value } | Stmt::Raise { value } => {
+                Stmt::Return { value } => {
                     if let Some(expr) = value {
                         self.collect_expr_effects(*expr, env, effects);
                     }
+                }
+                Stmt::Raise { .. } => {
+                    // `lower_raise_stmt` keeps only the first argument of multi-arg
+                    // `Raise(...)`; omitted arguments may mutate module or by-ref locals.
+                    effects.kills_all = effects.kills_all.union(env);
                 }
                 Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
                     self.collect_expr_effects(*event, env, effects);
@@ -1304,6 +1293,9 @@ impl<'a> FlowContext<'a> {
                         self.walk_expr(*from, live_env, state);
                         self.walk_expr(*to, live_env, state);
                         let var_key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                        if self.by_ref_params.contains(&var_key) {
+                            state.kill_module_vars(live_env, self.module_var_scopes);
+                        }
                         state.kill_var(var_key, live_env);
                         let body_effects = self.compound_effects(stmt_idx, loop_body, live_env);
                         body_effects.apply(state, live_env, self.module_var_scopes);
@@ -1327,6 +1319,9 @@ impl<'a> FlowContext<'a> {
                     if !live_env.is_dead() {
                         self.walk_expr(*collection, live_env, state);
                         let var_key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                        if self.by_ref_params.contains(&var_key) {
+                            state.kill_module_vars(live_env, self.module_var_scopes);
+                        }
                         state.kill_var(var_key, live_env);
                         let body_effects = self.compound_effects(stmt_idx, loop_body, live_env);
                         body_effects.apply(state, live_env, self.module_var_scopes);
@@ -1977,5 +1972,49 @@ mod tests {
              EndProcedure",
         );
         assert_eq!(local_survives, vec![("Audit".to_string(), "Save".to_string())]);
+    }
+
+    #[test]
+    fn by_ref_loop_iterator_and_multi_arg_raise_invalidate_bindings() {
+        // `For Each P In Items` where `P` is a by-ref parameter can overwrite `Var M`.
+        let by_ref_loop = resolved_call_receivers(
+            "Var M;\n\
+             Procedure Run(P, Val Items)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 For Each P In Items Do\n\
+                     Break;\n\
+                 EndDo;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+        );
+        assert!(by_ref_loop.is_empty(), "by-ref ForEach iterator must kill Var M: {by_ref_loop:?}");
+
+        // Multi-argument `Raise(...)` drops args 2..N in HIR, so `except` must not keep `M`.
+        let raise_in_try = resolved_call_receivers(
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n\
+                 Попытка\n\
+                     ВызватьИсключение(\"Сбой\", СменитьМодуль());\n\
+                 Исключение\n\
+                     М.Записать();\n\
+                 КонецПопытки;\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            raise_in_try.is_empty(),
+            "Raise inside Try must invalidate bindings entering Except: {raise_in_try:?}"
+        );
+
+        // Wide `If/ElsIf` dispatcher with distinct modules merges in linear time.
+        let mut wide = String::from("Procedure Run(K)\n");
+        for i in 0..1000 {
+            let kw = if i == 0 { "If" } else { "ElsIf" };
+            wide.push_str(&format!(
+                "{kw} K = {i} Then\n    M = Common.CommonModule(\"Module{i}\");\n"
+            ));
+        }
+        wide.push_str("EndIf;\nM.Save();\nEndProcedure\n");
+        assert!(resolved_call_receivers(&wide).is_empty());
     }
 }
