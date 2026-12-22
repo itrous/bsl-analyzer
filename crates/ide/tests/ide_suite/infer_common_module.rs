@@ -67,8 +67,10 @@ fn by_name_call_types_variable_as_common_module() {
 
 #[test]
 fn english_by_name_call_types_variable_as_common_module() {
-    let fixture = r#"
-//- /CommonModules/Common/Ext/Module.bsl
+    for owner in ["Common", "CommonUse"] {
+        let fixture = format!(
+            r#"
+//- /CommonModules/{owner}/Ext/Module.bsl
 Function CommonModule(Name) Export
     Return Name;
 EndFunction
@@ -79,16 +81,72 @@ EndProcedure
 
 //- /test.bsl
 Procedure Test()
-    M = Common.CommonModule("FirstModule");
+    M = {owner}.CommonModule("FirstModule");
+EndProcedure
+"#
+        );
+        let (db, file_id) = setup(&fixture);
+        let ty = var_ty(&db, file_id, "m");
+        assert!(
+            matches!(db.lookup_type(ty), TypeKind::CommonModule(facet) if facet.name == "FirstModule"),
+            "{owner}: expected CommonModule(FirstModule), got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn same_method_name_in_another_module_is_not_narrowed() {
+    let fixture = r#"
+//- /CommonModules/Warehouse/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Warehouse.CommonModule("FirstModule");
 EndProcedure
 "#;
     let (db, file_id) = setup(fixture);
-    let ty = var_ty(&db, file_id, "m");
-    assert!(
-        matches!(db.lookup_type(ty), TypeKind::CommonModule(facet) if facet.name == "FirstModule"),
-        "expected CommonModule(FirstModule), got {:?}",
-        db.lookup_type(ty)
-    );
+    if let Some(ty) = var_ty_opt(&db, file_id, "m") {
+        assert!(
+            !matches!(db.lookup_type(ty), TypeKind::CommonModule(_)),
+            "Warehouse is not a library accessor owner, got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn cross_language_accessor_pair_is_not_narrowed() {
+    let fixture = r#"
+//- /CommonModules/ОбщегоНазначения/Ext/Module.bsl
+Функция CommonModule(Имя) Экспорт
+    Возврат Имя;
+КонецФункции
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = ОбщегоНазначения.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    if let Some(ty) = var_ty_opt(&db, file_id, "m") {
+        assert!(
+            !matches!(db.lookup_type(ty), TypeKind::CommonModule(_)),
+            "cross-language pair must not narrow, got {:?}",
+            db.lookup_type(ty)
+        );
+    }
 }
 
 #[test]

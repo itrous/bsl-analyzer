@@ -976,6 +976,9 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
+    let module_var_names: FxHashSet<NormName> =
+        module_bodies.module_vars().iter().map(|var| NormName::intern(&var.name)).collect();
+
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
         extract_from_body(
@@ -983,6 +986,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
+            &module_var_names,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1006,6 +1010,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
+            &module_var_names,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1195,6 +1200,7 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
+    module_var_names: &FxHashSet<NormName>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -1215,7 +1221,8 @@ fn extract_from_body(
     if body.is_lowering_incomplete() {
         *binds_computed_callback = true;
     }
-    let common_bindings = crate::common_module_ref::common_module_var_bindings(body);
+    let common_bindings =
+        crate::common_module_ref::common_module_var_bindings_with_shadows(body, module_var_names);
     let mut alias_resolver = None;
     let mut resolver_initialized = false;
     let mut dynamic_candidates = Vec::new();
@@ -3602,18 +3609,41 @@ mod tests {
 
     #[test]
     fn common_module_via_english_accessor_resolves_to_named_module() {
-        let summary = parse_and_extract(
-            "Procedure Caller()\n    Files = Common.CommonModule(\"FileOperations\");\n    Files.Save();\nEndProcedure\n",
-        );
-        assert!(
-            summary.call_edges.iter().any(|e| matches!(
-                &e.target,
-                CallTarget::QualifiedModule { module_name, method_name }
-                    if module_name.as_str() == "FileOperations" && method_name.as_str() == "Save"
-            )),
-            "the receiver must be the named module, not the variable: {:?}",
-            summary.call_edges
-        );
+        for owner in ["Common", "CommonClient", "CommonUse", "CommonUseClient"] {
+            let summary = parse_and_extract(&format!(
+                "Procedure Caller()\n    Files = {owner}.CommonModule(\"FileOperations\");\n    Files.Save();\nEndProcedure\n",
+            ));
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "FileOperations" && method_name.as_str() == "Save"
+                )),
+                "{owner}: the receiver must be the named module, not the variable: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn shadowed_english_owner_does_not_fabricate_module_edge() {
+        for src in [
+            "Procedure Caller()\n    Common = CommonClient.CommonModule(\"Warehouse\");\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+            "Var Common;\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\nCommon = Warehouse;\n",
+            "Procedure Run()\n    Common[0] = 1;\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+            "Procedure ResetTarget(X)\n    X = New Array;\nEndProcedure\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    ResetTarget(M);\n    M.Save();\nEndProcedure\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Utilities" && method_name.as_str() == "Save"
+                )),
+                "unexpected Utilities.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
     }
 
     #[test]
