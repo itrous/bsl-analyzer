@@ -1033,6 +1033,18 @@ fn public_walk_constructor_resolves_locals_from_the_inference_result() {
     Итог = ΟΣ;
 КонецПроцедуры
 ",
+        "Процедура П(О)
+    ος = 1;
+    ΟΣ = Строка(ТипЗнч(О));
+    Итог = ΟΣ;
+КонецПроцедуры
+",
+        "Процедура П(О)
+    ΟΣ = 1;
+    ος = Строка(ТипЗнч(О));
+    Итог = ος;
+КонецПроцедуры
+",
     ] {
         let (db, file_id) = setup(src);
         let mid = method(&db, file_id, "П");
@@ -1066,4 +1078,66 @@ fn a_by_reference_parameter_is_not_a_private_local() {
 КонецПроцедуры
 ";
     assert_ne!(origin(src), TEXT);
+    let (db, file_id) = setup(src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let infer = db.infer_method_ref(input);
+    let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+    let read = assigned_value(body, "Итог");
+    let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+        &db,
+        &flow,
+        &infer.call_arg_bindings,
+        &infer.expr_types,
+        &infer.implicit_locals,
+    );
+    assert_ne!(walk.value_origin_on_every_path(read), TEXT);
+}
+
+#[test]
+fn a_remote_server_reference_call_is_proven_rewritten() {
+    let src = "&НаСервере
+Процедура Сменить(Арг)
+    Арг = 1;
+КонецПроцедуры
+&НаКлиенте
+Процедура П(О)
+    Перем Имя;
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя);
+    Итог = Имя;
+КонецПроцедуры
+";
+    let (db, file_id) = setup_at("CommonForms/Форма/Ext/Form/Module.bsl", src);
+    let mid = method(&db, file_id, "П");
+    let input = MethodIdInput::new(&db, mid);
+    let body = db.method_body_ref(input);
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        ValueOrigin::Unproven(Unproven::Rewritten)
+    );
+}
+
+#[test]
+fn a_type_rejected_call_keeps_the_argument_passing_direction() {
+    let src = "// Параметры:
+//  Арг - Строка - результат
+//  Код - Число - код
+Процедура Сменить(Арг, Знач Код) Экспорт
+    Арг = 1;
+КонецПроцедуры
+Процедура П(О)
+    Имя = Строка(ТипЗнч(О));
+    Сменить(Имя, Новый Массив);
+    Итог = Имя;
+КонецПроцедуры
+";
+    assert_eq!(origin(src), ValueOrigin::Unproven(Unproven::Rewritten));
 }
