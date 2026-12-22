@@ -102,7 +102,7 @@
 `list_platform` имеет версию `1`; `status` обоих профилей имеет версию `4` и форму
 `{action:"status",schema_version:"4",profile,state,indexing}` с необязательными
 `semantic_failure` и `embedding_profile`; профиль содержит `wire_model`, `storage_identity`
-и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.8`; профиль `lite` добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
+и `dimension`. `state` — `ready|loading|busy|failed`. Машинный контракт имеет версию `3.9`; профиль `lite` (с `3.8`) добавляет `bsl-analyzer://platform-help` с провенансом активной справки и не строит проектный кеш/граф/индекс кода. `metadata` live object возвращает `schema_version="2"`
 с `completeness` и `truncated`; live `tree` и `object` учитывают общий `max_output_tokens`.
 Оба live-ответа дополнительно возвращают `query_schema_readiness="not_checked"`
 в конверте версии `2`, включая ответы с усечением. Полнота карточки описывает
@@ -1532,7 +1532,7 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.7` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.8` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
 `9` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;
@@ -1605,6 +1605,6 @@ fingerprint, подходящий model/dimension и свежий cache (TTL 60 
 coverage/identity — соответствующий unknown. Graph stale — waiting/stale_generation,
 reload — running; ошибки и terminal outcomes сохраняются до нового запуска.
 
-Strict consumers квалифицируют `3.7` перед своим развёртыванием. Rollback — предыдущий
+Strict consumers квалифицируют `3.8` перед своим развёртыванием. Rollback — предыдущий
 квалифицированный binary и соответствующий contract, без конвертации индекса.
 Отсутствие `indexing` у старого контракта означает недоступную telemetry, не готовность.

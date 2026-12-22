@@ -23,12 +23,28 @@ pub use locale::{Locale, UnknownLocale};
 pub use queries::{
     decode_disk_bytes, defer_reads_on_pause, defer_reads_on_pause_for, file_text_query,
     file_text_unmemoized, method_regions_query, parse_query, read_disk_revision,
-    read_disk_revision_aliased, read_disk_text, read_disk_text_aliased, read_disk_text_cancellable,
-    read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query, resolve_vfs_path_query,
-    set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
+    read_disk_revision_aliased, read_disk_revision_with, read_disk_text, read_disk_text_aliased,
+    read_disk_text_cancellable, read_disk_text_unless_paused_aliased, resolve_vfs_path_ci_query,
+    resolve_vfs_path_query, set_parse_lru_sweep_mode, DeferReadsOnPauseGuard,
 };
 pub use scope::AnalysisScope;
 pub use stdx::read_gate::{with_thread_path_aliases, PathAliasGuard};
+
+/// A storage's immutable authority for opening a saved source or metadata file.
+pub trait DiskFileOpener: Send + Sync {
+    /// Verify that the pinned source directories still back their admitted locations.
+    fn validate_binding(&self) -> std::io::Result<()>;
+    /// Open the admitted file; a changed binding must fail before reading its bytes.
+    fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File>;
+    /// Open the admitted file unless a source pause is currently active.
+    fn open_unless_paused(&self, path: &std::path::Path) -> std::io::Result<Option<std::fs::File>>;
+    /// Open the admitted file, waiting for any active source pause until `cancelled` fires.
+    fn open_until(
+        &self,
+        path: &std::path::Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<std::fs::File>>;
+}
 
 /// Frozen file inputs used by immutable batch databases that lazily read files
 /// outside their current lowering batch.
@@ -200,6 +216,11 @@ impl FrozenFileContentSnapshot {
 
 #[salsa::db]
 pub trait SourceDatabase: salsa::Database {
+    /// An independent view may confine lazy disk reads to its admitted roots.
+    fn disk_file_opener(&self) -> Option<&Arc<dyn DiskFileOpener>> {
+        None
+    }
+
     fn file_text_input(&self, file_id: FileId) -> FileTextInput;
 
     fn try_file_text_input(&self, file_id: FileId) -> Option<FileTextInput>;

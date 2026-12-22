@@ -25,6 +25,7 @@ mod token_policy;
 mod vector_persist;
 mod workspace_overlay;
 mod workspace_roots;
+pub mod worktree;
 
 pub use baseline_runtime::BaselineOverlaySearchService;
 pub use code_chunk::{Chunk, ChunkKind, Chunker};

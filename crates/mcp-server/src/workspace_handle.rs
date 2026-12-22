@@ -69,6 +69,70 @@ impl WorkspaceHandle {
         Self { diagnostics, _lease: lease }
     }
 
+    /// Whether this handle serves a session with replacement extension roots.
+    pub fn is_worktree(&self) -> bool {
+        self.diagnostics.worktree.is_some()
+    }
+
+    /// Reserve a new immutable document revision, or the database for a private editor seed.
+    /// Failing admission invalidates just this editor connection.
+    pub fn reserve_editor(
+        &self,
+        bytes: usize,
+    ) -> std::io::Result<Option<crate::worktree::EditorReservation>> {
+        self.diagnostics
+            .worktree
+            .as_ref()
+            .map(|view| view.reserve_editor(bytes).inspect_err(|_| view.fail_editor_capacity()))
+            .transpose()
+    }
+
+    /// Build a worktree editor storage under the daemon's heavy-work permit. Acquire
+    /// the disk read after the permit so a writer can always drain its existing readers.
+    pub fn prepare_worktree_editor_seed(
+        &self,
+        disk_epoch: u64,
+        stopped: impl Fn() -> bool,
+    ) -> Option<ide_host_core::EditorView> {
+        let view = self.diagnostics.worktree.as_ref()?;
+        if !matches!(self.readiness(), WorkspaceReadiness::Ready { .. }) {
+            return None;
+        }
+        let _permit = view.acquire_editor_seed(&stopped).ok()?;
+        let read = self.disk_gate().try_read().ok()?;
+        if read.epoch() != disk_epoch || stopped() {
+            return None;
+        }
+        let bytes = ide_host_core::WorktreeBackend::storage_estimate(&self.catalog());
+        let charge = std::sync::Mutex::new(self.reserve_editor(bytes).ok()??);
+        let WorkspaceRead::Ready(snapshot) = self.snapshot() else { return None };
+        let weak = Arc::downgrade(view);
+        let resize = Arc::new(move |bytes| {
+            charge.lock().unwrap_or_else(|e| e.into_inner()).resize(bytes).inspect_err(|_| {
+                if let Some(view) = weak.upgrade() {
+                    view.fail_editor_capacity();
+                }
+            })
+        });
+        ide_host_core::EditorView::prepare_charged(snapshot, Some(resize), || {
+            stopped() || !read.is_current()
+        })
+    }
+
+    /// Check the admitted bindings even when the editor already has cached results.
+    pub fn validate_worktree_read(&self) -> Result<(), String> {
+        if let Some(alias) = &self.diagnostics.worktree_alias {
+            return alias.validate();
+        }
+        self.diagnostics.worktree.as_ref().map_or(Ok(()), |view| view.validate_read())
+    }
+
+    /// Whether this document may use the session's disk. A client-named buffer
+    /// outside this scope can only contribute its private, detached editor text.
+    pub fn permits_worktree_document(&self, path: &std::path::Path) -> Result<bool, String> {
+        self.diagnostics.worktree.as_ref().map_or(Ok(true), |view| view.permits_document(path))
+    }
+
     /// The canonical path interner is available before the owner is ready.
     pub fn catalog(&self) -> WorkspaceCatalog {
         self.diagnostics.catalog.clone()
@@ -79,7 +143,34 @@ impl WorkspaceHandle {
         self.diagnostics.disk_gate.clone()
     }
 
+    pub(crate) fn try_ready_generation(&self) -> Option<u64> {
+        self.diagnostics.try_ready_generation()
+    }
+
+    fn worktree_failure(&self) -> Option<String> {
+        self.diagnostics.worktree.as_ref().and_then(|view| view.failure())
+    }
+
+    fn read<T>(
+        &self,
+        query: impl FnOnce(&DiagnosticsState) -> Result<T, DiagnosticsStatus>,
+    ) -> WorkspaceRead<T> {
+        if let Some(message) = self.worktree_failure() {
+            return WorkspaceRead::Failed(message);
+        }
+        query(&self.diagnostics).map_or_else(read_error, WorkspaceRead::Ready)
+    }
+
+    /// The current owner state, including terminal session failures awaiting cleanup.
     pub fn readiness(&self) -> WorkspaceReadiness {
+        if let Some(message) = self.worktree_failure() {
+            return WorkspaceReadiness::Failed(message);
+        }
+        if let Some(alias) = &self.diagnostics.worktree_alias {
+            if let Err(message) = alias.validate() {
+                return WorkspaceReadiness::Failed(message);
+            }
+        }
         if let Some((generation, error)) = self.diagnostics.invalid_configuration() {
             return WorkspaceReadiness::Frozen { generation, error };
         }
@@ -100,7 +191,7 @@ impl WorkspaceHandle {
 
     /// A storage-neutral, immutable view of the currently published disk owner.
     pub fn snapshot(&self) -> WorkspaceRead<WorkspaceSnapshot> {
-        self.diagnostics.workspace_snapshot().map_or_else(read_error, WorkspaceRead::Ready)
+        self.read(DiagnosticsState::workspace_snapshot)
     }
 
     /// Rescan terminal disk state while the caller retains exclusive filesystem ownership.
@@ -133,10 +224,14 @@ impl WorkspaceHandle {
         self.diagnostics.notify_changed_path(path)
     }
 
+    pub(crate) fn notify_changed_path_nonblocking(&self, path: &std::path::Path) -> bool {
+        self.diagnostics.notify_changed_path_nonblocking(path)
+    }
+
     /// The bootstrap-validated project, available during loading. Once the resident is
     /// ready this returns the project accepted with that resident generation.
     pub fn project(&self) -> WorkspaceRead<project_model::Project> {
-        self.diagnostics.workspace_project().map_or_else(read_error, WorkspaceRead::Ready)
+        self.read(DiagnosticsState::workspace_project)
     }
 
     /// The validated `[source].exclude` set, available before the disk seed finishes.
@@ -147,14 +242,15 @@ impl WorkspaceHandle {
     /// Return bounded source changes since `generation`, or a full seed when the
     /// journal no longer covers that point.
     pub fn catch_up(&self, generation: u64) -> WorkspaceRead<CatchUp> {
-        self.diagnostics
-            .workspace_catch_up(generation)
-            .map_or_else(read_error, WorkspaceRead::Ready)
+        self.read(|state| state.workspace_catch_up(generation))
     }
 
     /// Clone the current disk `Analysis` under the resident lock. The lock is released
     /// before this method returns; the caller owns the clone only for that request.
     pub fn request_analysis(&self) -> WorkspaceRead<ide::Analysis> {
+        if let Some(message) = self.worktree_failure() {
+            return WorkspaceRead::Failed(message);
+        }
         if self.diagnostics.disk_gate.is_frozen() {
             if self.diagnostics.disk_gate.recovery_required() {
                 return WorkspaceRead::Failed(

@@ -520,6 +520,7 @@ pub struct SharedState {
 /// `Debug` or serialization implementation: credentials stay in memory and never enter
 /// a workspace identity or broker launch envelope.
 pub struct SessionConfig {
+    worktree: Option<crate::worktree::Ticket>,
     enabled_tools: Vec<String>,
     onec_client: Option<OnecClient>,
     onec_connections: BTreeMap<String, OnecConnection>,
@@ -529,6 +530,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            worktree: None,
             enabled_tools: Vec::new(),
             onec_client: None,
             onec_connections: BTreeMap::new(),
@@ -538,6 +540,11 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// Transfer the reservation for this connection to its personal workspace.
+    pub fn set_worktree(&mut self, ticket: Option<crate::worktree::Ticket>) {
+        self.worktree = ticket;
+    }
+
     pub fn enable_tool(&mut self, name: impl Into<String>) {
         self.enabled_tools.push(name.into());
     }
@@ -672,6 +679,10 @@ impl SharedState {
         self.owners.set_backend_identity_check(Arc::new(check))
     }
 
+    pub(crate) fn worktree_owners(&self) -> OwnerStop {
+        self.owners.clone()
+    }
+
     /// Start graph/search consumers when an MCP workspace session first attaches.
     /// LSP-only users keep the disk owner and shared change hub without indexing.
     pub fn ensure_workspace_services(&self) {
@@ -689,6 +700,10 @@ impl SharedState {
         state.onec_client = config.onec_client;
         state.onec_connections = config.onec_connections;
         state.debug_session = config.debug_session;
+        if let Some(ticket) = config.worktree {
+            state.diagnostics = self.start_worktree(ticket, true);
+            state.tasks = rmcp::task_manager::TaskManager::new();
+        }
         state
     }
 
@@ -1411,7 +1426,6 @@ impl SharedState {
         self.workspace_search_mode.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn workspace_lease(&self) -> &crate::workspace_lease::WorkspaceLease {
         &self.workspace_lease
     }

@@ -114,7 +114,22 @@ impl DiagnosticsState {
         })
     }
 
+    /// Deliver a path hint to this shared owner without ever blocking on `self.inner`.
+    pub(crate) fn notify_changed_path_nonblocking(&self, requested: &Path) -> bool {
+        let Some(root) = self.workspace_root.as_deref() else { return false };
+        let path =
+            if requested.is_absolute() { requested.to_path_buf() } else { root.join(requested) };
+        if let Some(hub) = self.change_hub.as_ref() {
+            return hub.notify_path_changed(&path);
+        }
+        self.force_rescan_after_drift();
+        true
+    }
+
     pub(crate) fn notify_changed_path(&self, requested: &Path) -> bool {
+        if let Some(view) = &self.worktree {
+            return view.notify(requested);
+        }
         let Ok(_disk_read) = self.disk_gate.try_read() else { return false };
         let root = self.workspace_root.clone();
         let path = root.as_ref().map(|root| {
@@ -177,6 +192,9 @@ impl DiagnosticsState {
         requested: &Path,
     ) -> crate::workspace_handle::WorkspaceRead<ide_host_core::WorkspaceSnapshot> {
         use crate::workspace_handle::WorkspaceRead;
+        if let Some(view) = &self.worktree {
+            return view.refresh(requested);
+        }
 
         let Ok(_disk_read) = self.disk_gate.try_read() else { return WorkspaceRead::Busy };
 
@@ -536,6 +554,14 @@ impl DiagnosticsState {
     }
 
     pub(super) fn poll_drift(&self) {
+        if self.worktree.is_some() {
+            // The session has one publisher for the owner journal and replacement events;
+            // git refs still move without file events and must refresh this resident's scope.
+            if let Some(root) = self.workspace_root.clone() {
+                self.check_scope_ref_drift(&root);
+            }
+            return;
+        }
         let Ok(_disk_read) = self.disk_gate.try_read() else { return };
         if self.freeze_if_invalid_or_frozen() {
             return;
@@ -599,6 +625,10 @@ impl DiagnosticsState {
     /// one file and asked for it by name pays for that file alone, and telling it for another
     /// window that the bytes cannot be read would answer about a state that has ended.
     pub(super) fn retry_hole_named(&self, key: &str) {
+        if let Some(view) = &self.worktree {
+            view.retry_unread(Path::new(key));
+            return;
+        }
         {
             // Paced per file, for the reason the sweep is paced at all: a read is the WHOLE
             // file, taken under the resident's write lock, and a file that stays unreadable
@@ -1542,7 +1572,9 @@ impl DiagnosticsState {
             return;
         }
         self.mark_pending_rescope(root, base, expected_generation);
-        let (scope, identity) = super::resident::build_scope(root, base);
+        let Some((scope, identity)) = super::resident::try_build_scope(root, base) else {
+            return;
+        };
         let mut inner = lock_inner(&self.inner);
         if inner.reload == ReloadState::Running || inner.invalid_configuration.is_some() {
             return;
@@ -1659,6 +1691,10 @@ impl DiagnosticsState {
     /// leaves the read exactly as blind as it was — see
     /// [`ResidentSession::read_retrying_a_stale_miss`](super::session::ResidentSession::read_retrying_a_stale_miss).
     pub(crate) fn force_rescan(&self) -> Option<Duration> {
+        if let Some(view) = &self.worktree {
+            view.rescan();
+            return None;
+        }
         #[cfg(test)]
         self.forced_rescans.fetch_add(1, Ordering::SeqCst);
         let mut cache = lock_recover(&self.scan);
@@ -1688,6 +1724,10 @@ impl DiagnosticsState {
     /// is gone. A declined force would leave the retry exactly as blind as the read it
     /// replaces. One flag, so simultaneous drifts merge into one walk per poll.
     pub(crate) fn force_rescan_after_drift(&self) {
+        if let Some(view) = &self.worktree {
+            view.rescan();
+            return;
+        }
         #[cfg(test)]
         self.forced_rescans.fetch_add(1, Ordering::SeqCst);
         self.invalidate_scan_cache();

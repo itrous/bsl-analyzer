@@ -36,7 +36,7 @@ use crate::{McpProfile, McpServer};
 /// Consumers should require an exact major and a minimum minor. Bump this by hand in the
 /// same commit that changes the surface; the snapshot test over [`document`] puts the
 /// version field next to the change in the diff.
-pub const CONTRACT_VERSION: &str = "3.8";
+pub const CONTRACT_VERSION: &str = "3.9";
 
 /// URI of the MCP resource carrying [`document`].
 pub const CONTRACT_URI: &str = "bsl-analyzer://contract";
@@ -369,7 +369,21 @@ pub fn mcp_surface() -> Value {
 /// additive on purpose — folding opt-in tools into `tools` with a flag would change the
 /// meaning of a field consumers already read as "what I will get", which is a major bump.
 fn profile_surface(profile: McpProfile) -> Value {
-    let router = McpServer::profile_router(profile);
+    session_surface(profile, false)
+}
+
+pub(crate) fn worktree_document() -> Value {
+    let mut doc = document();
+    doc["mcp"]["profiles"][McpProfile::Workspace.as_str()] =
+        session_surface(McpProfile::Workspace, true);
+    doc
+}
+
+fn session_surface(profile: McpProfile, worktree: bool) -> Value {
+    let mut router = McpServer::profile_router(profile);
+    if worktree {
+        crate::worktree::schema::configure(&mut router);
+    }
     let listed = router.list_all();
     let entries = |default_enabled: bool| -> Vec<Value> {
         tools_of(profile)
@@ -384,6 +398,11 @@ fn profile_surface(profile: McpProfile) -> Value {
                     entry.insert("note".into(), json!(note));
                 }
                 if let Some(version) = decl.output_schema_version {
+                    let version = if worktree {
+                        crate::worktree::schema::version(decl.name).unwrap_or(version)
+                    } else {
+                        version
+                    };
                     entry.insert("output_schema_version".into(), json!(version));
                     let output = listed_tool
                         .and_then(|tool| tool.output_schema.as_deref())
@@ -580,7 +599,7 @@ mod tests {
     #[test]
     fn indexing_discovery_contract() {
         use crate::indexing::{Indexing, Kind, State, Target};
-        assert_eq!(CONTRACT_VERSION, "3.8");
+        assert_eq!(CONTRACT_VERSION, "3.9");
         let indexing = serde_json::to_value(Indexing::single(Target::new(
             Kind::Reference,
             State::Ready,
@@ -1056,7 +1075,7 @@ mod tests {
         doc.insert("mcp".into(), mcp_surface());
         expect![[r#"
             {
-              "contract_version": "3.8",
+              "contract_version": "3.9",
               "mcp": {
                 "profiles": {
                   "lite": {

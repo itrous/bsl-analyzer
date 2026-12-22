@@ -315,6 +315,11 @@ impl SharedBackendKey {
         Ok(path)
     }
 
+    /// Directory selected for the shared socket and runtime log, without creating it.
+    pub fn runtime_directory() -> io::Result<PathBuf> {
+        Ok(runtime_socket_layout()?.dir)
+    }
+
     pub fn identity_fingerprint(&self) -> [u8; 32] {
         self.identity.digest()
     }
@@ -341,7 +346,7 @@ fn validate_shared_runtime_output(identity: &SharedBackendIdentity, path: &Path)
 }
 
 /// Private wire version. It deliberately differs from the legacy raw-MCP endpoint.
-pub const SHARED_PROTOCOL_VERSION: u16 = 1;
+pub const SHARED_PROTOCOL_VERSION: u16 = 2;
 
 /// Stable opaque identifier for this daemon process, shared by adapter and owner markers.
 pub fn process_epoch() -> u64 {

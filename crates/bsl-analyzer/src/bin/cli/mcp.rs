@@ -157,6 +157,13 @@ pub struct McpServeArgs {
     )]
     source_dir: Option<PathBuf>,
 
+    #[command(flatten)]
+    worktree: super::worktree::Extensions,
+
+    /// Authorize embedding saved changes for this session, counting every HTTP attempt and body byte.
+    #[arg(long = "worktree-vector-budget", value_name = "REQUESTS:BYTES", value_parser = super::worktree::vector_budget)]
+    worktree_vector_budget: Option<(u64, u64)>,
+
     /// Serve an opt-in tool of this profile, repeatable. Names come from the
     /// contract declaration (`opt_in_tools`), not from `tools/list` — an opt-in tool
     /// is absent from the served list until a launch asks for it. A name this profile
@@ -250,6 +257,10 @@ pub struct McpServeArgs {
 
 impl McpCommand {
     /// Whether this command owns a detached broker's logging and lifetime.
+    pub fn has_worktree(&self) -> bool {
+        matches!(self, Self::Serve(args) if !args.worktree.bindings.is_empty() || args.worktree_vector_budget.is_some())
+    }
+
     pub fn is_daemon(&self) -> bool {
         matches!(self, Self::Serve(args) if matches!(args.mode, Some(McpServeMode::Daemon)))
     }
@@ -799,6 +810,21 @@ fn validate_serve_args(args: &McpServeArgs) -> Result<Option<HttpServeOptions>, 
     // Ahead of the per-mode blocks below: a flag belonging to one mode has to be rejected in
     // every other mode, http included, and a check living inside one mode's block cannot do it.
     let mode = resolve_serve_mode(args.mode, profile_of(args.runtime_profile))?;
+    if !args.worktree.bindings.is_empty() {
+        if !matches!(args.runtime_profile, McpProfileCli::Workspace)
+            || !matches!(mode, McpServeMode::Broker | McpServeMode::BrokerRequired)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--worktree-extension requires --profile workspace with broker or broker-required",
+            ));
+        }
+    } else if args.worktree_vector_budget.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--worktree-vector-budget requires --worktree-extension",
+        ));
+    }
     if matches!(args.runtime_profile, McpProfileCli::Lite) && !matches!(mode, McpServeMode::Stdio) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -995,6 +1021,7 @@ fn daemon_command(
     cmd.arg("--cache-dir").arg(workspace_cache.declared_base());
     cmd.env(mcp_server::WORKSPACE_CACHE_SCOPE_ENV, workspace_cache.scope_stamp());
     cmd.env_remove(mcp_server::WORKSPACE_CACHE_BASE_ENV);
+    cmd.env_remove(super::worktree::EXTENSIONS_ENV);
     // The daemon's only source of truth for the patch is the absolute argv argument
     // below. An inherited variable would merge the file again under a path the proxy
     // did not key on, or keep a stale value after the operator unset it.
@@ -1136,6 +1163,7 @@ fn run_mcp_broker(
     let source = require_workspace_broker(profile, source_dir)?;
     let cache =
         workspace_cache.ok_or_else(|| io::Error::other("workspace broker requires cache"))?;
+    let worktree = args.worktree.resolve(&source, &cache, args.worktree_vector_budget)?;
     shared::prepare_platform_identity(&source)?;
     if let Err(error) =
         mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
@@ -1157,6 +1185,7 @@ fn run_mcp_broker(
         pool_max,
     );
     let context = shared::McpContext {
+        worktree,
         enable_tools: args.enable_tools.clone(),
         native: shared::NativeContext::from_caller(
             args.onec_url.clone(),
@@ -1165,7 +1194,7 @@ fn run_mcp_broker(
         )?,
         supervisor_preset: false,
     };
-    let bytes = serde_json::to_vec(&context)?;
+    let bytes = shared::encode_context(&context)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let connected = rt.block_on(async {
         let mut stream = mcp_server::broker::proxy::connect_or_launch_stream(
@@ -1184,6 +1213,10 @@ fn run_mcp_broker(
     });
     let result = match connected {
         Ok(stream) => rt.block_on(mcp_server::broker::proxy::relay_stream(stream)),
+        Err(error) if context.worktree.is_some() => {
+            rt.shutdown_timeout(Duration::from_secs(2));
+            return Err(error.into());
+        }
         Err(error) => {
             tracing::warn!(%error, "shared backend unavailable before session; serving stdio");
             rt.shutdown_timeout(Duration::from_secs(2));
@@ -1217,6 +1250,7 @@ fn run_mcp_broker_required(
     let pid = args
         .backend_pid
         .ok_or_else(|| io::Error::other("required broker requires --backend-pid"))?;
+    let worktree = args.worktree.resolve(&source, &cache, args.worktree_vector_budget)?;
     shared::prepare_platform_identity(&source)?;
     if let Err(error) =
         mcp_server::broker::SharedBackendIdentity::refresh_build_fingerprint_if_replaced()
@@ -1224,7 +1258,8 @@ fn run_mcp_broker_required(
         tracing::warn!(%error, "refreshing the backend build identity failed; using the cached one");
     }
     let identity = shared::identity(&source, &cache)?;
-    let context = serde_json::to_vec(&shared::McpContext {
+    let context = shared::encode_context(&shared::McpContext {
+        worktree,
         enable_tools: args.enable_tools.clone(),
         supervisor_preset: true,
         ..Default::default()
@@ -3748,6 +3783,8 @@ mod tests {
         McpServeArgs {
             runtime_profile: McpProfileCli::Workspace,
             source_dir: Some(std::path::PathBuf::from(".")),
+            worktree: Default::default(),
+            worktree_vector_budget: None,
             enable_tools: Vec::new(),
             cache_dir: None,
             baseline_config: None,
@@ -3768,6 +3805,53 @@ mod tests {
         let mut args = serve_args(mode, None);
         args.source_dir = Some(source_dir.to_path_buf());
         McpCommand::Serve(args)
+    }
+
+    #[test]
+    fn worktree_requires_workspace_broker_and_explicit_budget_target() {
+        let mut args = serve_args(McpServeMode::Broker, None);
+        args.worktree_vector_budget = Some((1, 200));
+        assert!(validate_serve_args(&args).is_err());
+        args.worktree.bindings.push(("Provider".into(), "new".into()));
+        validate_serve_args(&args).unwrap();
+        args.runtime_profile = McpProfileCli::Reference;
+        assert!(validate_serve_args(&args).is_err());
+        args.runtime_profile = McpProfileCli::Workspace;
+        for mode in [McpServeMode::Daemon, McpServeMode::Stdio, McpServeMode::Http] {
+            args.mode = Some(mode);
+            assert!(validate_serve_args(&args).unwrap_err().to_string().contains("worktree"));
+        }
+    }
+
+    #[test]
+    fn worktree_daemon_launch_is_independent_of_bindings_budget_and_credentials() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cache = test_cache_layout(dir.path(), None);
+        let mut args = serve_args(McpServeMode::Broker, None);
+        let launch = |args: &McpServeArgs| {
+            daemon_command(
+                Path::new("analyzer"),
+                dir.path(),
+                &cache,
+                args,
+                42,
+                &mcp_server::EmbeddingPrefixes::default(),
+                None,
+                2,
+            )
+        };
+        let ordinary = launch(&args);
+        args.worktree.bindings.push(("Provider".into(), "other".into()));
+        args.worktree_vector_budget = Some((9, 6600));
+        args.enable_tools.push("references".into());
+        let session = launch(&args);
+        assert!(session.get_args().eq(ordinary.get_args()));
+        assert!(session.get_envs().eq(ordinary.get_envs()));
+        for name in
+            [crate::cli::worktree::EXTENSIONS_ENV, "BSL_ONEC_PASSWORD", "BSL_ONEC_CONNECTIONS_FILE"]
+        {
+            assert!(session.get_envs().any(|(key, value)| key == name && value.is_none()));
+        }
     }
 
     #[test]

@@ -323,6 +323,8 @@ pub struct SymbolInfoCard {
     /// Declared/inferred return type (methods) or the attribute's type (attribute cards).
     pub return_type: Option<String>,
     pub definition: Option<SymbolDefinition>,
+    /// Workspace path of the declaring file, kept even when the `definition` section is filtered.
+    pub definition_path: Option<String>,
     /// Every declaration of this name with the part it plays: the base one, then any
     /// interceptors an extension weaves onto it. Empty where the card has no source at all.
     pub definitions: Vec<SymbolDefinitionSite>,
@@ -370,6 +372,7 @@ impl SymbolInfoCard {
             doc: None,
             return_type: None,
             definition: None,
+            definition_path: None,
             definitions: Vec::new(),
             members: Vec::new(),
             graph_id: None,
@@ -439,6 +442,7 @@ fn resolve_single(
         let display =
             module_index.canonical_common_module_name(&Name::new(name)).unwrap_or(name).to_string();
         let mut card = SymbolInfoCard::empty(symbol.to_string(), "common module");
+        card.definition_path = file_path(db, file_id);
         card.container = Some(SymbolContainer {
             kind: "ОбщийМодуль".to_string(),
             name: display,
@@ -1338,6 +1342,8 @@ fn resolve_position(
     let mut card = SymbolInfoCard::empty(name.clone(), kind);
     card.symbol = name;
     card.signature = Some(def.label(db));
+    let definition_file = def.module(db).map(|module| module.file_id).unwrap_or(pos.file_id);
+    card.definition_path = file_path(db, definition_file);
 
     if req.sections.doc {
         card.doc = def.docs(db).and_then(|d| d.purpose.clone());
@@ -1435,6 +1441,7 @@ fn card_from_method_sig(
     card.container = container;
     card.signature = Some(signature_string(sig));
     card.graph_id = method_graph_id(db, sig, req.workspace_root.as_ref());
+    card.definition_path = sig.method_id.and_then(|id| file_path(db, id.module.file_id));
 
     if req.sections.doc {
         card.doc = sig.purpose.clone().or_else(|| sig.description.clone());

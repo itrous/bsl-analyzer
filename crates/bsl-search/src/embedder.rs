@@ -367,7 +367,7 @@ impl Embedder {
         .map_err(|_| failure(EmbeddingFailureCode::EmbeddingFailed))
     }
 
-    fn prepare_request(&self, texts: &[&str]) -> Result<Vec<u8>, SearchError> {
+    pub(crate) fn prepare_request(&self, texts: &[&str]) -> Result<Vec<u8>, SearchError> {
         self.prepare_request_with_prefix(texts, &self.config.document_prefix)
     }
 
@@ -568,7 +568,9 @@ impl Embedder {
             .map_err(|e| {
                 tracing::debug!(
                     response_bytes = body.len(),
-                    "failed to parse embedding response: {e}"
+                    line = e.line(),
+                    column = e.column(),
+                    "failed to parse embedding response"
                 );
                 BatchFailure::Transient(failure(EmbeddingFailureCode::EmbeddingInvalidResponse))
             })?
@@ -626,10 +628,40 @@ impl Embedder {
     /// refresh re-attempts the chunks that stayed un-embedded.
     pub fn embed_batch_background(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, SearchError> {
         let body = self.prepare_request(texts)?;
-        if texts.is_empty() {
+        self.send_background_body(&body, texts.len())
+    }
+
+    // Worktree traffic is budgeted per physical request. A redirect must never replay
+    // a paid body without a separate ownership check and debit.
+    pub(crate) fn for_worktree(mut self, max_wait: std::time::Duration) -> Self {
+        self.agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Self::BACKGROUND_TIMEOUT.min(max_wait)))
+            .max_redirects(0)
+            .build()
+            .new_agent();
+        self
+    }
+
+    /// Whether a query embedded by either provider may score the other's worktree vectors.
+    pub fn same_worktree_profile(&self, other: &Self) -> bool {
+        self.storage_identity() == other.storage_identity()
+            && self.config.model == other.config.model
+            && self.config.base_url == other.config.base_url
+            && self.config.provider == other.config.provider
+            && self.config.dim == other.config.dim
+            && self.config.query_prefix == other.config.query_prefix
+            && self.config.document_prefix == other.config.document_prefix
+    }
+
+    pub(crate) fn send_background_body(
+        &self,
+        body: &[u8],
+        count: usize,
+    ) -> Result<Vec<Vec<f32>>, SearchError> {
+        if count == 0 {
             return Ok(Vec::new());
         }
-        self.send_request(&self.agent, &body, texts.len(), false).map_err(BatchFailure::into_error)
+        self.send_request(&self.agent, body, count, false).map_err(BatchFailure::into_error)
     }
 
     pub fn health_check(&self) -> Result<(), SearchError> {

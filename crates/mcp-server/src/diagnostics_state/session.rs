@@ -238,7 +238,10 @@ impl ResidentSession {
         let ResidentOutcome::Ready(answer, _) = &outcome else {
             return outcome;
         };
-        if !is_stale_miss(answer) || self.is_cancelled() {
+        // A worktree has a dedicated watcher and a single publisher. Forcing
+        // another asynchronous publication on every absent name would revoke
+        // this request's own snapshot forever. Real drift still forces a scan.
+        if self.diag.worktree.is_some() || !is_stale_miss(answer) || self.is_cancelled() {
             return outcome;
         }
         #[cfg(test)]
@@ -309,6 +312,15 @@ where
     let session = ResidentSession { diag, cancel: Arc::clone(&cancel) };
 
     let join = tokio::task::spawn_blocking(move || {
+        // Worktree sessions skip owner poll_drift/freeze_invalid_project and read through
+        // pinned WorktreeRootReaders across projection helpers, so cancelling a worktree
+        // request must interrupt any read_gate wait without affecting shared owner drift checks.
+        let _cancel_gate = session.diag.worktree.is_some().then(|| {
+            let gate_cancel = Arc::clone(&session.cancel);
+            stdx::read_gate::with_thread_cancel(move || {
+                gate_cancel.is_cancelled() || gate_cancel.disk_superseded()
+            })
+        });
         match salsa::Cancelled::catch(AssertUnwindSafe(|| body(&session))) {
             Ok(_) if session.cancel.disk_superseded() => CallOutcome::Superseded,
             Ok(value) => CallOutcome::Ready(value),

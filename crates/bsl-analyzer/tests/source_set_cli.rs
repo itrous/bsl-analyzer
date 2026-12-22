@@ -4442,22 +4442,32 @@ fn cli_extension_override_drops_replaced_scope_and_loads_as_legacy() {
         "the requested extension source was analyzed"
     );
 
+    let replacement = "МодульДругогоРасширения";
+    write_configuration(
+        dir.path(),
+        "a/b/other",
+        "Вариант",
+        replacement,
+        &format!("Процедура Вызвать() Экспорт\n\t{MISSING_CALL}\nКонецПроцедуры\n"),
+        true,
+    );
     let named =
-        analyze(dir.path(), &["--configuration-root", MAIN, "--extension", &format!("EXT={EXT}")]);
+        analyze(dir.path(), &["--configuration-root", MAIN, "--extension", "EXT=a/b/other"]);
     assert!(
         named.stderr.contains("legacy common-attribute semantics"),
         "named overrides without an explicit scope also retain the legacy mode: {}",
         named.stderr
     );
     assert!(
-        named.stderr.contains("EXT") && named.stderr.replace('\\', "/").contains(EXT),
+        named.stderr.contains("EXT") && named.stderr.replace('\\', "/").contains("a/b/other"),
         "{}",
         named.stderr
     );
     assert!(
-        named.unresolved_modules(EXT_MODULE).contains(&MISSING_MODULE.to_string()),
+        named.unresolved_modules(replacement).contains(&MISSING_MODULE.to_string()),
         "the named extension path was analyzed"
     );
+    assert!(named.file_event(EXT_MODULE).is_none(), "the original list is replaced");
 }
 
 #[test]

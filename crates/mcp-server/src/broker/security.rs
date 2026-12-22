@@ -128,7 +128,7 @@ pub(crate) fn peer_identity_trusted(expected: &PeerIdentity, actual: &PeerIdenti
 #[cfg(any(windows, test))]
 pub(crate) fn peer_identity_from_raw(exe: Option<&Path>, user: Option<&str>) -> PeerIdentity {
     PeerIdentity {
-        exe: exe.map(|p| p.to_string_lossy().into_owned()),
+        exe: exe.and_then(Path::to_str).map(str::to_owned),
         user: user.map(str::to_owned),
     }
 }
@@ -148,20 +148,10 @@ pub(crate) fn verify_pipe_server_trusted(conn: &TokioStream) -> bool {
         Some(pid) => pid,
         None => return false,
     };
-    let expected = match current_process_identity() {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not build current-process identity for trust check");
-            return false;
-        }
-    };
-    let actual = match peer_identity_for_pid(pid) {
-        Some(id) => id,
-        None => {
-            tracing::warn!(
-                peer_pid = pid,
-                "could not introspect named-pipe server process; rejecting unverified stream"
-            );
+    let (expected, actual) = match pipe_identities(pid) {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(peer_pid = pid, %error, "could not verify named-pipe identities");
             return false;
         }
     };
@@ -302,16 +292,6 @@ fn server_pid(conn: &TokioStream) -> Option<u32> {
     }
 }
 
-/// Build the [`PeerIdentity`] we expect any trusted backend to match: the
-/// current process image path and the current user's SID.
-#[cfg(windows)]
-fn current_process_identity() -> io::Result<PeerIdentity> {
-    let exe = std::env::current_exe()
-        .map_err(|e| io::Error::other(format!("current_exe failed: {e}")))?;
-    let user = current_user_sid_string()?;
-    Ok(peer_identity_from_raw(Some(&comparable_executable_path(&exe)), Some(&user)))
-}
-
 /// The spelling executable identities are compared in: links and short names resolved,
 /// without the verbatim `\\?\` prefix. A process started as `\\?\C:\x.exe` reports that
 /// spelling as its own image while the system lists the same file as `C:\x.exe`, and its
@@ -323,24 +303,41 @@ fn comparable_executable_path(path: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|_| stdx::path_exclusion::simplify_verbatim(path.to_path_buf()))
 }
 
-/// Introspect a running PID's image path and owner SID via `sysinfo`.
-///
-/// Returns `None` if the PID is gone, the system cannot report the requested
-/// fields, or `sysinfo` itself is unavailable — all treated as fail-closed by
-/// the caller.
+/// sysinfo reads the image into MAX_PATH + 1 UTF-16 units. A full buffer
+/// can hold a truncated name, which cannot authenticate even a matching pair.
+#[cfg(any(windows, test))]
+fn reported_image(path: &Path) -> Option<std::path::PathBuf> {
+    let name = path.to_str()?;
+    if name.is_empty() || name.encode_utf16().count() >= 260 {
+        return None;
+    }
+    // A native volume name already includes the device. Resolving it as a
+    // Win32 path would look for a directory on the current drive.
+    if name.starts_with(r"\Device\") {
+        return Some(path.to_owned());
+    }
+    path.is_absolute().then(|| comparable_executable_path(path))
+}
+
+/// Query both image names through the same API. On a shared volume the OS
+/// can report a native device name where `current_exe` gives a drive letter.
 #[cfg(windows)]
-fn peer_identity_for_pid(pid: u32) -> Option<PeerIdentity> {
+fn pipe_identities(pid: u32) -> io::Result<(PeerIdentity, PeerIdentity)> {
     let mut sys = System::new();
-    // The 2-arg `refresh_processes` does not populate `user_id`; we must use
-    // `refresh_processes_specifics` with an explicit `ProcessRefreshKind` that
-    // asks for exe AND user.
+    let local = Pid::from_u32(std::process::id());
+    let peer = Pid::from_u32(pid);
+    // sysinfo flips `updated` per slice entry when pruning dead PIDs, so a duplicate removes it.
+    let pids: &[Pid] = if local == peer { &[local] } else { &[local, peer] };
     let kind =
         ProcessRefreshKind::nothing().with_exe(UpdateKind::Always).with_user(UpdateKind::Always);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true, kind);
-    let process = sys.process(Pid::from_u32(pid))?;
-    let exe = process.exe().map(comparable_executable_path);
-    let user = process.user_id().map(|uid| uid.to_string());
-    Some(peer_identity_from_raw(exe.as_deref(), user.as_deref()))
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
+    let image = |pid| sys.process(pid).and_then(|p| p.exe()).and_then(reported_image);
+    let user = current_user_sid_string()?;
+    let owner = sys.process(peer).and_then(|p| p.user_id()).map(|uid| uid.to_string());
+    Ok((
+        peer_identity_from_raw(image(local).as_deref(), Some(&user)),
+        peer_identity_from_raw(image(peer).as_deref(), owner.as_deref()),
+    ))
 }
 
 #[cfg(test)]
@@ -400,6 +397,22 @@ mod tests {
 
     fn identity(exe: &str, user: &str) -> PeerIdentity {
         PeerIdentity { exe: Some(exe.to_owned()), user: Some(user.to_owned()) }
+    }
+
+    #[test]
+    fn native_image_names_keep_the_volume_and_reject_incomplete_reports() {
+        let identity = |image: &str| {
+            let path = super::reported_image(std::path::Path::new(image));
+            peer_identity_from_raw(path.as_deref(), Some("S-1-5-19"))
+        };
+        let local = identity(r"\Device\Volume{a}\dir\server.exe");
+        let other = identity(r"\Device\Volume{b}\dir\server.exe");
+        assert!(peer_identity_trusted(&local, &local));
+        assert!(!peer_identity_trusted(&local, &other));
+        for raw in ["", "server.exe", &format!(r"\Device\{}", "𐐷".repeat(126))] {
+            let missing = identity(raw);
+            assert!(!peer_identity_trusted(&missing, &missing));
+        }
     }
 
     #[test]

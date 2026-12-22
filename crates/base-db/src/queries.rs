@@ -120,7 +120,17 @@ pub fn read_disk_revision(path: &Path) -> std::io::Result<(u64, usize)> {
 
 /// [`read_disk_revision`] with a separate walked spelling for the pause gate.
 pub fn read_disk_revision_aliased(path: &Path, walked: &Path) -> std::io::Result<(u64, usize)> {
-    retry_racing_revision(|| read_disk_revision_once_aliased(path, walked))
+    read_disk_revision_with(|| stdx::read_gate::open_aliased_settled(path, walked))
+}
+
+/// Hash and validate the same UTF-8 bytes as [`read_disk_revision`], opening each
+/// attempt with the authority captured by the workspace.
+pub fn read_disk_revision_with(
+    mut open: impl FnMut() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<(u64, usize)> {
+    retry_racing_revision(|| {
+        read_disk_revision_once(open().map_err(RevisionReadError::Unreadable)?)
+    })
 }
 
 /// A writer can grow or truncate the file between the size probe and the chunk
@@ -150,17 +160,12 @@ enum RevisionReadError {
     Unreadable(std::io::Error),
 }
 
-fn read_disk_revision_once_aliased(
-    path: &Path,
-    walked: &Path,
-) -> Result<(u64, usize), RevisionReadError> {
+fn read_disk_revision_once(mut file: std::fs::File) -> Result<(u64, usize), RevisionReadError> {
     use crate::input::REVISION_CHUNK_BYTES;
     use std::hash::Hasher;
     use std::io::{Error, ErrorKind, Read};
 
     let unreadable = Error::other;
-    let mut file = stdx::read_gate::open_aliased_settled(path, walked)
-        .map_err(RevisionReadError::Unreadable)?;
     let len = usize::try_from(file.metadata().map_err(RevisionReadError::Unreadable)?.len())
         .map_err(|error| RevisionReadError::Unreadable(unreadable(error)))?;
     if len <= REVISION_CHUNK_BYTES {
@@ -404,29 +409,55 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
-    let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
-    let walked = alias.as_deref().unwrap_or(&path);
     enum DiskRead {
         Text(String),
         Paused,
         Cancelled,
         Failed(std::io::Error),
     }
-    let outcome = if defer_on_pause_active(db) {
-        match stdx::read_gate::read_to_string_unless_paused_aliased(&path, walked) {
-            Ok(Some(text)) => DiskRead::Text(text),
-            Ok(None) => DiskRead::Paused,
-            Err(err) => DiskRead::Failed(err),
+    let outcome = if let Some(opener) = db.disk_file_opener() {
+        if defer_on_pause_active(db) {
+            match opener.open_unless_paused(&path) {
+                Ok(Some(file)) => match std::io::read_to_string(file) {
+                    Ok(text) => DiskRead::Text(text),
+                    Err(err) => DiskRead::Failed(err),
+                },
+                Ok(None) => DiskRead::Paused,
+                Err(err) => DiskRead::Failed(err),
+            }
+        } else {
+            let cancelled = || {
+                db.unwind_if_revision_cancelled();
+                false
+            };
+            match opener.open_until(&path, &cancelled) {
+                Ok(Some(file)) => match std::io::read_to_string(file) {
+                    Ok(text) => DiskRead::Text(text),
+                    Err(err) => DiskRead::Failed(err),
+                },
+                Ok(None) => DiskRead::Cancelled,
+                Err(err) => DiskRead::Failed(err),
+            }
         }
     } else {
-        let cancelled = || {
-            db.unwind_if_revision_cancelled();
-            false
-        };
-        match stdx::read_gate::read_to_string_aliased_until(&path, walked, &cancelled) {
-            Ok(Some(text)) => DiskRead::Text(text),
-            Ok(None) => DiskRead::Cancelled,
-            Err(err) => DiskRead::Failed(err),
+        let alias = frozen.and_then(|snapshot| snapshot.disk_alias(&path));
+        let walked = alias.as_deref().unwrap_or(&path);
+        if defer_on_pause_active(db) {
+            match stdx::read_gate::read_to_string_unless_paused_aliased(&path, walked) {
+                Ok(Some(text)) => DiskRead::Text(text),
+                Ok(None) => DiskRead::Paused,
+                Err(err) => DiskRead::Failed(err),
+            }
+        } else {
+            let cancelled = || {
+                db.unwind_if_revision_cancelled();
+                false
+            };
+            match stdx::read_gate::read_to_string_aliased_until(&path, walked, &cancelled) {
+                Ok(Some(text)) => DiskRead::Text(text),
+                Ok(None) => DiskRead::Cancelled,
+                Err(err) => DiskRead::Failed(err),
+            }
         }
     };
     let text = match outcome {
@@ -435,8 +466,11 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
         DiskRead::Cancelled => std::panic::resume_unwind(Box::new(salsa::Cancelled::Local)),
         DiskRead::Failed(err) => {
             tracing::error!(?file_id, ?path, %err, "file_text: disk read failed");
-            if let Some(snapshot) = frozen.filter(|snapshot| snapshot.revision(file_id).is_some()) {
+            let frozen_input = frozen.filter(|snapshot| snapshot.revision(file_id).is_some());
+            if let Some(snapshot) = frozen_input {
                 snapshot.note_drift();
+            }
+            if frozen_input.is_some() || db.disk_file_opener().is_some() {
                 db.note_disk_drift();
                 std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
             }

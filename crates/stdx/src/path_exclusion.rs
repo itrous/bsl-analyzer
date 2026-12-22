@@ -240,14 +240,25 @@ impl ExcludedPaths {
                 (root.clone(), canonical)
             })
             .collect();
+        self.respell(&roots, true)
+    }
+
+    /// Extends exclusions to additional spellings of a subtree. Each pair is
+    /// (additional prefix, original prefix). The original rules continue to
+    /// apply, including rules that already cover the additional prefix.
+    pub fn with_root_aliases(&self, roots: &[(PathBuf, PathBuf)]) -> Self {
+        self.respell(roots, false)
+    }
+
+    fn respell(&self, roots: &[(PathBuf, PathBuf)], interchangeable: bool) -> Self {
         let entries = self
             .entries
             .iter()
             .map(|entry| {
                 let mut spellings = entry.spellings.clone();
-                for (declared_root, canonical_root) in &roots {
+                for (declared_root, canonical_root) in roots {
                     for spelling in &entry.spellings {
-                        if let Ok(relative) = spelling.strip_prefix(canonical_root) {
+                        if let Some(relative) = strip_within(spelling, canonical_root) {
                             push_unique(&mut spellings, declared_root.join(relative));
                         }
                     }
@@ -255,8 +266,10 @@ impl ExcludedPaths {
                 Excluded { declared: entry.declared.clone(), spellings }
             })
             .collect();
-        let patterns =
-            self.patterns.as_ref().map(|patterns| Box::new(patterns.respelled_under(&roots)));
+        let patterns = self
+            .patterns
+            .as_ref()
+            .map(|patterns| Box::new(patterns.respelled_under(roots, interchangeable)));
         Self { entries, patterns }
     }
 
@@ -414,7 +427,7 @@ impl ExcludedPaths {
 pub struct ResolvedDirs(std::collections::HashMap<PathBuf, PathBuf>);
 
 impl Patterns {
-    fn respelled_under(&self, roots: &[(PathBuf, PathBuf)]) -> Self {
+    fn respelled_under(&self, roots: &[(PathBuf, PathBuf)], interchangeable: bool) -> Self {
         let mut anchors = self.anchors.clone();
         for (declared_root, canonical_root) in roots {
             for (prefix, relative) in &self.anchors {
@@ -423,8 +436,10 @@ impl Patterns {
                 if let Some(below) = strip_within(canonical_root, prefix) {
                     push_anchor(&mut anchors, declared_root.clone(), relative.join(below));
                 }
-                if let Some(below) = strip_within(declared_root, prefix) {
-                    push_anchor(&mut anchors, canonical_root.clone(), relative.join(below));
+                if interchangeable {
+                    if let Some(below) = strip_within(declared_root, prefix) {
+                        push_anchor(&mut anchors, canonical_root.clone(), relative.join(below));
+                    }
                 }
                 // The base inside a root: the base re-spelled after the root.
                 if relative.as_os_str().is_empty() {
@@ -479,9 +494,9 @@ fn push_anchor(anchors: &mut Vec<(PathBuf, PathBuf)>, prefix: PathBuf, relative:
     }
 }
 
-/// `path` with `prefix` taken off, compared by whole components the way [`is_within`]
+/// `path` with `prefix` taken off, compared by whole components the way the host filesystem
 /// compares them; `None` when `path` is not at or under `prefix`.
-fn strip_within(path: &Path, prefix: &Path) -> Option<PathBuf> {
+pub fn strip_within(path: &Path, prefix: &Path) -> Option<PathBuf> {
     if !is_within(path, prefix) {
         return None;
     }
@@ -742,7 +757,7 @@ mod tests {
         assert!(respelled.is_excluded(&root.join("temp/Module.bsl")));
 
         let roots = [(alias.clone(), root.clone())];
-        let patterns = excluded.patterns.as_ref().unwrap().respelled_under(&roots);
+        let patterns = excluded.patterns.as_ref().unwrap().respelled_under(&roots, true);
         assert!(patterns.matches(&alias.join("temp/Module.bsl")));
         assert!(!patterns.matches(&alias.join("kept/Module.bsl")));
 
@@ -750,9 +765,15 @@ mod tests {
         // target lies elsewhere — files keyed by the target still match.
         let target = absolute("respelled-target");
         let roots = [(root.clone(), target.clone())];
-        let patterns = excluded.patterns.as_ref().unwrap().respelled_under(&roots);
+        let patterns = excluded.patterns.as_ref().unwrap().respelled_under(&roots, true);
         assert!(patterns.matches(&target.join("temp/Module.bsl")));
         assert!(!patterns.matches(&target.join("kept/Module.bsl")));
+
+        // A worktree alias inherits exclusions from the original root. Rules
+        // specific to the alias must not hide files under the original root.
+        let aliases = excluded.with_root_aliases(&[(alias.clone(), root.clone())]);
+        assert!(aliases.is_excluded(&alias.join("temp/Module.bsl")));
+        assert!(!excluded.with_root_aliases(&roots).is_excluded(&target.join("temp/Module.bsl")));
     }
 
     #[test]
