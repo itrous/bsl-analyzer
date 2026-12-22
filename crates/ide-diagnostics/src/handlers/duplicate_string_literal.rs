@@ -1,12 +1,12 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{AnalysisContext, BodyContext, Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{CandidateId, DefWithBodyId, LocalRange, MethodOffset, SourceMapAt};
+use hir::LocalRange;
 use ide_db::TextRange;
-use rustc_hash::FxHashSet;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use stdx::case::CaseExt;
-use syntax::{SyntaxKind, SyntaxNode, TextSize};
+use syntax::ast_utils::{active_children, active_children_with_tokens};
+use syntax::{SyntaxKind, SyntaxNode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -53,7 +53,7 @@ pub(crate) fn check_file(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
     for scope in scopes {
-        let groups = collect_strings(&scope, &config, |calls| file_format_masks(ctx, calls));
+        let groups = collect_strings(&scope, &config);
         diagnostics.extend(report_duplicates(groups, &config, code, ctx, |range| range));
     }
 
@@ -61,8 +61,10 @@ pub(crate) fn check_file(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// В режиме метода позиции литералов и аргументов отсчитываются от начала
-/// отсоединённого корня. Модульный код проверяется только при `analyzeFile=true`.
+/// Область по умолчанию — метод: литералы тела и их вызовы-исключения лежат
+/// в узле метода, позиций проверка не читает, так что отсоединённый корень
+/// даёт ровно то, что дал бы обход файла по этому методу. Модульный код в
+/// этом режиме не судится, а при `analyzeFile=true` свод делает файл.
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::DuplicateStringLiteral;
     if ctx.is_module_code() || ctx.is_disabled_with_metadata(code) {
@@ -72,50 +74,8 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if config.analyze_file {
         return;
     }
-    let groups = collect_strings(ctx.root(), &config, |_| {
-        let mut ranges = FxHashSet::default();
-        let map = SourceMapAt::new(ctx.source_map(), MethodOffset::ZERO);
-        collect_format_masks(ctx, ctx.owner(), map, &mut ranges);
-        ranges
-    });
+    let groups = collect_strings(ctx.root(), &config);
     acc.extend(report_duplicates(groups, &config, code, ctx, LocalRange::of_detached_node));
-}
-
-fn file_format_masks(ctx: &DiagnosticsContext, calls: &BTreeSet<TextSize>) -> FxHashSet<TextRange> {
-    let bodies = ctx.module_bodies();
-    let items = ctx.item_tree();
-    let mut ranges = FxHashSet::default();
-    for (key, _, map) in bodies.method_bodies() {
-        let Some((range, _)) = items.method_at(key) else { continue };
-        if calls.range(range.start()..range.end()).next().is_none() {
-            continue;
-        }
-        collect_format_masks(ctx, DefWithBodyId::Method(key), map, &mut ranges);
-    }
-    if let Some(code) = bodies.module_code_result() {
-        collect_format_masks(ctx, DefWithBodyId::ModuleCode, code.source_map(), &mut ranges);
-    }
-    ranges
-}
-
-fn collect_format_masks(
-    ctx: &AnalysisContext,
-    owner: DefWithBodyId,
-    map: SourceMapAt<'_>,
-    masks: &mut FxHashSet<TextRange>,
-) {
-    let Some(format) = hir::builtin_functions().callable_id("Format") else { return };
-    for binding in ctx.infer_owner(owner).call_arg_bindings() {
-        let [_, mask] = binding.args.as_slice() else { continue };
-        let [candidate] = binding.candidate.candidates.as_slice() else { continue };
-        let CandidateId::Builtin { callable, .. } = candidate.id else { continue };
-        if callable != format {
-            continue;
-        }
-        if let Some(range) = map.expr_range(*mask) {
-            masks.insert(range);
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,11 +151,9 @@ fn find_scopes(root: &SyntaxNode, analyze_file: bool) -> Vec<SyntaxNode> {
 fn collect_strings(
     scope: &SyntaxNode,
     config: &Config,
-    format_masks: impl FnOnce(&BTreeSet<TextSize>) -> FxHashSet<TextRange>,
 ) -> HashMap<String, Vec<(String, TextRange)>> {
     let mut groups: HashMap<String, Vec<(String, TextRange)>> = HashMap::new();
     let mut string_count = 0;
-    let mut candidates = BTreeSet::new();
 
     for node in scope.descendants() {
         if node.kind() == SyntaxKind::LITERAL {
@@ -217,8 +175,9 @@ fn collect_strings(
                 continue;
             }
 
-            let callee = enclosing_call_name(&node);
-            if callee.as_ref().is_some_and(|name| config.excluded_methods.contains(name)) {
+            if !config.excluded_methods.is_empty()
+                && is_excluded_call_argument(&node, &config.excluded_methods)
+            {
                 continue;
             }
 
@@ -237,9 +196,10 @@ fn collect_strings(
                 continue;
             }
 
-            if matches!(callee.as_deref(), Some("формат" | "format")) {
-                candidates.insert(node.text_range().start());
+            if is_format_mask_argument(&node) {
+                continue;
             }
+
             let key = if config.case_sensitive { text.clone() } else { text.fold_lower() };
 
             groups.entry(key).or_default().push((text, node.text_range()));
@@ -247,22 +207,6 @@ fn collect_strings(
     }
 
     tracing::debug!(string_count = string_count, groups = groups.len(), "Collected strings");
-    if candidates.is_empty() {
-        return groups;
-    }
-
-    // Вывод типов нужен только для методов с потенциальным дублем маски.
-    for group in groups.values().filter(|group| group.len() <= config.allowed_number_copies) {
-        for (_, range) in group {
-            candidates.remove(&range.start());
-        }
-    }
-    if !candidates.is_empty() {
-        let masks = format_masks(&candidates);
-        for group in groups.values_mut() {
-            group.retain(|(_, range)| !masks.contains(range));
-        }
-    }
 
     groups
 }
@@ -306,11 +250,93 @@ fn report_duplicates<R: Copy>(
     diagnostics.into_iter().map(|(_, diagnostic)| diagnostic).collect()
 }
 
-fn enclosing_call_name(literal: &SyntaxNode) -> Option<String> {
+// shortcut: syntactic match like `excludedMethods` (does not distinguish a bare user-defined
+// `Format` shadowing the global builtin), upgrade to semantic resolution only if real false negatives appear.
+fn is_format_mask_argument(literal: &SyntaxNode) -> bool {
+    let mut current = literal.clone();
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => current = parent,
+            SyntaxKind::BINARY_EXPR => {
+                if !active_children_with_tokens(&parent).any(|elem| elem.kind() == SyntaxKind::PLUS)
+                {
+                    return false;
+                }
+                current = parent;
+            }
+            SyntaxKind::TERNARY_EXPR => {
+                let commas_before = active_children_with_tokens(&parent)
+                    .take_while(|elem| elem.as_node() != Some(&current))
+                    .filter(|elem| elem.kind() == SyntaxKind::COMMA)
+                    .count();
+                if !matches!(commas_before, 1 | 2) {
+                    return false;
+                }
+                current = parent;
+            }
+            SyntaxKind::ARG_LIST => return is_format_second_arg(&parent, &current),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_format_second_arg(arg_list: &SyntaxNode, arg_node: &SyntaxNode) -> bool {
+    let Some(call) = arg_list.parent().filter(|p| p.kind() == SyntaxKind::CALL_EXPR) else {
+        return false;
+    };
+    let mut call_children = active_children(&call);
+    let Some(callee) = call_children.next().filter(|n| n.kind() == SyntaxKind::IDENT) else {
+        return false;
+    };
+    if call_children.next().as_ref() != Some(arg_list) || call_children.next().is_some() {
+        return false;
+    }
+    let Some(ident) = callee.first_token().filter(|t| t.kind() == SyntaxKind::IDENT) else {
+        return false;
+    };
+    let name = ident.text();
+    if !(name.eq_ignore_ascii_case("format") || name.fold_lower() == "формат") {
+        return false;
+    }
+
+    let mut slot = 0usize;
+    let mut target_slot = None;
+    for elem in active_children_with_tokens(arg_list) {
+        match elem.kind() {
+            SyntaxKind::L_PAREN
+            | SyntaxKind::R_PAREN
+            | SyntaxKind::WHITESPACE
+            | SyntaxKind::NEWLINE
+            | SyntaxKind::COMMENT => continue,
+            SyntaxKind::COMMA => slot += 1,
+            _ => {
+                if elem.as_node() == Some(arg_node) {
+                    target_slot = Some(slot);
+                } else if slot >= 2 {
+                    return false;
+                }
+            }
+        }
+    }
+    target_slot == Some(1)
+}
+
+fn is_excluded_call_argument(literal: &SyntaxNode, excluded: &[String]) -> bool {
     let call = literal
         .ancestors()
-        .find(|n| matches!(n.kind(), SyntaxKind::CALL_EXPR | SyntaxKind::NEW_EXPR))?;
-    extract_callee_name(&call).map(|name| name.fold_lower())
+        .find(|n| matches!(n.kind(), SyntaxKind::CALL_EXPR | SyntaxKind::NEW_EXPR));
+    let Some(call) = call else { return false };
+
+    let callee_name = extract_callee_name(&call);
+
+    match callee_name {
+        Some(name) => {
+            let lower = name.fold_lower();
+            excluded.contains(&lower)
+        }
+        None => false,
+    }
 }
 
 fn extract_callee_name(node: &SyntaxNode) -> Option<String> {
@@ -470,20 +496,68 @@ mod tests {
     }
 
     #[test]
-    fn file_mode_exempts_only_builtin_format_masks_across_methods() {
-        let code = r#"Процедура СтрокаОтчета(Номер)
+    fn format_masks_handle_trailing_comma_concat_ternary_and_raise() {
+        let code = r#"Процедура Печать(Флаг, Код, Точность)
+	А = Формат(1, "ЧГ=0",);
+	Б = Формат(2, "ЧГ=0",);
+	В = Формат(3, "ЧГ=0",);
+	Г = Формат(1, "ЧДЦ=" + Точность + "; ЧН=0");
+	Д = Формат(2, "ЧДЦ=" + Точность + "; ЧН=0");
+	Е = Формат(3, "ЧДЦ=" + Точность + "; ЧН=0");
+	Ж = Формат(1, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	З = Формат(2, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	И = Формат(3, ?(Флаг, "ДФ=dd.MM.yyyy", "ДФ=yyyy-MM-dd"));
+	К = "ЧЛЦ=2";
+	Л = "ЧЛЦ=2";
+	ВызватьИсключение("Сбой", , , Формат(Код, "ЧЛЦ=2"));
+КонецПроцедуры
+"#;
+        assert!(check_body_diagnostic(code, check_body).is_empty());
+    }
+
+    #[test]
+    fn non_mask_positions_and_qualified_format_calls_still_count() {
+        let code = r#"Процедура Печать(Объект, Маски, Режим)
+	А = Объект.Формат(1, "Квалиф");
+	Б = Объект.Формат(2, "Квалиф");
+	В = Объект.Формат(3, "Квалиф");
+	Г = Формат(1, Маски["Индекс"]);
+	Д = Формат(2, Маски["Индекс"]);
+	Е = Формат(3, Маски["Индекс"]);
+	Ж = Формат(1, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	З = Формат(2, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	И = Формат(3, ?(Режим = "Условие", "ЧГ=0", "ЧГ=3"));
+	К = Формат(1, СтрШаблон("Шаблон", 1));
+	Л = Формат(2, СтрШаблон("Шаблон", 2));
+	М = Формат(3, СтрШаблон("Шаблон", 3));
+	Н = Формат(1, "ТриАрг", "Третий");
+	О = Формат(2, "ТриАрг", "Третий");
+	П = Формат(3, "ТриАрг", "Третий");
+КонецПроцедуры
+"#;
+        let diagnostics = check_body_diagnostic(code, check_body);
+        let texts: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(diagnostics.len(), 6, "{texts:?}");
+        for expected in ["Квалиф", "Индекс", "Условие", "Шаблон", "ТриАрг", "Третий"]
+        {
+            assert!(
+                texts.iter().any(|m| m.contains(expected)),
+                "expected duplicate diagnostic for {expected}, got {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_mode_exempts_unqualified_format_masks_across_methods() {
+        let code = r#"Процедура СтрокаОтчета(Номер, Помощник)
 	Строка = Формат(Номер, "ЧГ=0");
-	Подпись = Format(Номер, "Итого");
+	Подпись = Помощник.Format(Номер, "Итого");
 КонецПроцедуры
 
-Процедура КолонкаОтчета(Номер)
+Процедура КолонкаОтчета(Номер, Помощник)
 	Колонка = Формат(Номер, "ЧГ=0");
-	Заголовок = Format(Номер, "Итого");
+	Заголовок = Помощник.Format(Номер, "Итого");
 КонецПроцедуры
-
-Функция Format(Номер, Название)
-	Возврат Название + Строка(Номер);
-КонецФункции
 "#;
         let mut config = crate::DiagnosticsConfig::all_enabled();
         config.parameters.insert(
