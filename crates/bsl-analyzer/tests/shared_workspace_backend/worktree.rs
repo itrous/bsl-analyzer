@@ -595,11 +595,12 @@ async fn worktree_rebind_replays_checked_buffers_and_crash_does_not_repeat_reque
     );
     lsp.send(json!({"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":uri(&config)}}}));
     let rebound = wait_for_broker_markers(runtime.path(), "rebind", |m| {
-        m.iter().any(|line| {
-            line.contains("session_attached")
-                && trace_field(line, "adapter") == Some("lsp")
-                && trace_field(line, "owner_epoch") != Some(initial)
-        })
+        owner_epochs(m).into_iter().any(|epoch| epoch != initial)
+            && m.iter().any(|line| {
+                line.contains("session_attached")
+                    && trace_field(line, "adapter") == Some("lsp")
+                    && trace_field(line, "owner_epoch").is_some_and(|epoch| epoch != initial)
+            })
     })
     .await;
     let epoch = owner_epochs(&rebound).into_iter().find(|epoch| *epoch != initial).unwrap();

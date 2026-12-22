@@ -326,9 +326,11 @@ fn pipe_identities(pid: u32) -> io::Result<(PeerIdentity, PeerIdentity)> {
     let mut sys = System::new();
     let local = Pid::from_u32(std::process::id());
     let peer = Pid::from_u32(pid);
+    // sysinfo flips `updated` per slice entry when pruning dead PIDs, so a duplicate removes it.
+    let pids: &[Pid] = if local == peer { &[local] } else { &[local, peer] };
     let kind =
         ProcessRefreshKind::nothing().with_exe(UpdateKind::Always).with_user(UpdateKind::Always);
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[local, peer]), true, kind);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, kind);
     let image = |pid| sys.process(pid).and_then(|p| p.exe()).and_then(reported_image);
     let user = current_user_sid_string()?;
     let owner = sys.process(peer).and_then(|p| p.user_id()).map(|uid| uid.to_string());
