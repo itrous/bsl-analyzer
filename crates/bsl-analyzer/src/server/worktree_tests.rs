@@ -63,7 +63,7 @@ fn wait_for_seed(state: &mut GlobalState) {
 }
 
 /// Wait until the session may read its disk. A late watcher event closes the disk again after
-/// any publication: an open or a close that meets it is deferred, and the read that succeeds
+/// any publication: an open, edit, or close that meets it is deferred, and the read that succeeds
 /// here replays it. Any refusal but "retry" is a failure.
 fn wait_for_disk(state: &mut GlobalState) {
     let deadline = Instant::now() + test_utils::wait::hang_guard(Duration::from_secs(30));
@@ -140,6 +140,7 @@ extensions = [{ name="Extra", path="original" }]
         },
     )
     .unwrap();
+    wait_for_disk(&mut state);
     assert_eq!(&*state.analysis_host.raw_database().file_text(id), edited);
     let mcp_server::WorkspaceRead::Ready(disk) = owner.request_analysis() else {
         panic!("missing saved view");
@@ -183,14 +184,36 @@ extensions = [{ name="Extra", path="original" }]
     wait_for_seed(&mut state);
     assert_eq!(&*state.analysis_host.raw_database().file_text(id), updated);
     let request_id = lsp_server::RequestId::from(375);
-    let req = Request::new(
-        request_id.clone(),
-        "bsl/metadataRenamePreview".into(),
-        serde_json::Value::Null,
-    );
-    handle_lsp_msg(&mut state, Message::Request(req)).unwrap();
-    assert!(receiver.try_iter().any(|message| matches!(message, Message::Response(response)
-        if response.id == request_id && response.error.as_ref().is_some_and(|error| error.message.contains("exclusive ownership")))));
+    let deadline = Instant::now() + test_utils::wait::hang_guard(Duration::from_secs(30));
+    let response = loop {
+        let req = Request::new(
+            request_id.clone(),
+            "bsl/metadataRenamePreview".into(),
+            serde_json::Value::Null,
+        );
+        handle_lsp_msg(&mut state, Message::Request(req)).unwrap();
+        let response = receiver
+            .try_iter()
+            .find_map(|message| match message {
+                Message::Response(response) if response.id == request_id => Some(response),
+                _ => None,
+            })
+            .expect("missing response for metadataRenamePreview");
+        if response
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message == mcp_server::worktree::LOADING)
+        {
+            assert!(Instant::now() < deadline, "worktree stayed loading on metadataRenamePreview");
+            wait_for_disk(&mut state);
+            continue;
+        }
+        break response;
+    };
+    assert!(response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.message.contains("exclusive ownership")));
     let failure = owner.reserve_editor(usize::MAX).err().expect("must exceed the session pool");
     assert_eq!(failure.kind(), std::io::ErrorKind::OutOfMemory);
     refresh_shared_readiness(&mut state);
