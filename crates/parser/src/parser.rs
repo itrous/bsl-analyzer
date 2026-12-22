@@ -809,6 +809,26 @@ impl<'a> Parser<'a> {
         self.statement_chain.take().and_then(|(_, end)| end)
     }
 
+    /// Сразу перед текущим токеном кончается инструкция `#Если`, `#ИначеЕсли`,
+    /// `#Иначе` или `#КонецЕсли`.
+    pub(crate) fn after_preproc_if_instruction(&self) -> bool {
+        let Some(prev) = self.pos.checked_sub(1) else {
+            return false;
+        };
+        match self.input.kind(prev) {
+            Some(T![PreElse] | T![PreEndIf]) => true,
+            // `Тогда` closes a directive only on the directive's own line.
+            Some(T![KwThen]) => {
+                let mut line_start = prev;
+                while line_start > 0 && !self.input.a_line_break_precedes(line_start) {
+                    line_start -= 1;
+                }
+                matches!(self.input.kind(line_start), Some(T![PreIf] | T![PreElsIf]))
+            }
+            _ => false,
+        }
+    }
+
     /// После последней ошибки не прочитано ни одного токена: продолжение уже названо ею.
     pub(crate) fn nothing_read_since_error(&self) -> bool {
         self.events

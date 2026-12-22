@@ -80,6 +80,11 @@ pub fn statement(p: &mut Parser) -> bool {
                 // A bare constructor keeps its old reading: whether the platform
                 // takes `Новый Т();` as a statement is not decided here.
                 let is_await_or_new = p.at(T![KwAwait]) || p.at(T![KwNew]);
+                // The platform applies `#Если` to the text, so a sign that opens a
+                // line right after a directive continues an expression the
+                // directive tore apart.
+                let continues_torn_expression =
+                    (p.at(T![Plus]) || p.at(T![Minus])) && p.after_preproc_if_instruction();
                 p.watch_statement_chain();
                 expressions::expression(p);
                 let chain = p.take_statement_chain();
@@ -90,6 +95,7 @@ pub fn statement(p: &mut Parser) -> bool {
                 // A statement is a call or `Ждать`. What an earlier error already
                 // named, or one raised inside the expression, is not named twice.
                 if is_await_or_new
+                    || continues_torn_expression
                     || is_call
                     || is_assignment
                     || continues_reported
