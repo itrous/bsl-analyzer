@@ -69,6 +69,8 @@ pub(crate) struct LoweringCtx {
     pub(crate) in_except_block: bool,
 
     pub(crate) except_has_raise: bool,
+
+    pub(crate) await_exprs: Vec<ExprIdx>,
 }
 
 impl LoweringCtx {
@@ -99,6 +101,7 @@ impl LoweringCtx {
             in_platform_guard: false,
             in_except_block: false,
             except_has_raise: false,
+            await_exprs: Vec::new(),
         }
     }
 
@@ -535,6 +538,7 @@ pub fn lower_method_with_externals(
     let referenced_externals = collect_referenced_externals(&ctx.body);
 
     mark_torn_expressions(&mut ctx, method_node);
+    finalize_await_exprs(&mut ctx);
     let size_lines = compute_method_size_lines(method_node, ctx.line_index.as_deref());
 
     LowerResult {
@@ -604,6 +608,14 @@ fn mark_torn_expressions(ctx: &mut LoweringCtx, root: &SyntaxNode) {
     ctx.body.torn_exprs = Some(torn.into_boxed_slice());
 }
 
+fn finalize_await_exprs(ctx: &mut LoweringCtx) {
+    if !ctx.await_exprs.is_empty() {
+        ctx.await_exprs.sort_unstable();
+        ctx.await_exprs.dedup();
+        ctx.body.await_exprs = Some(std::mem::take(&mut ctx.await_exprs).into_boxed_slice());
+    }
+}
+
 fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
@@ -668,6 +680,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
 
     ctx.body.body_stmts = stmts.into_boxed_slice();
     mark_torn_expressions(&mut ctx, root);
+    finalize_await_exprs(&mut ctx);
 
     ctx.emit_one_statement_per_line_diagnostics();
 

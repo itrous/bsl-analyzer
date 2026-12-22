@@ -29,6 +29,8 @@ pub struct Body {
     /// Lowering dropped or could not place some syntax of the body.
     pub(crate) lowering_incomplete: bool,
     pub(crate) torn_exprs: Option<Box<[bool]>>,
+    /// Sorted list of lowered expression indices that were wrapped in `Await` (`Ждать`).
+    pub(crate) await_exprs: Option<Box<[ExprIdx]>>,
 }
 
 impl Default for Body {
@@ -49,6 +51,7 @@ impl Body {
             recovered_exprs: FxHashSet::default(),
             lowering_incomplete: false,
             torn_exprs: None,
+            await_exprs: None,
         }
     }
 
@@ -178,6 +181,11 @@ impl Body {
     /// Whether the statement or header evaluating this expression is split.
     pub fn is_torn_expression(&self, id: ExprId) -> bool {
         self.torn_exprs.as_ref().is_some_and(|mask| mask[id.into_raw().into_u32() as usize])
+    }
+
+    /// Whether this lowered expression was wrapped in an `Await` (`Ждать`) operator.
+    pub fn is_await_expression(&self, id: ExprIdx) -> bool {
+        self.await_exprs.as_ref().is_some_and(|exprs| exprs.binary_search(&id).is_ok())
     }
 
     pub fn params(&self) -> impl Iterator<Item = BindingId> + '_ {
@@ -520,6 +528,7 @@ pub(crate) fn body_heap(body: &Body) -> usize {
     bytes += vec_bytes::<(ExprIdx, LocalRange, syntax::SdblQuery)>(body.sdbl_exprs.len());
     bytes += map_table_bytes::<ExprIdx, ()>(body.recovered_exprs.len());
     bytes += body.torn_exprs.as_ref().map_or(0, |mask| mask.len());
+    bytes += body.await_exprs.as_ref().map_or(0, |exprs| vec_bytes::<ExprIdx>(exprs.len()));
 
     for binding in body.bindings.values() {
         bytes += name_bytes(&binding.name);

@@ -3731,6 +3731,12 @@ mod tests {
                  М.Метод();\n\
              #КонецЕсли\n\
              КонецПроцедуры\n",
+            "Перем М;\n\
+             Асинх Процедура Тест(Знач Ожидание)\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Х = Ждать Ожидание;\n\
+             КонецПроцедуры\n",
         ] {
             let summary = parse_and_extract(src);
             assert!(
@@ -3797,6 +3803,58 @@ mod tests {
              EndProcedure\n\
              A\u{03A3} = Common.CommonModule(\"Files\");\n\
              Run();\n",
+            // Conditional module var mutated by-ref in a disjoint `#If` branch.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             #If Server Then\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // Conditional module var conditionally assigned before a disjoint `#If` read.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure Run(Flag)\n\
+                 If Flag Then\n\
+                     M = Common.CommonModule(\"Audit\");\n\
+                 EndIf;\n\
+             #If Server Then\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // LHS index call runs before RHS receiver in 1C assignment evaluation order.
+            "Var M;\n\
+             Function SwitchIndex()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Function GetData()\n\
+                 Return 1;\n\
+             EndFunction\n\
+             Procedure Run(A)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 A[SwitchIndex()] = M.Save(GetData());\n\
+             EndProcedure\n",
+            // `Await` suspends the async method; another method can overwrite `Var M`.
+            "Var M;\n\
+             Async Procedure Run(Val Pending)\n\
+                 If True Then\n\
+                     M = CommonClient.CommonModule(\"Audit\");\n\
+                     X = Await Pending;\n\
+                     M.Save();\n\
+                 EndIf;\n\
+             EndProcedure\n\
+             Procedure Start(Val Pending)\n\
+                 Run(Pending);\n\
+                 M = CommonClient.CommonModule(\"Files\");\n\
+             EndProcedure\n",
         ] {
             let summary = parse_and_extract(src);
             assert!(
