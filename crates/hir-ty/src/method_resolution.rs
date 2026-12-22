@@ -430,19 +430,31 @@ fn enrich_with_documented_structure(
     };
     let mut enriched = base;
     let mut sees_target = false;
+    let mut pending = Vec::new();
+    let mut bare_selection_depths = Vec::new();
     for type_doc in documented {
         let Some(expr) = hir_def::docs::parse_type_expr(type_doc) else {
             continue;
         };
         let expr = if map_keys { expr } else { expr.without_map_keys() };
         sees_target |= expr.names_documentation_target();
+        if let Some(depth) = crate::lower::doc_structure::bare_selection_depth(&expr) {
+            bare_selection_depths.push(depth);
+        }
         if let Some(documented) = crate::lower::doc_structure::doc_structure_ty(
             db,
             &expr,
             &crate::lower::doc_structure::SeePolicy::Permissive,
         ) {
-            enriched = crate::lower::doc_structure::substitute(db, enriched, &documented);
+            pending.push(documented);
         }
+    }
+    for documented in crate::lower::doc_structure::merge_documented_selections(
+        db,
+        pending,
+        &bare_selection_depths,
+    ) {
+        enriched = crate::lower::doc_structure::substitute(db, enriched, &documented);
     }
     (enriched, sees_target)
 }

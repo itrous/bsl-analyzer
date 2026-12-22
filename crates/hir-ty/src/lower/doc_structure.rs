@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use bsl_types::builders::Builders;
+use bsl_types::facet::ProjectionSource;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{
     Projection, ProjectionField, ProjectionFieldSource, ProjectionOrigin, TypeId, TypeOrigin,
@@ -84,6 +85,12 @@ pub(crate) fn doc_structure_ty(
         DocTypeExpr::Map { entries } if !entries.is_empty() => {
             Some(DocumentedStructure { ty: keyed_map_ty(db, entries, policy), depth: 0 })
         }
+        DocTypeExpr::QueryResultSelection { fields } if !fields.is_empty() => {
+            Some(DocumentedStructure {
+                ty: query_result_selection_ty(db, fields, policy),
+                depth: 0,
+            })
+        }
         DocTypeExpr::Array(inner) => doc_structure_ty(db, inner, policy)
             .map(|documented| DocumentedStructure { depth: documented.depth + 1, ..documented }),
         // A `См.` slot keeps the permissive `Any` the existing lowering gives it, a plain type
@@ -91,6 +98,7 @@ pub(crate) fn doc_structure_ty(
         // structure it always was.
         DocTypeExpr::Structure { .. }
         | DocTypeExpr::Map { .. }
+        | DocTypeExpr::QueryResultSelection { .. }
         | DocTypeExpr::TypeRef(_)
         | DocTypeExpr::See(_) => None,
     }
@@ -132,6 +140,30 @@ fn substitute_at(db: &dyn TypeKernelDb, base: TypeId, structure: TypeId, depth: 
                 && facet.value.is_none()
                 && facet.entries.is_none()
                 && matches!(db.lookup_type(structure), TypeKind::Map(keyed) if keyed.entries.is_some()) =>
+        {
+            structure
+        }
+        TypeKind::PlatformObject(facet)
+            if depth == 0
+                && crate::method_lookup::is_platform_name_str(
+                    &facet.name,
+                    "ВыборкаИзРезультатаЗапроса",
+                    "QueryResultSelection",
+                )
+                && matches!(
+                    db.lookup_type(structure),
+                    TypeKind::QueryResultSelection(sel) if sel.projection.is_some()
+                ) =>
+        {
+            structure
+        }
+        TypeKind::QueryResultSelection(facet)
+            if depth == 0
+                && facet.projection.is_none()
+                && matches!(
+                    db.lookup_type(structure),
+                    TypeKind::QueryResultSelection(sel) if sel.projection.is_some()
+                ) =>
         {
             structure
         }
@@ -239,6 +271,130 @@ pub(crate) fn is_doc_keyed_map(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
     }
 }
 
+/// Whether a parsed doc expression names a bare `ВыборкаИзРезультатаЗапроса` without columns
+/// (at the returned depth). Used so a slot declaring both an unprojected selection and a
+/// column-annotated selection stays unprojected rather than applying one arm's columns to all.
+pub(crate) fn bare_selection_depth(expr: &DocTypeExpr) -> Option<usize> {
+    match expr {
+        DocTypeExpr::TypeRef(hir_def::TypeRef::Name(qname))
+            if qname.len() == 1
+                && crate::method_lookup::is_platform_name_str(
+                    qname.first().as_str(),
+                    "ВыборкаИзРезультатаЗапроса",
+                    "QueryResultSelection",
+                ) =>
+        {
+            Some(0)
+        }
+        DocTypeExpr::QueryResultSelection { fields } if fields.is_empty() => Some(0),
+        DocTypeExpr::Array(inner) => bare_selection_depth(inner).map(|d| d + 1),
+        _ => None,
+    }
+}
+
+/// Combines multiple documented `QueryResultSelection` alternatives at the same depth into a
+/// single intersected projection (common column names with joined types, preserving `Unknown` if
+/// any arm is `Unknown`). If `bare_selection_depths` contains that depth, the documented selection
+/// at that depth is dropped altogether so the unprojected alternative is not narrowed.
+pub(crate) fn merge_documented_selections(
+    db: &dyn TypeKernelDb,
+    items: Vec<DocumentedStructure>,
+    bare_selection_depths: &[usize],
+) -> Vec<DocumentedStructure> {
+    use bsl_types::kind::TypeKind;
+    let mut out: Vec<DocumentedStructure> = Vec::with_capacity(items.len());
+    let mut selections_by_depth: Vec<(usize, Vec<Arc<Projection>>)> = Vec::new();
+    for item in items {
+        if let TypeKind::QueryResultSelection(sel) = db.lookup_type(item.ty) {
+            if let Some(proj) = sel.projection.clone() {
+                if let Some((_, list)) =
+                    selections_by_depth.iter_mut().find(|(d, _)| *d == item.depth)
+                {
+                    list.push(proj);
+                } else {
+                    selections_by_depth.push((item.depth, vec![proj]));
+                }
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    for (depth, projections) in selections_by_depth {
+        if bare_selection_depths.contains(&depth) {
+            continue;
+        }
+        if let Some(merged) = intersect_selection_projections(db, &projections) {
+            out.push(DocumentedStructure {
+                ty: db.query_result_selection(Some(merged), ProjectionSource::Unknown),
+                depth,
+            });
+        }
+    }
+    out
+}
+
+fn intersect_selection_projections(
+    db: &dyn TypeKernelDb,
+    projections: &[Arc<Projection>],
+) -> Option<Arc<Projection>> {
+    use bsl_types::kind::TypeKind;
+    let (first, rest) = projections.split_first()?;
+    if rest.is_empty() {
+        return Some(Arc::clone(first));
+    }
+    let mut merged: Vec<ProjectionField> = Vec::new();
+    for field in first.fields.iter() {
+        let mut tys: Vec<TypeId> = vec![field.ty];
+        let mut has_unknown = matches!(db.lookup_type(field.ty), TypeKind::Unknown);
+        let mut present_in_all = true;
+        for other in rest {
+            let Some(other_field) =
+                other.fields.iter().find(|f| stdx::case::eq_ignore_case(&f.name, &field.name))
+            else {
+                present_in_all = false;
+                break;
+            };
+            has_unknown |= matches!(db.lookup_type(other_field.ty), TypeKind::Unknown);
+            tys.push(other_field.ty);
+        }
+        if !present_in_all {
+            continue;
+        }
+        let ty = if has_unknown {
+            db.unknown()
+        } else if tys.len() == 1 {
+            tys[0]
+        } else {
+            db.union(tys)
+        };
+        merged.push(ProjectionField::new(
+            field.name.clone(),
+            ty,
+            ProjectionFieldSource::DocComment,
+        ));
+    }
+    (!merged.is_empty())
+        .then(|| Arc::new(Projection::new(merged.into(), ProjectionOrigin::DocComment, None)))
+}
+
+/// Whether a signature type carries a query-result selection with documented columns (directly,
+/// under an array, or in a union arm). Interning strips `ProjectionOrigin` on query projections,
+/// so signature lowering — which only reads doc-comments — recognises documented selections by
+/// having a non-empty projection.
+pub(crate) fn is_doc_query_result_selection(db: &dyn TypeKernelDb, ty: TypeId) -> bool {
+    use bsl_types::kind::TypeKind;
+    match db.lookup_type(ty) {
+        TypeKind::QueryResultSelection(facet) => facet.projection.is_some(),
+        TypeKind::Array(facet) => {
+            facet.element.is_some_and(|element| is_doc_query_result_selection(db, element))
+        }
+        TypeKind::Union(members) => {
+            members.iter().any(|member| is_doc_query_result_selection(db, *member))
+        }
+        _ => false,
+    }
+}
+
 /// A map typed by its documented key items. Keys equal without regard to case are one key: the
 /// first spelling names it and its type joins every item's alternatives. A key with an
 /// alternative that lowers to `Unknown` is `Unknown` as a whole — the union would drop that arm
@@ -309,6 +465,61 @@ fn structure_ty(db: &dyn TypeKernelDb, fields: &[DocField], policy: &SeePolicy<'
     db.structure_typed(Arc::new(projection), TypeOrigin::DocComment)
 }
 
+fn query_result_selection_ty(
+    db: &dyn TypeKernelDb,
+    fields: &[DocField],
+    policy: &SeePolicy<'_>,
+) -> TypeId {
+    use bsl_types::kind::TypeKind;
+    // Deduplicate columns case-insensitively and keep `Unknown` dominant over concrete arms
+    // (mirroring `keyed_map_ty`), so an unresolvable alternative like `ОпределяемыйТип.*` or a
+    // repeated column name never narrows or drops a valid type.
+    struct Col {
+        name: String,
+        folded: String,
+        types: Vec<TypeId>,
+        unknown: bool,
+    }
+    let mut cols: Vec<Col> = Vec::new();
+    for field in fields {
+        let folded = field.name.fold_lower();
+        let index = match cols.iter().position(|col| col.folded == folded) {
+            Some(index) => index,
+            None => {
+                cols.push(Col {
+                    name: field.name.clone(),
+                    folded,
+                    types: Vec::new(),
+                    unknown: false,
+                });
+                cols.len() - 1
+            }
+        };
+        let col = &mut cols[index];
+        if field.types.is_empty() {
+            col.unknown = true;
+        }
+        for expr in &field.types {
+            let ty = lower_expr(db, expr, policy);
+            col.unknown |= matches!(db.lookup_type(ty), TypeKind::Unknown);
+            col.types.push(ty);
+        }
+    }
+    let lowered: Vec<ProjectionField> = cols
+        .into_iter()
+        .map(|col| {
+            let ty = match col.types.as_slice() {
+                _ if col.unknown => db.unknown(),
+                [single] => *single,
+                _ => db.union(col.types),
+            };
+            ProjectionField::new(col.name, ty, ProjectionFieldSource::DocComment)
+        })
+        .collect();
+    let projection = Arc::new(Projection::new(lowered.into(), ProjectionOrigin::DocComment, None));
+    db.query_result_selection(Some(projection), ProjectionSource::Unknown)
+}
+
 /// The type of the alternatives documented for one slot or one field. Unlike [`doc_structure_ty`]
 /// this always answers: an alternative whose type cannot be named is `Unknown`, which the field
 /// lookup already treats permissively.
@@ -340,6 +551,12 @@ pub(crate) fn lower_expr(
         DocTypeExpr::Structure { .. } => db.structure(None),
         DocTypeExpr::Array(inner) => db.array(Some(lower_expr(db, inner, policy))),
         DocTypeExpr::Map { entries } => keyed_map_ty(db, entries, policy),
+        DocTypeExpr::QueryResultSelection { fields } if !fields.is_empty() => {
+            query_result_selection_ty(db, fields, policy)
+        }
+        DocTypeExpr::QueryResultSelection { .. } => {
+            db.query_result_selection(None, ProjectionSource::Unknown)
+        }
     }
 }
 
@@ -749,5 +966,37 @@ mod tests {
     fn a_documented_structure_is_not_a_keyed_map() {
         let db = InMemoryDb::new();
         assert!(!is_doc_keyed_map(&db, documented(&db)));
+    }
+
+    #[test]
+    fn documented_query_result_selection_replaces_only_bare_selection_and_is_recognised() {
+        let db = InMemoryDb::new();
+        let expr = DocTypeExpr::QueryResultSelection {
+            fields: vec![DocField {
+                name: "Количество".to_owned(),
+                types: vec![type_ref("Число")],
+            }],
+        };
+        let doc = doc_structure_ty(&db, &expr, &SeePolicy::Permissive)
+            .expect("documented QueryResultSelection produces a richer type");
+
+        assert!(is_doc_query_result_selection(&db, doc.ty));
+        assert!(is_doc_query_result_selection(&db, db.union(vec![db.undefined(), doc.ty])));
+        assert!(!is_doc_query_result_selection(
+            &db,
+            db.query_result_selection(None, ProjectionSource::Unknown)
+        ));
+
+        let nominal = db.platform_object("ВыборкаИзРезультатаЗапроса".to_owned());
+        assert_eq!(substitute(&db, nominal, &doc), doc.ty);
+        let nominal_en = db.platform_object("QueryResultSelection".to_owned());
+        assert_eq!(substitute(&db, nominal_en, &doc), doc.ty);
+        let untyped = db.query_result_selection(None, ProjectionSource::Unknown);
+        assert_eq!(substitute(&db, untyped, &doc), doc.ty);
+        assert_eq!(
+            substitute(&db, db.structure(None), &doc),
+            db.structure(None),
+            "selection never replaces a structure"
+        );
     }
 }

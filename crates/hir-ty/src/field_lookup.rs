@@ -510,7 +510,11 @@ fn lookup_field_in_union_intersection(
         per_arm.push(info);
     }
     let first = &per_arm[0];
-    let merged_ty = db.union(per_arm.iter().map(|f| f.ty).collect());
+    let merged_ty = if per_arm.iter().any(|f| matches!(db.lookup_type(f.ty), TypeKind::Unknown)) {
+        db.unknown()
+    } else {
+        db.union(per_arm.iter().map(|f| f.ty).collect())
+    };
     let merged_readonly = per_arm.iter().any(|f| f.is_readonly);
     // The member is available wherever ANY arm provides it, so platform
     // availability unites across arms; one non-platform arm (a user

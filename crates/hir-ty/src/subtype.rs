@@ -127,6 +127,10 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         return true;
     }
 
+    if is_query_result_selection_bridge(from_kind, to_kind) {
+        return true;
+    }
+
     if is_concrete_to_generic_platform_bridge(from_kind, to_kind) {
         return true;
     }
@@ -220,6 +224,34 @@ fn is_value_table_bridge(from: &TypeKind, to: &TypeKind) -> bool {
         (None, _) | (_, None) => true,
         (Some(pa), Some(pb)) => pa == pb,
     }
+}
+
+/// Both sides are `ВыборкаИзРезультатаЗапроса` or both are `РезультатЗапроса` (either the
+/// kernel projection variant or its nominal `PlatformObject`). Like `Structure` keys and `Map`
+/// entries above, a projection is soft/partial column tracking on the same BSL runtime type and
+/// never manufactures a type mismatch between two values of that type.
+fn is_query_result_selection_bridge(from: &TypeKind, to: &TypeKind) -> bool {
+    fn is_selection(kind: &TypeKind) -> bool {
+        matches!(kind, TypeKind::QueryResultSelection(_))
+            || matches!(
+                kind,
+                TypeKind::PlatformObject(f)
+                    if platform_name_eq_ci(
+                        &f.name,
+                        "ВыборкаИзРезультатаЗапроса",
+                        "QueryResultSelection",
+                    )
+            )
+    }
+    fn is_result(kind: &TypeKind) -> bool {
+        matches!(kind, TypeKind::QueryResult(_))
+            || matches!(
+                kind,
+                TypeKind::PlatformObject(f)
+                    if platform_name_eq_ci(&f.name, "РезультатЗапроса", "QueryResult")
+            )
+    }
+    (is_selection(from) && is_selection(to)) || (is_result(from) && is_result(to))
 }
 
 /// `ТабличныйДокумент.ПолучитьОбласть(…)` returns `ТабличныйДокумент` (so the

@@ -6894,6 +6894,7 @@ impl<'db> InferenceContext<'db> {
             let ty = referenced.param(index).unwrap_or(ty);
             if !crate::lower::doc_structure::is_doc_structure(self.db, ty)
                 && !crate::lower::doc_structure::is_doc_keyed_map(self.db, ty)
+                && !crate::lower::doc_structure::is_doc_query_result_selection(self.db, ty)
             {
                 continue;
             }

@@ -21,6 +21,11 @@ pub enum DocTypeExpr {
         /// The key items declared directly under the slot.
         entries: Vec<DocMapEntry>,
     },
+    /// A `ВыборкаИзРезультатаЗапроса` with documented columns.
+    QueryResultSelection {
+        /// The columns declared at this level of the documentation bullets.
+        fields: Vec<DocField>,
+    },
 }
 
 /// A quoted key item of a documented map.
@@ -56,7 +61,7 @@ impl DocTypeExpr {
         match self {
             Self::See(name) => is_target_reference(name),
             Self::Array(element) => element.names_documentation_target(),
-            Self::Structure { fields } => {
+            Self::Structure { fields } | Self::QueryResultSelection { fields } => {
                 fields.iter().any(|field| field.types.iter().any(Self::names_documentation_target))
             }
             Self::Map { entries } => {
@@ -73,6 +78,15 @@ impl DocTypeExpr {
             Self::Map { .. } => Self::TypeRef(TypeRef::Map(None)),
             Self::Array(element) => Self::Array(Box::new(element.without_map_keys())),
             Self::Structure { fields } => Self::Structure {
+                fields: fields
+                    .into_iter()
+                    .map(|field| DocField {
+                        name: field.name,
+                        types: field.types.into_iter().map(Self::without_map_keys).collect(),
+                    })
+                    .collect(),
+            },
+            Self::QueryResultSelection { fields } => Self::QueryResultSelection {
                 fields: fields
                     .into_iter()
                     .map(|field| DocField {
@@ -156,6 +170,9 @@ fn parse_non_hyperlink_type(
     if is_structure_name(name) || collection_head(name).is_some_and(is_structure_name) {
         return Some(DocTypeExpr::Structure { fields: parse_fields(fields) });
     }
+    if is_query_result_selection_name(name) && !fields.is_empty() {
+        return Some(DocTypeExpr::QueryResultSelection { fields: parse_selection_fields(fields) });
+    }
 
     parse_qualified_name(name)
         .map(|qualified_name| {
@@ -175,6 +192,26 @@ fn parse_fields(fields: &[ParameterDoc]) -> Vec<DocField> {
                 .iter()
                 .filter_map(parse_type_expr)
                 .map(DocTypeExpr::without_map_keys)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Preserves an unparseable alternative as `Unknown` so downstream lowering does not silently
+/// narrow a selection column's union to its remaining arms.
+fn parse_selection_fields(fields: &[ParameterDoc]) -> Vec<DocField> {
+    fields
+        .iter()
+        .map(|field| DocField {
+            name: field.name.clone(),
+            types: field
+                .types
+                .iter()
+                .map(|ty| {
+                    parse_type_expr(ty)
+                        .map(DocTypeExpr::without_map_keys)
+                        .unwrap_or(DocTypeExpr::TypeRef(TypeRef::Unknown))
+                })
                 .collect(),
         })
         .collect()
@@ -257,6 +294,10 @@ fn is_map_name(name: &str) -> bool {
 
 fn is_structure_name(name: &str) -> bool {
     matches!(name.fold_lower().as_str(), "структура" | "structure")
+}
+
+fn is_query_result_selection_name(name: &str) -> bool {
+    matches!(name.fold_lower().as_str(), "выборкаизрезультатазапроса" | "queryresultselection")
 }
 
 fn is_see_candidate(name: &str) -> bool {

@@ -612,3 +612,44 @@ fn a_nested_item_is_attached_only_to_an_ordinary_field() {
     assert_eq!(outer.len(), 1);
     assert!(outer[0].types[0].map_entries.is_empty(), "nothing is attached under a key item");
 }
+
+#[test]
+fn documented_query_result_selection_preserves_columns_and_leaves_bare_name_as_typeref() {
+    let ru = parse_docs(&[
+        "Параметры:",
+        "  Группы - ВыборкаИзРезультатаЗапроса:",
+        "    * Количество - Число",
+        "    * Группа - Строка, Неопределено",
+    ]);
+    let Some(DocTypeExpr::QueryResultSelection { fields }) =
+        parse_type_expr(&ru.parameters[0].types[0])
+    else {
+        panic!("expected QueryResultSelection with documented columns");
+    };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "Количество");
+    assert_eq!(fields[1].name, "Группа");
+    assert_eq!(fields[1].types.len(), 2);
+
+    let en = parse_docs(&["Returns:", "  QueryResultSelection:", "    * Amount - Number"]);
+    let Some(DocTypeExpr::QueryResultSelection { fields }) = parse_type_expr(&en.returned_value[0])
+    else {
+        panic!("expected English QueryResultSelection with documented columns");
+    };
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name, "Amount");
+
+    let bare = parse_docs(&["Параметры:", "  Выборка - ВыборкаИзРезультатаЗапроса - обход."]);
+    assert!(
+        matches!(parse_type_expr(&bare.parameters[0].types[0]), Some(DocTypeExpr::TypeRef(_))),
+        "bare ВыборкаИзРезультатаЗапроса without bullets keeps TypeRef lowering"
+    );
+
+    let lowercase_ret =
+        parse_docs(&["Returns:", "  queryResultSelection:", "    * Amount - Number"]);
+    assert_eq!(lowercase_ret.returned_value.len(), 1);
+    assert!(matches!(
+        parse_type_expr(&lowercase_ret.returned_value[0]),
+        Some(DocTypeExpr::QueryResultSelection { ref fields }) if fields.len() == 1
+    ));
+}
