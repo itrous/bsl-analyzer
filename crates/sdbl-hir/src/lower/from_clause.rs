@@ -285,6 +285,7 @@ impl LoweringContext<'_> {
                             .map(|(mdo_type, _)| mdo_type)
                             .unwrap_or(MdoType::AccumulationRegister),
                         name: String::new(),
+                        tabular_section: None,
                         fields: r.fields().to_vec(),
                         field_model_complete: false,
                     }),
@@ -578,6 +579,7 @@ impl LoweringContext<'_> {
                     Some(ResolvedTable::Metadata {
                         mdo_type,
                         name: object_name.clone(),
+                        tabular_section: None,
                         fields: Vec::new(),
                         field_model_complete: false,
                     }),
@@ -605,6 +607,7 @@ impl LoweringContext<'_> {
                 Some(ResolvedTable::Metadata {
                     mdo_type,
                     name: object_name.clone(),
+                    tabular_section: None,
                     fields: Vec::new(),
                     field_model_complete: false,
                 }),
@@ -633,6 +636,7 @@ impl LoweringContext<'_> {
                 Some(ResolvedTable::Metadata {
                     mdo_type,
                     name: object_name.clone(),
+                    tabular_section: None,
                     fields: Vec::new(),
                     field_model_complete: false,
                 })
@@ -660,9 +664,15 @@ impl LoweringContext<'_> {
             "Resolved table with fields"
         );
 
+        let tabular_section = tabular_section_name.and_then(|section| {
+            let parent = self.resolver?.resolve_metadata_object(mdo_type, object_name)?;
+            parent.find_tabular_section(section).map(|section| section.name().to_string())
+        });
+
         let resolved = ResolvedTable::Metadata {
             mdo_type,
             name: object_name.clone(),
+            tabular_section,
             fields,
             field_model_complete: complete,
         };

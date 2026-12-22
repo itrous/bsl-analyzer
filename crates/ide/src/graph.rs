@@ -21,6 +21,7 @@ use bsl_metadata::MdoType;
 
 mod completeness;
 mod id;
+mod read_label;
 
 use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
@@ -41,6 +42,7 @@ use hir::{
 };
 pub use id::{classify_graph_id, GraphIdKind};
 use ide_db::base_db::{RootQueryDb, SourceDatabase, SourceRoot, SourceRootId};
+use read_label::read_label;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use vfs::FileId;
@@ -498,8 +500,8 @@ impl Analysis {
         for (ty, obj) in &facts.query_reads {
             reads.push(format!("{}.{}", ty.russian_name(), obj));
         }
-        for (ty, obj, attr) in &facts.query_attr_reads {
-            reads.push(format!("{}.{}.{}", ty.russian_name(), obj, attr));
+        for read in &facts.query_attr_reads {
+            reads.push(read.label());
         }
         reads.sort();
         let mut seen_reads = FxHashSet::default();
@@ -868,9 +870,9 @@ struct MethodEdgeFacts {
 
 /// Fold a batch's projected edges into the per-method context accumulator, mirroring
 /// `GraphDb::graph_context`'s edge-kind filtering exactly: `call` edges contribute
-/// callee names, metadata-touch edges (`manager_*` / `query_ref`) to an `Mdo` or
-/// `Attribute` contribute `Тип.Объект[.Реквизит]` reads. Other edge kinds and
-/// targets are ignored, matching the stored-graph renderer.
+/// callee names, metadata-touch edges (`manager_*` / `query_ref`) contribute the reads
+/// [`read_label`] names. Other edge kinds and targets are ignored, matching the
+/// stored-graph renderer.
 fn accumulate_method_edges(
     edges: &[WorkspaceCallEdge],
     acc: &mut FxHashMap<MethodId, MethodEdgeFacts>,
@@ -890,19 +892,7 @@ fn accumulate_method_edges(
                 }
             }
             EdgeKind::ManagerCreates | EdgeKind::ManagerAccess | EdgeKind::QueryRef => {
-                let read = match &edge.to {
-                    GraphNode::Mdo { mdo_type, object_name } => {
-                        Some(format!("{}.{}", mdo_type.russian_name(), object_name.as_str()))
-                    }
-                    GraphNode::Attribute { mdo_type, object_name, attr_name } => Some(format!(
-                        "{}.{}.{}",
-                        mdo_type.russian_name(),
-                        object_name.as_str(),
-                        attr_name.as_str()
-                    )),
-                    _ => None,
-                };
-                if let Some(read) = read {
+                if let Some(read) = read_label(&edge.to) {
                     acc.entry(from).or_default().reads.push(read);
                 }
             }

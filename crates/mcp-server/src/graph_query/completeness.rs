@@ -28,9 +28,8 @@ impl GraphCompletenessHints {
 }
 
 fn has_query_target(ids: &[String]) -> bool {
-    ids.iter().any(|id| {
-        id.starts_with("mdo/") || id.starts_with("attribute/") || id.starts_with("tabular_section/")
-    })
+    const PREFIXES: [&str; 4] = ["mdo/", "attribute/", "tabular_section/", "ts_attr/"];
+    ids.iter().any(|id| PREFIXES.iter().any(|prefix| id.starts_with(prefix)))
 }
 
 pub(super) fn completeness_hints_for_neighbors(

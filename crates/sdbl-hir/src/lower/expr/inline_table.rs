@@ -41,6 +41,7 @@ impl LoweringContext<'_> {
                     metadata: Some(ResolvedTable::Metadata {
                         mdo_type: *parent_mdo_type,
                         name: parent_mdo_name.clone(),
+                        tabular_section: Some(ts_name.clone()),
                         fields,
                         field_model_complete: complete,
                     }),
