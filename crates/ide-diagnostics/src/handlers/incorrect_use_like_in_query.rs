@@ -48,7 +48,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::check_diagnostics_snapshot_for;
+    use crate::test_utils::{check_diagnostics_snapshot_for, check_hir_diagnostic};
     use crate::DiagnosticCode;
     use expect_test::expect;
 
@@ -93,6 +93,9 @@ mod tests {
               message: Нужно исправить выражение в соответствии со стандартом
               severity: Warning
             IncorrectUseLikeInQuery @ 7:4..7:32
+              message: Нужно исправить выражение в соответствии со стандартом
+              severity: Warning
+            IncorrectUseLikeInQuery @ 9:4..9:44
               message: Нужно исправить выражение в соответствии со стандартом
               severity: Warning
             IncorrectUseLikeInQuery @ 15:6..15:43
@@ -141,11 +144,35 @@ mod tests {
     }
 
     #[test]
-    fn test_correct_like_with_function_on_parameter_side() {
-        let code = r#"Функция ЗапросПоиска()
-	Возврат "ВЫБРАТЬ &Маска ПОДОБНО ПОДСТРОКА(""Сказки"", 1, 3) КАК Совпало ИЗ Справочник.Книги КАК Книги";
-КонецФункции
-"#;
-        check(code, expect![[r#""#]]);
+    fn test_incorrect_like_with_computed_pattern() {
+        for pattern in [
+            r#"""Сказ"" + ""%"""#,
+            r#"&Маска + ""%"""#,
+            r#"(&Маска + ""%"")"#,
+            r#"&Маска + ""%"" СПЕЦСИМВОЛ ""~"""#,
+            r#"ПОДСТРОКА(""Сказки"", 1, 3)"#,
+            r#"ВЫРАЗИТЬ(&Маска КАК СТРОКА(10))"#,
+            r#"ВЫБОР КОГДА ИСТИНА ТОГДА &Маска ИНАЧЕ ""%"" КОНЕЦ"#,
+        ] {
+            assert_eq!(count(pattern), 1, "a computed pattern is reported: {pattern}");
+        }
+    }
+
+    #[test]
+    fn test_correct_like_with_parenthesized_or_escaped_pattern() {
+        for pattern in [r#"(""Сказ%"")"#, "(&Маска)", r#"""10~%%"" СПЕЦСИМВОЛ ""~"""#]
+        {
+            assert_eq!(count(pattern), 0, "a literal or a parameter is allowed: {pattern}");
+        }
+    }
+
+    fn count(pattern: &str) -> usize {
+        let code = format!(
+            "Функция ЗапросПоиска()\n\tВозврат \"ВЫБРАТЬ Книги.Название ИЗ Справочник.Книги КАК Книги ГДЕ Книги.Название ПОДОБНО {pattern}\";\nКонецФункции\n"
+        );
+        check_hir_diagnostic(&code)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::IncorrectUseLikeInQuery)
+            .count()
     }
 }

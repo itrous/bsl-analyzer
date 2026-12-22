@@ -4,12 +4,10 @@ use crate::types::SdblType;
 
 use crate::lower::context::LoweringContext;
 
-fn is_column_ref_pattern(expr: &ExprHir) -> bool {
-    match expr {
-        ExprHir::ColumnRef { .. } => true,
-        ExprHir::UnaryOp { expr: inner, .. } => is_column_ref_pattern(inner),
-        _ => false,
-    }
+/// The pattern has to be a literal or a parameter; anything the query computes is not portable.
+/// A missing pattern is a syntax error, not a computed one.
+fn is_portable_like_pattern(pattern: &ExprHir) -> bool {
+    matches!(pattern, ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. })
 }
 
 impl LoweringContext<'_> {
@@ -382,10 +380,10 @@ impl LoweringContext<'_> {
             syntax::TextRange::new(start, end)
         };
 
-        let kind = if is_column_ref_pattern(&pattern) {
-            crate::diagnostics::LikeUsageKind::Incorrect
-        } else {
+        let kind = if is_portable_like_pattern(&pattern) {
             crate::diagnostics::LikeUsageKind::Allowed
+        } else {
+            crate::diagnostics::LikeUsageKind::Incorrect
         };
         self.diagnostics
             .push(crate::diagnostics::SdblDiagnostic::LikeUsage { range: tight_range, kind });
