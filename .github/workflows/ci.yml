@@ -60,6 +60,7 @@ jobs:
           # The legs share this job's cache key; the unit-a leg builds every library
           # test, so every dev-dependency, and its cache serves the other legs.
           save-if: ${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' }}
       - run: cargo test --locked --workspace --no-fail-fast ${{ matrix.select }}
       # Run even when the library tests above failed, so one run reports both.
       - if: ${{ !cancelled() && matrix.shard == 'unit-b' }}
@@ -777,9 +778,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
       - name: MCP clippy
+        id: clippy
         run: cargo clippy -p mcp-server --lib --tests -- -D warnings
       - name: MCP library lifecycle, workspace cache and editor regressions
+        # On develop, still build and run the first test step after a clippy failure so
+        # the saved cache includes both clippy metadata and test codegen dependencies.
+        if: ${{ success() || (!cancelled() && github.ref == 'refs/heads/develop' && steps.clippy.outcome == 'failure') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -965,12 +971,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
       # The Linux lint job cfg's out #[cfg(windows)] test code, and the MCP clippy covers
       # another crate. Narrow on purpose: --all-features does not build on this target.
       - name: Windows-only clippy (bsl-analyzer tests)
+        id: clippy
         shell: bash
         run: bash scripts/clippy-windows.sh
       - name: Analyzer CLI, diagnostics configuration and baselines
+        # On develop, still build and run the first test step after a clippy failure so
+        # the saved cache includes both clippy metadata and test codegen dependencies.
+        if: ${{ success() || (!cancelled() && github.ref == 'refs/heads/develop' && steps.clippy.outcome == 'failure') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1320,9 +1331,10 @@ jobs:
         with:
           # One release cache per package (`-p ide` and `-p bsl-analyzer` unify features
           # differently, so their third-party builds differ), shared by the legs that
-          # test it. The `*-partitioned` leg is the only one that saves: the legs would
-          # otherwise race to store the same key, and a leg that fails on its test must
-          # not be the one that decides whether the cache exists.
+          # test it. The `*-partitioned` leg is the only one that saves so the legs do
+          # not race to store the same key, and `cache-on-failure` keeps a test failure
+          # from dropping the already-built release dependencies.
           shared-key: release-gate-${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/develop' && endsWith(matrix.shard, '-partitioned') }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' && endsWith(matrix.shard, '-partitioned') }}
       - run: ${{ matrix.command }}
