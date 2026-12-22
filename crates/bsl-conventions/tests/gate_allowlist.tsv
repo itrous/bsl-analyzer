@@ -72,6 +72,7 @@ crates/bsl-analyzer/src/bench/discover.rs	form	2	вне-класса: метка
 crates/bsl-analyzer/src/bin/cli/contract.rs	commands	1	вне-класса: имя раздела контракта CLI
 crates/bsl-metadata/src/metadata_object.rs	commonmodule	1	вне-класса: двуязычное имя вида MDO
 crates/bsl-metadata/src/xml_parser/form.rs	form	2	вне-класса: метка контекста ошибки
+crates/hir-def/src/common_module_ref.rs	commonmodule	1	вне-класса: имя функции БСП «Общего назначения», не вид модуля
 crates/hir-def/src/graph_index.rs	form	1	вне-класса: вид узла графа
 crates/ide-db/src/metadata.rs	commands	1	вне-класса: свод коллекций фолдингом, уже регистронезависим
 crates/ide/src/graph.rs	form	2	вне-класса: вид узла графа

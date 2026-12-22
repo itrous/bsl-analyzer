@@ -66,6 +66,32 @@ fn by_name_call_types_variable_as_common_module() {
 }
 
 #[test]
+fn english_by_name_call_types_variable_as_common_module() {
+    let fixture = r#"
+//- /CommonModules/Common/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Common.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    let ty = var_ty(&db, file_id, "m");
+    assert!(
+        matches!(db.lookup_type(ty), TypeKind::CommonModule(facet) if facet.name == "FirstModule"),
+        "expected CommonModule(FirstModule), got {:?}",
+        db.lookup_type(ty)
+    );
+}
+
+#[test]
 fn literal_case_canonicalises_to_declared_module_name() {
     let fixture = format!(
         "{RECEIVER}\n//- /test.bsl\n\
