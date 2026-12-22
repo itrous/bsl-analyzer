@@ -1015,20 +1015,20 @@ pub fn load_configuration_from_prepared_inputs<'db>(
 
     let mut config = Configuration::new("Configuration");
     if let Some(source_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
-        let candidate = source_root_path
-            .join(bsl_conventions::ConventionalName::ConfigurationXml.canonical())
-            .to_string_lossy()
-            .into_owned();
-        if let Some(header) = base_db::resolve_vfs_path_ci_query(
-            db,
-            source_root,
-            candidate,
-            &[bsl_conventions::SegmentMatch::Ci],
-        ) {
-            if !db.file_is_unread(header) {
-                if let Ok(header) = Configuration::from_xml_str(db.file_text_ref(header)) {
-                    config.apply_source_header(&header);
+        for (candidate_path, modes) in
+            bsl_metadata::source_layout::header_candidates_for_root(&source_root_path)
+        {
+            let candidate = candidate_path.to_string_lossy().into_owned();
+            if let Some(header) =
+                base_db::resolve_vfs_path_ci_query(db, source_root, candidate, modes)
+            {
+                if !db.file_is_unread(header) {
+                    if let Ok(header) = Configuration::from_xml_str(db.file_text_ref(header)) {
+                        config.apply_source_header(&header);
+                    }
                 }
+                // Designer wins over EDT whenever Configuration.xml exists, even if unreadable.
+                break;
             }
         }
     }
@@ -1093,6 +1093,7 @@ pub fn load_configuration_from_prepared_inputs<'db>(
         }
     }
     if let Some(input) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
+        let active_format = active_root_format_in_metadata_source(db, input, &source_root_path);
         let source = input.root(db);
         for id in source.file_set().iter() {
             let Some(path) = source.file_set().path_for_file(&id) else {
@@ -1101,15 +1102,15 @@ pub fn load_configuration_from_prepared_inputs<'db>(
             let Ok(relative) = path.as_path().strip_prefix(&source_root_path) else {
                 continue;
             };
-            let mut parts = relative.iter();
-            let Some(kind) = parts
+            let Some(kind) = relative
+                .iter()
                 .next()
                 .and_then(|part| part.to_str())
                 .and_then(bsl_metadata::read_object::ReadObjectKind::parse)
             else {
                 continue;
             };
-            if parts.next().is_none() || parts.next().is_some() {
+            if !bsl_metadata::source_layout::matches_read_object_rel_path(relative, active_format) {
                 continue;
             }
             if let Some(object) = parse_read_object_query(db, ReadObjectFile::new(db, kind, id)) {
@@ -1333,7 +1334,10 @@ pub fn parse_mdo_query<'db>(
     if object.mdo_type == bsl_metadata::MdoType::ExchangePlan {
         if let Some(source) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
             let path = source.root(db).file_set().path_for_file(&files.main(db));
-            if let Some(main) = path.map(|path| path.as_path()) {
+            if let Some(main) = path
+                .map(|path| path.as_path())
+                .filter(|main| bsl_conventions::has_extension(main, bsl_conventions::XML_EXTENSION))
+            {
                 let candidate = main
                     .with_extension("")
                     .join(bsl_conventions::ConventionalName::Ext.canonical())
@@ -1412,6 +1416,25 @@ pub fn parse_read_object_query(
         .map(Arc::new)
 }
 
+fn active_root_format_in_metadata_source(
+    db: &dyn base_db::SourceDatabase,
+    source: base_db::SourceRootInput,
+    root: &Path,
+) -> bsl_metadata::SourceFormat {
+    bsl_metadata::source_layout::header_candidates_with_format(root)
+        .into_iter()
+        .find_map(|(fmt, cand, modes)| {
+            base_db::resolve_vfs_path_ci_query(
+                db,
+                source,
+                cand.to_string_lossy().into_owned(),
+                modes,
+            )
+            .map(|_| fmt)
+        })
+        .unwrap_or(bsl_metadata::SourceFormat::Designer)
+}
+
 pub fn resolve_read_object_in_root(
     db: &dyn base_db::SourceDatabase,
     root: &str,
@@ -1422,16 +1445,19 @@ pub fn resolve_read_object_in_root(
         return None;
     }
     let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-    let candidate = Path::new(root)
-        .join(kind.collection())
-        .join(format!("{name}.{}", bsl_conventions::XML_EXTENSION))
-        .to_string_lossy()
-        .into_owned();
+    let root_path = Path::new(root);
+    let active_format = active_root_format_in_metadata_source(db, source, root_path);
+    let (candidate_path, modes) = bsl_metadata::source_layout::read_object_candidate(
+        root_path,
+        active_format,
+        kind.collection(),
+        name,
+    );
     let main = base_db::resolve_vfs_path_ci_query(
         db,
         source,
-        candidate,
-        &[bsl_conventions::SegmentMatch::Ci, bsl_conventions::SegmentMatch::Ci],
+        candidate_path.to_string_lossy().into_owned(),
+        modes,
     )?;
     parse_read_object_query(db, ReadObjectFile::new(db, kind, main))
 }
@@ -2747,17 +2773,15 @@ pub fn resolve_subsystem_in_root(
         return None;
     }
     let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-    let mut path = PathBuf::from(root);
-    for name in parts.iter().step_by(2) {
-        path.push("Subsystems");
-        path.push(name);
-    }
-    path.set_extension(bsl_conventions::XML_EXTENSION);
-    let modes = vec![bsl_conventions::SegmentMatch::Ci; parts.len() + 1];
+    let root_path = Path::new(root);
+    let active_format = active_root_format_in_metadata_source(db, source, root_path);
+    let names: Vec<&str> = parts.iter().step_by(2).copied().collect();
+    let (candidate_path, modes) =
+        bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
     let main = base_db::resolve_vfs_path_ci_query(
         db,
         source,
-        path.to_string_lossy().into_owned(),
+        candidate_path.to_string_lossy().into_owned(),
         &modes,
     )?;
     parse_subsystem_query(db, SubsystemFile::new(db, main))
@@ -2847,57 +2871,29 @@ pub fn get_module_type_from_uri(file_uri: &str) -> Option<bsl_metadata::ModuleTy
     }
 
     use bsl_conventions::{conventional_of, ConventionalName as Conv};
-    let last_kind = conventional_of(parts[parts.len() - 1]);
-    if parts.len() >= 2 && conventional_of(parts[parts.len() - 2]) == Some(Conv::Ext) {
-        match last_kind {
-            Some(Conv::ManagedApplicationModule) => {
-                return Some(bsl_metadata::ModuleType::ManagedApplicationModule);
-            }
-            Some(Conv::OrdinaryApplicationModule) => {
-                return Some(bsl_metadata::ModuleType::OrdinaryApplicationModule);
-            }
-            Some(Conv::ApplicationModule) => {
-                return Some(bsl_metadata::ModuleType::ApplicationModule);
-            }
-            Some(Conv::SessionModule) => return Some(bsl_metadata::ModuleType::SessionModule),
-            Some(Conv::ExternalConnectionModule) => {
-                return Some(bsl_metadata::ModuleType::ExternalConnectionModule);
-            }
-            _ => {}
-        }
+    if let Some(config_module) = bsl_metadata::module_path::config_module_type(&normalized) {
+        return Some(config_module);
     }
 
-    let form_suffix = |parts: &[&str]| {
-        conventional_of(parts[parts.len() - 1]) == Some(Conv::Module)
-            && conventional_of(parts[parts.len() - 2]) == Some(Conv::Form)
-            && conventional_of(parts[parts.len() - 3]) == Some(Conv::Ext)
-    };
-    if let Some(idx) = parts
-        .iter()
-        .rposition(|&p| p.eq_ignore_ascii_case("CommonForms") || p.fold_lower() == "общиеформы")
-    {
-        if parts.len() == idx + 5 && form_suffix(&parts) {
-            return Some(bsl_metadata::ModuleType::FormModule);
-        }
-    }
-
-    // Позиция структурная, как у зеркала в hir-def: `Forms` стоит ровно перед
-    // именем формы (`…/Forms/<Форма>/Ext/Form/Module.bsl`), иначе посторонний
-    // каталог `forms` выше по дереву объявил бы форму, которой нет.
-    if parts.len() >= 7
-        && conventional_of(parts[parts.len() - 5]) == Some(Conv::Forms)
-        && form_suffix(&parts)
-    {
+    if bsl_metadata::module_path::parse_form_module_path(&normalized).is_some() {
         return Some(bsl_metadata::ModuleType::FormModule);
     }
+
+    if bsl_metadata::module_path::parse_command_module_path(&normalized).is_some() {
+        return Some(bsl_metadata::ModuleType::CommandModule);
+    }
+
+    let last_kind = conventional_of(parts[parts.len() - 1]);
 
     // Everything else lives in a collection, and the shape of that path has exactly
     // one specification. Deciding by "does some ancestor look like a collection"
     // let a directory far up the path take the type, and deciding by segment count
     // alone gave an ordinary file a module type it has no claim to.
-    if let Some(split) = bsl_metadata::module_path::split_module_path(&normalized, |segment| {
-        module_collection(segment).is_some()
-    }) {
+    if let Some(split) =
+        bsl_metadata::module_path::split_module_path_with_edt_ext(&normalized, |segment| {
+            module_collection(segment).is_some()
+        })
+    {
         if let Some(collection) = module_collection(split.collection) {
             return collection_module_type(collection, split.module_file);
         }
@@ -2920,6 +2916,32 @@ pub fn get_module_type_from_uri(file_uri: &str) -> Option<bsl_metadata::ModuleTy
             Some(Conv::RecordSetModule) => Some(bsl_metadata::ModuleType::RecordSetModule),
             _ => None,
         };
+    }
+
+    // EDT counterparts for collections without an `MdoType` (or nested ExternalDataSources
+    // tables/cubes and ChartsOfCalculationTypes recalculations), matched strictly by
+    // collection structure so arbitrary files named `ObjectModule.bsl` or
+    // `tools/Tables/Fixture/RecordSetModule.bsl` stay `None`.
+    if parts.len() >= 3 {
+        let collection = parts[parts.len() - 3];
+        let folded = collection.fold_lower();
+        let is_nested_eds_child =
+            matches!(folded.as_str(), "tables" | "таблицы" | "cubes" | "кубы")
+                && parts.len() >= 5
+                && bsl_metadata::module_path::collection_directory(parts[parts.len() - 5])
+                    == Some(bsl_metadata::MdoType::ExternalDataSource);
+        let is_extra_collection = bsl_metadata::module_path::is_known_collection_dir(collection)
+            || is_nested_eds_child
+            || bsl_metadata::module_path::collection_directory(collection)
+                == Some(bsl_metadata::MdoType::ExternalDataSource);
+        if is_extra_collection {
+            return match last_kind {
+                Some(Conv::ObjectModule) => Some(bsl_metadata::ModuleType::ObjectModule),
+                Some(Conv::ManagerModule) => Some(bsl_metadata::ModuleType::ManagerModule),
+                Some(Conv::RecordSetModule) => Some(bsl_metadata::ModuleType::RecordSetModule),
+                _ => None,
+            };
+        }
     }
 
     None
@@ -3028,12 +3050,13 @@ pub fn parse_module_path(file_uri: &str) -> Option<ModulePathInfo> {
     // Only the collections this function promises an owner for: an mdo object, or a
     // common module. The service collections (`HTTPServices`, …) have an owner of
     // their own kind and their callers resolve it elsewhere.
-    let split = bsl_metadata::module_path::split_module_path(&normalized, |segment| {
-        matches!(
-            module_collection(segment),
-            Some(ModuleCollection::Mdo(_) | ModuleCollection::CommonModules)
-        )
-    })?;
+    let split =
+        bsl_metadata::module_path::split_module_path_with_edt_ext(&normalized, |segment| {
+            matches!(
+                module_collection(segment),
+                Some(ModuleCollection::Mdo(_) | ModuleCollection::CommonModules)
+            )
+        })?;
     let collection = module_collection(split.collection)?;
 
     let mdo_type = match collection {
@@ -3099,7 +3122,7 @@ pub(crate) fn find_common_module_by_path(
     // accepted spellings of the directory and the rule that keeps an ancestor
     // directory from passing for the collection.
     let file_str = file_path.to_string_lossy().replace('\\', "/");
-    let split = bsl_metadata::module_path::split_module_path(&file_str, |segment| {
+    let split = bsl_metadata::module_path::split_module_path_with_edt_ext(&file_str, |segment| {
         matches!(module_collection(segment), Some(ModuleCollection::CommonModules))
     })?;
 
@@ -3332,7 +3355,7 @@ fn external_owner_name<'a>(
 /// the owner and the type on different rules, and the first ancestor directory
 /// that happened to be named like the collection took the lookup with it.
 fn service_object_name(file_str: &str, collection: ModuleCollection) -> Option<&str> {
-    let split = bsl_metadata::module_path::split_module_path(file_str, |segment| {
+    let split = bsl_metadata::module_path::split_module_path_with_edt_ext(file_str, |segment| {
         module_collection(segment) == Some(collection)
     })?;
     Some(split.object_name)
@@ -4302,6 +4325,45 @@ mod tests {
             parse_module_path("src/cf/Documents/ПриходнаяНакладная/Ext/ObjectModule.bsl").unwrap();
         assert_eq!(info.mdo_type, Some(bsl_metadata::MdoType::Document));
         assert_eq!(info.name.as_deref(), Some("ПриходнаяНакладная"));
+    }
+
+    #[test]
+    fn test_edt_ext_named_object_and_nested_tables_module_types() {
+        assert_eq!(
+            get_module_type_from_uri("/project/src/CommonModules/Ext/Module.bsl"),
+            Some(bsl_metadata::ModuleType::CommonModule)
+        );
+        assert_eq!(
+            get_module_type_from_uri("/project/src/HTTPServices/Ext/Module.bsl"),
+            Some(bsl_metadata::ModuleType::HTTPServiceModule)
+        );
+        assert_eq!(
+            get_module_type_from_uri(
+                "/project/src/ExternalDataSources/Db/Tables/Tbl/RecordSetModule.bsl"
+            ),
+            Some(bsl_metadata::ModuleType::RecordSetModule)
+        );
+        assert_eq!(
+            get_module_type_from_uri("/project/tools/Tables/Fixture/RecordSetModule.bsl"),
+            None
+        );
+
+        let parsed = parse_module_path("/project/src/CommonModules/Ext/Module.bsl").unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("Ext"));
+        assert_eq!(parsed.module_type, bsl_metadata::ModuleType::CommonModule);
+
+        // An EDT form module must never pick up a neighboring Designer `Forms/Form.xml`.
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let forms_dir = dir.path().join("Catalogs/P/Forms");
+        std::fs::create_dir_all(forms_dir.join("Card")).unwrap();
+        let card_bsl = forms_dir.join("Card/Module.bsl");
+        std::fs::write(&card_bsl, "").unwrap();
+        std::fs::write(
+            forms_dir.join("Form.xml"),
+            r#"<MetaDataObject><Form uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Form</Name></Properties></Form></MetaDataObject>"#,
+        )
+        .unwrap();
+        assert!(load_form_from_path(&card_bsl).is_none());
     }
 
     #[test]

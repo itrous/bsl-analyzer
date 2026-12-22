@@ -140,12 +140,8 @@ pub fn bootstrap_metadata_substrate(db: &mut RootDatabaseImpl, vfs: &impl VfsWri
     let discoveries: Vec<RootDiscovery> = prepared_roots
         .iter()
         .map(|(kind, root_path, _)| {
-            let header = bsl_conventions::find_stored_child_ci_in(
-                &tree,
-                root_path,
-                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            )
-            .filter(|path| path.is_file());
+            let header = bsl_metadata::source_layout::configuration_descriptor_in(root_path, &tree)
+                .map(|desc| desc.path);
             let document_journals_incomplete =
                 !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
             let mut mdos = bsl_metadata::discover_metadata_structure(root_path, &tree);
@@ -606,24 +602,156 @@ pub(crate) fn refresh_metadata_roots(
     let mut revisions: Vec<(FileId, u64)> = Vec::new();
     let mut listings: Vec<RootStructureListing> = Vec::new();
 
-    vfs.with_write(|vfs| {
-        // A worktree installed every composing revision through its own pinned
-        // directory handles before discovery. Reopening here could observe a
-        // second generation and would hash every changed XML twice.
-        let prepared = db.disk_file_opener().is_some().then_some(&*db);
-        for (root, kind) in affected {
-            for path in changed_paths {
-                if bsl_metadata::loader::is_read_metadata_file(root, path)
-                    && tree.kind_of(path).is_none()
-                {
-                    if let Some(id) = vfs.file_id(&VfsPath::new(path.clone())) {
-                        read_structure_changed |= metadata_file_set.remove(id).is_some();
-                        unread_headers.push(id);
-                    }
+    // A worktree installed every composing revision through its own pinned
+    // directory handles before discovery. Reopening here could observe a
+    // second generation and would hash every changed XML twice.
+    let prepared = db.disk_file_opener().is_some().then_some(&*db);
+    let all_roots: Vec<PathBuf> = db
+        .workspace_configs_snapshot()
+        .prepared_roots()
+        .into_iter()
+        .map(|(_, path, _)| path)
+        .collect();
+    let nearest_owner = |path: &Path| -> Option<&Path> {
+        all_roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    };
+
+    // Resolve vanished files, directory replacements, and genuine format switches
+    // OUTSIDE the VFS write lock in O(N * depth + M) without O(N*M) scans or O(N^2) FileSet::remove.
+    let mut exact_vanished: HashSet<FileId> = HashSet::new();
+    let mut dir_prefixes: HashSet<&Path> = HashSet::new();
+    let mut descriptor_touched_roots: HashSet<PathBuf> = HashSet::new();
+    let mut config_dir_touched_roots: HashSet<&Path> = HashSet::new();
+    for path in changed_paths {
+        if let Some((_, root)) = bsl_metadata::source_layout::descriptor_root_of(path) {
+            descriptor_touched_roots.insert(root);
+        }
+        if path.file_name().and_then(|n| n.to_str()).and_then(bsl_conventions::conventional_of)
+            == Some(bsl_conventions::ConventionalName::Configuration)
+        {
+            if let Some(parent) = path.parent() {
+                config_dir_touched_roots.insert(parent);
+            }
+        }
+        let exact_id = metadata_file_set.file_for_path(&VfsPath::new(path.clone())).copied();
+        match tree.kind_of(path) {
+            Some(bsl_conventions::EntryKind::File) => {
+                // Not an enrolled file itself: it may have replaced a directory
+                // that previously held enrolled metadata descendants.
+                if exact_id.is_none() {
+                    dir_prefixes.insert(path.as_path());
                 }
             }
+            _ => {
+                // Absent, directory, or special entry: evict an enrolled file at
+                // this exact path (including file->dir replacement) and treat as a
+                // potential removed/replaced ancestor directory.
+                if let Some(id) = exact_id {
+                    exact_vanished.insert(id);
+                }
+                dir_prefixes.insert(path.as_path());
+            }
+        }
+    }
+    let mut refreshed_under_dirs: Vec<PathBuf> = Vec::new();
+    if !dir_prefixes.is_empty() {
+        for id in metadata_file_set.iter() {
+            let Some(path) = metadata_file_set.path_for_file(&id).map(|p| p.as_path()) else {
+                continue;
+            };
+            if path.ancestors().skip(1).any(|anc| dir_prefixes.contains(anc)) {
+                if tree.kind_of(path) != Some(bsl_conventions::EntryKind::File) {
+                    exact_vanished.insert(id);
+                } else {
+                    // Directory was replaced/recreated before events drained: force
+                    // a disk revision check on surviving descendants too.
+                    refreshed_under_dirs.push(path.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // Detect roots whose active storage format (Designer vs EDT vs none) actually
+    // changed, comparing prior enrolled descriptor against the current disk marker.
+    // An ordinary edit to Configuration.xml/Configuration.mdo keeps the same format
+    // and never evicts or re-reads the rest of the root's metadata files.
+    let enrolled_format = |root: &Path| -> Option<bsl_metadata::SourceFormat> {
+        bsl_metadata::source_layout::header_candidates_with_format(root).into_iter().find_map(
+            |(expected_fmt, cand, _)| {
+                let present = metadata_file_set.file_for_path(&VfsPath::new(cand)).is_some()
+                    || metadata_file_set.iter().any(|id| {
+                        metadata_file_set.path_for_file(&id).is_some_and(|p| {
+                            bsl_metadata::source_layout::descriptor_root_of(p.as_path())
+                                .is_some_and(|(fmt, r)| r == root && fmt == expected_fmt)
+                        })
+                    });
+                present.then_some(expected_fmt)
+            },
+        )
+    };
+    let format_switched_roots: HashSet<&Path> = if prepared.is_some() {
+        HashSet::new()
+    } else {
+        affected
+            .iter()
+            .map(|(root, _)| root.as_path())
+            .filter(|root| {
+                let marker_touched = descriptor_touched_roots.contains(*root)
+                    || config_dir_touched_roots.contains(*root)
+                    || root.ancestors().any(|anc| dir_prefixes.contains(anc));
+                if !marker_touched {
+                    return false;
+                }
+                let new_fmt = bsl_metadata::source_layout::configuration_descriptor_in(root, tree)
+                    .map(|d| d.format);
+                enrolled_format(root) != new_fmt
+            })
+            .collect()
+    };
+
+    // Evict vanished entries and entries belonging DIRECTLY (by nearest owner, never
+    // nested child roots) to a format-switched root in a single O(N) FileSet rebuild.
+    let mut marker_evicted: Vec<FileId> = Vec::new();
+    if !exact_vanished.is_empty() || !format_switched_roots.is_empty() {
+        let mut rebuilt = FileSet::new();
+        for id in metadata_file_set.iter() {
+            let Some(vfs_path) = metadata_file_set.path_for_file(&id) else {
+                continue;
+            };
+            if exact_vanished.contains(&id) {
+                read_structure_changed = true;
+                unread_headers.push(id);
+                continue;
+            }
+            if !format_switched_roots.is_empty()
+                && nearest_owner(vfs_path.as_path())
+                    .is_some_and(|owner| format_switched_roots.contains(owner))
+            {
+                read_structure_changed = true;
+                marker_evicted.push(id);
+                continue;
+            }
+            rebuilt.insert(id, vfs_path.clone());
+        }
+        metadata_file_set = rebuilt;
+    }
+
+    let mut effective_changed = changed_set;
+    for path in &refreshed_under_dirs {
+        effective_changed.insert(path.as_path());
+    }
+    let changed_set = effective_changed;
+
+    vfs.with_write(|vfs| {
+        for (root, kind) in affected {
             for path in bsl_metadata::loader::discover_read_metadata_files(root, tree) {
-                if inspection_inputs::is_binary(&path) {
+                if inspection_inputs::is_binary(&path)
+                    || bsl_metadata::source_layout::is_binary_metadata_path(&path)
+                {
                     continue;
                 }
                 enroll_refresh(
@@ -636,20 +764,21 @@ pub(crate) fn refresh_metadata_roots(
                     &mut revisions,
                 );
             }
-            let header = bsl_conventions::find_stored_child_ci_in(
-                tree,
-                root,
-                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-            )
-            .filter(|path| path.is_file());
+            let header = bsl_metadata::source_layout::configuration_descriptor_in(root, tree)
+                .map(|desc| desc.path);
             let document_journals_incomplete =
                 !matches!(kind, ide_db::metadata::RootKind::External(_)) && header.is_none();
+            let marker_event_in_root = format_switched_roots.contains(root.as_path());
             if let Some(header) = header {
+                let mut header_changed = changed_set.clone();
+                if marker_event_in_root {
+                    header_changed.insert(header.as_path());
+                }
                 if enroll_refresh(
                     prepared,
                     vfs,
                     &header,
-                    &changed_set,
+                    &header_changed,
                     &mut metadata_file_set,
                     &mut new_file_ids,
                     &mut revisions,
@@ -658,20 +787,6 @@ pub(crate) fn refresh_metadata_roots(
                 {
                     if let Some(id) = vfs.file_id(&VfsPath::new(header)) {
                         unread_headers.push(id);
-                    }
-                }
-            } else {
-                for changed in changed_paths {
-                    if changed.parent() == Some(root.as_path())
-                        && changed.file_name().is_some_and(|name| {
-                            name.to_string_lossy().eq_ignore_ascii_case(
-                                bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-                            )
-                        })
-                    {
-                        if let Some(id) = vfs.file_id(&VfsPath::new(changed.clone())) {
-                            unread_headers.push(id);
-                        }
                     }
                 }
             }
@@ -929,6 +1044,12 @@ pub(crate) fn refresh_metadata_roots(
             });
         }
     });
+
+    for id in marker_evicted {
+        if metadata_file_set.path_for_file(&id).is_none() {
+            unread_headers.push(id);
+        }
+    }
 
     let reread = revisions.len();
     let added = new_file_ids.len();
@@ -1854,5 +1975,67 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn refresh_after_edt_directory_delete_evicts_and_marks_unread() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("src");
+        let cfg_mdo = root.join("Configuration/Configuration.mdo");
+        let cat_dir = root.join("Catalogs/Items");
+        let cat_mdo = cat_dir.join("Items.mdo");
+        std::fs::create_dir_all(cfg_mdo.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        std::fs::write(
+            &cfg_mdo,
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Demo</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &cat_mdo,
+            r#"<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000002"><name>Items</name></mdclass:Catalog>"#,
+        )
+        .unwrap();
+
+        let mut host = AnalysisHost::default();
+        host.raw_database_mut().set_all_config_paths(vec![(None, root.clone())], None);
+        let vfs = TestVfs(RefCell::new(Vfs::default()));
+        host.bootstrap_metadata_substrate(&vfs);
+
+        let cat_file_id = vfs
+            .0
+            .borrow()
+            .file_id(&VfsPath::new(cat_mdo.clone()))
+            .expect("EDT Catalog .mdo interned");
+        assert!(
+            host.raw_database()
+                .source_root_input(METADATA_SOURCE_ROOT)
+                .root(host.raw_database())
+                .file_set()
+                .path_for_file(&cat_file_id)
+                .is_some(),
+            "EDT Catalog .mdo present in METADATA_SOURCE_ROOT before deletion"
+        );
+        assert!(!host.raw_database().file_is_unread(cat_file_id));
+
+        // Delete the whole Catalogs/Items directory and replace it with a regular file
+        // before refresh runs — enrolled descendant Items.mdo must still be evicted.
+        std::fs::remove_dir_all(&cat_dir).unwrap();
+        std::fs::write(&cat_dir, "not a dir anymore").unwrap();
+        assert!(host.refresh_metadata_substrate(&vfs, std::slice::from_ref(&cat_dir)));
+
+        assert!(
+            host.raw_database()
+                .source_root_input(METADATA_SOURCE_ROOT)
+                .root(host.raw_database())
+                .file_set()
+                .path_for_file(&cat_file_id)
+                .is_none(),
+            "deleted EDT directory descendant must be evicted from METADATA_SOURCE_ROOT"
+        );
+        assert!(
+            host.raw_database().file_is_unread(cat_file_id),
+            "evicted EDT metadata FileId must be marked unread"
+        );
     }
 }

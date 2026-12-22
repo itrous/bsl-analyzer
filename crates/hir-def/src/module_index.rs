@@ -592,29 +592,24 @@ pub struct FormKey {
 /// `module_metadata.form`, so sharing one policy keeps the form pass from
 /// claiming a form whose metadata never loads.
 pub fn parse_form_module_path(path: &str) -> Option<FormKey> {
-    use bsl_conventions::{conventional_of, ConventionalName as Conv};
     let normalized = path.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').collect();
-    let n = parts.len();
-    if n < 5
-        || conventional_of(parts[n - 1]) != Some(Conv::Module)
-        || conventional_of(parts[n - 2]) != Some(Conv::Form)
-        || conventional_of(parts[n - 3]) != Some(Conv::Ext)
-    {
-        return None;
+    match bsl_metadata::module_path::parse_form_module_path(&normalized)? {
+        bsl_metadata::module_path::FormModulePath::Common { form_name, .. } => {
+            Some(FormKey { owner: None, form_name: form_name.to_string() })
+        }
+        bsl_metadata::module_path::FormModulePath::Object {
+            collection,
+            object_name,
+            form_name,
+            ..
+        } => {
+            let mdo_type = module_path_type_from_segment(collection)?.to_mdo_type()?;
+            Some(FormKey {
+                owner: Some((mdo_type, object_name.to_string())),
+                form_name: form_name.to_string(),
+            })
+        }
     }
-    let form_name = parts[n - 4].to_string();
-    let container = parts[n - 5];
-    if container.eq_ignore_ascii_case("CommonForms") || container.fold_lower() == "общиеформы"
-    {
-        return Some(FormKey { owner: None, form_name });
-    }
-    if conventional_of(container) == Some(Conv::Forms) && n >= 7 {
-        let object = parts[n - 6].to_string();
-        let mdo_type = module_path_type_from_segment(parts[n - 7])?.to_mdo_type()?;
-        return Some(FormKey { owner: Some((mdo_type, object)), form_name });
-    }
-    None
 }
 
 fn parse_module_path(path: &str) -> Option<(ModulePathType, String, ModuleFileKind)> {
@@ -624,7 +619,7 @@ fn parse_module_path(path: &str) -> Option<(ModulePathType, String, ModuleFileKi
 
     // Structure comes from the shared specification; the spelling table stays
     // here, because this index accepts `Ё` variants the metadata builder does not.
-    let split = bsl_metadata::module_path::split_module_path(path, |segment| {
+    let split = bsl_metadata::module_path::split_module_path_with_edt_ext(path, |segment| {
         module_path_type_from_segment(segment).is_some()
     })?;
     let mod_type = module_path_type_from_segment(split.collection)?;
@@ -665,16 +660,33 @@ pub fn module_path_segment_modes(rel: &str) -> Option<Vec<bsl_conventions::Segme
     let normalized = rel.replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').collect();
     let at = |i: usize, name: Conv| conventional_of(parts[i]) == Some(name);
+    let is_forms = |i: usize| at(i, Conv::Forms) || parts[i].fold_lower() == "формы";
+    let is_commands = |i: usize| at(i, Conv::Commands) || parts[i].fold_lower() == "команды";
     match parts.len() {
-        2 if at(0, Conv::Ext) => Some(vec![M::Ci, M::Ci]),
+        2 if at(0, Conv::Ext) || at(0, Conv::Configuration) => Some(vec![M::Ci, M::Ci]),
+        3 if bsl_metadata::module_path::is_known_collection_dir(parts[0])
+            || parts[0].eq_ignore_ascii_case("CommonForms")
+            || parts[0].eq_ignore_ascii_case("CommonCommands")
+            || parts[0].eq_ignore_ascii_case("HTTPServices")
+            || parts[0].eq_ignore_ascii_case("WebServices")
+            || parts[0].eq_ignore_ascii_case("IntegrationServices")
+            || parts[0].fold_lower() == "общиеформы"
+            || parts[0].fold_lower() == "общиекоманды"
+            || parts[0].fold_lower() == "httpсервисы"
+            || parts[0].fold_lower() == "webсервисы"
+            || parts[0].fold_lower() == "сервисыинтеграции" =>
+        {
+            Some(vec![M::Ci, M::Exact, M::Ci])
+        }
         4 if at(2, Conv::Ext) => Some(vec![M::Ci, M::Exact, M::Ci, M::Ci]),
         5 if at(2, Conv::Ext) && at(3, Conv::Form) => {
             Some(vec![M::Ci, M::Exact, M::Ci, M::Ci, M::Ci])
         }
-        6 if at(2, Conv::Commands) && at(4, Conv::Ext) => {
+        5 if is_forms(2) || is_commands(2) => Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci]),
+        6 if is_commands(2) && at(4, Conv::Ext) => {
             Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci, M::Ci])
         }
-        7 if at(2, Conv::Forms) && at(4, Conv::Ext) && at(5, Conv::Form) => {
+        7 if is_forms(2) && at(4, Conv::Ext) && at(5, Conv::Form) => {
             Some(vec![M::Ci, M::Exact, M::Ci, M::Exact, M::Ci, M::Ci, M::Ci])
         }
         _ => None,

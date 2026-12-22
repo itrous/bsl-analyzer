@@ -50,7 +50,7 @@ fn is_managed_application_module(ctx: &DiagnosticsContext) -> bool {
         None => return false,
     };
 
-    bsl_conventions::path_ends_with_ext_child(
+    bsl_conventions::path_ends_with_config_module(
         &file_path,
         bsl_conventions::ConventionalName::ManagedApplicationModule,
     )

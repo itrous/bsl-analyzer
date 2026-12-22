@@ -2,7 +2,8 @@ use crate::error::{MetadataError, Result};
 use crate::metadata_object::{EnumValue, MdoType, MetadataObject};
 
 use super::helpers::{
-    child_text, find_child, find_mdo_element, parse_extension_ownership, parse_uuid, parse_xml,
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    parse_extension_ownership, parse_uuid, parse_xml,
 };
 
 pub fn parse_enum_xml(xml: &str) -> Result<MetadataObject> {
@@ -16,6 +17,34 @@ pub(crate) fn parse_enum_xml_with_options(
     let _span = tracing::debug_span!("parse_enum_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let mut mdo_obj = MetadataObject::new(MdoType::Enum, name);
+        if include_read_properties {
+            mdo_obj.read_properties = super::read_properties::parse_edt_read_properties(root);
+        }
+        if let Some(uuid_str) = root.attribute("uuid") {
+            if let Ok(uuid) = parse_uuid(uuid_str, "Enum root") {
+                mdo_obj.set_uuid(uuid);
+            }
+        }
+        mdo_obj.enum_values = root
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "enumValues")
+            .map(|ev_node| EnumValue {
+                name: child_text(ev_node, "name").unwrap_or("").to_string(),
+                name_en: None,
+                uuid: ev_node.attribute("uuid").unwrap_or("").to_string(),
+            })
+            .collect();
+        let (belonging, extends) = parse_edt_extension_ownership(root);
+        mdo_obj.set_object_belonging(belonging);
+        if let Some(uuid) = extends {
+            mdo_obj.set_extends_uuid(uuid);
+        }
+        return Ok(mdo_obj);
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No Enum element found".to_string()))?;
 

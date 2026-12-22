@@ -4,9 +4,11 @@ use crate::metadata_object::{Attribute, AttributeType, MdoType, MetadataObject};
 use crate::tabular_section::{TabularSection, TabularSectionAttribute};
 use std::str::FromStr;
 
-use super::helpers::{child_text, child_u32, find_child, find_mdo_element, parse_uuid, parse_xml};
+use super::helpers::{
+    child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+};
 use super::standard_attributes::{add_standard_attributes_from_spec, MdoProperties};
-use super::type_parser::parse_type_xml;
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 use crate::metadata_object::object_standard_template;
 use bsl_platform::ObjectView;
 
@@ -86,6 +88,10 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     include_read_properties: bool,
 ) -> Result<MetadataObject> {
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        return parse_edt_metadata_object_node(root, mdo_type, include_read_properties);
+    }
 
     let mdo_node = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No MDO element found".to_string()))?;
@@ -449,6 +455,206 @@ fn parse_tabular_section_node(node: roxmltree::Node<'_, '_>) -> Result<TabularSe
 
     tabular_section.set_attributes(ts_attributes);
     Ok(tabular_section)
+}
+
+fn parse_edt_metadata_object_node(
+    root: roxmltree::Node<'_, '_>,
+    mdo_type: MdoType,
+    include_read_properties: bool,
+) -> Result<MetadataObject> {
+    if let Some(kind) = crate::external_object::ExternalObjectKind::of_mdo_type(mdo_type) {
+        let element = root.tag_name().name();
+        if element != kind.element_name() {
+            return Err(MetadataError::InvalidFormat(format!(
+                "expected <{}>, found <{element}>",
+                kind.element_name()
+            )));
+        }
+    }
+
+    let properties = MdoProperties::from_edt_node(root, mdo_type);
+    let mut attributes = Vec::new();
+    let mut tabular_sections = Vec::new();
+
+    if let Some(template) = object_standard_template(mdo_type) {
+        add_standard_attributes_from_spec(
+            &mut attributes,
+            &properties,
+            mdo_type,
+            template,
+            ObjectView::Object,
+        );
+    }
+    if mdo_type == MdoType::ChartOfAccounts {
+        attributes.push(Attribute {
+            name: "Вид".to_string(),
+            name_en: Some("Type".to_string()),
+            attr_type: AttributeType::PlatformNamed("ВидСчета".to_string()),
+        });
+        attributes.push(Attribute {
+            name: "Забалансовый".to_string(),
+            name_en: Some("OffBalance".to_string()),
+            attr_type: AttributeType::Boolean,
+        });
+    }
+    if mdo_type == MdoType::Queue {
+        attributes.push(Attribute {
+            name: "Позиция".to_string(),
+            name_en: Some("Position".to_string()),
+            attr_type: AttributeType::Number { precision: 19, scale: 0 },
+        });
+        attributes.push(Attribute {
+            name: "КоличествоПопыток".to_string(),
+            name_en: Some("AttemptCount".to_string()),
+            attr_type: AttributeType::Number { precision: 10, scale: 0 },
+        });
+    }
+
+    let mut ext_dimension_flags = Vec::new();
+    for child in root.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "attributes" | "addressingAttributes" => {
+                let name = child_text(child, "name").unwrap_or("").to_string();
+                let attr_type = match find_child(child, "type") {
+                    Some(t) => parse_edt_type_description(t)?,
+                    None => AttributeType::Unknown,
+                };
+                attributes.push(Attribute { name, name_en: None, attr_type });
+            }
+            "accountingFlags" => {
+                let name = child_text(child, "name").unwrap_or("").to_string();
+                attributes.push(Attribute {
+                    name,
+                    name_en: None,
+                    attr_type: AttributeType::Boolean,
+                });
+            }
+            "extDimensionAccountingFlags" => {
+                let name = child_text(child, "name").unwrap_or("").to_string();
+                ext_dimension_flags.push(Attribute {
+                    name,
+                    name_en: None,
+                    attr_type: AttributeType::Boolean,
+                });
+            }
+            "tabularSections" => {
+                let uuid = child
+                    .attribute("uuid")
+                    .and_then(|s| parse_uuid(s, "tabular section").ok())
+                    .unwrap_or_else(uuid::Uuid::nil);
+                let ts_name = child_text(child, "name").unwrap_or("").to_string();
+                let mut ts = TabularSection::new(uuid, ts_name);
+                ts.set_use_mode(child_text(child, "use").map(str::to_owned));
+                let mut cols = Vec::new();
+                for col_node in child
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "attributes")
+                {
+                    let col_uuid = col_node
+                        .attribute("uuid")
+                        .and_then(|s| parse_uuid(s, "tabular section attribute").ok())
+                        .unwrap_or_else(uuid::Uuid::nil);
+                    let col_name = child_text(col_node, "name").unwrap_or("").to_string();
+                    let col_type = match find_child(col_node, "type") {
+                        Some(t) => parse_edt_type_description(t)?,
+                        None => AttributeType::Unknown,
+                    };
+                    cols.push(TabularSectionAttribute::new(col_uuid, col_name, col_type));
+                }
+                ts.set_attributes(cols);
+                tabular_sections.push(ts);
+            }
+            _ => {}
+        }
+    }
+
+    if mdo_type == MdoType::ChartOfAccounts {
+        let ext_dim_kind_type = child_text(root, "extDimensionTypes")
+            .and_then(|raw| {
+                let (prefix, name) = raw.trim().split_once('.')?;
+                let kind = MdoType::from_str(prefix).ok()?;
+                Some(AttributeType::Ref { mdo_type: kind, name: name.to_string() })
+            })
+            .unwrap_or(AttributeType::Unknown);
+        let nil_uuid = uuid::Uuid::nil();
+        let mut section = TabularSection::new(nil_uuid, "ВидыСубконто");
+        section.set_name_en(Some("ExtDimensionTypes".to_string()));
+        let mut columns = Vec::new();
+        for (name, name_en, attr_type) in [
+            ("ВидСубконто", "ExtDimensionType", ext_dim_kind_type),
+            ("Предопределенное", "Predefined", AttributeType::Boolean),
+            ("ТолькоОбороты", "TurnoversOnly", AttributeType::Boolean),
+        ] {
+            let mut col = TabularSectionAttribute::new(nil_uuid, name, attr_type);
+            col.set_name_en(Some(name_en.to_string()));
+            columns.push(col);
+        }
+        for flag in ext_dimension_flags {
+            let mut col = TabularSectionAttribute::new(nil_uuid, flag.name, flag.attr_type);
+            col.set_name_en(flag.name_en);
+            columns.push(col);
+        }
+        section.set_attributes(columns);
+        tabular_sections.push(section);
+    }
+
+    if mdo_type == MdoType::ChartOfCalculationTypes && properties.depends_on_calculation_types() {
+        tabular_sections.extend(build_calculation_type_dependency_sections(&properties.name));
+    }
+
+    let mut mdo = MetadataObject::new(mdo_type, properties.name.clone());
+    if include_read_properties {
+        mdo.read_properties = super::read_properties::parse_edt_read_properties(root);
+    }
+    if let Some(template) = object_standard_template(mdo_type) {
+        mdo.known_absent_standard_attributes =
+            properties.known_absent_conditional_attributes(mdo_type, template);
+        mdo.unknown_conditional_standard_attributes =
+            properties.unknown_conditional_attributes(mdo_type, template);
+    }
+    if let Some(uuid_str) = root.attribute("uuid") {
+        if let Ok(uuid) = parse_uuid(uuid_str, "MDO root") {
+            mdo.set_uuid(uuid);
+        }
+    }
+    mdo.set_object_belonging(properties.object_belonging);
+    if let Some(uuid) = properties.extended_configuration_object {
+        mdo.set_extends_uuid(uuid);
+    }
+    if mdo_type == MdoType::Document {
+        let records: Vec<(MdoType, String)> = root
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "registerRecords")
+            .filter_map(|item| {
+                let raw = item.text()?.trim();
+                let (prefix, name) = raw.split_once('.')?;
+                if name.is_empty() {
+                    return None;
+                }
+                let kind = MdoType::from_str(prefix).ok()?;
+                kind.is_register().then(|| (kind, name.to_string()))
+            })
+            .collect();
+        mdo.set_register_records(records);
+    }
+    if mdo_type == MdoType::ChartOfAccounts {
+        mdo.set_max_ext_dimension_count(
+            child_u32(root, "maxExtDimensionCount").or_else(|| {
+                (properties.object_belonging == crate::ObjectBelonging::Own).then_some(0)
+            }),
+        );
+    }
+    for attr in attributes {
+        mdo.add_attribute(attr);
+    }
+    for ts in tabular_sections {
+        mdo.add_tabular_section(ts);
+    }
+    mdo.set_check_unique(properties.check_unique);
+    if let Some(code_series_str) = &properties.code_series {
+        mdo.set_code_series(parse_code_series(code_series_str));
+    }
+    Ok(mdo)
 }
 
 #[cfg(test)]

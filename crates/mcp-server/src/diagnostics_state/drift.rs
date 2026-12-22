@@ -1100,14 +1100,33 @@ impl DiagnosticsState {
             self.kick_full_reload();
             return true;
         }
-        let baseline: HashMap<String, u64> = lock_inner(&self.inner).stats.clone();
+        let (baseline, source_roots, source_exclusions) = {
+            let inner = lock_inner(&self.inner);
+            let (roots, exclusions) = inner
+                .resident
+                .as_ref()
+                .map(|resident| {
+                    (
+                        resident.project().source_roots(),
+                        resident.project().source_exclusions().clone(),
+                    )
+                })
+                .unwrap_or_default();
+            (inner.stats.clone(), roots, exclusions)
+        };
         // The analyzer config files fingerprinted by `config_files_fingerprint` — canonicalised
         // to match the drained key spelling. Only a file at THIS exact location is config
         // drift; an identically-named file elsewhere in the tree is not (parity with the
         // scan path, which fingerprints only `root.join(name)`).
         let config_paths = self.config_file_paths();
 
-        let class = crate::drift_classify::classify_drift(entries, &config_paths, Some(&baseline));
+        let class = crate::drift_classify::classify_drift(
+            entries,
+            &config_paths,
+            Some(&baseline),
+            &source_roots,
+            &source_exclusions,
+        );
 
         // A config edit changes the effective diagnostics/extension setup and a removed
         // subtree hides descendants the drain could not enumerate — neither is

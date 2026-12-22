@@ -67,6 +67,9 @@ impl ExternalObjectKind {
 /// there, provided no `Configuration.xml` sits beside it. `None` for anything
 /// else — a configuration root, an empty directory, several exports in one.
 pub fn external_object_xml(root: &Path, tree: &dyn DirTree) -> Option<PathBuf> {
+    if crate::source_layout::configuration_descriptor_in(root, tree).is_some() {
+        return None;
+    }
     let mut xmls: Vec<PathBuf> = tree
         .entries(root)
         .into_iter()

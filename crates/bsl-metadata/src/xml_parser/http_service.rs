@@ -3,12 +3,49 @@ use crate::http_service::{
     HTTPService, HTTPServiceBuilder, HTTPServiceMethodBuilder, HTTPServiceURLTemplateBuilder,
 };
 
-use super::helpers::{child_text, find_child, find_mdo_element, mdo_uuid, parse_xml};
+use super::helpers::{
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, mdo_uuid, parse_xml,
+};
 
 pub fn parse_http_service_xml(xml: &str, name: &str) -> Result<HTTPService> {
     let _span = tracing::debug_span!("parse_http_service_xml", name).entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let svc_name = child_text(root, "name").unwrap_or(name).to_string();
+        let root_url = child_text(root, "rootURL").unwrap_or("").to_string();
+        let mut builder = HTTPServiceBuilder::new()
+            .name(&svc_name)
+            .uuid(mdo_uuid(root))
+            .root_url(&root_url)
+            .uri(format!("HTTPServices/{}/Module.bsl", name));
+        for tpl_node in
+            root.children().filter(|n| n.is_element() && n.tag_name().name() == "urlTemplates")
+        {
+            let tpl_name = child_text(tpl_node, "name").unwrap_or("").to_string();
+            let template = child_text(tpl_node, "template").unwrap_or("").to_string();
+            let mut tpl_builder =
+                HTTPServiceURLTemplateBuilder::new().name(&tpl_name).template(&template);
+            for method_node in
+                tpl_node.children().filter(|n| n.is_element() && n.tag_name().name() == "methods")
+            {
+                let method_name = child_text(method_node, "name").unwrap_or("").to_string();
+                let http_method =
+                    child_text(method_node, "httpMethod").unwrap_or("GET").to_string();
+                let handler = child_text(method_node, "handler").unwrap_or("").to_string();
+                tpl_builder = tpl_builder.add_method(
+                    HTTPServiceMethodBuilder::new()
+                        .name(&method_name)
+                        .http_method(&http_method)
+                        .handler(&handler)
+                        .build(),
+                );
+            }
+            builder = builder.add_url_template(tpl_builder.build());
+        }
+        return Ok(builder.build());
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No HTTPService element found".to_string()))?;
 

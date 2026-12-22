@@ -346,13 +346,32 @@ fn split_top_level(s: &str) -> impl Iterator<Item = &str> {
 /// land in the allowlist as out-of-class rows.
 fn is_conventional_shape(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.ends_with(".bsl") || lower.ends_with(".xml") || lower.ends_with(".bin") {
+    if [
+        ".bsl", ".xml", ".bin", ".mdo", ".form", ".oform", ".rights", ".distr", ".cmi", ".dcs",
+        ".mxlx", ".pmf",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
         return true;
     }
-    if matches!(lower.as_str(), "bsl" | "xml" | "bin") {
+    if matches!(
+        lower.as_str(),
+        "bsl"
+            | "xml"
+            | "bin"
+            | "mdo"
+            | "oform"
+            | "rights"
+            | "distr"
+            | "cmi"
+            | "dcs"
+            | "mxlx"
+            | "pmf"
+    ) {
         return true;
     }
-    if matches!(lower.as_str(), "ext" | "form" | "forms" | "commands") {
+    if matches!(lower.as_str(), "ext" | "form" | "forms" | "baseform" | "commands") {
         return true;
     }
     // Bare module stems the way the debugger compares them after

@@ -38,6 +38,7 @@
 //!    they carry their own parser and must be matched before this one.
 
 use crate::MdoType;
+use bsl_conventions::{conventional_of, ConventionalName as Conv};
 use stdx::case::CaseExt;
 
 /// The metadata collection a dump DIRECTORY names, or `None`.
@@ -83,6 +84,236 @@ pub fn collection_directory(segment: &str) -> Option<MdoType> {
     MdoType::from_plural(canonical)
 }
 
+/// Whether `segment` names any known 1C metadata collection directory (including
+/// collections that have no dedicated `MdoType` yet, such as `DocumentJournals`,
+/// `FilterCriteria`, `SettingsStorages`, `Sequences`, `Recalculations`).
+pub fn is_known_collection_dir(segment: &str) -> bool {
+    if collection_directory(segment).is_some() {
+        return true;
+    }
+    matches!(
+        segment.fold_lower().as_str(),
+        "documentjournals"
+            | "журналыдокументов"
+            | "filtercriteria"
+            | "критерииотбора"
+            | "settingsstorages"
+            | "хранилищанастроек"
+            | "sequences"
+            | "последовательности"
+            | "recalculations"
+            | "перерасчеты"
+            | "перерасчёты"
+    )
+}
+
+/// A parsed form module path (Designer `…/Ext/Form/Module.bsl` or EDT `…/Module.bsl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormModulePath<'a> {
+    Common { form_name: &'a str, is_edt: bool },
+    Object { collection: &'a str, object_name: &'a str, form_name: &'a str, is_edt: bool },
+}
+
+/// Parse a normalized (`/`-separated) managed/ordinary form module path in either
+/// Designer (`…/Ext/Form/Module.bsl`) or EDT (`CommonForms/F/Module.bsl`,
+/// `<Collection>/<Obj>/Forms/F/Module.bsl`) layout.
+///
+/// EDT recognition requires the full structural shape (`CommonForms` or a known
+/// collection before `<Obj>/Forms/<F>/Module.bsl`) and rejects `BaseForm` paths.
+pub fn parse_form_module_path<'a>(normalized_path: &'a str) -> Option<FormModulePath<'a>> {
+    let parts: Vec<&str> = normalized_path.split('/').collect();
+    let n = parts.len();
+    if n < 3 || conventional_of(parts[n - 1]) != Some(Conv::Module) {
+        return None;
+    }
+
+    // Designer layout: …/<Container>/<Form>/Ext/Form/Module.bsl
+    if n >= 5
+        && conventional_of(parts[n - 2]) == Some(Conv::Form)
+        && conventional_of(parts[n - 3]) == Some(Conv::Ext)
+    {
+        let form_name = parts[n - 4];
+        let container = parts[n - 5];
+        if is_common_forms_dir(container) {
+            return Some(FormModulePath::Common { form_name, is_edt: false });
+        }
+        if conventional_of(container) == Some(Conv::Forms) && n >= 7 {
+            let object_name = parts[n - 6];
+            let collection = parts[n - 7];
+            return Some(FormModulePath::Object {
+                collection,
+                object_name,
+                form_name,
+                is_edt: false,
+            });
+        }
+        return None;
+    }
+
+    // EDT Object Form: …/<KnownCollection>/<Obj>/Forms/<Form>/Module.bsl (or Russian Формы).
+    // Checked before the `is_designer_module_service_tail` guard because an object itself may
+    // be named `CommonModules` (e.g. `Catalogs/CommonModules/Forms/Ext/Module.bsl`), where
+    // `parts[n - 5]` (`Catalogs`) proves the 5-segment EDT object-form structure.
+    if n >= 5 && is_forms_dir(parts[n - 3]) {
+        let form_name = parts[n - 2];
+        let object_name = parts[n - 4];
+        let collection = parts[n - 5];
+        if is_known_collection_dir(collection) {
+            return Some(FormModulePath::Object {
+                collection,
+                object_name,
+                form_name,
+                is_edt: true,
+            });
+        }
+    }
+
+    // Designer `CommonModules/CommonForms/Ext/Module.bsl` (or HTTPServices/WebServices/
+    // IntegrationServices) has `Ext` as its service dir, NOT as an EDT CommonForm name.
+    // All other `CommonForms/Ext/Module.bsl` paths are unambiguous EDT common forms named `Ext`.
+    let is_designer_module_service_tail = conventional_of(parts[n - 2]) == Some(Conv::Ext)
+        && n >= 4
+        && is_substrate_listed_dir(parts[n - 4]);
+
+    // EDT CommonForm: …/CommonForms/<Form>/Module.bsl
+    if !is_designer_module_service_tail && n >= 3 && is_common_forms_dir(parts[n - 3]) {
+        return Some(FormModulePath::Common { form_name: parts[n - 2], is_edt: true });
+    }
+
+    None
+}
+
+pub(crate) fn is_forms_dir(segment: &str) -> bool {
+    conventional_of(segment) == Some(Conv::Forms) || segment.fold_lower() == "формы"
+}
+
+pub(crate) fn is_commands_dir(segment: &str) -> bool {
+    conventional_of(segment) == Some(Conv::Commands) || segment.fold_lower() == "команды"
+}
+
+pub(crate) fn is_common_forms_dir(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("CommonForms") || segment.fold_lower() == "общиеформы"
+}
+
+pub(crate) fn is_common_commands_dir(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("CommonCommands") || segment.fold_lower() == "общиекоманды"
+}
+
+/// A parsed command module path (Designer `…/Ext/CommandModule.bsl` or EDT `…/CommandModule.bsl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandModulePath<'a> {
+    Common { command_name: &'a str, is_edt: bool },
+    Object { collection: &'a str, object_name: &'a str, command_name: &'a str, is_edt: bool },
+}
+
+/// Parse a normalized (`/`-separated) command module path in Designer or EDT layout.
+pub fn parse_command_module_path<'a>(normalized_path: &'a str) -> Option<CommandModulePath<'a>> {
+    let parts: Vec<&str> = normalized_path.split('/').collect();
+    let n = parts.len();
+    if n < 3 || conventional_of(parts[n - 1]) != Some(Conv::CommandModule) {
+        return None;
+    }
+
+    // Designer layout: …/<Container>/<Cmd>/Ext/CommandModule.bsl
+    if n >= 4 && conventional_of(parts[n - 2]) == Some(Conv::Ext) {
+        let command_name = parts[n - 3];
+        let container = parts[n - 4];
+        if is_common_commands_dir(container) {
+            return Some(CommandModulePath::Common { command_name, is_edt: false });
+        }
+        if conventional_of(container) == Some(Conv::Commands) && n >= 6 {
+            let object_name = parts[n - 5];
+            let collection = parts[n - 6];
+            return Some(CommandModulePath::Object {
+                collection,
+                object_name,
+                command_name,
+                is_edt: false,
+            });
+        }
+    }
+
+    // EDT CommonCommand: …/CommonCommands/<Cmd>/CommandModule.bsl
+    if n >= 3 && is_common_commands_dir(parts[n - 3]) {
+        return Some(CommandModulePath::Common { command_name: parts[n - 2], is_edt: true });
+    }
+
+    // EDT Object Command: …/<KnownCollection>/<Obj>/Commands/<Cmd>/CommandModule.bsl (or Russian Команды)
+    if n >= 5 && is_commands_dir(parts[n - 3]) {
+        let command_name = parts[n - 2];
+        let object_name = parts[n - 4];
+        let collection = parts[n - 5];
+        if is_known_collection_dir(collection) {
+            return Some(CommandModulePath::Object {
+                collection,
+                object_name,
+                command_name,
+                is_edt: true,
+            });
+        }
+    }
+
+    None
+}
+
+/// Recognize a configuration-level module (`Ext/*Module.bsl` or `Configuration/*Module.bsl`).
+pub fn config_module_type(normalized_path: &str) -> Option<crate::ModuleType> {
+    let parts: Vec<&str> = normalized_path.split('/').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let parent = conventional_of(parts[parts.len() - 2]);
+    if !matches!(parent, Some(Conv::Ext | Conv::Configuration)) {
+        return None;
+    }
+    match conventional_of(parts[parts.len() - 1])? {
+        Conv::ManagedApplicationModule => Some(crate::ModuleType::ManagedApplicationModule),
+        Conv::OrdinaryApplicationModule => Some(crate::ModuleType::OrdinaryApplicationModule),
+        Conv::ApplicationModule => Some(crate::ModuleType::ApplicationModule),
+        Conv::SessionModule => Some(crate::ModuleType::SessionModule),
+        Conv::ExternalConnectionModule => Some(crate::ModuleType::ExternalConnectionModule),
+        _ => None,
+    }
+}
+
+fn is_substrate_listed_dir(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("CommonModules")
+        || segment.eq_ignore_ascii_case("HTTPServices")
+        || segment.eq_ignore_ascii_case("WebServices")
+        || segment.eq_ignore_ascii_case("IntegrationServices")
+        || stdx::case::eq_ignore_case(segment, "ОбщиеМодули")
+        || stdx::case::eq_ignore_case(segment, "HTTPСервисы")
+        || stdx::case::eq_ignore_case(segment, "WebСервисы")
+        || stdx::case::eq_ignore_case(segment, "СервисыИнтеграции")
+}
+
+/// Return the collection directory name if `path` is a substrate-listed module body
+/// (`<Family>/<Name>/Ext/Module.bsl` in Designer or `<Family>/<Name>/Module.bsl` in EDT).
+pub fn substrate_listed_family(path: &std::path::Path) -> Option<&str> {
+    let file = path.file_name()?.to_str()?;
+    if conventional_of(file) != Some(Conv::Module) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    if conventional_of(parent_name) == Some(Conv::Ext) {
+        let grandparent = parent.parent()?;
+        let great_grandparent_name =
+            grandparent.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+        if let Some(name) = great_grandparent_name.filter(|n| is_substrate_listed_dir(n)) {
+            return Some(name);
+        }
+        if let Some(name) =
+            grandparent.file_name().and_then(|n| n.to_str()).filter(|n| is_substrate_listed_dir(n))
+        {
+            return Some(name);
+        }
+        return great_grandparent_name;
+    }
+    // EDT: <Family>/<Name>/Module.bsl (no Ext segment).
+    parent.parent()?.file_name()?.to_str()
+}
+
 /// A module path split into its meaningful parts. Borrows from the normalized
 /// path the caller passes in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +353,28 @@ pub fn split_module_path<'a>(
         object_name: parts[collection_idx + 1],
         module_file,
     })
+}
+
+/// Like [`split_module_path`], also recognizing EDT module paths whose object
+/// name is literally `Ext` (e.g. `src/CommonModules/Ext/Module.bsl`) when the
+/// service-level reading did not find a collection at `n - 4`.
+pub fn split_module_path_with_edt_ext<'a>(
+    normalized_path: &'a str,
+    is_collection: impl Fn(&str) -> bool,
+) -> Option<ModulePathParts<'a>> {
+    if let Some(split) = split_module_path(normalized_path, &is_collection) {
+        return Some(split);
+    }
+    let parts: Vec<&str> = normalized_path.split('/').collect();
+    let n = parts.len();
+    if n >= 3 && conventional_of(parts[n - 2]) == Some(Conv::Ext) && is_collection(parts[n - 3]) {
+        return Some(ModulePathParts {
+            collection: parts[n - 3],
+            object_name: parts[n - 2],
+            module_file: parts[n - 1],
+        });
+    }
+    None
 }
 
 #[cfg(test)]
@@ -266,5 +519,154 @@ mod tests {
         assert_eq!(split("/home/user/notes.bsl"), None);
         assert_eq!(split("Module.bsl"), None);
         assert_eq!(split("/Unknown/Товары/Ext/ManagerModule.bsl"), None);
+    }
+
+    #[test]
+    fn parses_edt_forms_commands_and_config_modules() {
+        assert_eq!(
+            parse_form_module_path("src/CommonForms/Main/Module.bsl"),
+            Some(FormModulePath::Common { form_name: "Main", is_edt: true })
+        );
+        assert_eq!(
+            parse_form_module_path("src/Catalogs/Товары/Forms/ФормаЭлемента/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "Catalogs",
+                object_name: "Товары",
+                form_name: "ФормаЭлемента",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            parse_form_module_path("src/DocumentJournals/Журнал/Forms/ФормаСписка/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "DocumentJournals",
+                object_name: "Журнал",
+                form_name: "ФормаСписка",
+                is_edt: true,
+            })
+        );
+        // Historical CFE BaseForm/Module.bsl and Designer Ext/Module.bsl must not match as EDT form,
+        // while a legitimate EDT form or common module named `BaseForm` IS recognized.
+        assert_eq!(
+            parse_form_module_path("src/Catalogs/Товары/Forms/ФормаЭлемента/BaseForm/Module.bsl"),
+            None
+        );
+        assert_eq!(parse_form_module_path("src/CommonForms/Main/BaseForm/Module.bsl"), None);
+        assert_eq!(
+            parse_form_module_path("src/CommonForms/BaseForm/Module.bsl"),
+            Some(FormModulePath::Common { form_name: "BaseForm", is_edt: true })
+        );
+        assert_eq!(
+            parse_form_module_path("src/Catalogs/Товары/Forms/BaseForm/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "Catalogs",
+                object_name: "Товары",
+                form_name: "BaseForm",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            substrate_listed_family(std::path::Path::new("src/CommonModules/BaseForm/Module.bsl")),
+            Some("CommonModules")
+        );
+        assert_eq!(parse_form_module_path("src/CommonModules/Tools/Ext/Module.bsl"), None);
+        assert_eq!(parse_form_module_path("src/UnknownDir/X/Forms/F/Module.bsl"), None);
+
+        assert_eq!(
+            parse_command_module_path("src/CommonCommands/Печать/CommandModule.bsl"),
+            Some(CommandModulePath::Common { command_name: "Печать", is_edt: true })
+        );
+        assert_eq!(
+            parse_command_module_path("src/Catalogs/Товары/Commands/Печать/CommandModule.bsl"),
+            Some(CommandModulePath::Object {
+                collection: "Catalogs",
+                object_name: "Товары",
+                command_name: "Печать",
+                is_edt: true,
+            })
+        );
+
+        assert_eq!(
+            config_module_type("src/Configuration/SessionModule.bsl"),
+            Some(crate::ModuleType::SessionModule)
+        );
+        assert_eq!(
+            config_module_type("src/Configuration/ManagedApplicationModule.bsl"),
+            Some(crate::ModuleType::ManagedApplicationModule)
+        );
+        assert_eq!(
+            substrate_listed_family(std::path::Path::new("src/CommonModules/Tools/Module.bsl")),
+            Some("CommonModules")
+        );
+        assert_eq!(
+            substrate_listed_family(std::path::Path::new("src/HTTPServices/Api/Module.bsl")),
+            Some("HTTPServices")
+        );
+
+        // EDT objects named `Ext` parse cleanly without colliding with Designer `Ext/`.
+        assert_eq!(
+            parse_form_module_path("src/CommonForms/Ext/Module.bsl"),
+            Some(FormModulePath::Common { form_name: "Ext", is_edt: true })
+        );
+        assert_eq!(
+            parse_form_module_path("src/Catalogs/Товары/Forms/Ext/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "Catalogs",
+                object_name: "Товары",
+                form_name: "Ext",
+                is_edt: true,
+            })
+        );
+        assert_eq!(parse_form_module_path("src/CommonModules/CommonForms/Ext/Module.bsl"), None);
+        assert_eq!(
+            parse_command_module_path("src/CommonCommands/Ext/CommandModule.bsl"),
+            Some(CommandModulePath::Common { command_name: "Ext", is_edt: true })
+        );
+        assert_eq!(
+            parse_command_module_path("src/Catalogs/Товары/Commands/Ext/CommandModule.bsl"),
+            Some(CommandModulePath::Object {
+                collection: "Catalogs",
+                object_name: "Товары",
+                command_name: "Ext",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            substrate_listed_family(std::path::Path::new("src/CommonModules/Ext/Module.bsl")),
+            Some("CommonModules")
+        );
+        assert_eq!(
+            substrate_listed_family(std::path::Path::new("src/CommonModules/Ext/Ext/Module.bsl")),
+            Some("CommonModules")
+        );
+        // Russian localized EDT Forms/Commands directories.
+        assert_eq!(
+            parse_form_module_path("src/Справочники/Товары/Формы/ФормаЭлемента/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "Справочники",
+                object_name: "Товары",
+                form_name: "ФормаЭлемента",
+                is_edt: true,
+            })
+        );
+        assert_eq!(
+            parse_command_module_path("src/Справочники/Товары/Команды/Печать/CommandModule.bsl"),
+            Some(CommandModulePath::Object {
+                collection: "Справочники",
+                object_name: "Товары",
+                command_name: "Печать",
+                is_edt: true,
+            })
+        );
+        // Object literally named `CommonModules` with an EDT form literally named `Ext`.
+        assert_eq!(
+            parse_form_module_path("/p/src/Catalogs/CommonModules/Forms/Ext/Module.bsl"),
+            Some(FormModulePath::Object {
+                collection: "Catalogs",
+                object_name: "CommonModules",
+                form_name: "Ext",
+                is_edt: true,
+            })
+        );
     }
 }

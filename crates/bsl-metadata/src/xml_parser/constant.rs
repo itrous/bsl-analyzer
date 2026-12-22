@@ -2,9 +2,10 @@ use crate::error::{MetadataError, Result};
 use crate::metadata_object::{MdoType, MetadataObject};
 
 use super::helpers::{
-    child_text, find_child, find_mdo_element, parse_extension_ownership, parse_uuid, parse_xml,
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_edt_extension_ownership,
+    parse_extension_ownership, parse_uuid, parse_xml,
 };
-use super::type_parser::parse_type_xml;
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
 pub fn parse_constant_xml(xml: &str) -> Result<MetadataObject> {
     parse_constant_xml_with_options(xml, true)
@@ -17,6 +18,28 @@ pub(crate) fn parse_constant_xml_with_options(
     let _span = tracing::debug_span!("parse_constant_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        let mut mdo_obj = MetadataObject::new(MdoType::Constant, name);
+        if include_read_properties {
+            mdo_obj.read_properties = super::read_properties::parse_edt_read_properties(root);
+        }
+        if let Some(uuid_str) = root.attribute("uuid") {
+            if let Ok(uuid) = parse_uuid(uuid_str, "Constant root") {
+                mdo_obj.set_uuid(uuid);
+            }
+        }
+        let (belonging, extends) = parse_edt_extension_ownership(root);
+        mdo_obj.set_object_belonging(belonging);
+        if let Some(uuid) = extends {
+            mdo_obj.set_extends_uuid(uuid);
+        }
+        if let Some(type_node) = find_child(root, "type") {
+            mdo_obj.set_constant_type(parse_edt_type_description(type_node)?);
+        }
+        return Ok(mdo_obj);
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No Constant element found".to_string()))?;
 

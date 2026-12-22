@@ -8,8 +8,20 @@ pub const SOURCE_EXTENSIONS: &[&str] = &[bsl_conventions::BSL_EXTENSION];
 pub const FORM_SIDECAR_EXTENSION: &str = "json";
 
 // The binary dialog's mtime determines whether its JSON description is usable.
-pub const METADATA_WATCHED_EXTENSIONS: &[&str] =
-    &[bsl_conventions::XML_EXTENSION, FORM_SIDECAR_EXTENSION, bsl_conventions::BIN_EXTENSION];
+pub const METADATA_WATCHED_EXTENSIONS: &[&str] = &[
+    bsl_conventions::XML_EXTENSION,
+    FORM_SIDECAR_EXTENSION,
+    bsl_conventions::BIN_EXTENSION,
+    bsl_conventions::MDO_EXTENSION,
+    bsl_conventions::FORM_EXTENSION,
+    bsl_conventions::OFORM_EXTENSION,
+    bsl_conventions::RIGHTS_EXTENSION,
+    bsl_conventions::DISTR_EXTENSION,
+    bsl_conventions::CMI_EXTENSION,
+    bsl_conventions::DCS_EXTENSION,
+    bsl_conventions::MXLX_EXTENSION,
+    bsl_conventions::PMF_EXTENSION,
+];
 
 /// Whether `path` is an ordinary form's dialog sidecar - `.../Ext/Form/Form.json`
 /// next to the module. The analyzer reads the form's controls, attributes and
@@ -63,7 +75,9 @@ pub fn file_role(path: &Path) -> FileRole {
         } else {
             FileRole::Ignored
         }
-    } else if ext.eq_ignore_ascii_case(bsl_conventions::XML_EXTENSION) {
+    } else if ext.eq_ignore_ascii_case(bsl_conventions::XML_EXTENSION)
+        || bsl_metadata::source_layout::is_edt_metadata_extension(ext)
+    {
         FileRole::MetadataWatched
     } else {
         FileRole::Ignored
@@ -114,20 +128,10 @@ pub fn is_substrate_listed_body_path(path: &Path) -> bool {
     })
 }
 
-/// The `<Family>` directory name for a `<Family>/<Name>/Ext/Module.bsl` layout, if
-/// `path` matches it.
+/// The `<Family>` directory name for a Designer `<Family>/<Name>/Ext/Module.bsl`
+/// or EDT `<Family>/<Name>/Module.bsl` layout, if `path` matches it.
 fn substrate_listed_family(path: &Path) -> Option<&str> {
-    use bsl_conventions::{conventional_of, ConventionalName};
-    let file = path.file_name().and_then(|n| n.to_str())?;
-    if conventional_of(file) != Some(ConventionalName::Module) {
-        return None;
-    }
-    let ext_dir = path.parent()?;
-    let ext = ext_dir.file_name().and_then(|n| n.to_str())?;
-    if conventional_of(ext) != Some(ConventionalName::Ext) {
-        return None;
-    }
-    ext_dir.parent()?.parent()?.file_name().and_then(|n| n.to_str())
+    bsl_metadata::module_path::substrate_listed_family(path)
 }
 
 #[cfg(test)]
@@ -274,5 +278,26 @@ mod tests {
                 "{src} appears in both source and metadata extension lists",
             );
         }
+    }
+
+    #[test]
+    fn classifies_edt_metadata_files_as_metadata_watched() {
+        for path in [
+            "/ws/src/Configuration/Configuration.mdo",
+            "/ws/src/Catalogs/Items/Forms/ItemForm/Form.form",
+            "/ws/src/Catalogs/Items/Forms/OldForm/Form.oform",
+            "/ws/src/Roles/Admin/Rights.rights",
+            "/ws/src/Configuration/Configuration.distr",
+            "/ws/src/Configuration/CommandInterface.cmi",
+            "/ws/src/Reports/Sales/Templates/Main/Template.dcs",
+            "/ws/src/Reports/Sales/Templates/Print/Template.mxlx",
+            "/ws/DT-INF/PROJECT.PMF",
+        ] {
+            assert_eq!(file_role(Path::new(path)), FileRole::MetadataWatched, "{path}");
+            assert!(!is_bsl_source_path(Path::new(path)), "{path}");
+            assert!(is_metadata_path(Path::new(path)), "{path}");
+        }
+        assert!(is_common_module_body_path(Path::new("/ws/src/CommonModules/Tools/Module.bsl")));
+        assert!(is_substrate_listed_body_path(Path::new("/ws/src/HTTPServices/Api/Module.bsl")));
     }
 }

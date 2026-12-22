@@ -394,10 +394,7 @@ impl Watcher {
             return true;
         }
         let named_descriptor = |path: &std::path::Path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(bsl_conventions::conventional_of)
-                == Some(bsl_conventions::ConventionalName::ConfigurationXml)
+            bsl_metadata::source_layout::is_configuration_descriptor_path(path)
         };
         if !named_descriptor(&entry.canonical) && !named_descriptor(&entry.raw) {
             return false;
@@ -416,11 +413,11 @@ impl Watcher {
             *self.descriptor_hashes.borrow_mut() = initial_descriptor_hashes(&fresh);
             return true;
         }
-        let parent = |path: &std::path::Path| {
-            path.parent()
-                .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+        let desc_root = |path: &std::path::Path| {
+            bsl_metadata::source_layout::descriptor_root_of(path)
+                .map(|(_, dir)| std::fs::canonicalize(&dir).unwrap_or(dir))
         };
-        let touches_known_root = [parent(&entry.canonical), parent(&entry.raw)]
+        let touches_known_root = [desc_root(&entry.canonical), desc_root(&entry.raw)]
             .into_iter()
             .flatten()
             .any(|dir| known.contains(&dir) || fresh.contains(&dir));
@@ -451,12 +448,14 @@ impl Watcher {
 fn initial_descriptor_hashes(roots: &[PathBuf]) -> std::collections::HashMap<PathBuf, [u8; 32]> {
     let mut map = std::collections::HashMap::new();
     for root in roots {
-        let desc = root.join(bsl_conventions::ConventionalName::ConfigurationXml.canonical());
-        if let Some(hash) = super::scan::xml_semantic_hash_file(&desc) {
-            if let Ok(canon) = std::fs::canonicalize(&desc) {
+        let Some(desc) = bsl_metadata::source_layout::configuration_descriptor(root) else {
+            continue;
+        };
+        if let Some(hash) = super::scan::xml_semantic_hash_file(&desc.path) {
+            if let Ok(canon) = std::fs::canonicalize(&desc.path) {
                 map.insert(canon, hash);
             }
-            map.insert(desc, hash);
+            map.insert(desc.path, hash);
         }
     }
     map

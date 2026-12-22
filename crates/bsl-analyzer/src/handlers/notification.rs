@@ -32,6 +32,7 @@ fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
             return true;
         }
     }
+    let owned_project = state.project.is_some();
     let project = state.project.clone().or_else(|| {
         state.analysis_host.owner().and_then(|owner| match owner.project() {
             mcp_server::WorkspaceRead::Ready(project) => Some(project),
@@ -39,13 +40,25 @@ fn path_matches_source_exclusion(state: &GlobalState, uri: &Url) -> bool {
         })
     });
     uri.to_file_path().is_ok_and(|path| match project {
-        Some(project) => project
-            .source_exclusions()
-            .respelled_under(&project.source_roots())
-            .is_excluded_resolved(&path),
+        Some(project) => {
+            if owned_project {
+                state.source_exclusions.is_excluded_resolved(&path)
+                    || state.colliding_edt_filter.is_colliding_resolved(&path)
+            } else {
+                let roots = project.source_roots();
+                let exclusions = project.source_exclusions().respelled_under(&roots);
+                exclusions.is_excluded_resolved(&path)
+                    || project_model::source_set::CollidingEdtFilter::new_in_scope(
+                        &roots,
+                        &exclusions,
+                    )
+                    .is_colliding_resolved(&path)
+            }
+        }
         None => {
             state.analysis_host.owner().is_none()
-                && state.source_exclusions.is_excluded_resolved(&path)
+                && (state.source_exclusions.is_excluded_resolved(&path)
+                    || state.is_colliding_edt_source(&path))
         }
     })
 }

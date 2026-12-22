@@ -4,12 +4,21 @@ use crate::error::{MetadataError, Result};
 use crate::metadata_object::MdoType;
 use crate::role::{Role, RoleData, RoleObjectRef};
 
-use super::helpers::{child_bool, child_text, find_child, find_mdo_element, parse_uuid, parse_xml};
+use super::helpers::{
+    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid,
+    parse_xml,
+};
 
 pub fn parse_role_xml(xml: &str) -> Result<Role> {
     let _span = tracing::debug_span!("parse_role_xml").entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "role")?;
+        let name = child_text(root, "name").unwrap_or("").to_string();
+        return Ok(Role::with_data(uuid, name, RoleData::default()));
+    }
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No Role element found".to_string()))?;
 

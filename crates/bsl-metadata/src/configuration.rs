@@ -230,11 +230,17 @@ impl Configuration {
     }
 
     pub fn from_xml_str(xml: &str) -> Result<Self> {
-        let doc = roxmltree::Document::parse(xml).map_err(|e| {
+        let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).map_err(|e| {
             crate::error::MetadataError::InvalidFormat(format!("XML parse error: {}", e))
         })?;
 
         let root = doc.root_element();
+        if crate::xml_parser::helpers::is_edt_mdclass_root(root)
+            && root.tag_name().name() == "Configuration"
+        {
+            return Self::from_edt_node(root);
+        }
+
         let config_node = root.children().find(|n| n.is_element()).ok_or_else(|| {
             crate::error::MetadataError::InvalidFormat("No Configuration element".to_string())
         })?;
@@ -308,6 +314,39 @@ impl Configuration {
         }
         config.use_managed_form_in_ordinary_application = use_managed_form_in_ordinary_application;
         config.use_ordinary_form_in_managed_application = use_ordinary_form_in_managed_application;
+        Ok(config)
+    }
+
+    fn from_edt_node(config_node: roxmltree::Node<'_, '_>) -> Result<Self> {
+        use crate::xml_parser::helpers::child_text;
+
+        let uuid = config_node
+            .attribute("uuid")
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        let name = child_text(config_node, "name").unwrap_or("").to_string();
+        let managed = child_text(config_node, "useManagedFormInOrdinaryApplication")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        // In EMF/Xcore, boolean properties default to `false` when omitted.
+        let ordinary_declared = match child_text(config_node, "useOrdinaryFormInManagedApplication")
+        {
+            None => Some(false),
+            Some(v) if v.eq_ignore_ascii_case("true") => Some(true),
+            Some(v) if v.eq_ignore_ascii_case("false") => Some(false),
+            Some(_) => None,
+        };
+        let ordinary = ordinary_declared.unwrap_or(false);
+
+        let mut config = Configuration::new(name);
+        config.uuid = uuid;
+        config.compatibility_mode = child_text(config_node, "compatibilityMode").map(str::to_owned);
+        config.ordinary_forms_in_managed_app_declared = ordinary_declared;
+        config.default_run_mode = child_text(config_node, "defaultRunMode").map(str::to_owned);
+        config.extension_purpose =
+            child_text(config_node, "configurationExtensionPurpose").map(str::to_owned);
+        config.modality_use_mode = child_text(config_node, "modalityUseMode").map(str::to_owned);
+        config.use_managed_form_in_ordinary_application = managed;
+        config.use_ordinary_form_in_managed_application = ordinary;
         Ok(config)
     }
 
@@ -1106,6 +1145,30 @@ mod tests {
         let config = Configuration::new("TestConfiguration");
         assert_eq!(config.name(), "TestConfiguration");
         assert_eq!(config.common_modules().len(), 0);
+    }
+
+    #[test]
+    fn parses_edt_configuration_mdo_header() {
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="12345678-1234-1234-1234-1234567890ab">
+  <name>DemoEdt</name>
+  <scriptVariant>Russian</scriptVariant>
+  <defaultRunMode>ManagedApplication</defaultRunMode>
+  <usePurposes>PersonalComputer</usePurposes>
+  <useManagedFormInOrdinaryApplication>true</useManagedFormInOrdinaryApplication>
+  <useOrdinaryFormInManagedApplication>true</useOrdinaryFormInManagedApplication>
+  <compatibilityMode>8.3.27</compatibilityMode>
+  <configurationExtensionPurpose>Customization</configurationExtensionPurpose>
+  <namePrefix>Расш_</namePrefix>
+</mdclass:Configuration>"#;
+        let config = Configuration::from_xml_str(mdo).expect("EDT Configuration.mdo parsed");
+        assert_eq!(config.name(), "DemoEdt");
+        assert_eq!(config.uuid().to_string(), "12345678-1234-1234-1234-1234567890ab");
+        assert_eq!(config.compatibility_mode(), Some("8.3.27"));
+        assert_eq!(config.default_run_mode(), Some("ManagedApplication"));
+        assert!(config.use_managed_form_in_ordinary_application());
+        assert!(config.use_ordinary_form_in_managed_application());
+        assert!(config.is_extension());
     }
 
     #[test]

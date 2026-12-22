@@ -42,8 +42,13 @@ crates/bsl-metadata/src/xml_parser/form.rs	Commands	1	вне-класса: им�
 crates/bsl-metadata/src/xml_parser/form.rs	Form	4	вне-класса: имя XML-элемента, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/form.rs	{}.xml	1	конструкция: fallback канонического написания
 crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Ext/Module.bsl	1	конструкция: канонический URI по умолчанию, загрузчик переписывает найденным
+crates/bsl-metadata/src/xml_parser/http_service.rs	HTTPServices/{}/Module.bsl	1	конструкция: канонический URI по умолчанию для EDT, загрузчик переписывает найденным
 crates/bsl-metadata/src/xml_parser/predefined_parser.rs	Failed to parse Predefined.xml	1	вне-класса: текст сообщения об ошибке
+crates/bsl-metadata/src/xml_parser/read_properties.rs	Form	1	вне-класса: имя вида участника в модели read_properties
+crates/bsl-metadata/src/xml_parser/read_properties.rs	commands	1	вне-класса: имя XML-тега EDT, XML регистрозависим
+crates/bsl-metadata/src/xml_parser/read_properties.rs	forms	1	вне-класса: имя XML-тега EDT, XML регистрозависим
 crates/bsl-metadata/src/xml_parser/web_service.rs	WebServices/{}/Ext/Module.bsl	1	конструкция: канонический URI по умолчанию, загрузчик переписывает найденным
+crates/bsl-metadata/src/xml_parser/web_service.rs	WebServices/{}/Module.bsl	1	конструкция: канонический URI по умолчанию для EDT, загрузчик переписывает найденным
 crates/bsl-search/src/context.rs	Ext	1	вне-класса: позиция имени объекта, сравнение сознательно точное
 crates/bsl-types/src/display.rs	CommonModule	1	вне-класса: отображаемое имя типа
 crates/hir-ty/src/form_items.rs	Form	1	вне-класса: английское имя идентификатора BSL «Форма»
@@ -52,7 +57,6 @@ crates/hir-ty/src/platform_type_name.rs	Form	1	вне-класса: англий
 crates/hir-ty/src/platform_type_name.rs	xml	1	вне-класса: тег имени платформенного типа
 crates/hir-ty/src/subtype.rs	CommonModule	1	вне-класса: имя типа в решётке подтипов
 crates/hir/src/definition.rs	Module	1	вне-класса: отображаемое имя вида определения
-crates/ide-db/src/database.rs	Found configuration root via Configuration.xml	1	вне-класса: текст лога
 crates/ide-db/src/metadata.rs	CommonModule	1	вне-класса: метка вида модуля в диагностическом логе
 crates/ide-diagnostics/src/handlers/missed_required_parameter.rs	{}/{}/Ext/ManagerModule.bsl	1	конструкция: кандидат разрешается регистронезависимо
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkFormModule	1	вне-класса: имя параметра диагностики
@@ -119,3 +123,17 @@ crates/bsl-metadata/src/xml_parser/form_inspection.rs	Commands	2	вне-клас
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	Form	1	вне-класса: XML QName корня управляемой формы
 crates/bsl-metadata/src/xml_parser/form_inspection.rs	form	3	вне-класса: поле JSON ordinary sidecar и семантический владелец form bindings
 crates/bsl-platform/src/types.rs	Form	1	вне-класса: английское каноническое имя платформенного типа «Форма»
+crates/bsl-check-executor/src/native_check/source.rs	.Form	1	вне-класса: суффикс имени формы в проверке executor
+crates/bsl-metadata/src/rename_xml.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла
+crates/bsl-metadata/src/xml_parser/content_inspection.rs	Rights	2	вне-класса: имя XML-элемента прав роли, не имя файла
+crates/bsl-metadata/src/xml_parser/form.rs	BaseForm	1	вне-класса: имя XML-элемента исторической формы, не имя файла
+crates/bsl-metadata/src/xml_parser/form_inspection.rs	BaseForm	2	вне-класса: имя XML-элемента исторической формы, не имя файла
+crates/bsl-metadata/src/xml_parser/role.rs	Rights	1	вне-класса: имя XML-элемента прав роли, не имя файла
+crates/bsl-search/src/graph_baseline.rs	mdo	1	вне-класса: вид узла графа
+crates/hir-def/src/graph_index.rs	mdo	1	вне-класса: вид узла графа
+crates/ide/src/graph.rs	mdo	2	вне-класса: вид узла графа
+crates/mcp-server/src/graph_db.rs	mdo	3	вне-класса: вид узла графа
+crates/mcp-server/src/graph_pg_overlay.rs	mdo	1	вне-класса: вид узла графа
+crates/mcp-server/src/graph_query.rs	mdo	5	вне-класса: вид узла графа
+crates/mcp-server/src/tools/graph.rs	mdo	2	вне-класса: вид узла графа
+crates/mcp-server/src/tools/metadata/inspection_cards.rs	rights	1	вне-класса: поле JSON результата source-карточки

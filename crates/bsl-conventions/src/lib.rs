@@ -50,17 +50,26 @@ pub enum ConventionalName {
     ModuleBin,
     // Service directories.
     Ext,
+    Configuration,
     Form,
     Forms,
+    BaseForm,
     Commands,
-    // Service XML files.
+    // Service XML / EDT files.
     ConfigurationXml,
+    ConfigurationMdo,
     PredefinedXml,
     RightsXml,
+    RightsRights,
     FormXml,
+    FormForm,
+    FormOform,
     TemplateXml,
+    TemplateDcs,
+    TemplateMxlx,
     ContentXml,
     CommandInterfaceXml,
+    CommandInterfaceCmi,
     TemplateBin,
     /// The optional description of an ORDINARY form's dialog (`Ext/Form/Form.json`):
     /// the dialog itself is the binary `Ext/Form.bin`, so a tool that can read it may
@@ -68,8 +77,9 @@ pub enum ConventionalName {
     FormJson,
     /// The binary dialog of an ORDINARY form (`Ext/Form.bin`), next to `Ext/Form/`.
     FormBin,
-    /// The vendor support map under the configuration's `Ext`.
+    /// The vendor support map under the configuration's `Ext` (Designer) or `Configuration` (EDT).
     ParentConfigurationsBin,
+    ConfigurationDistr,
 }
 
 impl ConventionalName {
@@ -88,20 +98,30 @@ impl ConventionalName {
         ConventionalName::ApplicationModule,
         ConventionalName::ModuleBin,
         ConventionalName::Ext,
+        ConventionalName::Configuration,
         ConventionalName::Form,
         ConventionalName::Forms,
+        ConventionalName::BaseForm,
         ConventionalName::Commands,
         ConventionalName::ConfigurationXml,
+        ConventionalName::ConfigurationMdo,
         ConventionalName::PredefinedXml,
         ConventionalName::RightsXml,
+        ConventionalName::RightsRights,
         ConventionalName::FormXml,
+        ConventionalName::FormForm,
+        ConventionalName::FormOform,
         ConventionalName::TemplateXml,
+        ConventionalName::TemplateDcs,
+        ConventionalName::TemplateMxlx,
         ConventionalName::ContentXml,
         ConventionalName::CommandInterfaceXml,
+        ConventionalName::CommandInterfaceCmi,
         ConventionalName::TemplateBin,
         ConventionalName::FormJson,
         ConventionalName::FormBin,
         ConventionalName::ParentConfigurationsBin,
+        ConventionalName::ConfigurationDistr,
     ];
 
     /// The canonical spelling the configurator writes. Constructing a path or
@@ -123,20 +143,30 @@ impl ConventionalName {
             ConventionalName::ApplicationModule => "ApplicationModule.bsl",
             ConventionalName::ModuleBin => "Module.bin",
             ConventionalName::Ext => "Ext",
+            ConventionalName::Configuration => "Configuration",
             ConventionalName::Form => "Form",
             ConventionalName::Forms => "Forms",
+            ConventionalName::BaseForm => "BaseForm",
             ConventionalName::Commands => "Commands",
             ConventionalName::ConfigurationXml => "Configuration.xml",
+            ConventionalName::ConfigurationMdo => "Configuration.mdo",
             ConventionalName::PredefinedXml => "Predefined.xml",
             ConventionalName::RightsXml => "Rights.xml",
+            ConventionalName::RightsRights => "Rights.rights",
             ConventionalName::FormXml => "Form.xml",
+            ConventionalName::FormForm => "Form.form",
+            ConventionalName::FormOform => "Form.oform",
             ConventionalName::TemplateXml => "Template.xml",
+            ConventionalName::TemplateDcs => "Template.dcs",
+            ConventionalName::TemplateMxlx => "Template.mxlx",
             ConventionalName::ContentXml => "Content.xml",
             ConventionalName::CommandInterfaceXml => "CommandInterface.xml",
+            ConventionalName::CommandInterfaceCmi => "CommandInterface.cmi",
             ConventionalName::TemplateBin => "Template.bin",
             ConventionalName::FormJson => "Form.json",
             ConventionalName::FormBin => "Form.bin",
             ConventionalName::ParentConfigurationsBin => "ParentConfigurations.bin",
+            ConventionalName::ConfigurationDistr => "Configuration.distr",
         }
     }
 
@@ -166,10 +196,28 @@ pub fn conventional_of(name: &str) -> Option<ConventionalName> {
 
 /// The source extension of a `.bsl` module body.
 pub const BSL_EXTENSION: &str = "bsl";
-/// The extension of metadata descriptors.
+/// The extension of metadata descriptors (Designer).
 pub const XML_EXTENSION: &str = "xml";
 /// The extension of protected (compiled) module containers.
 pub const BIN_EXTENSION: &str = "bin";
+/// The extension of EDT metadata descriptors.
+pub const MDO_EXTENSION: &str = "mdo";
+/// The extension of EDT managed form dialogs (`Form.form`).
+pub const FORM_EXTENSION: &str = "form";
+/// The extension of EDT ordinary form binary dialogs (`Form.oform`).
+pub const OFORM_EXTENSION: &str = "oform";
+/// The extension of EDT role rights (`Rights.rights`).
+pub const RIGHTS_EXTENSION: &str = "rights";
+/// The extension of EDT distribution support (`Configuration.distr`).
+pub const DISTR_EXTENSION: &str = "distr";
+/// The extension of EDT command interface (`CommandInterface.cmi`).
+pub const CMI_EXTENSION: &str = "cmi";
+/// The extension of EDT DCS templates (`Template.dcs`).
+pub const DCS_EXTENSION: &str = "dcs";
+/// The extension of EDT spreadsheet templates (`Template.mxlx`).
+pub const MXLX_EXTENSION: &str = "mxlx";
+/// The extension of EDT project manifest (`DT-INF/PROJECT.PMF`).
+pub const PMF_EXTENSION: &str = "pmf";
 
 /// Case-insensitive extension check on a path, the one way the workspace asks
 /// "is this a `.bsl` / `.xml` file".
@@ -200,7 +248,7 @@ mod tests {
 
     #[test]
     fn an_object_name_is_not_conventional() {
-        for name in ["Товары", "Alpha", "ExtModule", "ModuleX", "Configuration"] {
+        for name in ["Товары", "Alpha", "ExtModule", "ModuleX", "MyConfig"] {
             assert_eq!(conventional_of(name), None, "{name}");
         }
     }
@@ -228,20 +276,30 @@ mod tests {
             ApplicationModule.bsl
             Module.bin
             Ext
+            Configuration
             Form
             Forms
+            BaseForm
             Commands
             Configuration.xml
+            Configuration.mdo
             Predefined.xml
             Rights.xml
+            Rights.rights
             Form.xml
+            Form.form
+            Form.oform
             Template.xml
+            Template.dcs
+            Template.mxlx
             Content.xml
             CommandInterface.xml
+            CommandInterface.cmi
             Template.bin
             Form.json
             Form.bin
-            ParentConfigurations.bin"#]]
+            ParentConfigurations.bin
+            Configuration.distr"#]]
         .assert_eq(&listing);
     }
 
@@ -308,4 +366,18 @@ pub fn path_ends_with_ext_child(path: &str, name: ConventionalName) -> bool {
         return false;
     };
     conventional_of(last) == Some(name) && conventional_of(prev) == Some(ConventionalName::Ext)
+}
+
+/// Whether the path's tail is a configuration-level module in either Designer
+/// (`…/Ext/<name>`) or EDT (`…/Configuration/<name>`), positional in both layouts.
+pub fn path_ends_with_config_module(path: &str, name: ConventionalName) -> bool {
+    let mut segments = path.rsplit(['/', '\\']);
+    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    conventional_of(last) == Some(name)
+        && matches!(
+            conventional_of(prev),
+            Some(ConventionalName::Ext | ConventionalName::Configuration)
+        )
 }

@@ -242,6 +242,12 @@ impl Register {
         &self.read_properties
     }
 
+    pub(crate) fn read_properties_mut(
+        &mut self,
+    ) -> &mut crate::read_properties::ObjectReadProperties {
+        &mut self.read_properties
+    }
+
     pub fn set_read_properties(&mut self, value: crate::read_properties::ObjectReadProperties) {
         self.read_properties = value;
     }

@@ -6,13 +6,13 @@ use crate::register::{
 };
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, parse_extension_ownership, parse_uuid,
-    parse_xml,
+    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
 };
 use super::standard_attributes::{
     add_accumulation_register_standard_attrs, add_information_register_standard_attrs,
 };
-use super::type_parser::parse_type_xml;
+use super::type_parser::{parse_edt_type_description, parse_type_xml};
 
 pub fn parse_information_register_xml(xml: &str) -> Result<Register> {
     parse_register_xml_with_options(xml, MdoType::InformationRegister, true)
@@ -38,6 +38,140 @@ pub(crate) fn parse_register_xml_with_options(
     let _span = tracing::debug_span!("parse_register_xml", ?mdo_type).entered();
 
     let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if is_edt_mdclass_root(root) {
+        let uuid = parse_uuid(root.attribute("uuid").unwrap_or(""), "register")?;
+        let object_name = child_text(root, "name").unwrap_or("").to_string();
+        let (belonging, target) = parse_edt_extension_ownership(root);
+        let is_own = belonging == crate::enums::ObjectBelonging::Own;
+        let periodicity_str = child_text(root, "informationRegisterPeriodicity")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Nonperiodical".to_string()));
+        let write_mode = child_text(root, "writeMode")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Independent".to_string()));
+        let recorder_subordinate = mdo_type == MdoType::InformationRegister
+            && write_mode.as_deref() == Some("RecorderSubordinate");
+        let enable_totals_slice_first = child_bool(root, "enableTotalsSliceFirst");
+        let enable_totals_slice_last = child_bool(root, "enableTotalsSliceLast");
+        let register_type_str = child_text(root, "registerType")
+            .map(str::to_owned)
+            .or_else(|| is_own.then(|| "Balance".to_string()));
+        let (correspondence, chart_of_accounts) = if mdo_type == MdoType::AccountingRegister {
+            let coa = child_text(root, "chartOfAccounts").and_then(|raw| {
+                let (prefix, name) = raw.trim().split_once('.')?;
+                (prefix == "ChartOfAccounts" && !name.is_empty()).then(|| name.to_string())
+            });
+            let corr = find_child(root, "correspondence")
+                .map(|_| child_bool(root, "correspondence"))
+                .or_else(|| is_own.then_some(false));
+            (corr, coa)
+        } else {
+            (None, None)
+        };
+
+        let mut dimensions = Vec::new();
+        let mut resources = Vec::new();
+        let mut attributes = Vec::new();
+        if mdo_type == MdoType::InformationRegister {
+            add_information_register_standard_attrs(
+                &mut attributes,
+                &object_name,
+                periodicity_str.as_deref(),
+                recorder_subordinate,
+            );
+        } else if mdo_type == MdoType::AccumulationRegister {
+            add_accumulation_register_standard_attrs(&mut attributes, &object_name);
+        }
+        for child in root.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "dimensions" => {
+                    let dim_uuid = child
+                        .attribute("uuid")
+                        .and_then(|s| parse_uuid(s, "dimension").ok())
+                        .unwrap_or_else(uuid::Uuid::nil);
+                    let dim_name = child_text(child, "name").unwrap_or("").to_string();
+                    let balance = optional_bool(child, "balance").or_else(|| {
+                        (is_own && mdo_type == MdoType::AccountingRegister).then_some(false)
+                    });
+                    let mut dim = Dimension::builder()
+                        .uuid(dim_uuid)
+                        .name(dim_name)
+                        .deny_incomplete_values(child_bool(child, "denyIncompleteValues"))
+                        .master(child_bool(child, "master"))
+                        .indexing(child_text(child, "indexing").unwrap_or("").to_string())
+                        .balance(balance)
+                        .build();
+                    if let Some(t) = find_child(child, "type") {
+                        let dim_type = parse_edt_type_description(t)?;
+                        dim.set_type_str(format!("{dim_type}"));
+                        dim.set_attr_type(dim_type);
+                    }
+                    dimensions.push(dim);
+                }
+                "resources" => {
+                    let res_uuid = child
+                        .attribute("uuid")
+                        .and_then(|s| parse_uuid(s, "resource").ok())
+                        .unwrap_or_else(uuid::Uuid::nil);
+                    let res_name = child_text(child, "name").unwrap_or("").to_string();
+                    let balance = optional_bool(child, "balance").or_else(|| {
+                        (is_own && mdo_type == MdoType::AccountingRegister).then_some(false)
+                    });
+                    let mut res = RegisterResource::new(res_uuid, res_name);
+                    res.set_balance(balance);
+                    if let Some(t) = find_child(child, "type") {
+                        let res_type = parse_edt_type_description(t)?;
+                        res.set_type_str(format!("{res_type}"));
+                        res.set_attr_type(res_type);
+                    }
+                    resources.push(res);
+                }
+                "attributes" => {
+                    let attr_uuid = child
+                        .attribute("uuid")
+                        .and_then(|s| parse_uuid(s, "register attribute").ok())
+                        .unwrap_or_else(uuid::Uuid::nil);
+                    let attr_name = child_text(child, "name").unwrap_or("").to_string();
+                    let mut attr = RegisterAttribute::new(attr_uuid, attr_name);
+                    if let Some(t) = find_child(child, "type") {
+                        let attr_type = parse_edt_type_description(t)?;
+                        attr.set_type_str(format!("{attr_type}"));
+                        attr.set_attr_type(attr_type);
+                    }
+                    attributes.push(attr);
+                }
+                _ => {}
+            }
+        }
+        let periodicity = parse_periodicity(periodicity_str.as_deref(), mdo_type);
+        let register_type = parse_register_type(register_type_str.as_deref(), mdo_type);
+        let mut register = Register::builder()
+            .uuid(uuid)
+            .extension_ownership(belonging, target)
+            .name(object_name)
+            .mdo_type(mdo_type)
+            .dimensions(dimensions)
+            .resources(resources)
+            .attributes(attributes)
+            .periodicity(periodicity)
+            .recorder_subordinate(recorder_subordinate)
+            .register_type(register_type)
+            .enable_totals_slice_first(enable_totals_slice_first)
+            .enable_totals_slice_last(enable_totals_slice_last)
+            .correspondence(correspondence)
+            .chart_of_accounts(chart_of_accounts)
+            .build();
+        if include_read_properties {
+            register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
+        }
+        // Keep `write_mode` (including EDT Own default `Independent`) consistent between
+        // full and semantic loads so `recorder_subordination()` always agrees.
+        if mdo_type == MdoType::InformationRegister {
+            register.set_write_mode(write_mode);
+        }
+        return Ok(register);
+    }
 
     let mdo = find_mdo_element(&doc)
         .ok_or_else(|| MetadataError::InvalidFormat("No register element found".to_string()))?;
@@ -274,4 +408,50 @@ fn parse_register_type(
         "BalanceAndTurnovers" => Some(AccumulationRegisterType::BalanceAndTurnovers),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edt_accounting_register_parses_balance_and_types() {
+        let xml = r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
+            <name>Хозрасчетный</name>
+            <chartOfAccounts>ChartOfAccounts.Хозрасчетный</chartOfAccounts>
+            <correspondence>true</correspondence>
+            <dimensions uuid="00000000-0000-0000-0000-000000000002">
+                <name>Организация</name>
+                <type><types>CatalogRef.Организации</types></type>
+                <balance>true</balance>
+            </dimensions>
+            <dimensions uuid="00000000-0000-0000-0000-000000000003">
+                <name>Валюта</name>
+                <type><types>CatalogRef.Валюты</types></type>
+            </dimensions>
+            <resources uuid="00000000-0000-0000-0000-000000000004">
+                <name>Сумма</name>
+                <type><types>Number</types><numberQualifiers><precision>15</precision><scale>2</scale></numberQualifiers></type>
+                <balance>true</balance>
+            </resources>
+        </mdclass:AccountingRegister>"#;
+        let reg = parse_accounting_register_xml(xml).unwrap();
+        assert_eq!(reg.dimensions()[0].balance(), Some(true));
+        assert_eq!(reg.dimensions()[1].balance(), Some(false));
+        assert!(!reg.dimensions()[0].type_str().is_empty());
+        assert_eq!(reg.resources()[0].balance(), Some(true));
+        assert!(!reg.resources()[0].type_str().is_empty());
+    }
+
+    #[test]
+    fn edt_information_register_default_write_mode_matches_in_full_and_semantic_loads() {
+        let xml = r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000010">
+            <name>КурсыВалют</name>
+        </mdclass:InformationRegister>"#;
+        let full = parse_information_register_xml(xml).unwrap();
+        let semantic =
+            parse_register_xml_with_options(xml, MdoType::InformationRegister, false).unwrap();
+        assert_eq!(full.recorder_subordination(), Some(false));
+        assert_eq!(semantic.recorder_subordination(), Some(false));
+    }
 }

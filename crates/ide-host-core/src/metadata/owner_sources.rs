@@ -42,21 +42,38 @@ pub(super) fn prepare(
     if db.try_source_root_input(BSL_SOURCE_ROOT).is_none() {
         db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::default()));
     }
+    let dep_roots: Vec<PathBuf> = dependencies
+        .iter()
+        .flat_map(|(_, configured, canonical)| [configured.clone(), canonical.clone()])
+        .collect();
+    let colliding_edt = project_model::source_set::CollidingEdtFilter::new_in_scope(
+        &dep_roots,
+        &snapshot.source_exclusions,
+    );
     let old_files = db.source_root_input(BSL_SOURCE_ROOT).root(db).file_set().clone();
     let mut changes = Vec::new();
+    let mut rescan_roots: Vec<PathBuf> = Vec::new();
     if let Some(changed) = changed {
+        for (_, configured, canonical) in &dependencies {
+            if changed.iter().any(|path| {
+                (path.starts_with(configured) || path.starts_with(canonical))
+                    && bsl_metadata::source_layout::is_configuration_descriptor_path(path)
+            }) {
+                rescan_roots.push(configured.clone());
+            }
+        }
         for file in old_files.iter() {
             let Some(path) = old_files.path_for_file(&file) else { continue };
             let path = path.as_path();
             if is_dependency(path)
-                && changed.iter().any(|changed| path.starts_with(changed))
-                && !path.is_file()
+                && ((changed.iter().any(|changed| path.starts_with(changed)) && !path.is_file())
+                    || colliding_edt.is_colliding(path))
             {
                 changes.push(SourceBatchChange::Remove { file_id: file });
             }
         }
     }
-    let roots = changed.map_or_else(
+    let mut roots = changed.map_or_else(
         || dependencies.iter().map(|(_, path, _)| path.clone()).collect::<Vec<_>>(),
         |changed| {
             changed
@@ -69,6 +86,7 @@ pub(super) fn prepare(
                 .collect()
         },
     );
+    roots.extend(rescan_roots);
     let scan = if roots.is_empty() {
         SourceSet::default()
     } else {
@@ -77,7 +95,11 @@ pub(super) fn prepare(
     let files = scan
         .files
         .into_iter()
-        .filter(|file| file.role == FileRole::Source)
+        .filter(|file| {
+            file.role == FileRole::Source
+                && !colliding_edt.is_colliding(&file.walked)
+                && !colliding_edt.is_colliding(&file.canonical)
+        })
         .filter_map(|file| {
             let path = VfsPath::from(file.canonical);
             let existing = old_files.file_for_path(&path).copied();

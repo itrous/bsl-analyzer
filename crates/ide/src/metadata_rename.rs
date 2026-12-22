@@ -78,6 +78,18 @@ pub enum MetadataPreviewError {
     InvalidIdentifier,
     NotMetadata,
     Identity(MetadataIdentityError),
+    UnsupportedEdtRename,
+}
+
+fn db_touches_edt_root(db: &RootDatabaseImpl) -> bool {
+    let Some(configs) = ide_db::metadata::WorkspaceConfigsInput::try_get(db) else {
+        return false;
+    };
+    let snapshot = configs.snapshot(db);
+    let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+    let prepared = snapshot.prepared_roots();
+    let paths: Vec<&std::path::Path> = prepared.iter().map(|(_, p, _)| p.as_path()).collect();
+    bsl_metadata::source_layout::any_root_is_edt(&paths, &scoped)
 }
 
 pub fn metadata_rename_preview_at(
@@ -87,6 +99,9 @@ pub fn metadata_rename_preview_at(
     new_name: &str,
     max_files: usize,
 ) -> Result<MetadataRenamePreview, MetadataPreviewError> {
+    if db_touches_edt_root(db) {
+        return Err(MetadataPreviewError::UnsupportedEdtRename);
+    }
     let target = metadata_target_at(db, file_id, offset)?;
     metadata_rename_preview(db, file_id, &target.path, new_name, max_files)
 }
@@ -162,6 +177,9 @@ pub fn metadata_rename_preview(
     new_name: &str,
     max_files: usize,
 ) -> Result<MetadataRenamePreview, MetadataPreviewError> {
+    if db_touches_edt_root(db) {
+        return Err(MetadataPreviewError::UnsupportedEdtRename);
+    }
     if !crate::rename::is_valid_identifier(new_name)
         || parser::parse_sdbl(&format!("SELECT T.{new_name} FROM Catalog.{new_name} AS T"))
             .has_errors()
@@ -2887,6 +2905,43 @@ mod tests {
                 1
             )
             .as_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_edt_root_and_mixed_chain_before_plan_build() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let designer_root = dir.path().join("designer");
+        let edt_root = dir.path().join("edt/src");
+        std::fs::create_dir_all(&designer_root).unwrap();
+        std::fs::create_dir_all(edt_root.join("Configuration")).unwrap();
+        std::fs::write(designer_root.join("Configuration.xml"), "<MetaDataObject/>").unwrap();
+        std::fs::write(
+            edt_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"/>"#,
+        )
+        .unwrap();
+
+        // Mixed Designer base + EDT extension chain: preview rejects explicitly before plan build.
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        db.set_all_config_paths(
+            vec![(None, designer_root.clone()), (Some("EdtExt".into()), edt_root.clone())],
+            None,
+        );
+        assert_eq!(
+            metadata_rename_preview_at(&db, BASE, TextSize::from(0), "Renamed", 64),
+            Err(MetadataPreviewError::UnsupportedEdtRename)
+        );
+        assert_eq!(
+            metadata_rename_preview(&db, BASE, &target(), "Renamed", 64),
+            Err(MetadataPreviewError::UnsupportedEdtRename)
+        );
+
+        // Pure EDT root: rejects explicitly too.
+        db.set_all_config_paths(vec![(None, edt_root)], None);
+        assert_eq!(
+            metadata_rename_preview_at(&db, BASE, TextSize::from(0), "Renamed", 64),
+            Err(MetadataPreviewError::UnsupportedEdtRename)
         );
     }
 }

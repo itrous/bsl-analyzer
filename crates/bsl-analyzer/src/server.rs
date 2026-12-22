@@ -1290,6 +1290,14 @@ fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
     state.process_changes(true);
     let rss_after_load = crate::smoke::read_rss_bytes().unwrap_or(0);
 
+    // Refresh layout signature & colliding EDT filter right before publishing
+    // `BSL_SOURCE_ROOT` and bootstrapping the metadata substrate so markers that
+    // appeared during the initial scan take effect consistently across both.
+    if !state.project_roots_paused()
+        && (!state.root_layout_signature_changed() || !state.reload_project_config())
+    {
+        state.refresh_root_layout_signature();
+    }
     let root_start = std::time::Instant::now();
     state.init_source_root();
     let root_elapsed = root_start.elapsed();
@@ -1454,6 +1462,7 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
         .filter(|path| {
             let path: &std::path::Path = path.as_ref();
             project_model::is_metadata_path(path)
+                || bsl_metadata::source_layout::is_vendor_support_path(path)
                 || (project_model::is_bsl_source_path(path)
                     && dependency_roots.iter().any(|root| path.starts_with(root)))
                 || baseline_paths.iter().any(|baseline| baseline == path)
@@ -1498,6 +1507,25 @@ fn process_watch_only(state: &mut GlobalState, files: Vec<paths::AbsPathBuf>) ->
                 .analysis_host
                 .raw_database_mut()
                 .bump_config_for_paths(changed.iter().map(|p| p.as_path()));
+            if changed.iter().any(|path| {
+                bsl_metadata::source_layout::is_configuration_descriptor_path(path)
+                    || bsl_metadata::source_layout::is_vendor_support_path(path)
+            }) {
+                if state.config_reload_paused() {
+                    // Any paused project root could block descriptor reads or
+                    // project reload on the event loop; defer until unpaused.
+                    state.pending_paused_config_reload = true;
+                } else if state.root_layout_signature_changed() {
+                    state.reload_project_config();
+                } else {
+                    state.apply_configuration_xml_settings();
+                    crate::features_state::apply_vendor_support_to_db(
+                        state.analysis_host.raw_database_mut(),
+                        state.project.as_ref(),
+                    );
+                    state.rederive_diagnostics_ordinary_app_support();
+                }
+            }
             state.supersede_call_hierarchy_index(base_db::BSL_SOURCE_ROOT);
         }
         if baseline_changed || !changed.is_empty() {
@@ -1534,6 +1562,18 @@ fn process_removed_recursive(state: &mut GlobalState, paths: Vec<paths::AbsPathB
     let removed: Vec<std::path::PathBuf> =
         paths.iter().map(|p| AsRef::<std::path::Path>::as_ref(p).to_path_buf()).collect();
     let meta_changed = state.refresh_metadata_substrate(&removed);
+    if state.config_reload_paused() {
+        state.pending_paused_config_reload = true;
+    } else if state.root_layout_signature_changed() {
+        state.reload_project_config();
+    } else if meta_changed {
+        state.apply_configuration_xml_settings();
+        crate::features_state::apply_vendor_support_to_db(
+            state.analysis_host.raw_database_mut(),
+            state.project.as_ref(),
+        );
+        state.rederive_diagnostics_ordinary_app_support();
+    }
     if bsl_removed || meta_changed {
         for uri in state.opened_document_uris() {
             crate::handlers::notification::schedule_diagnostics(state, &uri);
@@ -1548,6 +1588,7 @@ fn flush_paused_view_config(state: &mut GlobalState) {
         return;
     }
     state.pending_paused_view_config = false;
+    state.refresh_root_layout_signature();
     state.update_diagnostics_config();
     state.update_features_config();
 }
@@ -2831,7 +2872,9 @@ fn handle_vfs_msg(
 
     const VFS_WRITE_MINI_BATCH: usize = 16;
 
+    let colliding_edt = state.colliding_edt_filter();
     let mut accepted = Vec::with_capacity(files.len());
+    let mut evicted_colliding: Vec<(paths::AbsPathBuf, vfs::VfsPath)> = Vec::new();
     let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
     let mut had_bytes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for (path, contents) in files {
@@ -2864,11 +2907,28 @@ fn handle_vfs_msg(
         }
 
         let is_bsl = project_model::is_bsl_source_path(std_path);
+        if is_bsl && colliding_edt.is_colliding_resolved(std_path) {
+            // If this path was previously admitted (e.g. a symlink alias that used
+            // to point at a free BSL file and was retargeted to a colliding EDT body),
+            // emit a removal so it leaves VFS and `BSL_SOURCE_ROOT` without marking
+            // it as an unreadable `skipped_bsl` file.
+            if state.vfs.read().file_id(&vfs_path).is_some() {
+                evicted_colliding.push((path, vfs_path));
+            }
+            continue;
+        }
         accepted.push(((path, vfs_path, is_bsl), contents));
     }
 
     let decoded = crate::loader_decode::decode_files(accepted, !sync_to_salsa);
-    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
+    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> =
+        Vec::with_capacity(decoded.len() + evicted_colliding.len());
+    for (path, vfs_path) in evicted_colliding {
+        if state.skipped_bsl.remove(&path) {
+            state.degraded_files_count = state.skipped_bsl.len();
+        }
+        converted.push((vfs_path, None));
+    }
     for ((path, vfs_path, is_bsl), contents_str) in decoded {
         let decoded_path: &std::path::Path = path.as_ref();
         // Unreadable bytes for a closed document preserve its overlay, as an ordinary

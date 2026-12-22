@@ -25,6 +25,15 @@ pub fn prepare_metadata_rename_plan(
     snapshot: &PreparedMetadataRenameSnapshot,
     max_files: usize,
 ) -> Result<MetadataRenamePlan, MetadataPreviewError> {
+    let exclusions = ide_db::metadata::WorkspaceConfigsInput::try_get(db)
+        .map(|configs| configs.snapshot(db).source_exclusions.clone())
+        .unwrap_or_default();
+    let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+    let snapshot_roots: Vec<&std::path::Path> =
+        snapshot.roots.iter().map(|root| root.source_path.as_path()).collect();
+    if bsl_metadata::source_layout::any_root_is_edt(&snapshot_roots, &scoped) {
+        return Err(MetadataPreviewError::UnsupportedEdtRename);
+    }
     let preview = metadata_rename_preview(db, anchor_file, target_path, new_name, max_files)?;
     let mut plan = MetadataRenamePlan {
         target: preview.target,

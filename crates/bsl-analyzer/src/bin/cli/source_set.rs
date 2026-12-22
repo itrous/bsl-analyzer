@@ -659,7 +659,12 @@ fn split_extension_syntax(value: &str) -> Result<(Option<String>, String), Sourc
 
 fn path_dedup_key(path: &str, root: Option<&Path>) -> PathBuf {
     if let Some(root) = root {
-        let resolved = root.join(path);
+        let joined = root.join(path);
+        let resolved = bsl_metadata::source_layout::resolve_explicit_configuration_root(
+            &joined,
+            &bsl_conventions::RealFs,
+        )
+        .map_or(joined, |(normalized, _)| normalized);
         return std::fs::canonicalize(&resolved).unwrap_or(resolved);
     }
     // Lexical component normalization matching `root.join(path)` when the path
@@ -713,14 +718,11 @@ pub(crate) fn directory_has_configuration_xml(dir: &Path) -> bool {
     root_configuration_xml(dir).is_some()
 }
 
-/// The directory's `Configuration.xml` as a real file, in whatever ASCII case
-/// the tree spells it.
+/// The directory's configuration root descriptor (`Configuration.xml` or
+/// `[src/]Configuration/Configuration.mdo`), in whatever ASCII case the tree spells it.
 fn root_configuration_xml(dir: &Path) -> Option<std::path::PathBuf> {
-    bsl_conventions::find_child_ci(
-        dir,
-        bsl_conventions::ConventionalName::ConfigurationXml.canonical(),
-    )
-    .filter(|p| p.is_file())
+    bsl_metadata::source_layout::resolve_explicit_configuration_root(dir, &bsl_conventions::RealFs)
+        .map(|(_, desc)| desc.path)
 }
 
 /// Where a resolved source-set field actually came from. Reported per field
