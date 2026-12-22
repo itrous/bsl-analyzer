@@ -62,8 +62,13 @@ pub(super) fn graph_id_for_hit(
     }
 }
 
+/// The name the source declares, for a hit that may be one part of a long method. The embedder's
+/// token policy records it in the span; without that policy a part is stored under its part name.
 fn original_symbol(hit: &SearchHit) -> &str {
-    hit.source_span.as_ref().map_or(&hit.symbol_name, |span| &span.parent_symbol)
+    match &hit.source_span {
+        Some(span) => &span.parent_symbol,
+        None => bsl_search::base_chunk_name(&hit.symbol_name),
+    }
 }
 
 /// How many leading snippet lines the listing shows. The structured view mirrors exactly
@@ -838,6 +843,22 @@ mod tests {
         let legacy =
             format_code_hits(&[fused("ПроверитьИНН", Modality::Lexical)], None, usize::MAX);
         assert!(legacy.hits[0].get("source_span").is_none());
+    }
+
+    #[test]
+    fn part_cut_by_size_is_reported_under_its_method() {
+        let source =
+            format!("Процедура Длинная()\n{}КонецПроцедуры\n", "    Сообщить(1);\n".repeat(2000));
+        let parts = bsl_search::Chunker::chunk(&source);
+        let parts: Vec<_> =
+            parts.iter().filter(|c| c.kind == bsl_search::ChunkKind::Procedure).collect();
+        assert!(parts.len() > 1, "the method must be long enough to be split");
+
+        for part in parts {
+            let out = format_code_hits(&[fused(&part.name, Modality::Lexical)], None, usize::MAX);
+            assert_eq!(out.hits[0]["symbol"], "Длинная", "stored as {:?}", part.name);
+            assert_eq!(out.hits[0]["graph_id"], "method/common/М/Длинная");
+        }
     }
 
     #[test]
