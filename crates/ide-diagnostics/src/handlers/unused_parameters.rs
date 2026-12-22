@@ -190,11 +190,20 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let common_module = metadata.module_type == bsl_metadata::ModuleType::CommonModule;
     let mut foreign_protected: Option<Arc<ide_db::NotifyForeignProtectedMethods>> = None;
     for (local_id, body) in module_bodies.iter_bodies() {
-        let method_name = get_method_name(&item_tree, local_id);
+        let method = item_tree.method(local_id);
+        let exported_procedure =
+            method.is_some_and(|method| !method.is_function() && method.is_export());
+        if exported_procedure
+            && exemptions.owner.is_report_object_module()
+            && is_bsp_report_callback(local_id.name)
+        {
+            continue;
+        }
+
         let found = check_method(
             local_id,
             body,
-            method_name.as_deref(),
+            method.map(|method| method.name().as_str()),
             &module_bodies,
             &exemptions,
             code,
@@ -203,9 +212,6 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         if found.is_empty() {
             continue;
         }
-        let exported_procedure = item_tree
-            .method(local_id)
-            .is_some_and(|method| !method.is_function() && method.is_export());
         if common_module && exported_procedure {
             let protected =
                 foreign_protected.get_or_insert_with(|| ctx.notify_foreign_protected_methods());
@@ -220,6 +226,26 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         remove_parameter::attach_fixes(ctx, &mut diagnostics);
     }
     diagnostics
+}
+
+// BSP Report Variants calls these procedures by name. Parameter names vary between reports.
+fn is_bsp_report_callback(name: NormName) -> bool {
+    const CALLBACKS: &[&str] = &[
+        "определитьнастройкиформы",
+        "присозданиинасервере",
+        "передзагрузкойнастроеквкомпоновщик",
+        "передзагрузкойвариантанасервере",
+        "призагрузкепользовательскихнастроекнасервере",
+        "приопределениипараметроввыбора",
+        "приопределениииспользуемыхтаблиц",
+        "послезагрузкинастроеквкомпоновщик",
+        "призагрузкевариантанасервере",
+        "передзаполнениемпанелибыстрыхнастроек",
+        "послезаполненияпанелибыстрыхнастроек",
+        "приопределенииосновныхполей",
+        "передформированиемотчета",
+    ];
+    CALLBACKS.contains(&name.as_str())
 }
 
 /// What keeps a method's signature out of the author's hands: names bound at runtime
@@ -416,6 +442,60 @@ mod tests {
 
         let diagnostics = check_metadata_diagnostic(metadata, code, |_meta, ctx| super::check(ctx));
         expected.assert_eq(&format_diags(code, &diagnostics));
+    }
+
+    #[test]
+    fn bsp_report_callbacks_keep_their_parameters() {
+        for name in [
+            "ОпределитьНастройкиФормы",
+            "ПРИСОЗДАНИИНАСЕРВЕРЕ",
+            "ПередЗагрузкойНастроекВКомпоновщик",
+            "ПередЗагрузкойВариантаНаСервере",
+            "ПриЗагрузкеПользовательскихНастроекНаСервере",
+            "ПриОпределенииПараметровВыбора",
+            "ПриОпределенииИспользуемыхТаблиц",
+            "ПослеЗагрузкиНастроекВКомпоновщик",
+            "ПриЗагрузкеВариантаНаСервере",
+            "ПередЗаполнениемПанелиБыстрыхНастроек",
+            "ПослеЗаполненияПанелиБыстрыхНастроек",
+            "ПриОпределенииОсновныхПолей",
+            "ПередФормированиемОтчета",
+        ] {
+            let code = format!(
+                "Процедура {name}(Форма, КлючВарианта, Настройки) Экспорт\n    Настройки.События.ПриСозданииНаСервере = Истина;\nКонецПроцедуры"
+            );
+            for owner in [bsl_metadata::MdoType::Report, bsl_metadata::MdoType::ExternalReport] {
+                check_object_module_snapshot(
+                    object_module_of(owner, "Продажи"),
+                    &code,
+                    expect![""],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bsp_report_names_do_not_exempt_unrelated_methods() {
+        use crate::test_utils::check_metadata_diagnostic;
+        use bsl_metadata::{MdoType, ModuleType};
+
+        let report = object_module_of(MdoType::Report, "Продажи");
+        let mut manager = report.clone();
+        manager.module_type = ModuleType::ManagerModule;
+        let catalog = object_module_of(MdoType::Catalog, "Товары");
+        let exported =
+            "Процедура ПриСозданииНаСервере(Лишний) Экспорт\n    Обновить();\nКонецПроцедуры";
+        for (owner, code) in [
+            (catalog, exported),
+            (manager, exported),
+            (report.clone(), "Процедура ПриСозданииНаСервере(Лишний)\n    Обновить();\nКонецПроцедуры"),
+            (report.clone(), "Функция ПриСозданииНаСервере(Лишний) Экспорт\n    Возврат 1;\nКонецФункции"),
+            (report, "Процедура ПриСозданииНаСервереДоп(Лишний) Экспорт\n    Обновить();\nКонецПроцедуры"),
+        ] {
+            let diagnostics = check_metadata_diagnostic(owner, code, |_, ctx| super::check(ctx));
+            assert_eq!(diagnostics.len(), 1, "{code}");
+            assert!(diagnostics[0].message.contains("Лишний"), "{code}");
+        }
     }
 
     #[test]
