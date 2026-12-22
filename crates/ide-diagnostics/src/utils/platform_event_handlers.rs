@@ -83,6 +83,16 @@ pub struct ModuleOwner {
     pub mdo_type: Option<bsl_metadata::MdoType>,
 }
 
+impl ModuleOwner {
+    pub(crate) fn is_report_object_module(self) -> bool {
+        self.module_type == bsl_metadata::ModuleType::ObjectModule
+            && matches!(
+                self.mdo_type,
+                Some(bsl_metadata::MdoType::Report | bsl_metadata::MdoType::ExternalReport)
+            )
+    }
+}
+
 /// Event handlers the platform invokes in the session module.
 const SESSION_MODULE_EVENT_HANDLERS: &[&str] =
     &["установкапараметровсеанса", "sessionparameterssetting"];
@@ -111,12 +121,7 @@ pub fn is_external_connection_module_event_handler(name: &str) -> bool {
 }
 
 pub fn is_report_object_module_event_handler(name: &str, owner: ModuleOwner) -> bool {
-    if owner.module_type != bsl_metadata::ModuleType::ObjectModule
-        || !matches!(
-            owner.mdo_type,
-            Some(bsl_metadata::MdoType::Report | bsl_metadata::MdoType::ExternalReport)
-        )
-    {
+    if !owner.is_report_object_module() {
         return false;
     }
 

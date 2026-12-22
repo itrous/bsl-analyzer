@@ -10,6 +10,8 @@ In form modules a method bound as a handler at runtime keeps its platform-fixed 
 
 An exported form-module method is skipped too: it is an interface for code outside the form (for example an external data processor calling `Форма.Метод(...)` by name), so the caller dictates its parameters. Non-exported form-module methods are checked as usual.
 
+In the object module of a report or external report, the rule skips exported procedures with BSP Report Variants callback names such as `ОпределитьНастройкиФормы`. BSP requires the full signature even when the report uses only some of the arguments.
+
 ## Examples
 
 Incorrect:
