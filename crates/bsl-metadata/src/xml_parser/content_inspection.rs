@@ -138,28 +138,32 @@ pub fn parse_composition_inspection(xml: &str, origin: &str) -> Result<Compositi
     })
 }
 
+/// Element that holds a data set inside a `DataSetUnion`. Only the schema's own data sets are
+/// written as `dataSet`.
+const UNION_MEMBER: &str = "item";
+
 fn collect_composition_remainder(
     node: roxmltree::Node<'_, '_>,
     path: &str,
     data_set: bool,
     result: &mut Vec<String>,
 ) {
+    let member = if data_set { UNION_MEMBER } else { "dataSet" };
     for child in node.children().filter(|n| n.is_element()) {
         let name = child.tag_name().name();
         let namespace = child.tag_name().namespace();
         let supported = namespace == node.tag_name().namespace()
             && if data_set {
-                matches!(name, "name" | "dataSource" | "query" | "field" | "dataSet" | "parameter")
+                matches!(name, "name" | "dataSource" | "query" | "field" | "parameter")
+                    || name == member
             } else {
-                matches!(
-                    name,
-                    "dataSource" | "dataSet" | "parameter" | "calculatedField" | "settingsVariant"
-                )
+                matches!(name, "dataSource" | "parameter" | "calculatedField" | "settingsVariant")
+                    || name == member
             };
         if !supported {
             result.push(format!("{path}/{{{}}}{name}", namespace.unwrap_or_default()));
-        } else if name == "dataSet" {
-            collect_composition_remainder(child, &format!("{path}/dataSet"), true, result);
+        } else if name == member {
+            collect_composition_remainder(child, &format!("{path}/{member}"), true, result);
         }
     }
 }
@@ -176,7 +180,7 @@ fn parse_data_set(node: roxmltree::Node<'_, '_>) -> CompositionDataSet {
         data_source: child_text(node, "dataSource").map(str::to_owned),
         query: child_text(node, "query").map(str::to_owned),
         fields: children(node, "field").map(PropertyValue::from_node).collect(),
-        data_sets: children(node, "dataSet").map(parse_data_set).collect(),
+        data_sets: children(node, UNION_MEMBER).map(parse_data_set).collect(),
         parameter_bindings: children(node, "parameter").map(PropertyValue::from_node).collect(),
     }
 }
@@ -381,6 +385,33 @@ mod tests {
         assert_eq!(schema.parameters.len(), 1);
         assert_eq!(schema.settings_variants.len(), 1);
         assert!(schema.data_sets[0].kind.as_ref().unwrap().ends_with("}DataSetUnion"));
+    }
+
+    #[test]
+    fn composition_inspection_reads_a_union_inside_a_union() {
+        let schema = parse_composition_inspection(
+            r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dataSet xsi:type="DataSetUnion"><name>Outer</name>
+    <item xsi:type="DataSetQuery"><name>First</name><query>SELECT 1</query></item>
+    <item xsi:type="DataSetUnion"><name>Inner</name>
+      <item xsi:type="DataSetQuery"><name>Second</name><query>SELECT 2</query></item>
+      <item xsi:type="DataSetObject"><name>Third</name><objectName>Rows</objectName></item>
+    </item>
+  </dataSet>
+</DataCompositionSchema>"#,
+            "report",
+        )
+        .unwrap();
+        let outer = &schema.data_sets[0].data_sets;
+        assert_eq!(outer[0].query.as_deref(), Some("SELECT 1"));
+        let inner = &outer[1].data_sets;
+        assert_eq!(inner[0].query.as_deref(), Some("SELECT 2"));
+        assert_eq!(inner[1].name.as_deref(), Some("Third"));
+        assert_eq!(
+            schema.unsupported_paths,
+            ["/DataCompositionSchema/dataSet/item/item/{http://v8.1c.ru/8.1/data-composition-system/schema}objectName"],
+            "what is not read inside a union is still named"
+        );
     }
 
     #[test]
