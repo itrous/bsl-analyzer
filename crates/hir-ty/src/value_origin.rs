@@ -620,10 +620,17 @@ impl<'a> ValueOriginWalk<'a> {
         let local = match (self.text_infer, self.locality_compilation) {
             (Some(infer), Some(compilation)) => infer.owns_local_name(compilation, name),
             _ => {
-                self.implicit_locals.contains_key(&name.fold_lower())
-                    || self.body.bindings_iter().any(|(_, binding)| {
-                        NormName::intern(binding.name.as_str()) == NormName::intern(name)
-                    })
+                let target = NormName::intern(name);
+                let non_val_param = self.body.params().any(|id| {
+                    let binding = self.body.binding(id);
+                    !binding.is_val && NormName::intern(binding.name.as_str()) == target
+                });
+                crate::infer::implicit_local_named(self.implicit_locals, name)
+                    || (!non_val_param
+                        && self
+                            .body
+                            .bindings_iter()
+                            .any(|(_, binding)| NormName::intern(binding.name.as_str()) == target))
             }
         };
         if !local {
@@ -919,17 +926,7 @@ pub fn value_origin_of(
             let input = MethodIdInput::new(db, method);
             let flow = BodyFlow::for_method(db, input, db.method_body_ref(input));
             let infer = InferOwnerResult::Method(db.infer_method_ref(input).clone());
-            let locality = infer.text_flow().unscoped_compilation(flow.body());
-            let mut walk = ValueOriginWalk::new(
-                db,
-                &flow,
-                infer.call_arg_bindings(),
-                infer.expr_types(),
-                infer.implicit_locals(),
-            );
-            walk.text_infer = Some(&infer);
-            walk.locality_compilation = Some(&locality);
-            walk.value_origin_on_every_path(expr)
+            value_origin_within_compilations(db, &flow, &infer, expr)
         }
         DefWithBodyId::ModuleCode => {
             let module_bodies = db.module_bodies_ref(ModuleId::new(file_id));
@@ -938,19 +935,75 @@ pub fn value_origin_of(
             };
             let flow = BodyFlow::for_module_code(db, file_id, body);
             let infer = InferOwnerResult::ModuleCode(db.infer_module_code_ref(file_id).clone());
-            let locality = infer.text_flow().unscoped_compilation(flow.body());
-            let mut walk = ValueOriginWalk::new(
-                db,
-                &flow,
-                infer.call_arg_bindings(),
-                infer.expr_types(),
-                infer.implicit_locals(),
-            );
-            walk.text_infer = Some(&infer);
-            walk.locality_compilation = Some(&locality);
-            walk.value_origin_on_every_path(expr)
+            value_origin_within_compilations(db, &flow, &infer, expr)
         }
     }
+}
+
+/// Every environment this body can compile for contributes one walk; an expression whose
+/// compilation cannot reach the read is neutral, and the remaining origins meet.
+fn value_origin_within_compilations(
+    db: &dyn HirDatabase,
+    flow: &BodyFlow,
+    infer: &InferOwnerResult,
+    expr: ExprId,
+) -> ValueOrigin {
+    let normalized = normalized_flow(flow.body(), infer.owner());
+    let flow = normalized.as_ref().unwrap_or(flow);
+    let compilations = infer.text_flow().compilations(flow.body(), infer.owner());
+    if compilations.is_empty() {
+        let locality = infer.text_flow().unscoped_compilation(flow.body());
+        let mut walk = ValueOriginWalk::new(
+            db,
+            flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.implicit_locals(),
+        );
+        walk.text_infer = Some(infer);
+        walk.locality_compilation = Some(&locality);
+        return walk.value_origin_on_every_path(expr);
+    }
+    let enclosing = flow.body().build_enclosing_stmt_index();
+    let has_exits = flow.body().stmts_iter().any(|(_, stmt)| {
+        matches!(
+            stmt,
+            Stmt::Return { .. } | Stmt::Raise { .. } | Stmt::Goto(_) | Stmt::Continue | Stmt::Break
+        )
+    });
+    let torn_methods = infer.text_flow().torn_methods(db);
+    let mut agreed: Option<ValueOrigin> = None;
+    for compilation in compilations {
+        let active = !flow.body().is_torn_expression(expr)
+            && enclosing[expr.into_raw().into_u32() as usize]
+                .is_none_or(|stmt| !compilation.excluded.contains(&stmt));
+        if !active {
+            continue;
+        }
+        let label_flow = compiled_labels(flow.body(), infer.owner(), &compilation.excluded);
+        let flow = label_flow.as_ref().unwrap_or(flow);
+        let mut walk = ValueOriginWalk::new(
+            db,
+            flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.implicit_locals(),
+        );
+        walk.torn_methods = Some(&torn_methods);
+        walk.text_infer = Some(infer);
+        walk.enclosing = Some(&enclosing);
+        walk.compilation = Some(&compilation);
+        walk.locality_compilation = Some(&compilation);
+        let origin = walk.value_origin_on_every_path(expr);
+        if has_exits && walk.reaching().is_some_and(|reaching| reaching.proves_unreachable(expr)) {
+            continue;
+        }
+        agreed = Some(match agreed {
+            Some(earlier) => earlier.meet(origin),
+            None => origin,
+        });
+    }
+    agreed.unwrap_or(ValueOrigin::Unproven(Unproven::OpaqueDefinition))
 }
 
 #[cfg(test)]

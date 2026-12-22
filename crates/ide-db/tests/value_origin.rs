@@ -993,6 +993,7 @@ fn single_query_names_do_not_follow_a_jump_to_an_excluded_label() {
 #Если Клиент Тогда
     Перейти ~Цель;
 #КонецЕсли
+    Возврат;
 #Если Не Клиент Тогда
 ~Цель:
     Счет = 1;
@@ -1021,24 +1022,48 @@ fn single_query_names_do_not_follow_a_jump_to_an_excluded_label() {
 
 #[test]
 fn public_walk_constructor_resolves_locals_from_the_inference_result() {
-    let src = "Процедура П(О)
+    for src in [
+        "Процедура П(О)
     Имя = Строка(ТипЗнч(О));
     Итог = Имя;
 КонецПроцедуры
+",
+        "Процедура П(О)
+    οσ = Строка(ТипЗнч(О));
+    Итог = ΟΣ;
+КонецПроцедуры
+",
+    ] {
+        let (db, file_id) = setup(src);
+        let mid = method(&db, file_id, "П");
+        let input = MethodIdInput::new(&db, mid);
+        let body = db.method_body_ref(input);
+        let infer = db.infer_method_ref(input);
+        let flow = hir::BodyFlow::detached(Arc::clone(body), true);
+        let read = assigned_value(body, "Итог");
+        let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
+            &db,
+            &flow,
+            &infer.call_arg_bindings,
+            &infer.expr_types,
+            &infer.implicit_locals,
+        );
+        assert_eq!(walk.value_origin_on_every_path(read), TEXT, "{src}");
+        assert_eq!(origin(src), TEXT, "{src}");
+    }
+}
+
+#[test]
+fn a_by_reference_parameter_is_not_a_private_local() {
+    let src = "Процедура П(ΟΣ, Б)
+    ΟΣ = Строка(ТипЗнч(1));
+    Б = \"другое\";
+    Итог = οσ;
+КонецПроцедуры
+Процедура Вызов()
+    Х = 0;
+    П(Х, Х);
+КонецПроцедуры
 ";
-    let (db, file_id) = setup(src);
-    let mid = method(&db, file_id, "П");
-    let input = MethodIdInput::new(&db, mid);
-    let body = db.method_body_ref(input);
-    let infer = db.infer_method_ref(input);
-    let flow = hir::BodyFlow::detached(Arc::clone(body), true);
-    let read = assigned_value(body, "Итог");
-    let mut walk = hir_ty::value_origin::ValueOriginWalk::new(
-        &db,
-        &flow,
-        &infer.call_arg_bindings,
-        &infer.expr_types,
-        &infer.implicit_locals,
-    );
-    assert_eq!(walk.value_origin_on_every_path(read), TEXT);
+    assert_ne!(origin(src), TEXT);
 }
