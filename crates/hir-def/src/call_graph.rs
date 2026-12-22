@@ -2913,8 +2913,7 @@ fn field_callee_to_edge(
             } else {
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
-                let resolved_module =
-                    common_bindings.resolve(body, field_base, module_name).unwrap_or(module_name);
+                let resolved_module = common_bindings.resolve(field_base).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -3737,6 +3736,24 @@ mod tests {
                  М.Метод();\n\
                  Х = Ждать Ожидание;\n\
              КонецПроцедуры\n",
+            // Two separate `#Если Сервер` blocks when `Перем М` is only declared for `ТонкийКлиент`.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Local variable passes `ТипЗнч(М)` AFTER the call.
+            "Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Вид = ТипЗнч(М);\n\
+             КонецПроцедуры\n",
         ] {
             let summary = parse_and_extract(src);
             assert!(
@@ -3803,6 +3820,21 @@ mod tests {
              EndProcedure\n\
              A\u{03A3} = Common.CommonModule(\"Files\");\n\
              Run();\n",
+            // Local variable mutated via by-ref argument must not resolve to the old module.
+            "Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            // `Eval` executes in caller's local scope and can mutate `M` via by-ref call.
+            "Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = Eval(\"ReplaceModule(M)\");\n\
+                 M.Save();\n\
+             EndProcedure\n",
             // Conditional module var mutated by-ref in a disjoint `#If` branch.
             "#If ThinClient Then\n\
              Var M;\n\

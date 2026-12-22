@@ -7,6 +7,7 @@
 //! no type information, so it lives here once and is consumed by both — avoiding the
 //! parallel resolvers that drift apart.
 
+use bsl_platform::security::{registry as security_registry, Category as SecurityCategory};
 use cfg_types::{ExprId, IdConversion};
 use intern::NormName;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -348,40 +349,18 @@ struct BodyScan<'a> {
     has_preproc: bool,
     local_shadows: FxHashMap<NormName, LocalShadowSet>,
     loop_vars: FxHashSet<NormName>,
+    candidates: FxHashSet<NormName>,
     assigns: Vec<(bool, &'a Name, ExprIdx, PreprocScope)>,
-    expr_scopes: FxHashMap<ExprIdx, PreprocScope>,
-}
-
-fn record_expr_scopes(
-    body: &Body,
-    expr_idx: ExprIdx,
-    scope: &PreprocScope,
-    out: &mut FxHashMap<ExprIdx, PreprocScope>,
-) {
-    out.insert(expr_idx, scope.clone());
-    crate::body::events::for_each_expr_child(body, expr_idx, &mut |child| {
-        record_expr_scopes(body, child, scope, out);
-    });
 }
 
 fn scan_stmts<'a>(
     body: &'a Body,
     stmts: &[StmtIdx],
     scope: &PreprocScope,
-    in_preproc: bool,
-    record_exprs: bool,
     scan: &mut BodyScan<'a>,
 ) {
-    let record = |expr_idx: ExprIdx, out: &mut FxHashMap<ExprIdx, PreprocScope>| {
-        if record_exprs && in_preproc {
-            record_expr_scopes(body, expr_idx, scope, out);
-        }
-    };
     for &stmt_idx in stmts {
         match body.stmt_idx(stmt_idx) {
-            Stmt::Expr(expr) | Stmt::Execute { expr } => {
-                record(*expr, &mut scan.expr_scopes);
-            }
             Stmt::VarDecl { bindings } => {
                 for &binding in bindings.iter() {
                     let key = NormName::intern(body.binding_idx(binding).name.as_str());
@@ -389,23 +368,22 @@ fn scan_stmts<'a>(
                 }
             }
             Stmt::Assign { target, value } => {
-                record(*target, &mut scan.expr_scopes);
-                record(*value, &mut scan.expr_scopes);
                 if let Some((indexed, name)) = assignment_target_base(body, *target) {
                     let key = NormName::intern(name.as_str());
                     scan.local_shadows.entry(key).or_default().insert(scope.clone());
+                    if !indexed && common_module_call_owner_and_target(body, *value).is_some() {
+                        scan.candidates.insert(key);
+                    }
                     scan.assigns.push((indexed, name, *value, scope.clone()));
                 }
             }
             Stmt::If(if_stmt) => {
-                record(if_stmt.condition, &mut scan.expr_scopes);
-                scan_stmts(body, &if_stmt.then_branch, scope, in_preproc, record_exprs, scan);
-                for (cond, branch) in if_stmt.elsif_branches.iter() {
-                    record(*cond, &mut scan.expr_scopes);
-                    scan_stmts(body, branch, scope, in_preproc, record_exprs, scan);
+                scan_stmts(body, &if_stmt.then_branch, scope, scan);
+                for (_, branch) in if_stmt.elsif_branches.iter() {
+                    scan_stmts(body, branch, scope, scan);
                 }
                 if let Some(branch) = &if_stmt.else_branch {
-                    scan_stmts(body, branch, scope, in_preproc, record_exprs, scan);
+                    scan_stmts(body, branch, scope, scan);
                 }
             }
             Stmt::PreprocIf(preproc) => {
@@ -416,7 +394,7 @@ fn scan_stmts<'a>(
 
                 let then_env = rem.take_branch(&preproc.condition);
                 let then_scope = scope.with_branch(stmt_idx, 0, then_env, then_modelled);
-                scan_stmts(body, &preproc.then_branch, &then_scope, true, record_exprs, scan);
+                scan_stmts(body, &preproc.then_branch, &then_scope, scan);
 
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
                     let (elsif_env, branch_modelled) = match preproc.elsif_conditions.get(idx) {
@@ -432,48 +410,38 @@ fn scan_stmts<'a>(
                     };
                     let elsif_scope =
                         scope.with_branch(stmt_idx, idx + 1, elsif_env, branch_modelled);
-                    scan_stmts(body, branch, &elsif_scope, true, record_exprs, scan);
+                    scan_stmts(body, branch, &elsif_scope, scan);
                 }
 
                 if let Some(branch) = &preproc.else_branch {
                     let else_idx = preproc.elsif_branches.len() + 1;
                     let else_scope = scope.with_branch(stmt_idx, else_idx, rem, all_prior_modelled);
-                    scan_stmts(body, branch, &else_scope, true, record_exprs, scan);
+                    scan_stmts(body, branch, &else_scope, scan);
                 }
             }
-            Stmt::While { condition, body: loop_body } => {
-                record(*condition, &mut scan.expr_scopes);
-                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
+            Stmt::While { body: loop_body, .. } => {
+                scan_stmts(body, loop_body, scope, scan);
             }
-            Stmt::For { var, from, to, body: loop_body } => {
-                record(*from, &mut scan.expr_scopes);
-                record(*to, &mut scan.expr_scopes);
+            Stmt::For { var, body: loop_body, .. } | Stmt::ForEach { var, body: loop_body, .. } => {
                 let key = NormName::intern(body.binding_idx(*var).name.as_str());
                 scan.loop_vars.insert(key);
                 scan.local_shadows.entry(key).or_default().insert(scope.clone());
-                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
-            }
-            Stmt::ForEach { var, collection, body: loop_body } => {
-                record(*collection, &mut scan.expr_scopes);
-                let key = NormName::intern(body.binding_idx(*var).name.as_str());
-                scan.loop_vars.insert(key);
-                scan.local_shadows.entry(key).or_default().insert(scope.clone());
-                scan_stmts(body, loop_body, scope, in_preproc, record_exprs, scan);
+                scan_stmts(body, loop_body, scope, scan);
             }
             Stmt::Try { body: try_body, except } => {
-                scan_stmts(body, try_body, scope, in_preproc, record_exprs, scan);
-                scan_stmts(body, except, scope, in_preproc, record_exprs, scan);
+                scan_stmts(body, try_body, scope, scan);
+                scan_stmts(body, except, scope, scan);
             }
-            Stmt::Return { value } | Stmt::Raise { value } => {
-                if let Some(expr) = value {
-                    record(*expr, &mut scan.expr_scopes);
-                }
-            }
-            Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
-                record(*event, &mut scan.expr_scopes);
-                record(*handler, &mut scan.expr_scopes);
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Goto(_) | Stmt::Label(_) => {}
+            Stmt::Expr(_)
+            | Stmt::Execute { .. }
+            | Stmt::Return { .. }
+            | Stmt::Raise { .. }
+            | Stmt::AddHandler { .. }
+            | Stmt::RemoveHandler { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Goto(_)
+            | Stmt::Label(_) => {}
         }
     }
 }
@@ -544,262 +512,887 @@ fn resolve_in_scope<'a>(
     covered.then_some(module)
 }
 
-/// Forward definite-assignment check for expressions reading a module-level `Перем`.
-///
-/// Unlike a body-local variable, a module-level `Перем` can hold an incoming value from
-/// module code or another method. A receiver read of such a variable is therefore attributed
-/// to the body's binding only when an assignment to it definitely ran earlier along the
-/// current straight-line path (including inside a single `#Если`/`Если`/`Попытка`/loop arm)
-/// without any intervening call, `Await`, alias write (`ThisObject.M = …`, by-ref parameter
-/// write), torn preprocessor expression, control-flow join/label, or `Execute`.
-fn collect_definitely_assigned_module_var_exprs(
-    body: &Body,
-    stmts: &[StmtIdx],
-    module_vars: &FxHashSet<NormName>,
-    by_ref_params: &FxHashSet<NormName>,
-    assigned: &mut FxHashSet<NormName>,
-    out: &mut FxHashSet<ExprIdx>,
-) {
-    fn walk_expr(
-        body: &Body,
-        expr_idx: ExprIdx,
-        assigned: &mut FxHashSet<NormName>,
-        out: &mut FxHashSet<ExprIdx>,
-    ) {
-        if body.is_torn_expression(ExprId::from_idx(expr_idx)) {
-            // Discarded `#Если` branch of a torn expression may contain calls or writes.
-            assigned.clear();
+fn is_eval_call(body: &Body, callee: ExprIdx) -> bool {
+    matches!(
+        body.expr_idx(callee),
+        Expr::Path(name)
+            if security_registry()
+                .lookup_global(name.as_str())
+                .is_some_and(|e| matches!(e.category, SecurityCategory::ExecuteExternalCode))
+    )
+}
+
+/// For one variable, the pairwise-disjoint `EnvScope` slices where it definitely holds
+/// each common module. Any environment not covered here is unbound (unknown).
+#[derive(Clone, Default)]
+struct VarEnvBinding {
+    modules: Vec<(NormName, Name, EnvScope)>,
+}
+
+impl VarEnvBinding {
+    fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    fn kill(&mut self, env: EnvScope) {
+        self.modules.retain_mut(|(_, _, e)| {
+            *e = e.without(env);
+            !e.is_dead()
+        });
+    }
+
+    fn narrow(&mut self, env: EnvScope) {
+        self.modules.retain_mut(|(_, _, e)| {
+            *e = e.intersect(env);
+            !e.is_dead()
+        });
+    }
+
+    fn set(&mut self, env: EnvScope, module: Name) {
+        if env.is_dead() {
             return;
         }
-        match body.expr_idx(expr_idx) {
-            Expr::Call { callee, args } => {
-                // 1C evaluates the receiver before arguments.
-                if !body.is_await_expression(*callee) {
-                    if let Expr::Field { base, .. } = body.expr_idx(*callee) {
-                        if !body.is_await_expression(*base) {
-                            if let Expr::Path(name) = body.expr_idx(*base) {
-                                if assigned.contains(&NormName::intern(name.as_str())) {
-                                    out.insert(*base);
-                                }
-                            } else {
-                                walk_expr(body, *base, assigned, out);
-                            }
-                        } else {
-                            walk_expr(body, *base, assigned, out);
-                        }
-                    } else {
-                        walk_expr(body, *callee, assigned, out);
+        let key = NormName::intern(module.as_str());
+        self.kill(env);
+        if let Some((_, _, existing)) = self.modules.iter_mut().find(|(k, _, _)| *k == key) {
+            *existing = existing.union(env);
+        } else {
+            self.modules.push((key, module, env));
+        }
+    }
+
+    fn env_for(&self, key: NormName) -> EnvScope {
+        self.modules.iter().find(|(k, _, _)| *k == key).map_or(EnvScope::empty(), |(_, _, e)| *e)
+    }
+
+    fn resolve(&self, use_env: EnvScope) -> Option<&Name> {
+        if use_env.is_dead() {
+            return None;
+        }
+        self.modules.iter().find(|(_, _, env)| use_env.without(*env).is_dead()).map(|(_, n, _)| n)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FlowState {
+    vars: FxHashMap<NormName, VarEnvBinding>,
+}
+
+impl FlowState {
+    fn set_var(&mut self, var: NormName, env: EnvScope, module: Name) {
+        if env.is_dead() {
+            return;
+        }
+        self.vars.entry(var).or_default().set(env, module);
+    }
+
+    fn kill_var(&mut self, var: NormName, env: EnvScope) {
+        if env.is_dead() {
+            return;
+        }
+        if let Some(binding) = self.vars.get_mut(&var) {
+            binding.kill(env);
+            if binding.is_empty() {
+                self.vars.remove(&var);
+            }
+        }
+    }
+
+    fn kill_module_vars(
+        &mut self,
+        env: EnvScope,
+        module_var_scopes: &FxHashMap<NormName, EnvScope>,
+    ) {
+        if env.is_dead() || module_var_scopes.is_empty() || self.vars.is_empty() {
+            return;
+        }
+        self.vars.retain(|var, binding| {
+            if let Some(&var_env) = module_var_scopes.get(var) {
+                let overlap = env.intersect(var_env);
+                if !overlap.is_dead() {
+                    binding.kill(overlap);
+                }
+            }
+            !binding.is_empty()
+        });
+    }
+
+    fn kill_all(&mut self, env: EnvScope) {
+        if env.is_dead() || self.vars.is_empty() {
+            return;
+        }
+        self.vars.retain(|_, binding| {
+            binding.kill(env);
+            !binding.is_empty()
+        });
+    }
+
+    fn narrow(&mut self, env: EnvScope) {
+        if env.is_dead() {
+            self.vars.clear();
+            return;
+        }
+        self.vars.retain(|_, binding| {
+            binding.narrow(env);
+            !binding.is_empty()
+        });
+    }
+
+    fn resolve(&self, var: NormName, use_env: EnvScope) -> Option<&Name> {
+        self.vars.get(&var)?.resolve(use_env)
+    }
+}
+
+/// Merge non-terminated branch states for `If`, `PreprocIf`, `Try`, or `Ternary`.
+///
+/// For any environment bit `b`, variable `V` holds module `M` after the join iff at least
+/// one branch covers `b` and every branch covering `b` binds `V` to `M`. Disjoint `#Если`
+/// arms therefore combine seamlessly, while overlapping runtime or unmodelled `#Если` arms
+/// intersect.
+fn merge_branches(branches: &[(EnvScope, FlowState)]) -> FlowState {
+    if branches.is_empty() {
+        return FlowState::default();
+    }
+    if branches.len() == 1 {
+        let (env, state) = &branches[0];
+        let mut out = state.clone();
+        out.narrow(*env);
+        return out;
+    }
+
+    let mut candidate_vars: FxHashSet<NormName> = FxHashSet::default();
+    for (env, state) in branches {
+        if !env.is_dead() {
+            candidate_vars.extend(state.vars.keys().copied());
+        }
+    }
+
+    let mut merged = FlowState::default();
+    for var in candidate_vars {
+        let mut modules: Vec<(NormName, Name)> = Vec::new();
+        for (env, state) in branches {
+            if env.is_dead() {
+                continue;
+            }
+            if let Some(binding) = state.vars.get(&var) {
+                for (key, name, _) in &binding.modules {
+                    if !modules.iter().any(|(k, _)| k == key) {
+                        modules.push((*key, name.clone()));
                     }
-                } else {
-                    walk_expr(body, *callee, assigned, out);
                 }
+            }
+        }
+        let mut var_binding = VarEnvBinding::default();
+        for (key, name) in modules {
+            let mut any_has = EnvScope::empty();
+            let mut any_disagree = EnvScope::empty();
+            for (env, state) in branches {
+                if env.is_dead() {
+                    continue;
+                }
+                let has = state
+                    .vars
+                    .get(&var)
+                    .map_or(EnvScope::empty(), |b| b.env_for(key))
+                    .intersect(*env);
+                any_has = any_has.union(has);
+                any_disagree = any_disagree.union(env.without(has));
+            }
+            let agreed = any_has.without(any_disagree);
+            if !agreed.is_dead() {
+                var_binding.modules.push((key, name, agreed));
+            }
+        }
+        if !var_binding.is_empty() {
+            merged.vars.insert(var, var_binding);
+        }
+    }
+    merged
+}
+
+#[derive(Clone, Default)]
+struct StmtEffects {
+    kills_all: EnvScope,
+    kills_module_vars: EnvScope,
+    killed_vars: FxHashMap<NormName, EnvScope>,
+}
+
+impl StmtEffects {
+    fn kill_var(&mut self, var: NormName, env: EnvScope) {
+        if env.is_dead() {
+            return;
+        }
+        let entry = self.killed_vars.entry(var).or_default();
+        *entry = entry.union(env);
+    }
+
+    fn merge_from(&mut self, other: &StmtEffects) {
+        self.kills_all = self.kills_all.union(other.kills_all);
+        self.kills_module_vars = self.kills_module_vars.union(other.kills_module_vars);
+        for (&var, &env) in &other.killed_vars {
+            self.kill_var(var, env);
+        }
+    }
+
+    fn apply(
+        &self,
+        state: &mut FlowState,
+        active_env: EnvScope,
+        module_var_scopes: &FxHashMap<NormName, EnvScope>,
+    ) {
+        state.kill_all(self.kills_all.intersect(active_env));
+        state.kill_module_vars(self.kills_module_vars.intersect(active_env), module_var_scopes);
+        for (&var, &env) in &self.killed_vars {
+            state.kill_var(var, env.intersect(active_env));
+        }
+    }
+}
+
+struct FlowContext<'a> {
+    body: &'a Body,
+    module_var_scopes: &'a FxHashMap<NormName, EnvScope>,
+    local_shadows: &'a FxHashMap<NormName, LocalShadowSet>,
+    param_shadows: &'a FxHashSet<NormName>,
+    by_ref_params: &'a FxHashSet<NormName>,
+    candidates: &'a FxHashSet<NormName>,
+    effects_cache: FxHashMap<StmtIdx, StmtEffects>,
+    resolved_exprs: FxHashMap<ExprIdx, Name>,
+}
+
+impl<'a> FlowContext<'a> {
+    fn owner_shadow_env(&self, owner: &Name, scope: &PreprocScope) -> EnvScope {
+        let key = NormName::intern(owner.as_str());
+        if self.param_shadows.contains(&key) {
+            return scope.env;
+        }
+        let mut shadowed = EnvScope::empty();
+        if let Some(&var_env) = self.module_var_scopes.get(&key) {
+            if var_env.may_overlap(scope.env) {
+                shadowed = shadowed.union(var_env);
+            }
+        }
+        if let Some(local_set) = self.local_shadows.get(&key) {
+            shadowed = shadowed.union(local_set.shadowed_env_at(scope));
+        }
+        shadowed
+    }
+
+    fn collect_expr_effects(&self, expr_idx: ExprIdx, env: EnvScope, effects: &mut StmtEffects) {
+        if self.body.is_torn_expression(ExprId::from_idx(expr_idx)) {
+            effects.kills_all = effects.kills_all.union(env);
+            return;
+        }
+        if self.body.is_await_expression(expr_idx) {
+            effects.kills_module_vars = effects.kills_module_vars.union(env);
+        }
+        match self.body.expr_idx(expr_idx) {
+            Expr::Call { callee, args } => {
+                if is_eval_call(self.body, *callee) {
+                    effects.kills_all = effects.kills_all.union(env);
+                }
+                self.collect_expr_effects(*callee, env, effects);
                 for &arg in args.iter() {
-                    walk_expr(body, arg, assigned, out);
+                    if let Expr::Path(name) = self.body.expr_idx(arg) {
+                        let key = NormName::intern(name.as_str());
+                        if self.candidates.contains(&key) {
+                            effects.kill_var(key, env);
+                        }
+                    }
+                    self.collect_expr_effects(arg, env, effects);
                 }
-                // The call itself may mutate any module variable via re-entrant or sibling calls.
-                assigned.clear();
+                effects.kills_module_vars = effects.kills_module_vars.union(env);
             }
             Expr::MethodCall { receiver, args, .. } => {
-                walk_expr(body, *receiver, assigned, out);
+                self.collect_expr_effects(*receiver, env, effects);
                 for &arg in args.iter() {
-                    walk_expr(body, arg, assigned, out);
+                    if let Expr::Path(name) = self.body.expr_idx(arg) {
+                        let key = NormName::intern(name.as_str());
+                        if self.candidates.contains(&key) {
+                            effects.kill_var(key, env);
+                        }
+                    }
+                    self.collect_expr_effects(arg, env, effects);
                 }
-                assigned.clear();
+                effects.kills_module_vars = effects.kills_module_vars.union(env);
             }
             Expr::New { args, .. } => {
                 for &arg in args.iter() {
-                    walk_expr(body, arg, assigned, out);
+                    self.collect_expr_effects(arg, env, effects);
                 }
-                assigned.clear();
-            }
-            Expr::Ternary { condition, then_expr, else_expr } => {
-                walk_expr(body, *condition, assigned, out);
-                let mut then_assigned = assigned.clone();
-                walk_expr(body, *then_expr, &mut then_assigned, out);
-                let mut else_assigned = assigned.clone();
-                walk_expr(body, *else_expr, &mut else_assigned, out);
-                assigned.retain(|k| then_assigned.contains(k) && else_assigned.contains(k));
+                effects.kills_module_vars = effects.kills_module_vars.union(env);
             }
             Expr::Await { expr } => {
-                walk_expr(body, *expr, assigned, out);
-                assigned.clear();
+                self.collect_expr_effects(*expr, env, effects);
+                effects.kills_module_vars = effects.kills_module_vars.union(env);
             }
             _ => {
-                crate::body::events::for_each_expr_child(body, expr_idx, &mut |child| {
-                    walk_expr(body, child, assigned, out);
+                crate::body::events::for_each_expr_child(self.body, expr_idx, &mut |child| {
+                    self.collect_expr_effects(child, env, effects);
                 });
             }
         }
-        if body.is_await_expression(expr_idx) {
-            // `Await` suspends the async method; another method on the same module
-            // instance may overwrite any module-level `Перем` before resumption.
-            assigned.clear();
-        }
     }
 
-    for &stmt_idx in stmts {
-        match body.stmt_idx(stmt_idx) {
-            Stmt::Assign { target, value } => {
-                // 1C evaluates the assignment target before the right-hand value.
-                walk_expr(body, *target, assigned, out);
-                walk_expr(body, *value, assigned, out);
-                if body.is_torn_expression(ExprId::from_idx(*target))
-                    || body.is_torn_expression(ExprId::from_idx(*value))
-                {
-                    assigned.clear();
-                    continue;
-                }
-                match body.expr_idx(*target) {
-                    Expr::Path(name) => {
-                        let key = NormName::intern(name.as_str());
-                        if by_ref_params.contains(&key) {
-                            // A by-ref parameter can alias any module-level `Перем`.
-                            assigned.clear();
-                        } else if module_vars.contains(&key) {
-                            assigned.insert(key);
+    fn compound_effects(
+        &mut self,
+        stmt_idx: StmtIdx,
+        stmts: &[StmtIdx],
+        env: EnvScope,
+    ) -> StmtEffects {
+        if let Some(cached) = self.effects_cache.get(&stmt_idx) {
+            return cached.clone();
+        }
+        let mut effects = StmtEffects::default();
+        self.collect_stmts_effects(stmts, env, &mut effects);
+        self.effects_cache.insert(stmt_idx, effects.clone());
+        effects
+    }
+
+    fn collect_stmts_effects(
+        &mut self,
+        stmts: &[StmtIdx],
+        env: EnvScope,
+        effects: &mut StmtEffects,
+    ) {
+        if env.is_dead() {
+            return;
+        }
+        for &stmt_idx in stmts {
+            match self.body.stmt_idx(stmt_idx) {
+                Stmt::Assign { target, value } => {
+                    self.collect_expr_effects(*target, env, effects);
+                    self.collect_expr_effects(*value, env, effects);
+                    if self.body.is_torn_expression(ExprId::from_idx(*target))
+                        || self.body.is_torn_expression(ExprId::from_idx(*value))
+                    {
+                        effects.kills_all = effects.kills_all.union(env);
+                        continue;
+                    }
+                    match self.body.expr_idx(*target) {
+                        Expr::Path(name) => {
+                            let key = NormName::intern(name.as_str());
+                            if self.by_ref_params.contains(&key) {
+                                effects.kills_module_vars = effects.kills_module_vars.union(env);
+                            }
+                            if self.candidates.contains(&key) {
+                                effects.kill_var(key, env);
+                            }
+                        }
+                        _ => {
+                            if let Some((_, base_name)) = assignment_target_base(self.body, *target)
+                            {
+                                let key = NormName::intern(base_name.as_str());
+                                if self.candidates.contains(&key) {
+                                    effects.kill_var(key, env);
+                                }
+                            }
+                            effects.kills_module_vars = effects.kills_module_vars.union(env);
                         }
                     }
-                    _ => {
-                        // A field/index write (`ThisObject.M = …`, `Alias.M = …`) can overwrite
-                        // an exported module variable without naming it directly.
-                        assigned.clear();
+                }
+                Stmt::Expr(expr) => {
+                    self.collect_expr_effects(*expr, env, effects);
+                }
+                Stmt::If(if_stmt) => {
+                    self.collect_expr_effects(if_stmt.condition, env, effects);
+                    self.collect_stmts_effects(&if_stmt.then_branch, env, effects);
+                    for (cond, branch) in if_stmt.elsif_branches.iter() {
+                        self.collect_expr_effects(*cond, env, effects);
+                        self.collect_stmts_effects(branch, env, effects);
+                    }
+                    if let Some(branch) = &if_stmt.else_branch {
+                        self.collect_stmts_effects(branch, env, effects);
                     }
                 }
-            }
-            Stmt::Expr(expr) => {
-                walk_expr(body, *expr, assigned, out);
-            }
-            Stmt::If(if_stmt) => {
-                walk_expr(body, if_stmt.condition, assigned, out);
-                let mut then_assigned = assigned.clone();
-                collect_definitely_assigned_module_var_exprs(
-                    body,
-                    &if_stmt.then_branch,
-                    module_vars,
-                    by_ref_params,
-                    &mut then_assigned,
-                    out,
-                );
-                for (cond, branch) in if_stmt.elsif_branches.iter() {
-                    walk_expr(body, *cond, assigned, out);
-                    let mut branch_assigned = assigned.clone();
-                    collect_definitely_assigned_module_var_exprs(
-                        body,
-                        branch,
-                        module_vars,
-                        by_ref_params,
-                        &mut branch_assigned,
-                        out,
-                    );
+                Stmt::PreprocIf(preproc) => {
+                    let mut rem = env;
+                    let then_env = rem.take_branch(&preproc.condition);
+                    self.collect_stmts_effects(&preproc.then_branch, then_env, effects);
+                    for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
+                        let elsif_env = match preproc.elsif_conditions.get(idx) {
+                            Some(cond) => rem.take_branch(cond),
+                            None => rem,
+                        };
+                        self.collect_stmts_effects(branch, elsif_env, effects);
+                    }
+                    if let Some(branch) = &preproc.else_branch {
+                        self.collect_stmts_effects(branch, rem, effects);
+                    }
                 }
-                if let Some(branch) = &if_stmt.else_branch {
-                    let mut else_assigned = assigned.clone();
-                    collect_definitely_assigned_module_var_exprs(
-                        body,
-                        branch,
-                        module_vars,
-                        by_ref_params,
-                        &mut else_assigned,
-                        out,
-                    );
+                Stmt::While { condition, body: loop_body } => {
+                    self.collect_expr_effects(*condition, env, effects);
+                    let sub = self.compound_effects(stmt_idx, loop_body, env);
+                    effects.merge_from(&sub);
                 }
-                assigned.clear();
-            }
-            Stmt::PreprocIf(preproc) => {
-                for branch in preproc.branches() {
-                    let mut branch_assigned = assigned.clone();
-                    collect_definitely_assigned_module_var_exprs(
-                        body,
-                        branch.stmts,
-                        module_vars,
-                        by_ref_params,
-                        &mut branch_assigned,
-                        out,
-                    );
+                Stmt::For { var, from, to, body: loop_body } => {
+                    self.collect_expr_effects(*from, env, effects);
+                    self.collect_expr_effects(*to, env, effects);
+                    let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    if self.candidates.contains(&key) {
+                        effects.kill_var(key, env);
+                    }
+                    let sub = self.compound_effects(stmt_idx, loop_body, env);
+                    effects.merge_from(&sub);
                 }
-                assigned.clear();
-            }
-            Stmt::Try { body: try_body, except } => {
-                let mut try_assigned = assigned.clone();
-                collect_definitely_assigned_module_var_exprs(
-                    body,
-                    try_body,
-                    module_vars,
-                    by_ref_params,
-                    &mut try_assigned,
-                    out,
-                );
-                let mut except_assigned = FxHashSet::default();
-                collect_definitely_assigned_module_var_exprs(
-                    body,
-                    except,
-                    module_vars,
-                    by_ref_params,
-                    &mut except_assigned,
-                    out,
-                );
-                assigned.clear();
-            }
-            Stmt::While { body: loop_body, .. }
-            | Stmt::For { body: loop_body, .. }
-            | Stmt::ForEach { body: loop_body, .. } => {
-                // Prior iterations may have mutated module vars; start each loop body clean.
-                let mut loop_assigned = FxHashSet::default();
-                collect_definitely_assigned_module_var_exprs(
-                    body,
-                    loop_body,
-                    module_vars,
-                    by_ref_params,
-                    &mut loop_assigned,
-                    out,
-                );
-                assigned.clear();
-            }
-            Stmt::Return { value } | Stmt::Raise { value } => {
-                if let Some(expr) = value {
-                    walk_expr(body, *expr, assigned, out);
+                Stmt::ForEach { var, collection, body: loop_body } => {
+                    self.collect_expr_effects(*collection, env, effects);
+                    let key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                    if self.candidates.contains(&key) {
+                        effects.kill_var(key, env);
+                    }
+                    let sub = self.compound_effects(stmt_idx, loop_body, env);
+                    effects.merge_from(&sub);
                 }
-                assigned.clear();
-            }
-            Stmt::VarDecl { .. } => {}
-            Stmt::Break
-            | Stmt::Continue
-            | Stmt::Goto(_)
-            | Stmt::Label(_)
-            | Stmt::Execute { .. }
-            | Stmt::AddHandler { .. }
-            | Stmt::RemoveHandler { .. } => {
-                assigned.clear();
+                Stmt::Try { body: try_body, except } => {
+                    let sub = self.compound_effects(stmt_idx, try_body, env);
+                    effects.merge_from(&sub);
+                    self.collect_stmts_effects(except, env, effects);
+                }
+                Stmt::Return { value } | Stmt::Raise { value } => {
+                    if let Some(expr) = value {
+                        self.collect_expr_effects(*expr, env, effects);
+                    }
+                }
+                Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                    self.collect_expr_effects(*event, env, effects);
+                    self.collect_expr_effects(*handler, env, effects);
+                    effects.kills_module_vars = effects.kills_module_vars.union(env);
+                }
+                Stmt::Execute { .. } | Stmt::Goto(_) | Stmt::Label(_) => {
+                    effects.kills_all = effects.kills_all.union(env);
+                }
+                Stmt::VarDecl { .. } | Stmt::Break | Stmt::Continue => {}
             }
         }
     }
+
+    fn walk_expr(&mut self, expr_idx: ExprIdx, live_env: EnvScope, state: &mut FlowState) {
+        if live_env.is_dead() {
+            return;
+        }
+        if self.body.is_torn_expression(ExprId::from_idx(expr_idx)) {
+            // Discarded `#Если` branch of a torn expression may contain calls or writes.
+            state.kill_all(live_env);
+            return;
+        }
+        match self.body.expr_idx(expr_idx) {
+            Expr::Call { callee, args } => {
+                // 1C evaluates the receiver before arguments.
+                if !self.body.is_await_expression(*callee) {
+                    if let Expr::Field { base, .. } = self.body.expr_idx(*callee) {
+                        if !self.body.is_await_expression(*base) {
+                            if let Expr::Path(name) = self.body.expr_idx(*base) {
+                                let key = NormName::intern(name.as_str());
+                                if let Some(module) = state.resolve(key, live_env) {
+                                    self.resolved_exprs.insert(*base, module.clone());
+                                }
+                            } else {
+                                self.walk_expr(*base, live_env, state);
+                            }
+                        } else {
+                            self.walk_expr(*base, live_env, state);
+                        }
+                    } else {
+                        self.walk_expr(*callee, live_env, state);
+                    }
+                } else {
+                    self.walk_expr(*callee, live_env, state);
+                }
+                for &arg in args.iter() {
+                    self.walk_expr(arg, live_env, state);
+                }
+                if is_eval_call(self.body, *callee) {
+                    // `Вычислить` / `Eval` runs in the caller's local scope and can pass any
+                    // local variable by reference.
+                    state.kill_all(live_env);
+                } else {
+                    // Any bare `Expr::Path` argument may be overwritten through a by-ref
+                    // parameter, and the call itself may mutate module-level `Перем`s.
+                    for &arg in args.iter() {
+                        if let Expr::Path(name) = self.body.expr_idx(arg) {
+                            state.kill_var(NormName::intern(name.as_str()), live_env);
+                        }
+                    }
+                    state.kill_module_vars(live_env, self.module_var_scopes);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.walk_expr(*receiver, live_env, state);
+                for &arg in args.iter() {
+                    self.walk_expr(arg, live_env, state);
+                }
+                for &arg in args.iter() {
+                    if let Expr::Path(name) = self.body.expr_idx(arg) {
+                        state.kill_var(NormName::intern(name.as_str()), live_env);
+                    }
+                }
+                state.kill_module_vars(live_env, self.module_var_scopes);
+            }
+            Expr::New { args, .. } => {
+                for &arg in args.iter() {
+                    self.walk_expr(arg, live_env, state);
+                }
+                state.kill_module_vars(live_env, self.module_var_scopes);
+            }
+            Expr::Ternary { condition, then_expr, else_expr } => {
+                self.walk_expr(*condition, live_env, state);
+                let mut then_state = state.clone();
+                self.walk_expr(*then_expr, live_env, &mut then_state);
+                let mut else_state = state.clone();
+                self.walk_expr(*else_expr, live_env, &mut else_state);
+                *state = merge_branches(&[(live_env, then_state), (live_env, else_state)]);
+            }
+            Expr::Await { expr } => {
+                self.walk_expr(*expr, live_env, state);
+                state.kill_module_vars(live_env, self.module_var_scopes);
+            }
+            _ => {
+                crate::body::events::for_each_expr_child(self.body, expr_idx, &mut |child| {
+                    self.walk_expr(child, live_env, state);
+                });
+            }
+        }
+        if self.body.is_await_expression(expr_idx) {
+            // `Await` suspends the async method; another method on the same module
+            // instance may overwrite any module-level `Перем` before resumption.
+            state.kill_module_vars(live_env, self.module_var_scopes);
+        }
+    }
+
+    /// Forward-analyze `stmts` under compile-time `scope` and currently reachable `live_env`,
+    /// returning the `EnvScope` that falls through past the end of `stmts`.
+    fn analyze_stmts(
+        &mut self,
+        stmts: &[StmtIdx],
+        scope: &PreprocScope,
+        mut live_env: EnvScope,
+        state: &mut FlowState,
+    ) -> EnvScope {
+        for &stmt_idx in stmts {
+            match self.body.stmt_idx(stmt_idx) {
+                Stmt::Assign { target, value } => {
+                    if live_env.is_dead() {
+                        continue;
+                    }
+                    // 1C evaluates the assignment target before the right-hand value.
+                    self.walk_expr(*target, live_env, state);
+                    self.walk_expr(*value, live_env, state);
+                    if self.body.is_torn_expression(ExprId::from_idx(*target))
+                        || self.body.is_torn_expression(ExprId::from_idx(*value))
+                    {
+                        state.kill_all(live_env);
+                        continue;
+                    }
+                    match self.body.expr_idx(*target) {
+                        Expr::Path(name) => {
+                            let key = NormName::intern(name.as_str());
+                            if self.by_ref_params.contains(&key) {
+                                // A by-ref parameter can alias any module-level `Перем`.
+                                state.kill_module_vars(live_env, self.module_var_scopes);
+                            }
+                            if self.param_shadows.contains(&key) {
+                                continue;
+                            }
+                            if let Some((owner, target_module)) =
+                                common_module_call_owner_and_target(self.body, *value)
+                            {
+                                let cur_scope = scope.with_env(live_env);
+                                let shadowed = self.owner_shadow_env(owner, &cur_scope);
+                                let shadowed_slice = live_env.intersect(shadowed);
+                                let unshadowed_slice = live_env.without(shadowed);
+                                state.kill_var(key, shadowed_slice);
+                                state.set_var(key, unshadowed_slice, target_module);
+                            } else {
+                                state.kill_var(key, live_env);
+                            }
+                        }
+                        _ => {
+                            if let Some((_, base_name)) = assignment_target_base(self.body, *target)
+                            {
+                                state.kill_var(NormName::intern(base_name.as_str()), live_env);
+                            }
+                            // A field/index write (`ThisObject.M = …`, `Alias.M = …`) can
+                            // overwrite an exported module variable without naming it.
+                            state.kill_module_vars(live_env, self.module_var_scopes);
+                        }
+                    }
+                }
+                Stmt::Expr(expr) => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(*expr, live_env, state);
+                    }
+                }
+                Stmt::If(if_stmt) => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(if_stmt.condition, live_env, state);
+                    }
+                    let mut live_branches: Vec<(EnvScope, FlowState)> = Vec::new();
+                    let mut then_state = state.clone();
+                    let then_live =
+                        self.analyze_stmts(&if_stmt.then_branch, scope, live_env, &mut then_state);
+                    if !then_live.is_dead() {
+                        live_branches.push((then_live, then_state));
+                    }
+                    for (cond, branch) in if_stmt.elsif_branches.iter() {
+                        if !live_env.is_dead() {
+                            self.walk_expr(*cond, live_env, state);
+                        }
+                        let mut br_state = state.clone();
+                        let br_live = self.analyze_stmts(branch, scope, live_env, &mut br_state);
+                        if !br_live.is_dead() {
+                            live_branches.push((br_live, br_state));
+                        }
+                    }
+                    if let Some(branch) = &if_stmt.else_branch {
+                        let mut else_state = state.clone();
+                        let else_live =
+                            self.analyze_stmts(branch, scope, live_env, &mut else_state);
+                        if !else_live.is_dead() {
+                            live_branches.push((else_live, else_state));
+                        }
+                    } else if !live_env.is_dead() {
+                        live_branches.push((live_env, state.clone()));
+                    }
+                    live_env = live_branches
+                        .iter()
+                        .fold(EnvScope::empty(), |acc, (env, _)| acc.union(*env));
+                    *state = merge_branches(&live_branches);
+                }
+                Stmt::PreprocIf(preproc) => {
+                    let mut rem = scope.env;
+                    let then_modelled = is_scope_modelled(&preproc.condition);
+                    let mut all_prior_modelled = then_modelled;
+                    let mut live_branches: Vec<(EnvScope, FlowState)> = Vec::new();
+
+                    let then_env = rem.take_branch(&preproc.condition);
+                    if !then_env.is_dead() {
+                        let then_scope = scope.with_branch(stmt_idx, 0, then_env, then_modelled);
+                        let then_in_live = then_env.intersect(live_env);
+                        let mut then_state = state.clone();
+                        then_state.narrow(then_in_live);
+                        let out_live = self.analyze_stmts(
+                            &preproc.then_branch,
+                            &then_scope,
+                            then_in_live,
+                            &mut then_state,
+                        );
+                        if !out_live.is_dead() {
+                            live_branches.push((out_live, then_state));
+                        }
+                    }
+
+                    for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
+                        let (elsif_env, branch_modelled) = match preproc.elsif_conditions.get(idx) {
+                            Some(cond) => {
+                                let m = is_scope_modelled(cond);
+                                all_prior_modelled &= m;
+                                (rem.take_branch(cond), all_prior_modelled)
+                            }
+                            None => {
+                                all_prior_modelled = false;
+                                (rem, false)
+                            }
+                        };
+                        if !elsif_env.is_dead() {
+                            let elsif_scope =
+                                scope.with_branch(stmt_idx, idx + 1, elsif_env, branch_modelled);
+                            let elsif_in_live = elsif_env.intersect(live_env);
+                            let mut br_state = state.clone();
+                            br_state.narrow(elsif_in_live);
+                            let out_live = self.analyze_stmts(
+                                branch,
+                                &elsif_scope,
+                                elsif_in_live,
+                                &mut br_state,
+                            );
+                            if !out_live.is_dead() {
+                                live_branches.push((out_live, br_state));
+                            }
+                        }
+                    }
+
+                    if let Some(branch) = &preproc.else_branch {
+                        if !rem.is_dead() {
+                            let else_idx = preproc.elsif_branches.len() + 1;
+                            let else_scope =
+                                scope.with_branch(stmt_idx, else_idx, rem, all_prior_modelled);
+                            let else_in_live = rem.intersect(live_env);
+                            let mut else_state = state.clone();
+                            else_state.narrow(else_in_live);
+                            let out_live = self.analyze_stmts(
+                                branch,
+                                &else_scope,
+                                else_in_live,
+                                &mut else_state,
+                            );
+                            if !out_live.is_dead() {
+                                live_branches.push((out_live, else_state));
+                            }
+                        }
+                    } else {
+                        let else_in_live = rem.intersect(live_env);
+                        if !else_in_live.is_dead() {
+                            let mut else_state = state.clone();
+                            else_state.narrow(else_in_live);
+                            live_branches.push((else_in_live, else_state));
+                        }
+                    }
+
+                    live_env = live_branches
+                        .iter()
+                        .fold(EnvScope::empty(), |acc, (env, _)| acc.union(*env));
+                    *state = merge_branches(&live_branches);
+                }
+                Stmt::Try { body: try_body, except } => {
+                    let mut try_state = state.clone();
+                    let try_live = self.analyze_stmts(try_body, scope, live_env, &mut try_state);
+
+                    let mut except_state = state.clone();
+                    let except_in_live = if !live_env.is_dead() {
+                        let effects = self.compound_effects(stmt_idx, try_body, live_env);
+                        effects.apply(&mut except_state, live_env, self.module_var_scopes);
+                        live_env
+                    } else if !try_live.is_dead() {
+                        // A label inside `try_body` resurrected execution; an exception after
+                        // that label can enter `except` with unknown state.
+                        except_state.vars.clear();
+                        try_live
+                    } else {
+                        EnvScope::empty()
+                    };
+                    let except_live =
+                        self.analyze_stmts(except, scope, except_in_live, &mut except_state);
+
+                    let mut live_branches = Vec::new();
+                    if !try_live.is_dead() {
+                        live_branches.push((try_live, try_state));
+                    }
+                    if !except_live.is_dead() {
+                        live_branches.push((except_live, except_state));
+                    }
+                    live_env = live_branches
+                        .iter()
+                        .fold(EnvScope::empty(), |acc, (env, _)| acc.union(*env));
+                    *state = merge_branches(&live_branches);
+                }
+                Stmt::While { condition, body: loop_body } => {
+                    if !live_env.is_dead() {
+                        let mut cond_effects = StmtEffects::default();
+                        self.collect_expr_effects(*condition, live_env, &mut cond_effects);
+                        cond_effects.apply(state, live_env, self.module_var_scopes);
+                        let body_effects = self.compound_effects(stmt_idx, loop_body, live_env);
+                        body_effects.apply(state, live_env, self.module_var_scopes);
+                        self.walk_expr(*condition, live_env, state);
+                        let mut body_state = state.clone();
+                        self.analyze_stmts(loop_body, scope, live_env, &mut body_state);
+                    } else {
+                        let mut body_state = FlowState::default();
+                        let body_live = self.analyze_stmts(
+                            loop_body,
+                            scope,
+                            EnvScope::empty(),
+                            &mut body_state,
+                        );
+                        if !body_live.is_dead() {
+                            live_env = body_live;
+                            state.vars.clear();
+                        }
+                    }
+                }
+                Stmt::For { var, from, to, body: loop_body } => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(*from, live_env, state);
+                        self.walk_expr(*to, live_env, state);
+                        let var_key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                        state.kill_var(var_key, live_env);
+                        let body_effects = self.compound_effects(stmt_idx, loop_body, live_env);
+                        body_effects.apply(state, live_env, self.module_var_scopes);
+                        let mut body_state = state.clone();
+                        self.analyze_stmts(loop_body, scope, live_env, &mut body_state);
+                    } else {
+                        let mut body_state = FlowState::default();
+                        let body_live = self.analyze_stmts(
+                            loop_body,
+                            scope,
+                            EnvScope::empty(),
+                            &mut body_state,
+                        );
+                        if !body_live.is_dead() {
+                            live_env = body_live;
+                            state.vars.clear();
+                        }
+                    }
+                }
+                Stmt::ForEach { var, collection, body: loop_body } => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(*collection, live_env, state);
+                        let var_key = NormName::intern(self.body.binding_idx(*var).name.as_str());
+                        state.kill_var(var_key, live_env);
+                        let body_effects = self.compound_effects(stmt_idx, loop_body, live_env);
+                        body_effects.apply(state, live_env, self.module_var_scopes);
+                        let mut body_state = state.clone();
+                        self.analyze_stmts(loop_body, scope, live_env, &mut body_state);
+                    } else {
+                        let mut body_state = FlowState::default();
+                        let body_live = self.analyze_stmts(
+                            loop_body,
+                            scope,
+                            EnvScope::empty(),
+                            &mut body_state,
+                        );
+                        if !body_live.is_dead() {
+                            live_env = body_live;
+                            state.vars.clear();
+                        }
+                    }
+                }
+                Stmt::Return { value } | Stmt::Raise { value } => {
+                    if !live_env.is_dead() {
+                        if let Some(expr) = value {
+                            self.walk_expr(*expr, live_env, state);
+                        }
+                        live_env = EnvScope::empty();
+                        state.vars.clear();
+                    }
+                }
+                Stmt::Execute { expr } => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(*expr, live_env, state);
+                        state.kill_all(live_env);
+                    }
+                }
+                Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
+                    if !live_env.is_dead() {
+                        self.walk_expr(*event, live_env, state);
+                        self.walk_expr(*handler, live_env, state);
+                        state.kill_module_vars(live_env, self.module_var_scopes);
+                    }
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Goto(_) => {
+                    live_env = EnvScope::empty();
+                    state.vars.clear();
+                }
+                Stmt::Label(_) => {
+                    live_env = scope.env;
+                    state.vars.clear();
+                }
+                Stmt::VarDecl { .. } => {}
+            }
+        }
+        live_env
+    }
 }
 
-enum BindingsStorage {
-    /// Body has no `#Если` directives: every read executes across all of `method_env`, so a
-    /// single O(1) lookup suffices (an owner shadowed in any overlapping environment poisons
-    /// the whole `method_env` because reads cannot be restricted to the unshadowed slice).
-    Flat { base_scope: PreprocScope, map: FxHashMap<NormName, Name> },
-    /// Body has `#Если` directives: branch-scoped resolution with O(1) per-scope folding.
-    Scoped {
-        base_scope: PreprocScope,
-        entries: FxHashMap<NormName, ScopedAssignMap>,
-        expr_scopes: FxHashMap<ExprIdx, PreprocScope>,
-    },
-}
-
-/// Preprocessor-aware common-module variable bindings for one body.
+/// Flow- and preprocessor-aware common-module receiver bindings for one body.
 ///
-/// Consumed by `call_graph` so a binding made inside one `#Если` branch applies only to
-/// receivers compiled under that branch, never replacing a direct module call in a sibling
-/// or outer branch.
+/// Consumed by `call_graph` so each receiver `M` in `M.Method(...)` resolves to the common
+/// module definitely held by `M` at that program point across its compiled environments —
+/// tracking local variables across `#Если` and control-flow joins while invalidating on
+/// reassignment, by-ref call arguments, `Execute`/`Eval`, torn preprocessor expressions,
+/// `Await`, and (only in environments overlapping a module-level `Перем`) interprocedural
+/// calls and alias writes.
 pub(crate) struct CommonModuleBindings {
-    storage: BindingsStorage,
-    /// Module-level `Перем` names assigned in this body (within an environment overlapping
-    /// their declaration). Any read of such a name resolves only if the expression is in
-    /// `assigned_module_var_exprs`.
-    active_module_vars: FxHashSet<NormName>,
-    assigned_module_var_exprs: FxHashSet<ExprIdx>,
+    resolved_exprs: FxHashMap<ExprIdx, Name>,
 }
 
 impl CommonModuleBindings {
@@ -808,24 +1401,21 @@ impl CommonModuleBindings {
         method_env: EnvScope,
         module_var_scopes: &FxHashMap<NormName, EnvScope>,
     ) -> Self {
-        Self::build(body, method_env, module_var_scopes, true)
-    }
-
-    fn build(
-        body: &Body,
-        method_env: EnvScope,
-        module_var_scopes: &FxHashMap<NormName, EnvScope>,
-        record_exprs: bool,
-    ) -> Self {
+        if method_env.is_dead() {
+            return Self { resolved_exprs: FxHashMap::default() };
+        }
         let base_scope = PreprocScope::from_env(method_env);
         let mut scan = BodyScan {
             has_preproc: false,
             local_shadows: FxHashMap::default(),
             loop_vars: FxHashSet::default(),
+            candidates: FxHashSet::default(),
             assigns: Vec::new(),
-            expr_scopes: FxHashMap::default(),
         };
-        scan_stmts(body, body.body_stmts_typed(), &base_scope, false, record_exprs, &mut scan);
+        scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
+        if scan.candidates.is_empty() {
+            return Self { resolved_exprs: FxHashMap::default() };
+        }
 
         let mut param_shadows: FxHashSet<NormName> = FxHashSet::default();
         let mut by_ref_params: FxHashSet<NormName> = FxHashSet::default();
@@ -838,160 +1428,25 @@ impl CommonModuleBindings {
             }
         }
 
-        let mut excluded: FxHashSet<NormName> = param_shadows.clone();
-        excluded.extend(scan.loop_vars.iter().copied());
-
-        // Exact subset of `scope.env` where `owner` is shadowed (whether by a parameter, a
-        // module-level `Перем`, or a local binding — including under an unmodelled `#Если`,
-        // whose outer modelled `s.env` still bounds the environments it can reach).
-        let owner_shadow_env = |owner: &Name, scope: &PreprocScope| -> EnvScope {
-            let key = NormName::intern(owner.as_str());
-            if param_shadows.contains(&key) {
-                return scope.env;
-            }
-            let mut shadowed = EnvScope::empty();
-            if let Some(&var_env) = module_var_scopes.get(&key) {
-                if var_env.may_overlap(scope.env) {
-                    shadowed = shadowed.union(var_env);
-                }
-            }
-            if let Some(local_set) = scan.local_shadows.get(&key) {
-                shadowed = shadowed.union(local_set.shadowed_env_at(scope));
-            }
-            shadowed
+        let mut ctx = FlowContext {
+            body,
+            module_var_scopes,
+            local_shadows: &scan.local_shadows,
+            param_shadows: &param_shadows,
+            by_ref_params: &by_ref_params,
+            candidates: &scan.candidates,
+            effects_cache: FxHashMap::default(),
+            resolved_exprs: FxHashMap::default(),
         };
-
-        // Track any module-level `Перем` name that appears as LHS in this body so reads
-        // always require definite straight-line assignment (even inside an `#Если` branch
-        // disjoint from the declaration's own `#Если`).
-        let mut active_module_vars: FxHashSet<NormName> = FxHashSet::default();
-        if !module_var_scopes.is_empty() {
-            for (_, var, _, _) in &scan.assigns {
-                let key = NormName::intern(var.as_str());
-                if module_var_scopes.contains_key(&key) {
-                    active_module_vars.insert(key);
-                }
-            }
-        }
-        let mut assigned_module_var_exprs: FxHashSet<ExprIdx> = FxHashSet::default();
-        if record_exprs && !active_module_vars.is_empty() {
-            let mut assigned = FxHashSet::default();
-            collect_definitely_assigned_module_var_exprs(
-                body,
-                body.body_stmts_typed(),
-                &active_module_vars,
-                &by_ref_params,
-                &mut assigned,
-                &mut assigned_module_var_exprs,
-            );
-        }
-
-        if !scan.has_preproc {
-            enum FlatBinding {
-                Module(Name, NormName),
-                Poisoned,
-            }
-            let mut acc: FxHashMap<NormName, FlatBinding> = FxHashMap::default();
-            for (indexed, var, value, scope) in scan.assigns {
-                let key = NormName::intern(var.as_str());
-                if excluded.contains(&key) {
-                    continue;
-                }
-                let resolved = if indexed {
-                    None
-                } else {
-                    common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
-                        let shadowed = owner_shadow_env(owner, &scope);
-                        (!shadowed.may_overlap(scope.env)).then_some(target)
-                    })
-                };
-                match (acc.get(&key), resolved) {
-                    (Some(FlatBinding::Poisoned), _) => {}
-                    (_, None) => {
-                        acc.insert(key, FlatBinding::Poisoned);
-                    }
-                    (None, Some(module)) => {
-                        let norm = NormName::intern(module.as_str());
-                        acc.insert(key, FlatBinding::Module(module, norm));
-                    }
-                    (Some(FlatBinding::Module(_, prev_norm)), Some(module)) => {
-                        if *prev_norm != NormName::intern(module.as_str()) {
-                            acc.insert(key, FlatBinding::Poisoned);
-                        }
-                    }
-                }
-            }
-            let map = acc
-                .into_iter()
-                .filter_map(|(k, b)| match b {
-                    FlatBinding::Module(m, _) => Some((k, m)),
-                    FlatBinding::Poisoned => None,
-                })
-                .collect();
-            return Self {
-                storage: BindingsStorage::Flat { base_scope, map },
-                active_module_vars,
-                assigned_module_var_exprs,
-            };
-        }
-
-        let mut entries: FxHashMap<NormName, ScopedAssignMap> = FxHashMap::default();
-        for (indexed, var, value, scope) in scan.assigns {
-            let key = NormName::intern(var.as_str());
-            if excluded.contains(&key) {
-                continue;
-            }
-            let map = entries.entry(key).or_default();
-            if indexed {
-                insert_scoped_assign(map, scope, None);
-                continue;
-            }
-            let Some((owner, target)) = common_module_call_owner_and_target(body, value) else {
-                insert_scoped_assign(map, scope, None);
-                continue;
-            };
-            let shadowed = owner_shadow_env(owner, &scope);
-            let shadowed_slice = scope.env.intersect(shadowed);
-            let unshadowed_slice = scope.env.without(shadowed);
-            if !shadowed_slice.is_dead() {
-                insert_scoped_assign(map, scope.with_env(shadowed_slice), None);
-            }
-            if !unshadowed_slice.is_dead() {
-                insert_scoped_assign(map, scope.with_env(unshadowed_slice), Some(target));
-            }
-        }
-
-        Self {
-            storage: BindingsStorage::Scoped { base_scope, entries, expr_scopes: scan.expr_scopes },
-            active_module_vars,
-            assigned_module_var_exprs,
-        }
+        let mut state = FlowState::default();
+        ctx.analyze_stmts(body.body_stmts_typed(), &base_scope, method_env, &mut state);
+        Self { resolved_exprs: ctx.resolved_exprs }
     }
 
-    /// Resolve `var_name` at receiver expression `expr`, returning the unambiguously bound
-    /// common module in `expr`'s preprocessor scope, if any.
-    pub(crate) fn resolve(&self, body: &Body, expr: ExprIdx, var_name: &Name) -> Option<&Name> {
-        if body.is_await_expression(expr) {
-            return None;
-        }
-        let key = NormName::intern(var_name.as_str());
-        if self.active_module_vars.contains(&key) && !self.assigned_module_var_exprs.contains(&expr)
-        {
-            return None;
-        }
-        let use_scope = match &self.storage {
-            BindingsStorage::Flat { base_scope, .. } => base_scope,
-            BindingsStorage::Scoped { base_scope, expr_scopes, .. } => {
-                expr_scopes.get(&expr).unwrap_or(base_scope)
-            }
-        };
-        match &self.storage {
-            BindingsStorage::Flat { map, .. } => map.get(&key),
-            BindingsStorage::Scoped { entries, .. } => {
-                let assigns = entries.get(&key)?;
-                resolve_in_scope(assigns, use_scope)
-            }
-        }
+    /// Resolve receiver expression `expr` to the common module definitely bound at that
+    /// call site, if any.
+    pub(crate) fn resolve(&self, expr: ExprIdx) -> Option<&Name> {
+        self.resolved_exprs.get(&expr)
     }
 }
 
@@ -1010,21 +1465,111 @@ impl CommonModuleBindings {
 /// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it to an element/counter
 ///   outside the `Stmt::Assign` channel).
 pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
-    let empty_module_vars = FxHashMap::default();
-    let bindings = CommonModuleBindings::build(body, EnvScope::all(), &empty_module_vars, false);
-    match bindings.storage {
-        BindingsStorage::Flat { map, .. } => {
-            map.into_iter().map(|(k, m)| (k.as_str().to_string(), m)).collect()
-        }
-        BindingsStorage::Scoped { base_scope, entries, .. } => entries
-            .into_iter()
-            .filter_map(|(key, assigns)| {
-                resolve_in_scope(&assigns, &base_scope)
-                    .cloned()
-                    .map(|m| (key.as_str().to_string(), m))
-            })
-            .collect(),
+    let base_scope = PreprocScope::from_env(EnvScope::all());
+    let mut scan = BodyScan {
+        has_preproc: false,
+        local_shadows: FxHashMap::default(),
+        loop_vars: FxHashSet::default(),
+        candidates: FxHashSet::default(),
+        assigns: Vec::new(),
+    };
+    scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
+    if scan.candidates.is_empty() {
+        return FxHashMap::default();
     }
+
+    let mut param_shadows: FxHashSet<NormName> = FxHashSet::default();
+    for param in body.params() {
+        param_shadows.insert(NormName::intern(body.binding(param).name.as_str()));
+    }
+    let mut excluded: FxHashSet<NormName> = param_shadows.clone();
+    excluded.extend(scan.loop_vars.iter().copied());
+
+    let owner_shadow_env = |owner: &Name, scope: &PreprocScope| -> EnvScope {
+        let key = NormName::intern(owner.as_str());
+        if param_shadows.contains(&key) {
+            return scope.env;
+        }
+        scan.local_shadows
+            .get(&key)
+            .map_or(EnvScope::empty(), |local_set| local_set.shadowed_env_at(scope))
+    };
+
+    if !scan.has_preproc {
+        enum FlatBinding {
+            Module(Name, NormName),
+            Poisoned,
+        }
+        let mut acc: FxHashMap<NormName, FlatBinding> = FxHashMap::default();
+        for (indexed, var, value, scope) in scan.assigns {
+            let key = NormName::intern(var.as_str());
+            if excluded.contains(&key) {
+                continue;
+            }
+            let resolved = if indexed {
+                None
+            } else {
+                common_module_call_owner_and_target(body, value).and_then(|(owner, target)| {
+                    let shadowed = owner_shadow_env(owner, &scope);
+                    (!shadowed.may_overlap(scope.env)).then_some(target)
+                })
+            };
+            match (acc.get(&key), resolved) {
+                (Some(FlatBinding::Poisoned), _) => {}
+                (_, None) => {
+                    acc.insert(key, FlatBinding::Poisoned);
+                }
+                (None, Some(module)) => {
+                    let norm = NormName::intern(module.as_str());
+                    acc.insert(key, FlatBinding::Module(module, norm));
+                }
+                (Some(FlatBinding::Module(_, prev_norm)), Some(module)) => {
+                    if *prev_norm != NormName::intern(module.as_str()) {
+                        acc.insert(key, FlatBinding::Poisoned);
+                    }
+                }
+            }
+        }
+        return acc
+            .into_iter()
+            .filter_map(|(k, b)| match b {
+                FlatBinding::Module(m, _) => Some((k.as_str().to_string(), m)),
+                FlatBinding::Poisoned => None,
+            })
+            .collect();
+    }
+
+    let mut entries: FxHashMap<NormName, ScopedAssignMap> = FxHashMap::default();
+    for (indexed, var, value, scope) in scan.assigns {
+        let key = NormName::intern(var.as_str());
+        if excluded.contains(&key) {
+            continue;
+        }
+        let map = entries.entry(key).or_default();
+        if indexed {
+            insert_scoped_assign(map, scope, None);
+            continue;
+        }
+        let Some((owner, target)) = common_module_call_owner_and_target(body, value) else {
+            insert_scoped_assign(map, scope, None);
+            continue;
+        };
+        let shadowed = owner_shadow_env(owner, &scope);
+        let shadowed_slice = scope.env.intersect(shadowed);
+        let unshadowed_slice = scope.env.without(shadowed);
+        if !shadowed_slice.is_dead() {
+            insert_scoped_assign(map, scope.with_env(shadowed_slice), None);
+        }
+        if !unshadowed_slice.is_dead() {
+            insert_scoped_assign(map, scope.with_env(unshadowed_slice), Some(target));
+        }
+    }
+    entries
+        .into_iter()
+        .filter_map(|(key, assigns)| {
+            resolve_in_scope(&assigns, &base_scope).cloned().map(|m| (key.as_str().to_string(), m))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1058,8 +1603,8 @@ mod tests {
         for (_, expr) in body.exprs_iter() {
             if let Expr::Call { callee, .. } = expr {
                 if let Expr::Field { base, field } = body.expr_idx(*callee) {
-                    if let Expr::Path(name) = body.expr_idx(*base) {
-                        if let Some(module) = resolved.resolve(body, *base, name) {
+                    if matches!(body.expr_idx(*base), Expr::Path(_)) {
+                        if let Some(module) = resolved.resolve(*base) {
                             out.push((module.as_str().to_string(), field.as_str().to_string()));
                         }
                     }
@@ -1391,5 +1936,46 @@ mod tests {
              EndProcedure",
         );
         assert_eq!(resolved, vec![("Audit".to_string(), "Read".to_string())]);
+    }
+
+    #[test]
+    fn local_binding_survives_disjoint_module_var_control_flow_and_separate_preproc_blocks() {
+        // Two separate `#If Server` blocks when `Var M` is only in `ThinClient`.
+        let split_blocks = resolved_call_receivers(
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure Run()\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             #EndIf\n\
+             #If Server Then\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure",
+        );
+        assert_eq!(split_blocks, vec![("Audit".to_string(), "Save".to_string())]);
+
+        // Unrelated `If`, call, and `Try` do not kill a local variable in `#If Server`.
+        let local_survives = resolved_call_receivers(
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure Run(Flag)\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 If Flag Then\n\
+                     X = 1;\n\
+                 EndIf;\n\
+                 OtherProc();\n\
+                 Try\n\
+                     Y = 2;\n\
+                 Except\n\
+                 EndTry;\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure",
+        );
+        assert_eq!(local_survives, vec![("Audit".to_string(), "Save".to_string())]);
     }
 }
