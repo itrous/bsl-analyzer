@@ -45,7 +45,7 @@ fails.
   `ХешированиеДанных.ХешСумма` (dated 8.3.18, read by the BSP on 8.3.17);
 - the value's type is not inferred, or not as exactly one platform type
   (configuration objects, unions);
-- the use sits in a `#Если` branch no environment of the method compiles, or in a
+- the use or its whole method sits in a `#Если` branch no environment compiles, or in a
   common module with no environment selected.
 
 `target_platform_version` does not affect this rule, nor the rule it.

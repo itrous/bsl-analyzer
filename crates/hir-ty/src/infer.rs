@@ -1502,6 +1502,9 @@ pub struct InferenceContext<'db> {
     /// consistent `(env, server)` compilation mode (e.g. `#Если Не Сервер` under `#Если Сервер`).
     in_dead_mode: bool,
 
+    /// See [`BodyInferenceResult::owner_is_dead`].
+    owner_is_dead: bool,
+
     /// Statements walked while [`Self::in_uncompiled_branch`] held.
     uncompiled_stmts: Vec<StmtId>,
 
@@ -1845,6 +1848,9 @@ pub struct BodyInferenceResult {
     /// `InferenceContext::in_dead_branch`): the argument checks of syntax-level
     /// call diagnostics read it.
     pub dead_stmts: Vec<StmtId>,
+    /// The module-level `#Если` around the whole method leaves no environment of a known
+    /// body. A body without statements has no [`Self::dead_stmts`] to tell it.
+    pub owner_is_dead: bool,
     pub query_facts: crate::query_in_loop::BodyQueryFacts,
     /// True when query facts were deferred instead of solved; the empty facts above
     /// are then unknown, not a complete answer.
@@ -1876,6 +1882,7 @@ impl BodyInferenceResult {
             call_arg_bindings: Vec::new(),
             uncompiled_stmts: Vec::new(),
             dead_stmts: Vec::new(),
+            owner_is_dead: false,
             query_facts: Default::default(),
             query_facts_incomplete: false,
             reaching_defs_incomplete: false,
@@ -2130,6 +2137,14 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => &r.dead_stmts,
             InferOwnerResult::ModuleCode(r) => &r.dead_stmts,
+        }
+    }
+
+    /// See [`BodyInferenceResult::owner_is_dead`]. Module code is never under a region as a whole.
+    pub fn owner_is_dead(&self) -> bool {
+        match self {
+            InferOwnerResult::Method(r) => r.owner_is_dead,
+            InferOwnerResult::ModuleCode(_) => false,
         }
     }
 
@@ -2906,6 +2921,7 @@ impl<'db> InferenceContext<'db> {
             possible_server_false: initial_sf,
             in_dead_branch: initial_dead_branch,
             in_dead_mode: initial_dead_mode,
+            owner_is_dead: initial_dead_branch,
             uncompiled_stmts: Vec::new(),
             dead_stmts: Vec::new(),
             min_platform: db
@@ -3555,8 +3571,8 @@ impl<'db> InferenceContext<'db> {
 
     /// Report a resolved platform member that `introduced` dates after the
     /// effective minimum release. Silent when either version is unknown and where
-    /// nothing compiles the code (an uncompiled `#Если` branch, a module compiled
-    /// nowhere) — the same places a missing name cannot fail the module.
+    /// nothing compiles the code (an uncompiled `#Если` branch, a method or a module
+    /// compiled nowhere) — the same places a missing name cannot fail the module.
     fn check_min_platform(
         &mut self,
         expr: ExprId,
@@ -3572,7 +3588,7 @@ impl<'db> InferenceContext<'db> {
         if !introduced.release_newer_than(minimum) {
             return;
         }
-        if self.in_uncompiled_branch || self.module_compiles_nowhere() {
+        if self.in_uncompiled_branch || self.in_dead_branch || self.module_compiles_nowhere() {
             return;
         }
         self.push_inference_diagnostic(InferenceDiagnostic::PlatformMemberNewerThanMinVersion {
@@ -3584,8 +3600,8 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Report a platform name the compatibility mode hides: `visible_from` is the
-    /// first mode that sees it ([`crate::compat_mode`]). Silent without a known mode
-    /// and where nothing compiles the code, like [`Self::check_min_platform`].
+    /// first mode that sees it ([`crate::compat_mode`]). Silent without a known mode,
+    /// in an uncompiled `#Если` branch and in a module compiled nowhere.
     fn check_compat_mode(
         &mut self,
         expr: ExprId,
@@ -4490,6 +4506,7 @@ impl<'db> InferenceContext<'db> {
             call_arg_bindings: self.call_arg_bindings,
             uncompiled_stmts: self.uncompiled_stmts,
             dead_stmts: self.dead_stmts,
+            owner_is_dead: self.owner_is_dead,
             query_facts,
             query_facts_incomplete,
             reaching_defs_incomplete,
