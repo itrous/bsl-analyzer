@@ -56,6 +56,12 @@ pub(crate) struct EnvScope {
     mobile: u8,
 }
 
+impl Default for EnvScope {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl EnvScope {
     pub(crate) const fn all() -> Self {
         Self { server_true: EnvFlags::ALL, server_false: EnvFlags::ALL, mobile: MOBILE_ALL }
@@ -260,27 +266,65 @@ fn common_module_call_owner_and_target(body: &Body, value: ExprIdx) -> Option<(&
     Some((base_name, Name::new(name_lit)))
 }
 
-/// Compact shadow accumulator for one identifier: modelled scopes fold into a single
-/// [`EnvScope`] bitmask (O(1) insert and lookup), while unmodelled `#Если` shadows are
-/// bucketed by their outermost unmodelled `StmtIdx`. Because AST `#Если` blocks are
-/// strictly nested, shadows in other outermost unmodelled trees can never conflict on
-/// branch indices and fold in O(1) via `unmodelled_once`/`unmodelled_twice`.
-struct LocalShadowSet {
-    modelled: EnvScope,
-    unmodelled_by_root: FxHashMap<StmtIdx, (EnvScope, FxHashSet<PreprocScope>)>,
-    unmodelled_once: EnvScope,
-    unmodelled_twice: EnvScope,
+/// Recursive prefix-trie shadow accumulator for one identifier.
+///
+/// Modelled scopes (empty `unmodelled_branches`) fold into the root node's `direct`
+/// [`EnvScope`] bitmask (O(1) insert and lookup). Unmodelled `#Если` paths descend
+/// through `children` keyed by `(StmtIdx, branch)` at each nesting depth. Because AST
+/// `#Если` blocks are strictly nested, shadows in any other child `StmtIdx != stmt` at
+/// level `i` lie in a disjoint subtree and cannot conflict on `(stmt, branch)` or below,
+/// so they fold in O(1) via `children_once`/`children_twice` at every depth — giving
+/// O(nesting depth) insert and lookup with no quadratic scan across sibling directives.
+#[derive(Default)]
+struct UnmodelledShadowNode {
+    direct: EnvScope,
+    children: FxHashMap<StmtIdx, UnmodelledStmtChildren>,
+    children_once: EnvScope,
+    children_twice: EnvScope,
 }
 
-impl Default for LocalShadowSet {
-    fn default() -> Self {
-        Self {
-            modelled: EnvScope::empty(),
-            unmodelled_by_root: FxHashMap::default(),
-            unmodelled_once: EnvScope::empty(),
-            unmodelled_twice: EnvScope::empty(),
+#[derive(Default)]
+struct UnmodelledStmtChildren {
+    total_env: EnvScope,
+    branches: FxHashMap<usize, UnmodelledShadowNode>,
+}
+
+impl UnmodelledShadowNode {
+    fn insert(&mut self, path: &[(StmtIdx, usize)], env: EnvScope) {
+        let Some((&(stmt, branch), rest)) = path.split_first() else {
+            self.direct = self.direct.union(env);
+            return;
+        };
+        let child = self.children.entry(stmt).or_default();
+        let new_bits = env.without(child.total_env);
+        if !new_bits.is_dead() {
+            self.children_twice = self.children_twice.union(self.children_once.intersect(new_bits));
+            self.children_once = self.children_once.union(new_bits);
+            child.total_env = child.total_env.union(new_bits);
         }
+        child.branches.entry(branch).or_default().insert(rest, env);
     }
+
+    fn shadowed_env_at(&self, path: &[(StmtIdx, usize)]) -> EnvScope {
+        let mut out = self.direct;
+        let Some((&(stmt, branch), rest)) = path.split_first() else {
+            return out.union(self.children_once);
+        };
+        if let Some(child) = self.children.get(&stmt) {
+            out = out.union(self.children_twice).union(self.children_once.without(child.total_env));
+            if let Some(same_branch) = child.branches.get(&branch) {
+                out = out.union(same_branch.shadowed_env_at(rest));
+            }
+        } else {
+            out = out.union(self.children_once);
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct LocalShadowSet {
+    root: UnmodelledShadowNode,
 }
 
 impl LocalShadowSet {
@@ -288,22 +332,7 @@ impl LocalShadowSet {
         if scope.env.is_dead() {
             return;
         }
-        if let Some(&(root_stmt, _)) = scope.unmodelled_branches.first() {
-            let (root_env, set) = self
-                .unmodelled_by_root
-                .entry(root_stmt)
-                .or_insert_with(|| (EnvScope::empty(), FxHashSet::default()));
-            let new_bits = scope.env.without(*root_env);
-            if !new_bits.is_dead() {
-                self.unmodelled_twice =
-                    self.unmodelled_twice.union(self.unmodelled_once.intersect(new_bits));
-                self.unmodelled_once = self.unmodelled_once.union(new_bits);
-                *root_env = root_env.union(new_bits);
-            }
-            set.insert(scope);
-        } else {
-            self.modelled = self.modelled.union(scope.env);
-        }
+        self.root.insert(&scope.unmodelled_branches, scope.env);
     }
 
     /// Subset of `scope.env` shadowed by any local binding that can overlap `scope`.
@@ -311,27 +340,7 @@ impl LocalShadowSet {
         if scope.env.is_dead() {
             return EnvScope::empty();
         }
-        let mut out = self.modelled;
-        match scope.unmodelled_branches.first() {
-            None => {
-                out = out.union(self.unmodelled_once);
-            }
-            Some(&(root_stmt, _)) => {
-                if let Some((root_env, set)) = self.unmodelled_by_root.get(&root_stmt) {
-                    out = out
-                        .union(self.unmodelled_twice)
-                        .union(self.unmodelled_once.without(*root_env));
-                    for s in set {
-                        if s.may_overlap(scope) {
-                            out = out.union(s.env);
-                        }
-                    }
-                } else {
-                    out = out.union(self.unmodelled_once);
-                }
-            }
-        }
-        out.intersect(scope.env)
+        self.root.shadowed_env_at(&scope.unmodelled_branches).intersect(scope.env)
     }
 }
 
@@ -852,16 +861,15 @@ impl CommonModuleBindings {
             shadowed
         };
 
-        // Track module-level `Перем` variables that appear as LHS in this body so reads
-        // require definite straight-line assignment.
+        // Track any module-level `Перем` name that appears as LHS in this body so reads
+        // always require definite straight-line assignment (even inside an `#Если` branch
+        // disjoint from the declaration's own `#Если`).
         let mut active_module_vars: FxHashSet<NormName> = FxHashSet::default();
         if !module_var_scopes.is_empty() {
-            for (_, var, _, scope) in &scan.assigns {
+            for (_, var, _, _) in &scan.assigns {
                 let key = NormName::intern(var.as_str());
-                if let Some(&var_env) = module_var_scopes.get(&key) {
-                    if var_env.may_overlap(scope.env) {
-                        active_module_vars.insert(key);
-                    }
+                if module_var_scopes.contains_key(&key) {
+                    active_module_vars.insert(key);
                 }
             }
         }
@@ -928,7 +936,6 @@ impl CommonModuleBindings {
         }
 
         let mut entries: FxHashMap<NormName, ScopedAssignMap> = FxHashMap::default();
-        let mut shadow_cache: FxHashMap<(NormName, PreprocScope), EnvScope> = FxHashMap::default();
         for (indexed, var, value, scope) in scan.assigns {
             let key = NormName::intern(var.as_str());
             if excluded.contains(&key) {
@@ -943,10 +950,7 @@ impl CommonModuleBindings {
                 insert_scoped_assign(map, scope, None);
                 continue;
             };
-            let owner_key = NormName::intern(owner.as_str());
-            let shadowed = *shadow_cache
-                .entry((owner_key, scope.clone()))
-                .or_insert_with(|| owner_shadow_env(owner, &scope));
+            let shadowed = owner_shadow_env(owner, &scope);
             let shadowed_slice = scope.env.intersect(shadowed);
             let unshadowed_slice = scope.env.without(shadowed);
             if !shadowed_slice.is_dead() {
@@ -966,7 +970,10 @@ impl CommonModuleBindings {
 
     /// Resolve `var_name` at receiver expression `expr`, returning the unambiguously bound
     /// common module in `expr`'s preprocessor scope, if any.
-    pub(crate) fn resolve(&self, expr: ExprIdx, var_name: &Name) -> Option<&Name> {
+    pub(crate) fn resolve(&self, body: &Body, expr: ExprIdx, var_name: &Name) -> Option<&Name> {
+        if body.is_await_expression(expr) {
+            return None;
+        }
         let key = NormName::intern(var_name.as_str());
         if self.active_module_vars.contains(&key) && !self.assigned_module_var_exprs.contains(&expr)
         {
@@ -1052,7 +1059,7 @@ mod tests {
             if let Expr::Call { callee, .. } = expr {
                 if let Expr::Field { base, field } = body.expr_idx(*callee) {
                     if let Expr::Path(name) = body.expr_idx(*base) {
-                        if let Some(module) = resolved.resolve(*base, name) {
+                        if let Some(module) = resolved.resolve(body, *base, name) {
                             out.push((module.as_str().to_string(), field.as_str().to_string()));
                         }
                     }
@@ -1347,6 +1354,30 @@ mod tests {
             "M = Common.CommonModule(\"Audit\");\n".repeat(1000),
         );
         assert!(bindings(&many).is_empty());
+
+        // Depth-2 sibling isolation under a shared outer unmodelled `#If`.
+        let nested_sibling = resolved_call_receivers(
+            "Procedure Run()\n\
+             #If Windows Or Linux Then\n\
+             #If Windows Then\n\
+                 Common = Warehouse;\n\
+             #Else\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 M.Save();\n\
+             #EndIf\n\
+             #EndIf\n\
+             EndProcedure",
+        );
+        assert_eq!(nested_sibling, vec![("Audit".to_string(), "Save".to_string())]);
+
+        // Many independent inner unmodelled directives under a shared outer unmodelled `#If`
+        // stay linear (O(depth) per lookup).
+        let nested_many = format!(
+            "Procedure Run()\n#If Windows Or Linux Then\n{}#EndIf\nEndProcedure",
+            "#If Windows Then\nCommon = Warehouse;\n#Else\nM = Common.CommonModule(\"Audit\");\n#EndIf\n"
+                .repeat(1000),
+        );
+        assert!(bindings(&nested_many).is_empty());
     }
 
     #[test]

@@ -2914,7 +2914,7 @@ fn field_callee_to_edge(
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
                 let resolved_module =
-                    common_bindings.resolve(field_base, module_name).unwrap_or(module_name);
+                    common_bindings.resolve(body, field_base, module_name).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -3816,6 +3816,29 @@ mod tests {
                  ReplaceModule(M);\n\
                  M.Save();\n\
              #EndIf\n\
+             EndProcedure\n",
+            // Conditional module var mutated by-ref inside the disjoint `#If` branch itself.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // `(Await M).Save()` on a local variable must not resolve `M` as a module receiver.
+            "Procedure SetPending(P, Val Pending)\n\
+                 P = Pending;\n\
+             EndProcedure\n\
+             Async Procedure Run(Val Pending)\n\
+                 M = CommonClient.CommonModule(\"Audit\");\n\
+                 SetPending(M, Pending);\n\
+                 X = (Await M).Save();\n\
              EndProcedure\n",
             // Conditional module var conditionally assigned before a disjoint `#If` read.
             "#If ThinClient Then\n\
