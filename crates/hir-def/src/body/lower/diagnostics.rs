@@ -394,6 +394,16 @@ pub(crate) fn is_global_rollback_transaction_call(node: &SyntaxNode) -> bool {
 pub(crate) fn check_rollback_transaction_in_try(try_stmt: &SyntaxNode) -> Vec<SyntaxNode> {
     let mut violations = Vec::new();
 
+    // The body of an outer `Попытка` is searched to its full depth, so every rollback of a
+    // nested one is reported there already.
+    let in_outer_try_body = try_stmt.ancestors().skip(1).any(|node| {
+        node.kind() == SyntaxKind::STMT_LIST
+            && node.parent().is_some_and(|parent| parent.kind() == SyntaxKind::TRY_STMT)
+    });
+    if in_outer_try_body {
+        return violations;
+    }
+
     let try_body = try_stmt.children().find(|n| n.kind() == SyntaxKind::STMT_LIST);
     let except_clause = try_stmt.children().find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE);
 
@@ -469,7 +479,7 @@ fn is_global_async_call(node: &SyntaxNode) -> bool {
     is_async_method(&name)
 }
 
-fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
+pub(crate) fn get_call_method_name(node: &SyntaxNode) -> Option<String> {
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .find(|t| t.kind() == SyntaxKind::IDENT)
