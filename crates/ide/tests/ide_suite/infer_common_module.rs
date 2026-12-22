@@ -66,6 +66,185 @@ fn by_name_call_types_variable_as_common_module() {
 }
 
 #[test]
+fn english_by_name_call_types_variable_as_common_module() {
+    for owner in ["Common", "CommonUse"] {
+        let fixture = format!(
+            r#"
+//- /CommonModules/{owner}/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = {owner}.CommonModule("FirstModule");
+EndProcedure
+"#
+        );
+        let (db, file_id) = setup(&fixture);
+        let ty = var_ty(&db, file_id, "m");
+        assert!(
+            matches!(db.lookup_type(ty), TypeKind::CommonModule(facet) if facet.name == "FirstModule"),
+            "{owner}: expected CommonModule(FirstModule), got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn same_method_name_in_another_module_is_not_narrowed() {
+    let fixture = r#"
+//- /CommonModules/Warehouse/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Warehouse.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    if let Some(ty) = var_ty_opt(&db, file_id, "m") {
+        assert!(
+            !matches!(db.lookup_type(ty), TypeKind::CommonModule(_)),
+            "Warehouse is not a library accessor owner, got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn cross_language_accessor_pair_is_not_narrowed() {
+    let fixture = r#"
+//- /CommonModules/ОбщегоНазначения/Ext/Module.bsl
+Функция CommonModule(Имя) Экспорт
+    Возврат Имя;
+КонецФункции
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure SomeMethod() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = ОбщегоНазначения.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    if let Some(ty) = var_ty_opt(&db, file_id, "m") {
+        assert!(
+            !matches!(db.lookup_type(ty), TypeKind::CommonModule(_)),
+            "cross-language pair must not narrow, got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn documented_return_type_is_not_overridden_by_accessor_narrowing() {
+    let fixture = r#"
+//- /CommonModules/Настройки/Ext/Module.bsl
+// Возвращаемое значение:
+//   Структура:
+//    * Таймаут - Число - секунды.
+Функция Соединение() Экспорт
+    Возврат Новый Структура;
+КонецФункции
+
+//- /CommonModules/Common/Ext/Module.bsl
+// Возвращаемое значение:
+//   см. Настройки.Соединение
+Функция CommonModule(Имя) Экспорт
+    Возврат Неопределено;
+КонецФункции
+
+//- /test.bsl
+Процедура Тест()
+    M = Common.CommonModule("Настройки");
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    let ty = var_ty(&db, file_id, "m");
+    assert!(
+        matches!(db.lookup_type(ty), TypeKind::Structure(_)),
+        "documented return must not be replaced by CommonModule, got {:?}",
+        db.lookup_type(ty)
+    );
+}
+
+#[test]
+fn explicitly_documented_undefined_return_is_preserved() {
+    let fixture = r#"
+//- /CommonModules/Common/Ext/Module.bsl
+// Returns:
+//   Undefined - disabled.
+Function CommonModule(Name) Export
+    Return Undefined;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure A() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Common.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    let ty = var_ty(&db, file_id, "m");
+    assert!(
+        matches!(db.lookup_type(ty), TypeKind::Undefined),
+        "explicitly documented Undefined return must be preserved, got {:?}",
+        db.lookup_type(ty)
+    );
+}
+
+#[test]
+fn torn_preprocessor_call_is_not_narrowed_in_hir_ty() {
+    let fixture = r#"
+//- /CommonModules/Common/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure A() Export
+EndProcedure
+
+//- /CommonModules/SecondModule/Ext/Module.bsl
+Procedure B() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Common.CommonModule(
+#If Server Then
+        "FirstModule"
+#Else
+        "SecondModule"
+#EndIf
+    );
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    assert!(
+        !var_ty_opt(&db, file_id, "m")
+            .is_some_and(|t| matches!(db.lookup_type(t), TypeKind::CommonModule(_))),
+        "torn preprocessor call must not narrow to one branch's CommonModule"
+    );
+}
+
+#[test]
 fn literal_case_canonicalises_to_declared_module_name() {
     let fixture = format!(
         "{RECEIVER}\n//- /test.bsl\n\

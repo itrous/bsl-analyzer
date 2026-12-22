@@ -64,10 +64,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .unwrap_or_else(|| ctx.missing_expr());
         }
         SyntaxKind::AWAIT_EXPR => {
-            return active_children(node)
+            let inner = active_children(node)
                 .next()
                 .map(|n| lower_expr_node(ctx, &n))
                 .unwrap_or_else(|| ctx.missing_expr());
+            ctx.await_exprs.push(inner);
+            return inner;
         }
         SyntaxKind::IDENT => {
             let text = node.text().to_string();

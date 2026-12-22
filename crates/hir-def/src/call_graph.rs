@@ -976,6 +976,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
+    let module_var_scopes = module_bodies.module_var_scopes();
+
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
         extract_from_body(
@@ -983,6 +985,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
+            module_bodies.method_env_scope(local_id),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1006,6 +1010,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
+            crate::common_module_ref::EnvScope::all(),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1195,6 +1201,8 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -1215,7 +1223,11 @@ fn extract_from_body(
     if body.is_lowering_incomplete() {
         *binds_computed_callback = true;
     }
-    let common_bindings = crate::common_module_ref::common_module_var_bindings(body);
+    let common_bindings = crate::common_module_ref::CommonModuleBindings::for_body(
+        body,
+        method_env,
+        module_var_scopes,
+    );
     let mut alias_resolver = None;
     let mut resolver_initialized = false;
     let mut dynamic_candidates = Vec::new();
@@ -2880,7 +2892,7 @@ fn field_callee_to_edge(
     field: &Name,
     range: TextRange,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
-    common_bindings: &FxHashMap<String, Name>,
+    common_bindings: &crate::common_module_ref::CommonModuleBindings,
 ) -> Option<CallEdge> {
     match body.expr_idx(field_base) {
         Expr::Path(module_name) => {
@@ -2901,8 +2913,7 @@ fn field_callee_to_edge(
             } else {
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
-                let resolved_module =
-                    common_bindings.get(&module_name_lower).unwrap_or(module_name);
+                let resolved_module = common_bindings.resolve(field_base).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -3597,6 +3608,407 @@ mod tests {
             ),
             "receiver bound to ОбщийМодуль(\"РаботаСФайлами\") must resolve to that module, got {:?}",
             edge.target
+        );
+    }
+
+    #[test]
+    fn common_module_via_english_accessor_resolves_to_named_module() {
+        for owner in ["Common", "CommonClient", "CommonUse", "CommonUseClient"] {
+            let summary = parse_and_extract(&format!(
+                "Procedure Caller()\n    Files = {owner}.CommonModule(\"FileOperations\");\n    Files.Save();\nEndProcedure\n",
+            ));
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "FileOperations" && method_name.as_str() == "Save"
+                )),
+                "{owner}: the receiver must be the named module, not the variable: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn shadowed_english_owner_does_not_fabricate_module_edge() {
+        for src in [
+            "Procedure Caller()\n    Common = CommonClient.CommonModule(\"Warehouse\");\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+            "Var Common;\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\nCommon = Warehouse;\n",
+            "#If Server Then\nVar CommonUse;\n#EndIf\nProcedure Run()\n#If Server Then\n    M = CommonUse.CommonModule(\"Utilities\");\n    M.Save();\n#EndIf\nEndProcedure\n#If Server Then\nCommonUse = Warehouse;\n#EndIf\n",
+            "Procedure Run()\n    Common[0] = 1;\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Utilities" && method_name.as_str() == "Save"
+                )),
+                "unexpected Utilities.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_module_var_in_disjoint_env_does_not_shadow_owner() {
+        for src in [
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Nested `#Если` inside the `then` branch of a module-level `#Если`.
+            "#Если Клиент Тогда\n\
+             #Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если ВебКлиент Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Partial owner shadow in `ThinClient` must not kill a `Server`-only read.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #Если ТонкийКлиент Тогда\n\
+             ОбщегоНазначения = Склад;\n\
+             #КонецЕсли\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "disjoint conditional module var must not shadow owner for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn module_var_lhs_binds_only_after_definite_assignment() {
+        for src in [
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод(ПолучитьДанные());\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Асинх Процедура Тест(Знач Ожидание)\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Х = Ждать Ожидание;\n\
+             КонецПроцедуры\n",
+            // Two separate `#Если Сервер` blocks when `Перем М` is only declared for `ТонкийКлиент`.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Local variable passes `ТипЗнч(М)` AFTER the call.
+            "Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Вид = ТипЗнч(М);\n\
+             КонецПроцедуры\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "expected ПривилегМодуль.Метод for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+
+        for src in [
+            "Var M;\n\
+             Procedure Run()\n\
+                 M.Save();\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             M = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+            "Var M;\n\
+             Function GetSink()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return New Array;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 GetSink().Add(M.Save());\n\
+             EndProcedure\n",
+            "Var M Export;\n\
+             Procedure Run()\n\
+                 Other = Common.CommonModule(\"Files\");\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ThisObject.M = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Procedure Run(P, Other)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 P = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Function SwitchModule()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = 1\n\
+             #If ThinClient Then\n\
+                     + 0\n\
+             #Else\n\
+                     + SwitchModule()\n\
+             #EndIf\n\
+                     + 1;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var A\u{03A3};\n\
+             Procedure Run()\n\
+                 a\u{03C3}.Save();\n\
+                 a\u{03C3} = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             A\u{03A3} = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+            // Local variable mutated via by-ref argument must not resolve to the old module.
+            "Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            // `Eval` executes in caller's local scope and can mutate `M` via by-ref call.
+            "Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = Eval(\"ReplaceModule(M)\");\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            // Conditional module var mutated by-ref in a disjoint `#If` branch.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             #If Server Then\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // Conditional module var mutated by-ref inside the disjoint `#If` branch itself.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // `(Await M).Save()` on a local variable must not resolve `M` as a module receiver.
+            "Procedure SetPending(P, Val Pending)\n\
+                 P = Pending;\n\
+             EndProcedure\n\
+             Async Procedure Run(Val Pending)\n\
+                 M = CommonClient.CommonModule(\"Audit\");\n\
+                 SetPending(M, Pending);\n\
+                 X = (Await M).Save();\n\
+             EndProcedure\n",
+            // Conditional module var conditionally assigned before a disjoint `#If` read.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure Run(Flag)\n\
+                 If Flag Then\n\
+                     M = Common.CommonModule(\"Audit\");\n\
+                 EndIf;\n\
+             #If Server Then\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // LHS index call runs before RHS receiver in 1C assignment evaluation order.
+            "Var M;\n\
+             Function SwitchIndex()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Function GetData()\n\
+                 Return 1;\n\
+             EndFunction\n\
+             Procedure Run(A)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 A[SwitchIndex()] = M.Save(GetData());\n\
+             EndProcedure\n",
+            // `Await` suspends the async method; another method can overwrite `Var M`.
+            "Var M;\n\
+             Async Procedure Run(Val Pending)\n\
+                 If True Then\n\
+                     M = CommonClient.CommonModule(\"Audit\");\n\
+                     X = Await Pending;\n\
+                     M.Save();\n\
+                 EndIf;\n\
+             EndProcedure\n\
+             Procedure Start(Val Pending)\n\
+                 Run(Pending);\n\
+                 M = CommonClient.CommonModule(\"Files\");\n\
+             EndProcedure\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Audit" && method_name.as_str() == "Save"
+                )),
+                "unexpected Audit.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn preproc_branch_binding_covers_separate_and_exhaustive_blocks_without_leaking() {
+        let leak = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+                 Files.Log();\n\
+             #Else\n\
+                 Files.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            leak.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "server branch should bind Files.Log to Audit.Log: {:?}",
+            leak.call_edges
+        );
+        assert!(
+            leak.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Files" && method_name.as_str() == "Save"
+            )),
+            "else branch must keep direct Files.Save call: {:?}",
+            leak.call_edges
+        );
+
+        let separate = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+             #EndIf\n\
+             #If Server Then\n\
+                 Files.Log();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            separate.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "matching separate #If blocks must preserve Audit.Log: {:?}",
+            separate.call_edges
+        );
+
+        let exhaustive = parse_and_extract(
+            "Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Иначе\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            exhaustive.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+            )),
+            "exhaustive #Если/#Иначе must bind post-directive call: {:?}",
+            exhaustive.call_edges
+        );
+    }
+
+    #[test]
+    fn unicode_sigma_parameter_excludes_binding_consistently() {
+        let summary = parse_and_extract(
+            "Процедура Тест(a\u{03C3})\n    A\u{03A3} = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n    a\u{03C3}.Очистить();\nКонецПроцедуры\n",
+        );
+        assert!(
+            !summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Аудит" && method_name.as_str() == "Очистить"
+            )),
+            "parameter matching by NormName must exclude binding: {:?}",
+            summary.call_edges
         );
     }
 

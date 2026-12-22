@@ -10239,16 +10239,29 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
 
-                // `ОбщегоНазначения.ОбщийМодуль("Имя")` returns the named common module as a
-                // value. Its own inferred return is uninformative — `Unknown` from `Вычислить`,
+                // `ОбщегоНазначения.ОбщийМодуль("Имя")` (in English
+                // `Common.CommonModule("Name")` / `CommonUse.CommonModule("Name")`)
+                // returns the named common module as a value. Its own inferred return is
+                // uninformative — `Unknown` from `Вычислить`,
                 // or `Undefined` because the real БСП body has an `Иначе Модуль = Неопределено`
                 // arm that wins under flow-insensitive typing. Narrowing on either gives the
                 // receiver a `CommonModule` type for member resolution / hover / completion,
                 // without overriding a method that declares a genuinely useful return type.
                 let mut return_ty =
                     self.documented_return(resolution.method_id, resolution.return_type);
-                if (self.is_unknown(return_ty) || self.is_undefined(resolution.return_type))
-                    && method_name.as_str().fold_lower() == "общиймодуль"
+                let uninformative_return = self.is_unknown(return_ty)
+                    || (self.is_undefined(return_ty)
+                        && !method_resolution::has_explicit_documented_return(
+                            self.db,
+                            resolution.method_id,
+                        ));
+                if uninformative_return
+                    && !self.body.is_torn_expression(call_expr)
+                    && !args.iter().any(|&arg| self.body.is_torn_expression(arg))
+                    && hir_def::common_module_ref::is_common_module_accessor_call(
+                        module_name,
+                        method_name,
+                    )
                 {
                     if let Some(ty) = self.common_module_type_from_args(args) {
                         return_ty = ty;
