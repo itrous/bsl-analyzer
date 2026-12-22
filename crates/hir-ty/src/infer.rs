@@ -1728,10 +1728,11 @@ impl TextFlow {
     }
 
     pub(crate) fn unscoped_compilation(&self, body: &Body) -> TextCompilation {
-        TextCompilation {
-            local_names: local_write_names(body, &self.local_writes),
-            ..Default::default()
-        }
+        let mut local_names = local_write_names(body, &self.local_writes);
+        local_names.extend(
+            body.bindings_iter().map(|(_, binding)| NormName::intern(binding.name.as_str())),
+        );
+        TextCompilation { local_names, ..Default::default() }
     }
 
     // A user candidate identifies one declaration, not necessarily the one
@@ -2130,9 +2131,8 @@ impl InferOwnerResult {
     /// criterion: an implicit local admitted by `assignment_can_declare_implicit_local`,
     /// or a write inference attributed to a local of this body.
     pub(crate) fn owns_local_name(&self, compilation: &TextCompilation, name: &str) -> bool {
-        let key = name.fold_lower();
-        self.implicit_locals().contains_key(&key)
-            || compilation.local_names.contains(&NormName::intern(&key))
+        self.implicit_locals().contains_key(&name.fold_lower())
+            || compilation.local_names.contains(&NormName::intern(name))
     }
 
     pub fn binding_types(&self) -> &FxHashMap<BindingId, TypeId> {

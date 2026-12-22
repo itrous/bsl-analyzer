@@ -33,7 +33,8 @@ use crate::body_flow::BodyFlow;
 use crate::call_resolution::{BuiltinCallableId, CallSignature, CandidateId};
 use crate::db::HirDatabase;
 use crate::infer::{
-    selected_signature, BareNameOrigin, CallArgBinding, CandidateCallBinding, InferOwnerResult,
+    selected_signature, BareNameOrigin, CallArgBinding, CandidateCallBinding, ImplicitLocalInfo,
+    InferOwnerResult,
 };
 use crate::possible_writes::Rebinding;
 
@@ -167,13 +168,19 @@ pub fn text_comparison_facts(
                 && enclosing[id.into_raw().into_u32() as usize]
                     .is_none_or(|stmt| !compilation.excluded.contains(&stmt))
         };
-        let mut walk =
-            ValueOriginWalk::new(db, flow, infer.call_arg_bindings(), infer.expr_types());
+        let mut walk = ValueOriginWalk::new(
+            db,
+            flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.implicit_locals(),
+        );
         walk.globals = Some(globals);
         walk.torn_methods = Some(&torn_methods);
         walk.text_infer = Some(infer);
         walk.enclosing = Some(&enclosing);
         walk.compilation = Some(&compilation);
+        walk.locality_compilation = Some(&compilation);
         walk.by_callee = walk.bindings.iter().map(|b| (b.call_expr, b)).collect();
         let mut facts = FxHashMap::default();
         for &operand in operands {
@@ -388,6 +395,7 @@ pub struct ValueOriginWalk<'a> {
     body: &'a Body,
     bindings: &'a [CallArgBinding],
     expr_types: &'a FxHashMap<ExprId, TypeId>,
+    implicit_locals: &'a FxHashMap<String, ImplicitLocalInfo>,
     reaching: Option<Option<Arc<ReachingDefsResult>>>,
     memo: FxHashMap<(ExprId, u32), Proof>,
     active: FxHashSet<ExprId>,
@@ -396,6 +404,7 @@ pub struct ValueOriginWalk<'a> {
     torn_methods: Option<&'a FxHashSet<NormName>>,
     text_infer: Option<&'a InferOwnerResult>,
     compilation: Option<&'a crate::infer::TextCompilation>,
+    locality_compilation: Option<&'a crate::infer::TextCompilation>,
     stmt_reads: Option<StatementReadIndex>,
     enclosing: Option<&'a [Option<StmtId>]>,
     by_callee: FxHashMap<ExprId, &'a CallArgBinding>,
@@ -407,6 +416,7 @@ impl<'a> ValueOriginWalk<'a> {
         flow: &'a BodyFlow,
         bindings: &'a [CallArgBinding],
         expr_types: &'a FxHashMap<ExprId, TypeId>,
+        implicit_locals: &'a FxHashMap<String, ImplicitLocalInfo>,
     ) -> Self {
         Self {
             db,
@@ -414,6 +424,7 @@ impl<'a> ValueOriginWalk<'a> {
             body: flow.body(),
             bindings,
             expr_types,
+            implicit_locals,
             reaching: None,
             memo: FxHashMap::default(),
             active: FxHashSet::default(),
@@ -422,6 +433,7 @@ impl<'a> ValueOriginWalk<'a> {
             torn_methods: None,
             text_infer: None,
             compilation: None,
+            locality_compilation: None,
             stmt_reads: None,
             enclosing: None,
             by_callee: FxHashMap::default(),
@@ -605,10 +617,15 @@ impl<'a> ValueOriginWalk<'a> {
         // here is a type name's text" about it is false for want of any such write, which is
         // a proven negative, not an unseen set. Locality is inference's own answer, not a
         // copy of its criterion.
-        let local = self
-            .text_infer
-            .zip(self.compilation)
-            .is_some_and(|(infer, compilation)| infer.owns_local_name(compilation, name));
+        let local = match (self.text_infer, self.locality_compilation) {
+            (Some(infer), Some(compilation)) => infer.owns_local_name(compilation, name),
+            _ => {
+                self.implicit_locals.contains_key(&name.fold_lower())
+                    || self.body.bindings_iter().any(|(_, binding)| {
+                        NormName::intern(binding.name.as_str()) == NormName::intern(name)
+                    })
+            }
+        };
         if !local {
             return Proof::OTHER;
         }
@@ -660,10 +677,13 @@ impl<'a> ValueOriginWalk<'a> {
     }
 
     fn owns_assignment(&self, target: ExprId) -> bool {
-        self.text_infer.is_none_or(|infer| {
-            infer.text_flow().local_writes.contains(&target)
-                || self.compilation.is_some_and(|c| c.declared_writes.contains(&target))
-        })
+        match (self.text_infer, self.compilation) {
+            (Some(infer), Some(compilation)) => {
+                infer.text_flow().local_writes.contains(&target)
+                    || compilation.declared_writes.contains(&target)
+            }
+            _ => true,
+        }
     }
 
     fn read_definitions(
@@ -899,16 +919,16 @@ pub fn value_origin_of(
             let input = MethodIdInput::new(db, method);
             let flow = BodyFlow::for_method(db, input, db.method_body_ref(input));
             let infer = InferOwnerResult::Method(db.infer_method_ref(input).clone());
-            let compilation = infer
-                .text_flow()
-                .compilations(flow.body(), infer.owner())
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| infer.text_flow().unscoped_compilation(flow.body()));
-            let mut walk =
-                ValueOriginWalk::new(db, &flow, infer.call_arg_bindings(), infer.expr_types());
+            let locality = infer.text_flow().unscoped_compilation(flow.body());
+            let mut walk = ValueOriginWalk::new(
+                db,
+                &flow,
+                infer.call_arg_bindings(),
+                infer.expr_types(),
+                infer.implicit_locals(),
+            );
             walk.text_infer = Some(&infer);
-            walk.compilation = Some(&compilation);
+            walk.locality_compilation = Some(&locality);
             walk.value_origin_on_every_path(expr)
         }
         DefWithBodyId::ModuleCode => {
@@ -918,16 +938,16 @@ pub fn value_origin_of(
             };
             let flow = BodyFlow::for_module_code(db, file_id, body);
             let infer = InferOwnerResult::ModuleCode(db.infer_module_code_ref(file_id).clone());
-            let compilation = infer
-                .text_flow()
-                .compilations(flow.body(), infer.owner())
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| infer.text_flow().unscoped_compilation(flow.body()));
-            let mut walk =
-                ValueOriginWalk::new(db, &flow, infer.call_arg_bindings(), infer.expr_types());
+            let locality = infer.text_flow().unscoped_compilation(flow.body());
+            let mut walk = ValueOriginWalk::new(
+                db,
+                &flow,
+                infer.call_arg_bindings(),
+                infer.expr_types(),
+                infer.implicit_locals(),
+            );
             walk.text_infer = Some(&infer);
-            walk.compilation = Some(&compilation);
+            walk.locality_compilation = Some(&locality);
             walk.value_origin_on_every_path(expr)
         }
     }
