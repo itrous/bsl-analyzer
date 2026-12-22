@@ -40,7 +40,7 @@ pub use common_attribute::{
     kind_takes_common_attributes, CommonAttribute, CommonAttributeField, CommonAttributeSet,
     CommonAttributeUse, ObjectCommonAttributes,
 };
-pub use common_module::{CommonModule, CommonModuleBuilder};
+pub use common_module::{CommonModule, CommonModuleBuilder, DeclaredModuleFlags};
 pub use configuration::Configuration;
 pub use defined_type::{DefinedType, DefinedTypeBuilder};
 pub use dimension::{Dimension, DimensionBuilder};

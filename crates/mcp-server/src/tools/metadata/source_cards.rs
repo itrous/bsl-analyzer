@@ -466,6 +466,56 @@ pub(super) fn scheduled_job_response(job: &bsl_metadata::ScheduledJob) -> CallTo
     )
 }
 
+pub(super) fn common_module_response(module: &bsl_metadata::CommonModule) -> CallToolResult {
+    let flags = module.declared_flags();
+    let mut text = format!(
+        "# {}.{}\n\n",
+        MdoType::CommonModule.russian_name(),
+        escape_markdown(module.name())
+    );
+    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule});
+    let mut reasons = Vec::new();
+    let mut property = |field: &str, title: &str, value: Value| {
+        let shown = match &value {
+            Value::Null => {
+                reasons
+                    .push(json!({"code":"property_unavailable","path":format!("/object/{field}")}));
+                "unknown".to_owned()
+            }
+            Value::String(name) => name.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(text, "- {title}: {shown}");
+        object[field] = value;
+    };
+    for (field, title, value) in [
+        ("server", "Server", flags.server),
+        ("server_call", "ServerCall", flags.server_call),
+        (
+            "client_managed_application",
+            "ClientManagedApplication",
+            flags.client_managed_application,
+        ),
+        (
+            "client_ordinary_application",
+            "ClientOrdinaryApplication",
+            flags.client_ordinary_application,
+        ),
+        ("external_connection", "ExternalConnection", flags.external_connection),
+        ("global", "Global", flags.global),
+        ("privileged", "Privileged", flags.privileged),
+    ] {
+        property(field, title, json!(value));
+    }
+    let reuse = module.return_values_reuse();
+    property(
+        "return_values_reuse",
+        "ReturnValuesReuse",
+        if reuse == bsl_metadata::ReturnValueReuse::Unknown { Value::Null } else { json!(reuse) },
+    );
+    source_card(text, object, reasons)
+}
+
 pub(super) fn subsystem_response(subsystem: &bsl_metadata::Subsystem) -> CallToolResult {
     let mut reasons = Vec::new();
     if subsystem.resolution_incomplete {
@@ -992,6 +1042,9 @@ mod tests {
 
 #[cfg(test)]
 mod characteristic_type_tests;
+
+#[cfg(test)]
+mod common_module_tests;
 
 #[cfg(test)]
 mod subsystem_contract_tests;

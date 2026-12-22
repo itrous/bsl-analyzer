@@ -572,6 +572,7 @@ fn the_test_only_modules_are_the_ones_the_parent_gates() {
             "tools/diagnostics/occurrence_identity_tests.rs",
             "tools/epf_module_check/tests.rs",
             "tools/metadata/source_cards/characteristic_type_tests.rs",
+            "tools/metadata/source_cards/common_module_tests.rs",
             "tools/metadata/source_cards/subsystem_contract_tests.rs",
             "tools/query/execution_tests.rs",
             "tools/search/cancel_tests.rs",

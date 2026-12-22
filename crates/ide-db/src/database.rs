@@ -2720,6 +2720,18 @@ impl RootDatabaseImpl {
         found
     }
 
+    /// The common-module counterpart of [`Self::resolve_metadata_object_across_roots`],
+    /// for a consumer with no file anchor: the base module overlaid by every extension,
+    /// with the composition rule of [`Self::resolve_common_module_for_file`].
+    pub fn resolve_common_module_across_roots(
+        &self,
+        name: &str,
+    ) -> Option<Arc<bsl_metadata::CommonModule>> {
+        overlay_common_modules(self.designer_config_roots().into_iter().map(|root| {
+            metadata::resolve_common_module(self, self.metadata_listing(&root)?, name.to_string())
+        }))
+    }
+
     /// Resolve an event subscription by name across base + every extension. Event
     /// subscriptions carry no extension-overlay merge (mirroring
     /// [`Self::resolve_event_subscription_for_file`], which reads a single side),

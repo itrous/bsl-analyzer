@@ -361,6 +361,55 @@ enum ServiceKind {
     Integration,
 }
 
+fn is_defined_type(raw: &str) -> bool {
+    matches!(raw.to_lowercase().as_str(), "определяемыйтип" | "definedtype" | "definedtypes")
+}
+
+/// The canonical name of a kind `tree` lists while `object` has no card for it.
+/// Answering "not found" for such a kind would deny an object the tree has just shown.
+fn kind_without_card(object_type: &str) -> Option<&'static str> {
+    if is_defined_type(object_type) {
+        return Some("ОпределяемыйТип");
+    }
+    parse_source_mdo_type(object_type)
+        .ok()
+        .filter(|kind| *kind == MdoType::ExternalDataSource)
+        .map(|kind| kind.russian_name())
+}
+
+fn kinds_with_card() -> Vec<&'static str> {
+    MdoType::all()
+        .iter()
+        .copied()
+        .chain([
+            MdoType::ExternalDataProcessor,
+            MdoType::ExternalReport,
+            MdoType::EventSubscription,
+            MdoType::Subsystem,
+            MdoType::Role,
+        ])
+        .map(|kind| kind.russian_name())
+        .chain(bsl_metadata::read_object::ReadObjectKind::ALL.map(|kind| kind.russian_name()))
+        .chain(["РегламентноеЗадание", "HTTPСервис", "WebСервис", "СервисИнтеграции"])
+        .filter(|kind| kind_without_card(kind).is_none())
+        .collect()
+}
+
+/// [`parse_source_mdo_type`] for the `object` action, which also has to refuse a kind it
+/// recognises but cannot show.
+fn parse_card_mdo_type(object_type: &str) -> Result<MdoType, McpError> {
+    if let Some(kind) = kind_without_card(object_type) {
+        return Err(McpError::invalid_params(
+            format!(
+                "Карточка вида {kind} не поддерживается. Имена объектов вида выдаёт действие `tree` с `filter={kind}`. Виды с карточкой: {}.",
+                kinds_with_card().join(", ")
+            ),
+            None,
+        ));
+    }
+    parse_source_mdo_type(object_type).map_err(|e| McpError::invalid_params(e, None))
+}
+
 pub(crate) fn parse_source_mdo_type(raw: &str) -> Result<MdoType, String> {
     match raw.to_lowercase().as_str() {
         "subsystems" | "подсистемы" => Ok(MdoType::Subsystem),
@@ -723,7 +772,7 @@ fn format_filtered_tree(
                     }
                 }
             }
-            "определяемыйтип" | "definedtype" | "definedtypes" => {
+            _ if is_defined_type(category) => {
                 let types = config.defined_types();
                 if !types.is_empty() {
                     found = true;
@@ -1595,10 +1644,11 @@ fn format_extension_summary(
 /// force-rescan miss-retry gate uses this so it cannot drift from what the resolver
 /// actually accepts — `MdoType::from_str` has NO service variants, so gating on it alone
 /// would never retry a just-added HTTP/Web/Integration service (they'd stay "not found"
-/// until the next periodic drift poll, unlike catalogs/registers/subscriptions).
+/// until the next periodic drift poll, unlike catalogs/registers/subscriptions). A kind
+/// without a card is not resolvable either: no re-scan gives it one.
 pub(crate) fn is_resolvable_object_type(object_type: &str) -> bool {
     parse_service_kind(object_type).is_some()
-        || parse_source_mdo_type(object_type).is_ok()
+        || parse_card_mdo_type(object_type).is_ok()
         || source_cards::is_scheduled_job(object_type)
         || bsl_metadata::read_object::ReadObjectKind::parse(object_type).is_some()
 }
@@ -1639,8 +1689,7 @@ pub fn object_from_db(
         return service_from_db(db, kind, object_name);
     }
 
-    let mdo_type: MdoType = parse_source_mdo_type(object_type)
-        .map_err(|e: String| McpError::invalid_params(e, None))?;
+    let mdo_type = parse_card_mdo_type(object_type)?;
     if mdo_type == MdoType::Subsystem {
         return db
             .resolve_subsystem_across_roots(object_name)
@@ -1660,6 +1709,12 @@ pub fn object_from_db(
                 None,
             )),
         };
+    }
+
+    if mdo_type == MdoType::CommonModule {
+        if let Some(module) = db.resolve_common_module_across_roots(object_name) {
+            return Ok(source_cards::common_module_response(&module));
+        }
     }
 
     if let Some(obj) = db.resolve_metadata_object_across_roots(mdo_type, object_name) {
