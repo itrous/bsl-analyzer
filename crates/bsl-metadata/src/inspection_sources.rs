@@ -231,12 +231,12 @@ fn collect_container_dir(
                 let form_names = tree.child_names(&entry.path);
                 if is_common {
                     if let Some(stem) = entry.path.file_name().and_then(|n| n.to_str()) {
-                        if let Some(mdo) = form_names.iter().find_map(|name| {
-                            let s = name.to_str()?;
-                            let (st, ext) = s.rsplit_once('.')?;
-                            (st == stem && ext.eq_ignore_ascii_case(bsl_conventions::MDO_EXTENSION))
-                                .then(|| entry.path.join(name))
-                        }) {
+                        if let Some(mdo) = bsl_conventions::find_child_stem_exact_in(
+                            tree,
+                            &entry.path,
+                            stem,
+                            bsl_conventions::MDO_EXTENSION,
+                        ) {
                             if tree.kind_of(&mdo) == Some(EntryKind::File) {
                                 result.push(mdo);
                             }
@@ -314,18 +314,24 @@ pub fn is_input(root: &Path, path: &Path) -> bool {
     let (is_common_forms, tail) = match parts.as_slice() {
         [collection, tail @ ..] if is_common_forms_dir(collection) => (true, tail),
         [collection, tail @ ..] if is_common_templates_dir(collection) => (false, tail),
-        [collection, _, container, tail @ ..]
-            if is_owner_collection_dir(collection)
-                && (is_forms_container_dir(container) || is_templates_container_dir(container)) =>
-        {
-            (false, tail)
-        }
-        [collection, _, nested_col, _, container, tail @ ..]
-            if is_owner_collection_dir(collection)
-                && is_nested_object_collection_dir(nested_col)
-                && (is_forms_container_dir(container) || is_templates_container_dir(container)) =>
-        {
-            (false, tail)
+        [collection, _, rest @ ..] if is_owner_collection_dir(collection) => {
+            let mut cur = rest;
+            while let [nested_col, _, after @ ..] = cur {
+                if is_nested_object_collection_dir(nested_col) {
+                    cur = after;
+                } else {
+                    break;
+                }
+            }
+            match cur {
+                [container, tail @ ..]
+                    if is_forms_container_dir(container)
+                        || is_templates_container_dir(container) =>
+                {
+                    (false, tail)
+                }
+                _ => return false,
+            }
         }
         _ => return false,
     };
@@ -590,5 +596,23 @@ mod tests {
         std::fs::write(&path, b"second").unwrap();
         assert_ne!(first, binary_fingerprint(&path).unwrap());
         assert_eq!(first.sha256.len(), 64);
+    }
+
+    #[test]
+    fn nested_dimension_tables_and_exact_mdo_case_match_discover_and_is_input() {
+        let root = Path::new("/p");
+        let dim_form =
+            root.join("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Forms/F/Form.form");
+        let tree = bsl_conventions::PathSetTree::from_files([
+            dim_form.clone(),
+            root.join("CommonForms/F/F.MDO"),
+            root.join("CommonForms/F/F.mdo"),
+            root.join("CommonForms/F/Form.form"),
+        ]);
+        let found = discover(root, &tree);
+        assert!(found.contains(&dim_form));
+        assert!(is_input(root, &dim_form));
+        assert!(found.contains(&root.join("CommonForms/F/F.mdo")));
+        assert!(!found.contains(&root.join("CommonForms/F/F.MDO")));
     }
 }

@@ -3149,7 +3149,7 @@ fn parse_edt_owner_children_query<'db>(
         root.root(db).file_set().path_for_file(&fid).map(|p| p.as_path().to_path_buf())
     });
     let text = match path.as_deref() {
-        Some(path) => read_tracked_metadata_file(db, fid, path).ok()?,
+        Some(path) => read_tracked_metadata_file(db, fid, path, true).ok()?,
         None => {
             if db.file_is_unread(fid) {
                 return None;
@@ -3357,10 +3357,20 @@ pub(crate) fn managed_form_dialog_exists(db: &dyn crate::RootDatabase, module_pa
 
 /// Read a metadata file enrolled in `METADATA_SOURCE_ROOT` without panicking if the
 /// live file on disk became unreadable (e.g. invalid UTF-8) before the watcher refreshed.
+///
+/// When `verify_disk_revision` is `true` (used by Salsa queries keyed only on `FileIdInput`,
+/// like `parse_edt_owner_children_query`), a live disk mismatch against the recorded
+/// `file_revision` unwinds `PendingWrite` just like `file_text_ref`. When `false` (used by
+/// form/command dialog reads under `module_metadata_query`, which is invalidated via
+/// `config_root_revision_for_path` on `EditorView::catch_up_deltas` even without a
+/// `METADATA_SOURCE_ROOT` revision refresh), pinned snapshots/worktrees/overlays still go
+/// through `file_text_ref` while live unpinned reads register the revision dependency and
+/// return the current disk text.
 fn read_tracked_metadata_file(
     db: &dyn base_db::SourceDatabase,
     fid: vfs::FileId,
     path: &Path,
+    verify_disk_revision: bool,
 ) -> std::io::Result<String> {
     if db.file_is_unread(fid) {
         return Err(std::io::Error::new(
@@ -3380,10 +3390,12 @@ fn read_tracked_metadata_file(
     }
     let want = db.try_file_revision_input(fid).map(|rev| rev.revision(db));
     let text = stdx::read_gate::read_to_string(path)?;
-    if let Some(want) = want {
-        if base_db::content_revision(&text) != want {
-            db.note_disk_drift();
-            std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
+    if verify_disk_revision {
+        if let Some(want) = want {
+            if base_db::content_revision(&text) != want {
+                db.note_disk_drift();
+                std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite));
+            }
         }
     }
     Ok(text)
@@ -3419,7 +3431,7 @@ fn read_metadata_text_from_db(
                 }
             });
         if let Some(fid) = fid {
-            return read_tracked_metadata_file(db, fid, path);
+            return read_tracked_metadata_file(db, fid, path, false);
         }
         if snapshot_only {
             return Err(std::io::Error::new(
@@ -3720,7 +3732,7 @@ pub(crate) fn build_module_metadata_for_db(
         module_type,
         bsl_metadata::ModuleType::FormModule | bsl_metadata::ModuleType::CommandModule
     ) {
-        if db.disk_file_opener().is_none()
+        if !db.is_frozen_snapshot()
             && configuration.is_some()
             && file_in_undeclared_nested_config(db, file_path, scoped)
         {

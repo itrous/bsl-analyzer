@@ -805,8 +805,8 @@ pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) ->
         return out;
     }
 
-    // Nested ExternalDataSources tables/cubes:
-    // .../ExternalDataSources/<Src>/{Tables,Cubes}/<Name>/(Ext/)?<Module>.bsl
+    // Nested ExternalDataSources tables/cubes/dimension tables:
+    // .../ExternalDataSources/<Src>/{Tables,Cubes}/<Name>(/DimensionTables/<Dim>)?/(Ext/)?<Module>.bsl
     if matches!(
         last_conv,
         ConventionalName::ObjectModule
@@ -820,14 +820,23 @@ pub fn rebase_module_path_for_format(rel: &Path, target_format: SourceFormat) ->
         let is_nested = |seg: &str| {
             seg.eq_ignore_ascii_case("Tables")
                 || seg.eq_ignore_ascii_case("Cubes")
+                || seg.eq_ignore_ascii_case("DimensionTables")
                 || stdx::case::eq_ignore_case(seg, "Таблицы")
                 || stdx::case::eq_ignore_case(seg, "Кубы")
+                || stdx::case::eq_ignore_case(seg, "ТаблицыИзмерений")
+        };
+        let matches_eds_chain = |mut obj_idx: usize| -> bool {
+            let mut depth = 0usize;
+            while obj_idx >= 2 && is_nested(parts[obj_idx - 1]) {
+                obj_idx -= 2;
+                depth += 1;
+            }
+            depth > 0 && obj_idx >= 1 && is_eds(parts[obj_idx - 1])
         };
         let has_ext = n >= 6
             && conventional_of(parts[n - 2]) == Some(ConventionalName::Ext)
-            && is_nested(parts[n - 4])
-            && is_eds(parts[n - 6]);
-        let is_edt_nested = !has_ext && n >= 5 && is_nested(parts[n - 3]) && is_eds(parts[n - 5]);
+            && matches_eds_chain(n - 3);
+        let is_edt_nested = !has_ext && n >= 5 && matches_eds_chain(n - 2);
         if has_ext || is_edt_nested {
             let stem_parts = if has_ext { &parts[..n - 2] } else { &parts[..n - 1] };
             let mut out = PathBuf::new();
@@ -1260,5 +1269,14 @@ mod tests {
         let non_utf8 = OsStr::from_bytes(b"\xffbad");
         let p = root.join(non_utf8).join("CommonModules").join("Tools").join("Module.bsl");
         assert!(!is_edt_body_under_root(root, &p));
+    }
+
+    #[test]
+    fn rebase_supports_nested_dimension_tables_in_both_directions() {
+        let edt = Path::new("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/ObjectModule.bsl");
+        let designer =
+            Path::new("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Ext/ObjectModule.bsl");
+        assert_eq!(rebase_module_path_for_format(edt, SourceFormat::Designer), designer);
+        assert_eq!(rebase_module_path_for_format(designer, SourceFormat::Edt), edt);
     }
 }

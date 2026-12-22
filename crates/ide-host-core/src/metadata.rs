@@ -2788,5 +2788,86 @@ mod tests {
         .form
         .as_ref()
         .is_some_and(|f| f.is_handler("H")));
+
+        // 7. Frozen ReferenceSnapshot batches must NOT read newly-created Form.form from an
+        // undeclared nested EDT configuration root.
+        let dir7 = stdx::test_temp::tempdir().unwrap();
+        let root7 = dir7.path().to_path_buf();
+        let edt_cfg = r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#;
+        for base in [root7.clone(), root7.join("archive")] {
+            std::fs::create_dir_all(base.join("Configuration")).unwrap();
+            std::fs::write(base.join("Configuration/Configuration.mdo"), edt_cfg).unwrap();
+        }
+        let mod7 = root7.join("archive/CommonForms/F/Module.bsl");
+        std::fs::create_dir_all(mod7.parent().unwrap()).unwrap();
+        std::fs::write(&mod7, "").unwrap();
+        let mut host7 = AnalysisHost::default();
+        host7.raw_database_mut().set_all_config_paths(vec![(None, root7.clone())], None);
+        let vfs7 = TestVfs(RefCell::new(Vfs::default()));
+        host7.bootstrap_metadata_substrate(&vfs7);
+        let p7 = VfsPath::new(mod7.to_string_lossy().as_ref());
+        let fid7 = vfs7.with_write(|v| v.alloc_file_id(p7.clone()));
+        let mut fs7 = FileSet::new();
+        fs7.insert(fid7, p7);
+        let db7 = host7.raw_database_mut();
+        db7.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs7));
+        db7.set_file_source_root(fid7, base_db::BSL_SOURCE_ROOT);
+        db7.set_file_text(fid7, "");
+        db7.set_workspace_load_complete(true);
+        let snap7 = db7.reference_snapshot();
+        let batch7a = snap7.open_batch();
+        assert!(ide_db::module_metadata_query(&batch7a, base_db::FileIdInput::new(&batch7a, fid7))
+            .form
+            .is_none());
+        std::fs::write(
+            mod7.parent().unwrap().join("Form.form"),
+            r#"<f:Form xmlns:f="http://g5.1c.ru/v8/dt/form"><handlers><name>Later</name></handlers></f:Form>"#,
+        )
+        .unwrap();
+        let batch7b = snap7.open_batch();
+        assert!(
+            ide_db::module_metadata_query(&batch7b, base_db::FileIdInput::new(&batch7b, fid7))
+                .form
+                .is_none(),
+            "frozen ReferenceSnapshot batch must not pick up a late Form.form in nested root"
+        );
+
+        // 8. Deleting Form.bin under nested DimensionTables must remove its ordinary fingerprint.
+        let dir8 = stdx::test_temp::tempdir().unwrap();
+        let root8 = dir8.path().to_path_buf();
+        std::fs::write(root8.join("Configuration.xml"), cfg_xml).unwrap();
+        let ext8 = root8.join("ExternalDataSources/Db/Cubes/C/DimensionTables/T/Forms/F/Ext");
+        std::fs::create_dir_all(ext8.join("Form")).unwrap();
+        let bin8 = ext8.join("Form.bin");
+        std::fs::write(&bin8, b"").unwrap();
+        std::fs::write(
+            ext8.join("Form/Form.json"),
+            r#"{"schema":3,"source":{"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},"form":{"boundHandlers":["H"]}}"#,
+        )
+        .unwrap();
+        let mod8 = ext8.join("Form/Module.bsl");
+        std::fs::write(&mod8, "").unwrap();
+        let mut host8 = AnalysisHost::default();
+        host8.raw_database_mut().set_all_config_paths(vec![(None, root8.clone())], None);
+        let vfs8 = TestVfs(RefCell::new(Vfs::default()));
+        host8.bootstrap_metadata_substrate(&vfs8);
+        let p8 = VfsPath::new(mod8.to_string_lossy().as_ref());
+        let fid8 = vfs8.with_write(|v| v.alloc_file_id(p8.clone()));
+        let mut fs8 = FileSet::new();
+        fs8.insert(fid8, p8);
+        let db8 = host8.raw_database_mut();
+        db8.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(fs8));
+        db8.set_file_source_root(fid8, base_db::BSL_SOURCE_ROOT);
+        db8.set_file_text(fid8, "");
+        db8.set_workspace_load_complete(true);
+        std::fs::remove_file(&bin8).unwrap();
+        host8.refresh_metadata_substrate(&vfs8, std::slice::from_ref(&bin8));
+        let snap8 = host8.raw_database().reference_snapshot();
+        let batch8 = snap8.open_batch();
+        let m8 = ide_db::module_metadata_query(&batch8, base_db::FileIdInput::new(&batch8, fid8));
+        assert!(
+            m8.form.as_ref().is_none_or(|f| !f.is_handler("H")),
+            "removed Form.bin under DimensionTables must not keep stale ordinary fingerprint"
+        );
     }
 }

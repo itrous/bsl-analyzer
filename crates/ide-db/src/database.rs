@@ -4717,6 +4717,12 @@ impl RootDatabase for RootDatabaseImpl {
                 || self.prepared_metadata_inputs)
     }
 
+    fn is_frozen_snapshot(&self) -> bool {
+        self.disk_file_opener().is_some()
+            || self.graph_config_cache.is_some()
+            || self.frozen_file_content_snapshot().is_some_and(|snap| snap.has_frozen_entries())
+    }
+
     fn config_root_revision_for_path(&self, path: &Path) -> u32 {
         RootDatabaseImpl::config_root_revision_for_path(self, path)
     }

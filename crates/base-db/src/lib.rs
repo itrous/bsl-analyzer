@@ -76,6 +76,12 @@ impl FrozenFileContentSnapshot {
         }
     }
 
+    /// Whether this snapshot freezes any file revisions, overlays, or unreadable marks
+    /// (as opposed to an alias-only holder installed on a live `EditorView`).
+    pub fn has_frozen_entries(&self) -> bool {
+        !self.revisions.is_empty() || !self.open_texts.is_empty() || !self.unreadable.is_empty()
+    }
+
     /// Records the walked spelling of canonical disk paths covered by a paused root.
     pub fn with_disk_aliases(
         mut self,

@@ -1857,20 +1857,28 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         {
             true
         }
-        [collection, _, commands, file] => {
-            crate::inspection_sources::is_owner_collection_dir(collection)
-                && (commands
-                    .eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
-                    || stdx::case::eq_ignore_case(commands, "Команды"))
-                && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
-        }
-        [collection, _, nested_col, _, commands, file] => {
-            crate::inspection_sources::is_owner_collection_dir(collection)
-                && is_nested_designer_collection_dir(nested_col)
-                && (commands
-                    .eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
-                    || stdx::case::eq_ignore_case(commands, "Команды"))
-                && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
+        [collection, _, rest @ ..]
+            if crate::inspection_sources::is_owner_collection_dir(collection) =>
+        {
+            let mut cur = rest;
+            while let [nested_col, _, after @ ..] = cur {
+                if is_nested_designer_collection_dir(nested_col) {
+                    cur = after;
+                } else {
+                    break;
+                }
+            }
+            matches!(
+                cur,
+                [commands, file]
+                    if (commands
+                        .eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
+                        || stdx::case::eq_ignore_case(commands, "Команды"))
+                        && bsl_conventions::has_extension(
+                            Path::new(file),
+                            bsl_conventions::XML_EXTENSION,
+                        )
+            )
         }
         _ => false,
     }
@@ -5358,5 +5366,14 @@ mod tree_source_tests {
         );
         assert_eq!(sub.address(), "Operations.Subsystem.Rules");
         assert_eq!(sub.parent.as_deref(), Some("Operations"));
+
+        let designer_root = dir.path().join("designer_eds");
+        let dim_cmd = designer_root
+            .join("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Commands/Cmd.xml");
+        fs::create_dir_all(dim_cmd.parent().unwrap()).unwrap();
+        fs::write(&dim_cmd, "<MetaDataObject/>").unwrap();
+        assert!(discover_read_metadata_files(&designer_root, &bsl_conventions::RealFs)
+            .contains(&dim_cmd));
+        assert!(is_read_metadata_file(&designer_root, &dim_cmd));
     }
 }

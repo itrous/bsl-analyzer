@@ -72,6 +72,12 @@ pub fn parse_command_from_bsl_path_with_reader_in(
     read_text: &mut dyn FnMut(&std::path::Path) -> std::io::Result<String>,
 ) -> Result<Command> {
     let normalized = bsl_path.to_string_lossy().replace('\\', "/");
+    let edt_object_shape = edt_object_command_shape(&normalized);
+    if owner.is_some() {
+        if let Some(parsed) = edt_object_shape.clone() {
+            return parse_edt_command_from_bsl_path_in(bsl_path, parsed, owner, tree, read_text);
+        }
+    }
     if let Some(
         parsed @ (crate::module_path::CommandModulePath::Common { is_edt: true, .. }
         | crate::module_path::CommandModulePath::Object { is_edt: true, .. }),
@@ -96,23 +102,51 @@ pub fn parse_command_from_bsl_path_with_reader_in(
         ))
     })?;
 
-    let xml_path = bsl_conventions::find_child_stem_exact_in(
+    let xml_path = match bsl_conventions::find_child_stem_exact_in(
         tree,
         collection_dir,
         name,
         bsl_conventions::XML_EXTENSION,
-    )
-    .ok_or_else(|| {
-        MetadataError::InvalidFormat(format!(
-            "Cannot locate command XML for '{name}' in {}",
-            collection_dir.display()
-        ))
-    })?;
+    ) {
+        Some(path) => path,
+        None => {
+            if let Some(parsed) = edt_object_shape {
+                return parse_edt_command_from_bsl_path_in(
+                    bsl_path, parsed, owner, tree, read_text,
+                );
+            }
+            return Err(MetadataError::InvalidFormat(format!(
+                "Cannot locate command XML for '{name}' in {}",
+                collection_dir.display()
+            )));
+        }
+    };
     let xml = read_text(&xml_path).map_err(|error| {
         MetadataError::InvalidFormat(format!("cannot read {}: {error}", xml_path.display()))
     })?;
 
     parse_command_xml(&xml, name)
+}
+
+fn edt_object_command_shape<'a>(
+    normalized: &'a str,
+) -> Option<crate::module_path::CommandModulePath<'a>> {
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let n = parts.len();
+    if n < 5
+        || bsl_conventions::conventional_of(parts[n - 1])
+            != Some(bsl_conventions::ConventionalName::CommandModule)
+        || !crate::module_path::is_commands_dir(parts[n - 3])
+        || !crate::module_path::is_known_collection_dir(parts[n - 5])
+    {
+        return None;
+    }
+    Some(crate::module_path::CommandModulePath::Object {
+        collection: parts[n - 5],
+        object_name: parts[n - 4],
+        command_name: parts[n - 2],
+        is_edt: true,
+    })
 }
 
 fn parse_edt_command_from_bsl_path_in(
@@ -374,5 +408,29 @@ mod tests {
             assert!(parse_command_from_bsl_path_in(&bsl, &fs).is_ok());
         }
         assert_eq!(fs.0.get(), 0, "canonical Designer command probe must not enumerate siblings");
+    }
+
+    #[test]
+    fn edt_object_command_named_ext_under_common_commands_owner() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let owner_mdo = dir.path().join("Catalogs/CommonCommands/CommonCommands.mdo");
+        let cmd_bsl = dir.path().join("Catalogs/CommonCommands/Commands/Ext/CommandModule.bsl");
+        std::fs::create_dir_all(cmd_bsl.parent().unwrap()).unwrap();
+        let mdo_xml = r#"<m:Catalog xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>CommonCommands</name><commands uuid="11111111-1111-1111-1111-111111111111"><name>Ext</name></commands></m:Catalog>"#;
+        std::fs::write(&owner_mdo, mdo_xml).unwrap();
+        std::fs::write(&cmd_bsl, "").unwrap();
+
+        let owner = super::super::parse_edt_owner_children_xml(mdo_xml).unwrap();
+        let with_owner = parse_command_from_bsl_path_with_owner_in(
+            &cmd_bsl,
+            Some(&owner),
+            &bsl_conventions::RealFs,
+        )
+        .unwrap();
+        assert_eq!(with_owner.name(), "Ext");
+        assert_eq!(with_owner.uuid().to_string(), "11111111-1111-1111-1111-111111111111");
+
+        let without_owner = parse_command_from_bsl_path(&cmd_bsl).unwrap();
+        assert_eq!(without_owner.uuid().to_string(), "11111111-1111-1111-1111-111111111111");
     }
 }

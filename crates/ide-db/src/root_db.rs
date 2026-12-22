@@ -193,4 +193,10 @@ pub trait RootDatabase:
     fn metadata_snapshot_only(&self) -> bool {
         false
     }
+
+    /// Whether this database represents a frozen batch or pinned worktree snapshot
+    /// that must never fall back to live disk probes for undeclared nested roots.
+    fn is_frozen_snapshot(&self) -> bool {
+        false
+    }
 }
