@@ -657,7 +657,7 @@ mod tests {
     }
 
     /// A qualified call on an absent receiver inside a dead branch emits neither
-    /// `UnresolvedName` nor `MissingCommonModuleMethod`.
+    /// `UnresolvedName` nor `UnresolvedMethodCall`.
     #[test]
     fn dead_branch_qualified_call_suppresses_unresolved_receiver_diagnostics() {
         use crate::test_utils::{check_cfe_at_with_unreadable, check_with_cfe};
@@ -679,7 +679,7 @@ mod tests {
                 .filter(|diag| {
                     matches!(
                         diag.code,
-                        DiagnosticCode::UnresolvedName | DiagnosticCode::MissingCommonModuleMethod
+                        DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedMethodCall
                     )
                 })
                 .collect();

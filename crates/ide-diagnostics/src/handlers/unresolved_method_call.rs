@@ -177,6 +177,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_common_module_named_like_a_platform_global_owns_the_call() {
+        let fixture = r#"
+//- /CommonModules/Метаданные/Ext/Module.bsl
+Процедура СвойМетод() Экспорт
+КонецПроцедуры
+
+//- /test.bsl
+Процедура Тест()
+    Метаданные.Найти("Таблица");
+    Метаданные.СвойМетод();
+КонецПроцедуры
+"#;
+        let diags = check_hir_diagnostic_with_fixtures(fixture);
+        let unresolved: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall).collect();
+        assert_eq!(unresolved.len(), 1, "the platform's `Найти` is out of reach: {diags:?}");
+        assert!(
+            unresolved[0].message.contains("Метаданные") && unresolved[0].message.contains("Найти"),
+            "got: {}",
+            unresolved[0].message
+        );
+    }
+
     /// The body of the callee module could not be read, so its empty text is
     /// ignorance rather than an empty API — and the caller, which did not change,
     /// must not be blamed for a method the unread body may well export.
@@ -555,6 +579,63 @@ mod tests {
              a MethodNotFound-shaped phrasing here would be a regression. got: {}",
             umc[0].message
         );
+    }
+
+    #[test]
+    fn a_shadowed_receiver_does_not_hide_an_unresolved_one_in_a_sibling_method() {
+        let code = r#"
+Процедура Тест()
+    Перем ПервыйОбщийМодуль;
+    ПервыйОбщийМодуль.Метод();
+КонецПроцедуры
+
+Процедура ДругойТест()
+    ВторойОбщийМодуль.Метод();
+КонецПроцедуры
+"#;
+        let umc: Vec<_> = check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall)
+            .collect();
+        assert_eq!(umc.len(), 1, "only the undeclared receiver is reported, got: {umc:?}");
+        assert!(umc[0].message.contains("ВторойОбщийМодуль"), "got: {}", umc[0].message);
+    }
+
+    #[test]
+    fn a_form_property_name_outside_a_form_is_an_unresolved_receiver() {
+        let code = "Процедура Тест()\n    Элементы.Найти(\"Х\");\nКонецПроцедуры\n";
+        let umc: Vec<_> = check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall)
+            .collect();
+        assert_eq!(umc.len(), 1, "a common module has no form items, got: {umc:?}");
+        assert!(umc[0].message.contains("Элементы"), "got: {}", umc[0].message);
+        let in_form: Vec<_> = crate::test_utils::check_form_with_common_modules(
+            "&НаКлиенте\nПроцедура Тест()\n    Элементы.Найти(\"Х\");\nКонецПроцедуры\n",
+            &[],
+        )
+        .into_iter()
+        .filter(|d| {
+            matches!(d.code, DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedMethodCall)
+        })
+        .collect();
+        assert!(in_form.is_empty(), "the form owns the name, got: {in_form:?}");
+    }
+
+    #[test]
+    #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
+    fn an_unknown_method_of_a_platform_global_is_reported() {
+        let code = r#"
+Процедура Тест()
+    ОбработкаОшибок.СовершенноНесуществующийМетод();
+КонецПроцедуры
+"#;
+        let umc: Vec<_> = check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::UnresolvedMethodCall)
+            .collect();
+        assert_eq!(umc.len(), 1, "got: {umc:?}");
+        assert!(umc[0].message.contains("СовершенноНесуществующийМетод"), "{}", umc[0].message);
     }
 
     fn form_umc(form_source: &str) -> Vec<String> {
