@@ -976,8 +976,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
-    let module_var_names: FxHashSet<String> =
-        module_bodies.unconditional_module_vars().iter().cloned().collect();
+    let module_var_scopes = module_bodies.module_var_scopes();
 
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
@@ -986,7 +985,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
-            &module_var_names,
+            module_bodies.method_env_scope(local_id),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1010,7 +1010,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
-            &module_var_names,
+            crate::common_module_ref::EnvScope::all(),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1200,7 +1201,8 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
-    module_var_names: &FxHashSet<String>,
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &[(String, crate::common_module_ref::EnvScope)],
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -1221,8 +1223,11 @@ fn extract_from_body(
     if body.is_lowering_incomplete() {
         *binds_computed_callback = true;
     }
-    let common_bindings =
-        crate::common_module_ref::CommonModuleBindings::for_body(body, module_var_names);
+    let common_bindings = crate::common_module_ref::CommonModuleBindings::for_body(
+        body,
+        method_env,
+        module_var_scopes,
+    );
     let mut alias_resolver = None;
     let mut resolver_initialized = false;
     let mut dynamic_candidates = Vec::new();
@@ -3630,6 +3635,7 @@ mod tests {
         for src in [
             "Procedure Caller()\n    Common = CommonClient.CommonModule(\"Warehouse\");\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
             "Var Common;\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\nCommon = Warehouse;\n",
+            "#If Server Then\nVar CommonUse;\n#EndIf\nProcedure Run()\n#If Server Then\n    M = CommonUse.CommonModule(\"Utilities\");\n    M.Save();\n#EndIf\nEndProcedure\n#If Server Then\nCommonUse = Warehouse;\n#EndIf\n",
             "Procedure Run()\n    Common[0] = 1;\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
         ] {
             let summary = parse_and_extract(src);
@@ -3646,8 +3652,52 @@ mod tests {
     }
 
     #[test]
-    fn preproc_branch_binding_does_not_leak_to_else_branch() {
+    fn conditional_module_var_in_disjoint_env_does_not_shadow_owner() {
         let summary = parse_and_extract(
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+            )),
+            "disjoint conditional module var must not shadow server owner: {:?}",
+            summary.call_edges
+        );
+    }
+
+    #[test]
+    fn module_var_lhs_still_binds_when_owner_is_unshadowed() {
+        let summary = parse_and_extract(
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+            )),
+            "unshadowed owner must still bind module-var receiver: {:?}",
+            summary.call_edges
+        );
+    }
+
+    #[test]
+    fn preproc_branch_binding_covers_separate_and_exhaustive_blocks_without_leaking() {
+        let leak = parse_and_extract(
             "Procedure Run()\n\
              #If Server Then\n\
                  Files = Common.CommonModule(\"Audit\");\n\
@@ -3658,22 +3708,62 @@ mod tests {
              EndProcedure\n",
         );
         assert!(
-            summary.call_edges.iter().any(|e| matches!(
+            leak.call_edges.iter().any(|e| matches!(
                 &e.target,
                 CallTarget::QualifiedModule { module_name, method_name }
                     if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
             )),
             "server branch should bind Files.Log to Audit.Log: {:?}",
-            summary.call_edges
+            leak.call_edges
         );
         assert!(
-            summary.call_edges.iter().any(|e| matches!(
+            leak.call_edges.iter().any(|e| matches!(
                 &e.target,
                 CallTarget::QualifiedModule { module_name, method_name }
                     if module_name.as_str() == "Files" && method_name.as_str() == "Save"
             )),
             "else branch must keep direct Files.Save call: {:?}",
-            summary.call_edges
+            leak.call_edges
+        );
+
+        let separate = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+             #EndIf\n\
+             #If Server Then\n\
+                 Files.Log();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            separate.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "matching separate #If blocks must preserve Audit.Log: {:?}",
+            separate.call_edges
+        );
+
+        let exhaustive = parse_and_extract(
+            "Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Иначе\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            exhaustive.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+            )),
+            "exhaustive #Если/#Иначе must bind post-directive call: {:?}",
+            exhaustive.call_edges
         );
     }
 

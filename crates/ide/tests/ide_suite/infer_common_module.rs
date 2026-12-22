@@ -182,6 +182,69 @@ fn documented_return_type_is_not_overridden_by_accessor_narrowing() {
 }
 
 #[test]
+fn explicitly_documented_undefined_return_is_preserved() {
+    let fixture = r#"
+//- /CommonModules/Common/Ext/Module.bsl
+// Returns:
+//   Undefined - disabled.
+Function CommonModule(Name) Export
+    Return Undefined;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure A() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Common.CommonModule("FirstModule");
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    let ty = var_ty(&db, file_id, "m");
+    assert!(
+        matches!(db.lookup_type(ty), TypeKind::Undefined),
+        "explicitly documented Undefined return must be preserved, got {:?}",
+        db.lookup_type(ty)
+    );
+}
+
+#[test]
+fn torn_preprocessor_call_is_not_narrowed_in_hir_ty() {
+    let fixture = r#"
+//- /CommonModules/Common/Ext/Module.bsl
+Function CommonModule(Name) Export
+    Return Name;
+EndFunction
+
+//- /CommonModules/FirstModule/Ext/Module.bsl
+Procedure A() Export
+EndProcedure
+
+//- /CommonModules/SecondModule/Ext/Module.bsl
+Procedure B() Export
+EndProcedure
+
+//- /test.bsl
+Procedure Test()
+    M = Common.CommonModule(
+#If Server Then
+        "FirstModule"
+#Else
+        "SecondModule"
+#EndIf
+    );
+EndProcedure
+"#;
+    let (db, file_id) = setup(fixture);
+    assert!(
+        !var_ty_opt(&db, file_id, "m")
+            .is_some_and(|t| matches!(db.lookup_type(t), TypeKind::CommonModule(_))),
+        "torn preprocessor call must not narrow to one branch's CommonModule"
+    );
+}
+
+#[test]
 fn literal_case_canonicalises_to_declared_module_name() {
     let fixture = format!(
         "{RECEIVER}\n//- /test.bsl\n\

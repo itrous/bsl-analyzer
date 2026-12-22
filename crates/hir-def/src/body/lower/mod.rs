@@ -3,7 +3,7 @@ mod diagnostics;
 mod expr;
 
 mod platform_helpers;
-mod preproc;
+pub(crate) mod preproc;
 mod query_fragment;
 mod stmt;
 mod utils;
