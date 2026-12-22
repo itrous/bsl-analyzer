@@ -364,9 +364,14 @@ fn content_free_rescan_keeps_the_published_index() {
 
 #[test]
 fn unreadable_request_retry_keeps_an_unchanged_publication() {
-    with_saved_module(None, |_, session, _, path| {
+    with_saved_module(None, |_, session, pool, path| {
         let view = session.diagnostics().worktree.as_ref().unwrap();
-        fs::write(path, [0xff]).unwrap();
+        // Writes through a link in an unwatched directory raise no event: otherwise the
+        // watcher may start its own rebuild before the retry looks at the file.
+        let unwatched = stdx::test_temp::tempdir().unwrap();
+        let link = unwatched.path().join("Module.bsl");
+        fs::hard_link(path, &link).unwrap();
+        fs::write(&link, [0xff]).unwrap();
         view.notify(path);
         wait(
             || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1),
@@ -383,8 +388,11 @@ fn unreadable_request_retry_keeps_an_unchanged_publication() {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, index.as_ref().unwrap())));
         drop(published);
-        fs::write(path, "Procedure Fixed()\nEndProcedure\n").unwrap();
+        // Hold publication permits so periodic reconcile cannot publish before retry_unread runs.
+        let busy = [pool.acquire(|| false).unwrap(), pool.acquire(|| false).unwrap()];
+        fs::write(&link, "Procedure Fixed()\nEndProcedure\n").unwrap();
         assert!(view.retry_unread(path));
+        drop(busy);
         wait(
             || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 0),
         );
