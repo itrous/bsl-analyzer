@@ -248,19 +248,7 @@ fn scan_stats_in_scope(
 ) -> (Vec<FileStat>, super::universe::ScanVerdict, HashMap<String, String>) {
     let set = SourceSet::scan_in_scope(roots, excluded, user_excluded);
     let scan = super::universe::file_stats_with_content_errors(&set, roots);
-    let metadata_targets = set
-        .files
-        .iter()
-        .filter(|file| {
-            file.walked != file.canonical && project_model::is_metadata_path(&file.walked)
-        })
-        .map(|file| {
-            (
-                file.walked.to_string_lossy().into_owned(),
-                file.canonical.to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
+    let metadata_targets = super::universe::metadata_targets(&set);
     (
         scan.stats,
         super::universe::ScanVerdict::of(&set).with_content_unreadable(scan.content_unreadable),

@@ -133,19 +133,7 @@ impl ScannedUniverse {
             file_stats_with_content_errors(&set, roots);
         let walked_by_canonical =
             stats.iter().map(|stat| (stat.canonical.clone(), stat.walked.clone())).collect();
-        let metadata_targets = set
-            .files
-            .iter()
-            .filter(|file| {
-                file.walked != file.canonical && project_model::is_metadata_path(&file.walked)
-            })
-            .map(|file| {
-                (
-                    file.walked.to_string_lossy().into_owned(),
-                    file.canonical.to_string_lossy().into_owned(),
-                )
-            })
-            .collect();
+        let metadata_targets = metadata_targets(&set);
         // The content pass is part of the same walk's authority. A listed
         // file that could not be hashed must keep the snapshot dirty; it is
         // never equivalent to an empty or deleted input.
@@ -216,6 +204,26 @@ impl ScannedUniverse {
         let walked = self.walked_path_for(canonical)?;
         roots.root_of(walked, canonical)
     }
+}
+
+/// Whether `walked` and `canonical` represent a real symlinked metadata alias rather
+/// than a Windows verbatim/plain spelling difference for the same path.
+pub(super) fn is_metadata_alias(walked: &Path, canonical: &Path) -> bool {
+    project_model::is_metadata_path(walked)
+        && !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, canonical)
+}
+
+pub(super) fn metadata_targets(set: &SourceSet) -> HashMap<String, String> {
+    set.files
+        .iter()
+        .filter(|file| is_metadata_alias(&file.walked, &file.canonical))
+        .map(|file| {
+            (
+                file.walked.to_string_lossy().into_owned(),
+                file.canonical.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// The `.bsl` universe in enumeration shape: canonical paths with stable
@@ -813,5 +821,29 @@ mod tests {
             !actual.stats.iter().any(|stat| stat.walked == link),
             "the second spelling is dropped"
         );
+    }
+
+    #[test]
+    fn metadata_alias_ignores_only_windows_verbatim_prefix() {
+        assert!(!is_metadata_alias(
+            Path::new(r"C:\cf\Catalogs\X.xml"),
+            Path::new(r"\\?\C:\cf\Catalogs\X.xml"),
+        ));
+        assert!(!is_metadata_alias(
+            Path::new(r"\\srv\share\cf\Catalogs\X.xml"),
+            Path::new(r"\\?\UNC\srv\share\cf\Catalogs\X.xml"),
+        ));
+        assert!(is_metadata_alias(
+            Path::new(r"C:\cf\Catalogs\Link.xml"),
+            Path::new(r"\\?\C:\cf\Real\Target.xml"),
+        ));
+        assert!(is_metadata_alias(
+            Path::new(r"C:\w\cf\CommonTemplates\T.xml"),
+            Path::new(r"\\?\C:\w\CF\CommonTemplates\T.xml"),
+        ));
+        assert!(!is_metadata_alias(
+            Path::new(r"C:\cf\CommonModules\A\Ext\Module.bsl"),
+            Path::new(r"\\?\C:\cf\Real\Module.bsl"),
+        ));
     }
 }

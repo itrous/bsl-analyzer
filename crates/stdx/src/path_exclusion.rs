@@ -622,6 +622,111 @@ pub fn simplify_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WinRoot<'a> {
+    Drive(u8),
+    Unc(&'a str, &'a str),
+}
+
+impl WinRoot<'_> {
+    fn equivalent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Drive(a), Self::Drive(b)) => a == b,
+            (Self::Unc(s1, sh1), Self::Unc(s2, sh2)) => {
+                s1.eq_ignore_ascii_case(s2) && sh1.eq_ignore_ascii_case(sh2)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn parse_windows_path(s: &str) -> Option<(WinRoot<'_>, Vec<&str>, bool)> {
+    if s.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        let mut segments = s[8..].split('\\');
+        let server = segments.next().filter(|seg| !seg.is_empty())?;
+        let share = segments.next().filter(|seg| !seg.is_empty())?;
+        let tail = collect_verbatim_tail(segments)?;
+        return Some((WinRoot::Unc(server, share), tail, true));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        let after_root = &rest[3..];
+        let tail = if after_root.is_empty() {
+            Vec::new()
+        } else {
+            collect_verbatim_tail(after_root.split('\\'))?
+        };
+        return Some((WinRoot::Drive(bytes[0].to_ascii_uppercase()), tail, true));
+    }
+    if s.starts_with(r"\\.\") || s.starts_with("//./") || s.starts_with("//?/") {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+        let mut segments = rest.split(['\\', '/']);
+        let server =
+            segments.next().filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?;
+        let share = segments.next().filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?;
+        let tail = segments.filter(|seg| !seg.is_empty() && *seg != ".").collect();
+        return Some((WinRoot::Unc(server, share), tail, false));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let tail = s[3..].split(['\\', '/']).filter(|seg| !seg.is_empty() && *seg != ".").collect();
+        return Some((WinRoot::Drive(bytes[0].to_ascii_uppercase()), tail, false));
+    }
+    None
+}
+
+fn collect_verbatim_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> Option<Vec<&'a str>> {
+    let mut parts = Vec::new();
+    while let Some(seg) = segments.next() {
+        if seg.is_empty() {
+            // Allow a single trailing separator (e.g. `\\?\C:\cf\`), reject interior empty segments.
+            if segments.next().is_some() {
+                return None;
+            }
+            break;
+        }
+        parts.push(seg);
+    }
+    Some(parts)
+}
+
+/// Whether `left` and `right` spell the same path, ignoring only the Windows verbatim
+/// prefix difference (`C:\...` <-> `\\?\C:\...`, `\\server\share\...` <->
+/// `\\?\UNC\server\share\...`). Purely lexical: compares path components verbatim (no
+/// case folding on file/directory names, no `..` folding, no disk access, unknown device
+/// prefixes untouched).
+pub fn same_path_ignoring_windows_verbatim(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left_str), Some(right_str)) = (left.to_str(), right.to_str()) else {
+        return false;
+    };
+    let (
+        Some((left_root, left_parts, left_verbatim)),
+        Some((right_root, right_parts, right_verbatim)),
+    ) = (parse_windows_path(left_str), parse_windows_path(right_str))
+    else {
+        return false;
+    };
+    (left_verbatim || right_verbatim)
+        && left_root.equivalent(&right_root)
+        && left_parts == right_parts
+}
+
 /// Whether `path` is `prefix` or lies beneath it, compared by whole components. On
 /// Windows the file system ignores case, so the comparison does too.
 fn is_within(path: &Path, prefix: &Path) -> bool {
@@ -910,5 +1015,59 @@ mod tests {
         assert!(!excluded.is_excluded(&base.join("kept/Module.bsl")));
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn same_path_ignoring_windows_verbatim_matches_only_prefix_spelling() {
+        assert!(same_path_ignoring_windows_verbatim(
+            Path::new(r"C:\cf\Catalogs\X.xml"),
+            Path::new(r"\\?\C:\cf\Catalogs\X.xml"),
+        ));
+        assert!(same_path_ignoring_windows_verbatim(
+            Path::new("c:/cf/./Catalogs/X.xml"),
+            Path::new(r"\\?\C:\cf\Catalogs\X.xml"),
+        ));
+        assert!(same_path_ignoring_windows_verbatim(
+            Path::new(r"\\srv\share\cf\X.xml"),
+            Path::new(r"\\?\UNC\SRV\Share\cf\X.xml"),
+        ));
+        assert!(same_path_ignoring_windows_verbatim(
+            Path::new(r"\\srv\share\cf\X.xml"),
+            Path::new(r"\\?\unc\srv\share\cf\X.xml"),
+        ));
+        assert!(same_path_ignoring_windows_verbatim(
+            Path::new("/a/b/X.xml"),
+            Path::new("/a/b/X.xml")
+        ));
+
+        // Different component case, different drive/share, `..`, verbatim `.`, device prefix.
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"C:\w\cf\T.xml"),
+            Path::new(r"\\?\C:\w\CF\T.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"D:\cf\X.xml"),
+            Path::new(r"\\?\C:\cf\X.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"\\srv\other\cf\X.xml"),
+            Path::new(r"\\?\UNC\srv\share\cf\X.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"C:\cf\..\other\X.xml"),
+            Path::new(r"\\?\C:\other\X.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"\\?\C:\cf\.\X.xml"),
+            Path::new(r"C:\cf\X.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"\\.\C:\cf\X.xml"),
+            Path::new(r"\\?\C:\cf\X.xml"),
+        ));
+        assert!(!same_path_ignoring_windows_verbatim(
+            Path::new(r"\\?\Volume{1}\cf\X.xml"),
+            Path::new(r"C:\cf\X.xml"),
+        ));
     }
 }
