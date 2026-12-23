@@ -529,14 +529,17 @@ pub(super) fn preprocessor_delete(p: &mut Parser) {
 pub(super) fn preprocessor_insert(p: &mut Parser) {
     let m = p.start();
     p.bump();
+    let body_start = p.token_pos();
 
     while !p.at_end() && !p.at(T![PreEndInsert]) {
         p.check_iteration_limit();
         p.bump();
     }
 
-    p.eat(T![PreEndInsert]);
-    p.mark_torn_tail_pos();
+    p.update_unterminated_from_opaque_body(body_start);
+    if p.eat(T![PreEndInsert]) {
+        p.mark_torn_tail_pos();
+    }
     m.complete(p, NodeKind::PreInsertDir);
 }
 
