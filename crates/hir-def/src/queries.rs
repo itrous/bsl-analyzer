@@ -751,6 +751,7 @@ pub fn module_call_summary_query<'db>(
         item_tree,
         module_bodies,
         form_handlers,
+        Some(&module_metadata),
         &mut || db.unwind_if_revision_cancelled(),
     ))
 }
@@ -1601,7 +1602,9 @@ pub fn method_outbound_facts(
             b.creates,
         ))
     });
-    manager_refs.dedup();
+    let mut seen_managers = FxHashSet::default();
+    manager_refs
+        .retain(|m| seen_managers.insert((m.mdo_type, m.object_name.fold_lower(), m.creates)));
     query_reads.sort_by(|a, b| (a.0.english_name(), &a.1).cmp(&(b.0.english_name(), &b.1)));
     query_attr_reads
         .sort_by(|a, b| (a.0.english_name(), &a.1, &a.2).cmp(&(b.0.english_name(), &b.1, &b.2)));

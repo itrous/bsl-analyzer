@@ -495,7 +495,8 @@ impl Analysis {
             reads.push(format!("{}.{}.{}", ty.russian_name(), obj, attr));
         }
         reads.sort();
-        reads.dedup();
+        let mut seen_reads = FxHashSet::default();
+        reads.retain(|r| seen_reads.insert(r.fold_lower()));
 
         Some(GraphContext {
             dispatch: dispatch_labels(facts.dispatch),
@@ -4525,6 +4526,28 @@ mod tests {
         assert_eq!(
             edges,
             [(Some("method/common/Приоритеты/Обычный"), "manager_access", "inferred")]
+        );
+    }
+
+    #[test]
+    fn graph_context_ignores_missing_manager_field_and_dedups_case_variants() {
+        let a = workspace(&[(
+            "/src/CommonModules/Тест/Ext/Module.bsl",
+            "Процедура П()\n\
+             Х = Справочники.;\n\
+             КонецПроцедуры\n\
+             Процедура ДвеФормы()\n\
+             Х = Справочники.Склады.НайтиПоКоду(\"1\");\n\
+             М = Справочники.склады;\n\
+             КонецПроцедуры",
+        )]);
+        assert!(
+            a.graph_context_for_method(FileId(0), "П").unwrap().reads.is_empty(),
+            "trailing dot must not fabricate a `<missing>` metadata read"
+        );
+        assert_eq!(
+            a.graph_context_for_method(FileId(0), "ДвеФормы").unwrap().reads,
+            ["Справочник.Склады"]
         );
     }
 

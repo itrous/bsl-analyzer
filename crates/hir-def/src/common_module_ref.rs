@@ -806,8 +806,9 @@ fn name_shadow_env(
 }
 
 /// Those of `reads` - expressions that read a global `name` - where a binding of the same
-/// name may take over in some environment compiling the read. A binding in a `#Если` branch
-/// that never compiles together with the read does not count.
+/// name may take over in some environment compiling the read, or where the read lies in a
+/// dead `#Если` branch (`scope.env.is_dead()`) that compiles in no environment at all.
+/// A binding in a `#Если` branch that never compiles together with a live read does not count.
 pub(crate) fn shadowed_reads<'a>(
     body: &Body,
     method_env: EnvScope,
@@ -828,6 +829,9 @@ pub(crate) fn shadowed_reads<'a>(
             let scope = enclosing_stmts[expr.into_raw().into_u32() as usize]
                 .and_then(|stmt| stmt_scopes.get::<StmtIdx>(&stmt.to_idx()))
                 .unwrap_or(&base_scope);
+            if scope.env.is_dead() {
+                return true;
+            }
             let shadowed =
                 name_shadow_env(name, scope, &param_shadows, module_var_scopes, &local_shadows);
             !shadowed.intersect(scope.env).is_dead()

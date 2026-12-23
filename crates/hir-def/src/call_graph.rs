@@ -934,6 +934,7 @@ pub fn extract_call_summary(
         item_tree,
         module_bodies,
         form_event_handlers,
+        None,
         &mut || {},
     )
 }
@@ -942,6 +943,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
     item_tree: &ItemTree,
     module_bodies: &ModuleBodies,
     form_event_handlers: &[bsl_metadata::FormEventHandler],
+    module_metadata: Option<&crate::ModuleMetadata>,
     cancel: &mut dyn FnMut(),
 ) -> ModuleCallSummary {
     // Method enumeration is the cheap, body-free part — share it with the graph
@@ -977,6 +979,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut binds_computed_callback = false;
 
     let module_var_scopes = module_bodies.module_var_scopes();
+    let manager_module_scopes =
+        merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
 
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
@@ -1007,7 +1011,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             module_bodies.method_env_scope(local_id),
-            module_var_scopes,
+            &manager_module_scopes,
             &mut call_edges,
         );
     }
@@ -1040,7 +1044,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             crate::common_module_ref::EnvScope::all(),
-            module_var_scopes,
+            &manager_module_scopes,
             &mut call_edges,
         );
     }
@@ -2901,14 +2905,88 @@ fn extract_set_action_reg(
     Some(SetActionReg { caller, handler_name: Name::new(&handler_name), range })
 }
 
+/// Module-level variable scopes extended with manager-collection names owned by the
+/// module's own surface (local methods in their `#Если` scope, form attributes, or
+/// implicit object/value-manager members). Borrows `module_var_scopes` with zero
+/// allocation in the common case where no member shares a manager-collection name.
+fn merge_implicit_manager_shadows<'a>(
+    module_var_scopes: &'a FxHashMap<NormName, crate::common_module_ref::EnvScope>,
+    local_methods: &[MethodSummary],
+    module_bodies: &ModuleBodies,
+    module_metadata: Option<&crate::ModuleMetadata>,
+) -> std::borrow::Cow<'a, FxHashMap<NormName, crate::common_module_ref::EnvScope>> {
+    use crate::common_module_ref::EnvScope;
+
+    let mut merged = std::borrow::Cow::Borrowed(module_var_scopes);
+    let mut record = |name: &str, env: EnvScope| {
+        if ManagerType::from_name(name).is_some() {
+            merged
+                .to_mut()
+                .entry(NormName::intern(name))
+                .and_modify(|e| *e = e.union(env))
+                .or_insert(env);
+        }
+    };
+    for method in local_methods {
+        record(method.name.as_str(), module_bodies.method_env_scope(method.local_id));
+    }
+    let Some(meta) = module_metadata else {
+        return merged;
+    };
+    let record_mdo = |mdo: &bsl_metadata::MetadataObject,
+                      record: &mut dyn FnMut(&str, EnvScope)| {
+        for attr in &mdo.attributes {
+            record(&attr.name, EnvScope::all());
+        }
+        for ts in &mdo.tabular_sections {
+            record(ts.name(), EnvScope::all());
+        }
+        for ca in &mdo.common_attributes {
+            record(&ca.name, EnvScope::all());
+        }
+        for sep in &mdo.independent_separators {
+            record(&sep.name, EnvScope::all());
+        }
+    };
+    match meta.module_type {
+        bsl_metadata::ModuleType::FormModule => {
+            if let Some(form) = &meta.form {
+                for attr in &form.attributes {
+                    record(&attr.name, EnvScope::all());
+                }
+                if form.is_ordinary() {
+                    if let Some(mdo) = &meta.mdo {
+                        record_mdo(mdo, &mut record);
+                    }
+                }
+            }
+        }
+        bsl_metadata::ModuleType::ObjectModule => {
+            if let Some(mdo) = &meta.mdo {
+                record_mdo(mdo, &mut record);
+            }
+        }
+        bsl_metadata::ModuleType::ValueManagerModule => {
+            if let Some(mdo) = &meta.mdo {
+                for sep in &mdo.independent_separators {
+                    record(&sep.name, EnvScope::all());
+                }
+            }
+        }
+        _ => {}
+    }
+    merged
+}
+
 /// References to a metadata object through its manager that call no manager method:
 /// `Менеджер = Справочники.X`, `Перечисления.X.Значение`.
 ///
 /// A called chain is skipped: `Справочники.X.Метод()` already has its edge from
 /// [`field_callee_to_edge`], and in `Справочники.ТипВсеСсылки()` the segment after the
 /// collection is a method, not an object. So is a collection name the module or the body
-/// binds itself: `Документы.Основание` on a parameter reads that value's own property.
-/// A binding in a `#Если` branch that never compiles together with the reference is not such.
+/// binds itself: `Документы.Основание` on a parameter or form/object attribute reads that
+/// value's own property. A binding in a `#Если` branch that never compiles together with
+/// the reference is not such.
 fn collect_bare_manager_refs(
     body: &Body,
     source_map: crate::body::SourceMapAt<'_>,
@@ -2920,6 +2998,9 @@ fn collect_bare_manager_refs(
     let mut refs = Vec::new();
     for (expr_id, expr) in body.exprs_iter() {
         let Expr::Field { base, field } = expr else { continue };
+        if field.is_missing() {
+            continue;
+        }
         let Expr::Path(collection) = body.expr_idx(*base) else { continue };
         if let Some(manager_type) = ManagerType::from_name(collection.as_str()) {
             refs.push((expr_id, collection, manager_type, field));
@@ -3598,7 +3679,7 @@ mod tests {
         let parse = parser::parse(code);
         let item_tree = ItemTree::from_parse(&parse);
         let module_bodies = ModuleBodies::from_parse(&parse);
-        extract_call_summary_with_cancellation(&item_tree, &module_bodies, handlers, cancel)
+        extract_call_summary_with_cancellation(&item_tree, &module_bodies, handlers, None, cancel)
     }
 
     #[test]
@@ -5336,6 +5417,112 @@ EndProcedure
         ] {
             assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
         }
+    }
+
+    #[test]
+    fn incomplete_and_dead_branch_manager_refs_yield_no_access_edge() {
+        for code in [
+            // Trailing dot mid-edit produces `Name::missing()`, not a metadata object.
+            "Процедура Тест()\n    А = Справочники.;\nКонецПроцедуры\n",
+            // Dead preprocessor branch must not drop parameter shadowing.
+            "Процедура Тест(Документы)\n\
+             #Если Сервер И Не Сервер Тогда\n\
+                 Х = Документы.Основание;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Процедура Тест(Документы)\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+        ] {
+            assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn form_and_object_attributes_shadow_bare_manager_refs() {
+        let code =
+            "Процедура Тест()\n    Х = Перечисления.ВидыТочекМаршрута.Действие;\nКонецПроцедуры\n";
+        let parse = parser::parse(code);
+        let item_tree = ItemTree::from_parse(&parse);
+        let module_bodies = ModuleBodies::from_parse(&parse);
+
+        let mut form = bsl_metadata::Form::new(
+            "ФормаЭлемента".into(),
+            bsl_metadata::FormType::Managed,
+            Default::default(),
+        );
+        form.attributes.push(bsl_metadata::FormAttribute::new(
+            "Перечисления",
+            bsl_metadata::AttributeType::Unknown,
+        ));
+        let form_meta = crate::ModuleMetadata {
+            form: Some(std::sync::Arc::new(form)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::FormModule)
+        };
+        let summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&form_meta),
+            &mut || {},
+        );
+        assert!(
+            !summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "form attribute must shadow bare manager ref: {:?}",
+            summary.call_edges
+        );
+
+        let mut mdo = bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Catalog, "Товары");
+        mdo.attributes.push(bsl_metadata::Attribute {
+            name: "Перечисления".into(),
+            name_en: None,
+            attr_type: bsl_metadata::AttributeType::Unknown,
+        });
+        let obj_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(mdo.clone())),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ObjectModule)
+        };
+        let obj_summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&obj_meta),
+            &mut || {},
+        );
+        assert!(
+            !obj_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "object attribute must shadow bare manager ref in ObjectModule"
+        );
+
+        // In ManagerModule, the object's own attributes are NOT bare members.
+        let mgr_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(mdo)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ManagerModule)
+        };
+        let mgr_summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&mgr_meta),
+            &mut || {},
+        );
+        assert!(
+            mgr_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "object attribute must NOT shadow bare manager ref in ManagerModule"
+        );
     }
 
     #[test]

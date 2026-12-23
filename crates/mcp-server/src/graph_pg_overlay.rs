@@ -883,17 +883,46 @@ fn path_is_bsl(path: &str) -> bool {
     bsl_conventions::str_has_extension(path, bsl_conventions::BSL_EXTENSION)
 }
 
+/// Validates snapshot-level invariants before querying PostgreSQL files.
+/// Returns `Some(reason)` when the caller must fall back to a local SQLite build.
+fn check_snapshot_compatibility(
+    snapshot: &GraphSnapshotRecord,
+    expected_fp: GraphFp,
+) -> Option<String> {
+    if snapshot.schema_version != crate::graph_db::SCHEMA_VERSION {
+        return Some(format!(
+            "schema_version differs from PG baseline (local={} vs pg={})",
+            crate::graph_db::SCHEMA_VERSION,
+            snapshot.schema_version
+        ));
+    }
+    if snapshot.topology_fp != expected_fp.topology {
+        return Some(format!(
+            "topology_fp differs from PG baseline (local={} vs pg={})",
+            expected_fp.topology, snapshot.topology_fp
+        ));
+    }
+    if snapshot.platform_help_fp != expected_fp.platform_help {
+        return Some(format!(
+            "platform_help_fp differs from PG baseline (local={} vs pg={})",
+            expected_fp.platform_help, snapshot.platform_help_fp
+        ));
+    }
+    None
+}
+
 /// Build a local overlay for `workspace_root` on top of the selected PostgreSQL baseline
 /// `snapshot`.
 ///
-/// - Clean checkout (`0` changed files, matching `topology_fp` & `platform_help_fp`): returns
-///   `PgOverlayOutcome::Ready(PgGraphOverlay::empty())` with zero Salsa work.
+/// - Clean checkout (`0` changed files, matching `schema_version`, `topology_fp` &
+///   `platform_help_fp`): returns `PgOverlayOutcome::Ready(PgGraphOverlay::empty())` with
+///   zero Salsa work.
 /// - Dirty `.bsl` files only (body edits, signature edits, added/deleted `.bsl` modules):
 ///   computes `sig_hash` deltas, queries PG `affected_callers` (`graph_edges` +
 ///   `graph_unresolved_calls`), reprojects `changed_files ∪ affected_callers` via
 ///   `ide::reproject_changed_modules`, and returns an exact `PgGraphOverlay`.
-/// - Structural `.xml` metadata drift, topology/platform-help mismatch, collisions, unread
-///   barriers, form-module add/delete, or excessive dirty file counts safely return
+/// - Structural `.xml` metadata drift, schema/topology/platform-help mismatch, collisions,
+///   unread barriers, form-module add/delete, or excessive dirty file counts safely return
 ///   `PgOverlayOutcome::Fallback(reason)` so the caller falls back to a local SQLite build.
 pub(crate) fn build_pg_graph_overlay(
     adapter: &PostgresGraphBaselineAdapter,
@@ -909,17 +938,8 @@ pub(crate) fn build_pg_graph_overlay(
     let Some(roots) = project.search_roots.as_ref() else {
         return Ok(PgOverlayOutcome::Fallback("missing portable workspace roots".to_owned()));
     };
-    if snapshot.topology_fp != expected_fp.topology {
-        return Ok(PgOverlayOutcome::Fallback(format!(
-            "topology_fp differs from PG baseline (local={} vs pg={})",
-            expected_fp.topology, snapshot.topology_fp
-        )));
-    }
-    if snapshot.platform_help_fp != expected_fp.platform_help {
-        return Ok(PgOverlayOutcome::Fallback(format!(
-            "platform_help_fp differs from PG baseline (local={} vs pg={})",
-            expected_fp.platform_help, snapshot.platform_help_fp
-        )));
+    if let Some(reason) = check_snapshot_compatibility(snapshot, expected_fp) {
+        return Ok(PgOverlayOutcome::Fallback(reason));
     }
 
     let pg_files_list = adapter
@@ -1574,6 +1594,38 @@ mod tests {
         assert_eq!(overlay.in_degree_delta.get("method/CommonModule/A/OldTarget"), Some(&-1));
         assert_eq!(overlay.in_degree_delta.get("method/CommonModule/A/NewTarget"), Some(&1));
         assert_eq!(overlay.in_degree_delta.get("method/CommonModule/B/Extra"), Some(&1));
+    }
+
+    #[test]
+    fn pg_snapshot_compatibility_rejects_mismatched_schema_version() {
+        let fp = GraphFp { files: 1, topology: 42, platform_help: 99 };
+        let mut snapshot = GraphSnapshotRecord {
+            snapshot_id: "graph:test:v1".to_owned(),
+            schema_version: crate::graph_db::SCHEMA_VERSION,
+            branch: None,
+            commit_sha: None,
+            parent_snapshot_id: None,
+            fingerprint: fp.files,
+            topology_fp: fp.topology,
+            platform_help_fp: fp.platform_help,
+            file_count: 1,
+            node_count: 1,
+            edge_count: 0,
+            casing_variants: Vec::new(),
+            unread_paths_json: "[]".to_owned(),
+            created_at: String::new(),
+        };
+        assert!(check_snapshot_compatibility(&snapshot, fp).is_none());
+
+        snapshot.schema_version = crate::graph_db::SCHEMA_VERSION - 1;
+        let reason = check_snapshot_compatibility(&snapshot, fp)
+            .expect("older PG schema_version must fall back");
+        assert!(reason.contains("schema_version"), "unexpected reason: {reason}");
+
+        snapshot.schema_version = crate::graph_db::SCHEMA_VERSION + 1;
+        let reason = check_snapshot_compatibility(&snapshot, fp)
+            .expect("newer PG schema_version must fall back");
+        assert!(reason.contains("schema_version"), "unexpected reason: {reason}");
     }
 
     fn write_test_module(root: &Path, name: &str, body: &str) {
