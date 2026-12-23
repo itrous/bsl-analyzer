@@ -290,6 +290,7 @@ pub fn module_call_summary_effective<'db>(
         &item_tree,
         &bodies,
         form_handlers,
+        Some(&metadata),
         &mut || db.unwind_if_revision_cancelled(),
     ))
 }

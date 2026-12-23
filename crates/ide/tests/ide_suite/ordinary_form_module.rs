@@ -234,3 +234,84 @@ fn ordinary_form_attributes_keep_application_value_types() {
     let unknown = inferred.var_types.get("в").copied().unwrap_or_else(|| db.unknown());
     assert_eq!(unknown, db.unknown());
 }
+
+#[test]
+fn ordinary_form_main_object_attribute_shadows_bare_manager_ref() {
+    use hir::ConfigsDatabase;
+
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::copy(
+        designer_fixture_path().join("Configuration.xml"),
+        root.join("Configuration.xml"),
+    )
+    .unwrap();
+    let catalog_dir = root.join("Catalogs");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    let catalog_xml =
+        std::fs::read_to_string(designer_fixture_path().join("Catalogs/Справочник1.xml"))
+            .unwrap()
+            .replace("<Name>Реквизит1</Name>", "<Name>Документы</Name>");
+    std::fs::write(catalog_dir.join("Справочник1.xml"), catalog_xml).unwrap();
+    let form_dir = root.join("Catalogs/Справочник1/Forms/ФормаОбычная/Ext/Form");
+    std::fs::create_dir_all(&form_dir).unwrap();
+    let descriptor = designer_fixture_path().join("Catalogs/Справочник1/Forms/ФормаОбычная.xml");
+    std::fs::copy(descriptor, form_dir.parent().unwrap().parent().unwrap().with_extension("xml"))
+        .unwrap();
+    std::fs::write(
+        form_dir.join("Form.json"),
+        r#"{"schema":2,"attributes":[
+        {"name":"Основной","is_main":true,
+         "attr_type":{"Ref":{"mdo_type":"Catalog","name":"Справочник1"}}}
+    ]}"#,
+    )
+    .unwrap();
+
+    let file_id = FileId(0);
+    let mut file_set = FileSet::default();
+    file_set.insert(file_id, VfsPath::from(form_dir.join("Module.bsl")));
+    let mut db = RootDatabaseImpl::new();
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(
+        file_id,
+        "Процедура Тест()\n    Х = Документы.Контрагент;\nКонецПроцедуры\n\
+         Процедура АнглИмя()\n    У = Documents.Документ1;\nКонецПроцедуры\n",
+    );
+    db.set_all_config_paths(vec![(None, root.to_path_buf())], None);
+    assert!(db.module_metadata(ModuleId::new(file_id)).is_ordinary_form_module());
+    let resolved = db
+        .resolve_metadata_object(file_id, bsl_metadata::MdoType::Catalog, "Справочник1")
+        .expect("catalog metadata resolves");
+    assert!(
+        resolved.attributes.iter().any(|a| a.name == "Документы"),
+        "expected Документы attribute in {:?}",
+        resolved.attributes
+    );
+
+    let analysis = ide::Analysis::from_database(db);
+    assert!(
+        analysis.graph_context_for_method(file_id, "Тест").unwrap().reads.is_empty(),
+        "ordinary form main-object attribute must shadow bare manager ref in graph_context"
+    );
+    assert_eq!(
+        analysis.graph_context_for_method(file_id, "АнглИмя").unwrap().reads,
+        ["Документ.Документ1"],
+        "Russian attribute Документы without name_en must not shadow English Documents"
+    );
+    let params = ide::NeighborsParams {
+        id: "mdo/Document/Контрагент",
+        dir: ide::Direction::In,
+        depth: 1,
+        max_nodes: 50,
+        detail: ide::GraphDetail::Names,
+        provenance_filter: Vec::new(),
+        edge_kind_filter: Vec::new(),
+        call_sites: false,
+        max_call_sites: 0,
+    };
+    assert!(
+        analysis.graph_neighbors(SourceRootId(0), None, &params).is_err(),
+        "ordinary form main-object attribute must not fabricate an mdo node in workspace graph"
+    );
+}
