@@ -86,6 +86,39 @@ fn prefix(entry: &XmlDumpInfoEntry, source: &SourceIdentity) -> bool {
         })
 }
 
+/// The properties a designer dump keeps in files of their own and names after their owner.
+const EXTERNAL_PROPERTIES: [&str; 29] = [
+    "ClientApplicationInterface",
+    "CommandInterface",
+    "CommandModule",
+    "Content",
+    "ExternalConnectionModule",
+    "Flowchart",
+    "Form",
+    "Help",
+    "HomePageWorkArea",
+    "MainSectionCommandInterface",
+    "MainSectionPicture",
+    "ManagedApplicationModule",
+    "ManagerModule",
+    "MobileClientSignature",
+    "Module",
+    "ObjectModule",
+    "OrdinaryApplicationModule",
+    "Package",
+    "ParentConfigurations",
+    "Picture",
+    "Predefined",
+    "RecordSetModule",
+    "Rights",
+    "Schedule",
+    "SessionModule",
+    "Splash",
+    "Template",
+    "ValueManagerModule",
+    "WSDefinition",
+];
+
 fn attested(entry: &XmlDumpInfoEntry, source: &SourceIdentity) -> bool {
     if !prefix(entry, source) {
         return false;
@@ -103,21 +136,7 @@ fn attested(entry: &XmlDumpInfoEntry, source: &SourceIdentity) -> bool {
     // The opaque suffix is never interpreted as a slot number or a version algorithm.
     !suffix.is_empty()
         && entry.names.len() == length + 1
-        && matches!(
-            entry.names[length].text.as_str(),
-            "Module"
-                | "ObjectModule"
-                | "ManagerModule"
-                | "Form"
-                | "Help"
-                | "Template"
-                | "Predefined"
-                | "CommandInterface"
-                | "SessionModule"
-                | "OrdinaryApplicationModule"
-                | "ManagedApplicationModule"
-                | "ExternalConnectionModule"
-        )
+        && EXTERNAL_PROPERTIES.contains(&entry.names[length].text.as_str())
         && (uuid == source.uuid || source.internal_object_ids.contains(&uuid))
 }
 
