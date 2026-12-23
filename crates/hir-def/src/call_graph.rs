@@ -1006,7 +1006,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.body(),
             lower_result.source_map(),
             CallerId::Method(local_id),
-            module_bodies.module_vars(),
+            module_bodies.method_env_scope(local_id),
+            module_var_scopes,
             &mut call_edges,
         );
     }
@@ -1038,7 +1039,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.body(),
             module_code.source_map(),
             CallerId::ModuleCode,
-            module_bodies.module_vars(),
+            crate::common_module_ref::EnvScope::all(),
+            module_var_scopes,
             &mut call_edges,
         );
     }
@@ -2906,11 +2908,13 @@ fn extract_set_action_reg(
 /// [`field_callee_to_edge`], and in `Справочники.ТипВсеСсылки()` the segment after the
 /// collection is a method, not an object. So is a collection name the module or the body
 /// binds itself: `Документы.Основание` on a parameter reads that value's own property.
+/// A binding in a `#Если` branch that never compiles together with the reference is not such.
 fn collect_bare_manager_refs(
     body: &Body,
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
-    module_vars: &[crate::ModuleVarDecl],
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
 ) {
     let mut refs = Vec::new();
@@ -2933,15 +2937,19 @@ fn collect_bare_manager_refs(
             called.insert(*base);
         }
     }
-    let shadowed: FxHashSet<NormName> = body_local_names(body)
-        .map(|name| NormName::intern(name.as_str()))
-        .chain(module_vars.iter().map(|var| NormName::intern(&var.name)))
-        .collect();
+    refs.retain(|(expr_id, ..)| !called.contains(&expr_id.to_idx()));
+    if refs.is_empty() {
+        return;
+    }
+    let shadowed = crate::common_module_ref::shadowed_reads(
+        body,
+        method_env,
+        module_var_scopes,
+        refs.iter().map(|&(expr_id, collection, ..)| (expr_id, collection)),
+    );
 
-    for (expr_id, collection, manager_type, object_name) in refs {
-        if called.contains(&expr_id.to_idx())
-            || shadowed.contains(&NormName::intern(collection.as_str()))
-        {
+    for (expr_id, _, manager_type, object_name) in refs {
+        if shadowed.contains(&expr_id) {
             continue;
         }
         call_edges.push(CallEdge {
@@ -5221,10 +5229,10 @@ EndProcedure
     #[test]
     fn shadowed_or_nested_collection_name_yields_no_access_edge() {
         let code = r#"
-Перем Отчеты;
+Перем ОТЧЕТЫ;
 
-Процедура Тест(Документы)
-    Перем Задачи;
+Процедура Тест(документы)
+    Перем задачи;
     Константы = Новый Структура("Ставка", 1);
     А = Документы.Основание;
     Б = Задачи.Первая;
@@ -5235,9 +5243,99 @@ EndProcedure
     Д = Отчеты.Сводный;
     Е = Метаданные.Справочники.Склады;
     Ж = Параметры.Справочники.Склады;
+    ПланыОбмена[0] = 1;
+    И = ПланыОбмена.Филиалы;
 КонецПроцедуры
+
+К = Отчеты.Сводный;
 "#;
         assert_eq!(bare_manager_refs(code), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn shadow_in_disjoint_preproc_branch_keeps_the_access_edge() {
+        for code in [
+            // Sibling branches of one directive.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #Иначе\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Для Каждого Документы Из Список Цикл\n\
+                 КонецЦикла;\n\
+             #ИначеЕсли Сервер Тогда\n\
+                 Если Документы.Заказ = Неопределено Тогда\n\
+                 КонецЕсли;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // A condition outside the modelled environments still separates its own branches.
+            "Procedure Test()\n\
+             #If Windows Then\n\
+                 Документы = New Array;\n\
+             #Else\n\
+                 M = Документы.Заказ;\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // A module variable against a branch, a whole method and module code.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             М = Документы.Заказ;\n\
+             #КонецЕсли\n",
+        ] {
+            assert_eq!(bare_manager_refs(code), ["Документы.Заказ"], "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn shadow_in_overlapping_preproc_branch_yields_no_access_edge() {
+        for code in [
+            // Outside the directive the name is the variable in some environments.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+            // The file-mode thick client compiles `Клиент` and `Сервер` code together.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+        ] {
+            assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
+        }
     }
 
     #[test]

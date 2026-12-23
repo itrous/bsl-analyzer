@@ -375,12 +375,15 @@ impl LocalShadowSet {
     }
 }
 
+#[derive(Default)]
 struct BodyScan<'a> {
     has_preproc: bool,
     local_shadows: FxHashMap<NormName, LocalShadowSet>,
     loop_vars: FxHashSet<NormName>,
     candidates: FxHashSet<NormName>,
     assigns: Vec<(bool, &'a Name, ExprIdx, PreprocScope)>,
+    /// Scope of every statement; `None` when the caller does not ask for them.
+    stmt_scopes: Option<FxHashMap<StmtIdx, PreprocScope>>,
 }
 
 fn scan_stmts<'a>(
@@ -390,6 +393,9 @@ fn scan_stmts<'a>(
     scan: &mut BodyScan<'a>,
 ) {
     for &stmt_idx in stmts {
+        if let Some(stmt_scopes) = &mut scan.stmt_scopes {
+            stmt_scopes.insert(stmt_idx, scope.clone());
+        }
         match body.stmt_idx(stmt_idx) {
             Stmt::VarDecl { bindings } => {
                 for &binding in bindings.iter() {
@@ -774,6 +780,62 @@ impl StmtEffects {
     }
 }
 
+/// Environments where a parameter, a module-level `Перем` or a local binding that can
+/// compile together with `scope` takes over the global `name`.
+fn name_shadow_env(
+    name: &Name,
+    scope: &PreprocScope,
+    param_shadows: &FxHashSet<NormName>,
+    module_var_scopes: &FxHashMap<NormName, EnvScope>,
+    local_shadows: &FxHashMap<NormName, LocalShadowSet>,
+) -> EnvScope {
+    let key = NormName::intern(name.as_str());
+    if param_shadows.contains(&key) {
+        return scope.env;
+    }
+    let mut shadowed = EnvScope::empty();
+    if let Some(&var_env) = module_var_scopes.get(&key) {
+        if var_env.may_overlap(scope.env) {
+            shadowed = shadowed.union(var_env);
+        }
+    }
+    if let Some(local_set) = local_shadows.get(&key) {
+        shadowed = shadowed.union(local_set.shadowed_env_at(scope));
+    }
+    shadowed
+}
+
+/// Those of `reads` - expressions that read a global `name` - where a binding of the same
+/// name may take over in some environment compiling the read. A binding in a `#Если` branch
+/// that never compiles together with the read does not count.
+pub(crate) fn shadowed_reads<'a>(
+    body: &Body,
+    method_env: EnvScope,
+    module_var_scopes: &FxHashMap<NormName, EnvScope>,
+    reads: impl Iterator<Item = (ExprId, &'a Name)>,
+) -> FxHashSet<ExprId> {
+    let base_scope = PreprocScope::from_env(method_env);
+    let mut scan = BodyScan { stmt_scopes: Some(FxHashMap::default()), ..BodyScan::default() };
+    scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
+    let BodyScan { local_shadows, stmt_scopes, .. } = scan;
+    let stmt_scopes = stmt_scopes.unwrap_or_default();
+    let param_shadows: FxHashSet<NormName> =
+        body.params().map(|param| NormName::intern(body.binding(param).name.as_str())).collect();
+    let enclosing_stmts = body.build_enclosing_stmt_index();
+
+    reads
+        .filter(|&(expr, name)| {
+            let scope = enclosing_stmts[expr.into_raw().into_u32() as usize]
+                .and_then(|stmt| stmt_scopes.get::<StmtIdx>(&stmt.to_idx()))
+                .unwrap_or(&base_scope);
+            let shadowed =
+                name_shadow_env(name, scope, &param_shadows, module_var_scopes, &local_shadows);
+            !shadowed.intersect(scope.env).is_dead()
+        })
+        .map(|(expr, _)| expr)
+        .collect()
+}
+
 struct FlowContext<'a> {
     body: &'a Body,
     module_var_scopes: &'a FxHashMap<NormName, EnvScope>,
@@ -787,20 +849,13 @@ struct FlowContext<'a> {
 
 impl<'a> FlowContext<'a> {
     fn owner_shadow_env(&self, owner: &Name, scope: &PreprocScope) -> EnvScope {
-        let key = NormName::intern(owner.as_str());
-        if self.param_shadows.contains(&key) {
-            return scope.env;
-        }
-        let mut shadowed = EnvScope::empty();
-        if let Some(&var_env) = self.module_var_scopes.get(&key) {
-            if var_env.may_overlap(scope.env) {
-                shadowed = shadowed.union(var_env);
-            }
-        }
-        if let Some(local_set) = self.local_shadows.get(&key) {
-            shadowed = shadowed.union(local_set.shadowed_env_at(scope));
-        }
-        shadowed
+        name_shadow_env(
+            owner,
+            scope,
+            self.param_shadows,
+            self.module_var_scopes,
+            self.local_shadows,
+        )
     }
 
     fn collect_expr_effects(&self, expr_idx: ExprIdx, env: EnvScope, effects: &mut StmtEffects) {
@@ -1453,13 +1508,7 @@ impl CommonModuleBindings {
             return Self { resolved_exprs: FxHashMap::default() };
         }
         let base_scope = PreprocScope::from_env(method_env);
-        let mut scan = BodyScan {
-            has_preproc: false,
-            local_shadows: FxHashMap::default(),
-            loop_vars: FxHashSet::default(),
-            candidates: FxHashSet::default(),
-            assigns: Vec::new(),
-        };
+        let mut scan = BodyScan::default();
         scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
         if scan.candidates.is_empty() {
             return Self { resolved_exprs: FxHashMap::default() };
@@ -1514,13 +1563,7 @@ impl CommonModuleBindings {
 ///   outside the `Stmt::Assign` channel).
 pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
     let base_scope = PreprocScope::from_env(EnvScope::all());
-    let mut scan = BodyScan {
-        has_preproc: false,
-        local_shadows: FxHashMap::default(),
-        loop_vars: FxHashSet::default(),
-        candidates: FxHashSet::default(),
-        assigns: Vec::new(),
-    };
+    let mut scan = BodyScan::default();
     scan_stmts(body, body.body_stmts_typed(), &base_scope, &mut scan);
     if scan.candidates.is_empty() {
         return FxHashMap::default();
